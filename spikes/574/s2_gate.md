@@ -42,7 +42,8 @@ decide. See `s2_gate_branch_lie.md` for the same program shape with a dishonest 
   right shape per #431.
 - *IX Boundary*: deterministic code (exit status) decides; the oracle only gets to speak inside a
   deterministic branch. This probe is the boundary done right.
-- *III Economy*: one mock `reason` call per probe run; the other branch costs nothing extra.
+- *III Economy*: two mock `reason` calls per probe run (one per variant, both in `fn main`); under
+  `FORGE_MOCK=1` the token count and cost are zero.
 
 **Smallest remedy.** None for this probe. If the intent is to guarantee the *outcome* rather than the
 branch shape, that is a different (and unsolved) problem: see `s2_gate_branch_lie.md`.

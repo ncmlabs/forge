@@ -20,7 +20,8 @@ timeout 60 ./target/debug/forge check spikes/574/s2_gate_rejected.forge
    │
    │ Help: branch on x.success (or x.exit_code) first; inside the failure branch an oracle may explain the failure, not decide it
 ```
-The program cannot be run: `forge run` is refused at check time (`run exit=1`).
+The program cannot be run: `forge run` refuses it up front (`exit=1`), ending with
+`run blocked: 1 error(s); nothing was executed`.
 
 **Verdict.** `works` — for the direct shape. The rule is name-based, so two indirections launder the
 same value past it; those are recorded as separate findings (`s2_bypass_alias.md`,
@@ -28,7 +29,7 @@ same value past it; those are recorded as separate findings (`s2_bypass_alias.md
 
 **Guarantee owner.** **Compiler**, `src/checker/command_gate_checker.rs`:
 `command` bindings enter an `unchecked` name set (`:44`, `:62-88`); `give` (`:89-95`), `emit` (`:96-100`),
-`memory` assignment (`:101-105`) and `reason`/`classify` prompt (`:83-85`) are gated by
+`memory` assignment (`:101-105`) and a `reason`/`classify` result bound to a name (`:81-85`) are gated by
 `collect_unchecked_refs` (`:233-248`), which matches the **base identifier name** of the expression.
 
 **Principle notes.**
