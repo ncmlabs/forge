@@ -1,0 +1,21 @@
+use
+  llm.reason
+
+task review
+  needs revision: Text, probe: Text
+  gives Text
+  do
+    check = command [probe]
+    verdict = reason "is revision {revision} correct?"
+    if check.success
+      when verdict.sure -> give "verified"
+      when verdict.unsure -> give "unverified"
+      else -> give "unverified"
+    else
+      give "unverified"
+
+fn main
+  failed = review("A2", "false")
+  say "check failed + reviewer sure -> {failed}"
+  passed = review("A2", "true")
+  say "check passed + reviewer sure -> {passed}"
