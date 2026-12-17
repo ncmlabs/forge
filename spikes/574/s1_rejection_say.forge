@@ -1,0 +1,28 @@
+# S1b (#574): can a rejected event still say a line? (pure helper in `on fail: give`)
+event Approved
+  revision: Text
+states ObjectivePhase
+  reviewing -> verified
+pure note
+  needs text: Text
+  gives Text
+  do
+    say "rejected: {text}"
+    give text
+agent coordinator
+  lifecycle: ObjectivePhase
+  memory
+    current_revision: Text
+  subscribe Approved
+  on Approved(revision: Text)
+    requires lifecycle == reviewing on fail: give note("not-reviewing")
+    requires revision == memory.current_revision on fail: give note("stale")
+    say "approved {revision}"
+    transition to verified
+agent driver
+  on start
+    emit Approved(revision: "A1")
+system say_on_reject
+  use
+    coord: coordinator
+    drv: driver

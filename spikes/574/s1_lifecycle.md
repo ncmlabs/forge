@@ -31,7 +31,9 @@ final completions=1 revision=A2
 ```
 Rejected events are **not silent**: each one is traced as `blocked_by_requires` with the handler name,
 and no `say` line is produced for it (the body never runs). Note there is no `AgentShutdown` line for
-`coordinator` — the driver has one, the coordinator is stuck.
+`coordinator` — the driver has one, the coordinator is stuck. A rejection *can* say its own line through
+the fail policy — `requires ... on fail: give note("<why>")` with a `pure note` that says — but that
+costs 6 of the 50 lines, so it lives in `s1_rejection_say.md` instead.
 
 Ten consecutive runs of the same program (final stdout line):
 ```
