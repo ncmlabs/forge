@@ -20,7 +20,7 @@ timeout 60 env FORGE_MOCK=1 FORGE_TRACE=1 ./target/debug/forge run spikes/574/s3
 
 ## Observed output
 
-Variant 1, stdout (exit code `124` — killed by `timeout`, see "Terminal state"):
+Variant 1, stdout (exit code `124` — killed by `timeout`: the run cannot exit once a subscribed agent retires, see the reproducer below):
 
 ```text
 coord: dispatched A attempt 1

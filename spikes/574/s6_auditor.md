@@ -8,7 +8,7 @@ Can a FORGE agent (`auditor`) rebuild an objective's history — objective, atte
 
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH && cargo build -q
-# with the auditor (reconstructs the closeout); hangs after the closeout — see "Terminal state"
+# with the auditor (reconstructs the closeout); the run cannot exit afterwards — see Verdict
 timeout 60 env FORGE_MOCK=1 FORGE_TRACE=1 ./target/debug/forge run spikes/574/s6_auditor.forge
 # the same scripted history with no auditor and no subscriber: terminates, so the run summary exists
 timeout 60 env FORGE_MOCK=1 ./target/debug/forge run --json spikes/574/s6_control.forge
@@ -17,14 +17,16 @@ timeout 60 env FORGE_MOCK=1 ./target/debug/forge run --json spikes/574/s6_contro
 # determinism: 10 unloaded runs
 for i in $(seq 1 10); do timeout 5 env FORGE_MOCK=1 ./target/debug/forge run spikes/574/s6_auditor.forge 2>/dev/null | grep closeout; done | sort | uniq -c
 # ordering reproducer: 6 parallel workers x 8 runs, count the dispatch orders
-for w in 1 2 3 4 5 6; do for i in $(seq 1 8); do timeout 2 env FORGE_MOCK=1 ./target/debug/forge run spikes/574/s6_event_order.forge 2>/dev/null | tr '\n' ' '; echo; done & done; wait | sort | uniq -c
+mkdir -p spikes/574/.order
+for w in 1 2 3 4 5 6; do ( for i in $(seq 1 8); do timeout 2 env FORGE_MOCK=1 ./target/debug/forge run spikes/574/s6_event_order.forge > spikes/574/.order/$w-$i.txt 2>/dev/null; done ) & done; wait
+for f in spikes/574/.order/*.txt; do tr '\n' ' ' < "$f"; echo; done | sort | uniq -c
 ```
 
 `attempt` is carried in the history payload but the auditor counts `started` events per package instead of trusting the number; the driver emits the history from parallel arrays so that adding an event costs no extra line inside the 50-line probe budget.
 
 ## Observed output
 
-Good run — the common case (14 of 14 unloaded runs, with and without `FORGE_TRACE=1`; stdout, exit `124` after the closeout, see "Terminal state"):
+Good run — the common case (14 of 14 unloaded runs, with and without `FORGE_TRACE=1`; stdout follows, then the run hangs and `timeout` kills it with exit `124`, see Verdict):
 
 ```text
 worker: mock response
@@ -80,7 +82,7 @@ The auditor is **20 lines** (`spikes/574/s6_auditor.forge:26-45`) inside a 50-li
 - **No `subscribe` wildcard or multi-event form.** "Subscribe to all of them" costs one declaration and one handler name per event type. The probe folds the five history event types into one `History` event with a `kind` discriminator (the named kinds `started`/`failed`/`proposed`/`verified`/`completed` are payload values) — five separate event declarations alone would have cost 20 lines of the 50-line budget.
 - **No emitters in the payload.** A handler only sees the payload fields, positional args and an `event` record of those same fields (`src/runtime/agent.rs:916-925`); `EventPayload.source_agent` exists (`src/runtime/event_bus.rs:20-25`) but is never bound, so the auditor cannot tell *who* emitted an event unless the emitter writes it into the payload. Attempt attribution therefore had to be carried as data.
 - **No durable closeout.** The auditor's memory is process-local (no store on the `run` path), so the record exists only as a `say` line — which for system agents leaks to stdout even in `--json` mode (see below), i.e. it is not machine-readable.
-- **The auditor cannot retire cleanly** (see "Terminal state"): `retire` on the last event drops anything it emitted, and a retired subscriber keeps the run alive.
+- **The auditor cannot retire cleanly** (see `spikes/574/s3_retire_hang.forge` and `s3_recovery.md`): `retire` in the same handler invocation as an `emit` drops that event, and a retired subscriber keeps the run alive, so the process must be killed.
 
 ### Determinism
 
