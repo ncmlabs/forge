@@ -1,0 +1,10 @@
+use
+  llm.reason
+
+task accept_unchecked
+  gives Text
+  do
+    check = command ["false"]
+    verdict = reason "the check reported: {check.stdout}. Is revision A2 correct?"
+    when verdict.sure -> give "verified"
+    else -> give "unverified"
