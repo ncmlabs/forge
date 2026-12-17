@@ -811,3 +811,66 @@ async fn event_emitted_before_retire_is_published() {
         "observer's AgentShutdown was never traced"
     );
 }
+
+/// #576: an agent that retires from `on start` still publishes the event it
+/// emitted in that handler, and the system exits — the retiring agent is a
+/// subscriber too, so its own inbox has to close for the run to finish.
+const RETIRE_IN_START_SYSTEM: &str = "\
+event Boot
+  n: Number
+
+agent quitter
+  subscribe Boot
+
+  on Boot(n: Number)
+    say \"never\"
+
+  on start
+    emit Boot(n: 1)
+    retire
+
+agent watcher
+  subscribe Boot
+
+  on Boot(n: Number)
+    say \"boot seen\"
+    retire
+
+system boot
+  use
+    q: quitter
+    w: watcher
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_from_on_start_publishes_its_emit_and_shuts_down() {
+    let (system_decl, program) = parse_system(RETIRE_IN_START_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after an agent retired from `on start` (#576)");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    let log = tracer.captured_log();
+    assert_eq!(
+        says(&tracer),
+        vec!["boot seen"],
+        "the emit before `retire` in `on start` never reached the watcher"
+    );
+    assert!(
+        log.iter().any(|(name, v)| name == "AgentShutdown"
+            && v["agent"] == "quitter"
+            && v["reason"] == "retire"),
+        "the agent that retired from `on start` never traced AgentShutdown"
+    );
+}
