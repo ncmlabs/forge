@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use forge::ast::*;
 use forge::llm::registry::ProviderRegistry;
-use forge::runtime::event_bus::EventPayload;
+use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::warded::WardedRuntime;
 use forge::runtime::warden::*;
 
@@ -733,4 +733,147 @@ async fn spawn_after_the_start_gate_opened_does_not_wait() {
         "agent spawned under an open gate never ran `on start`"
     );
     drop(gate_tx);
+}
+
+// ── One inbox per agent: a restart re-subscribes cleanly (#576) ─────────────
+
+/// Build an agent that subscribes to "trigger" and "ping": it crashes on
+/// `trigger` (undefined variable) and says "pong" on `ping`.
+fn crash_and_ping_agent(name: &str) -> AgentDecl {
+    let mut decl = crashing_agent(name);
+    decl.subscriptions.push(sp(SubscribeDecl {
+        event_name: sp("ping".to_string()),
+        filter: None,
+    }));
+    decl.handlers.push(sp(OnHandler {
+        event: sp("ping".to_string()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+            TemplatePart::Text("pong".to_string()),
+        )]))))],
+    }));
+    decl
+}
+
+/// Publish an event with no fields.
+async fn publish_event(bus: &SharedEventBus, event_name: &str) {
+    let bus_guard = bus.read().await;
+    bus_guard.publish(&EventPayload {
+        event_name: event_name.to_string(),
+        args: vec![],
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+}
+
+/// Subscriptions for one event name + agent, from the bus's introspection.
+async fn subscription_count(bus: &SharedEventBus, event_name: &str, agent_id: &str) -> usize {
+    bus.read()
+        .await
+        .subscription_info()
+        .iter()
+        .filter(|s| s.event_name == event_name && s.agent_id == agent_id)
+        .count()
+}
+
+fn agent_started_count(tracer: &forge::tracer::Tracer) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == "crasher")
+        .count()
+}
+
+fn said_pong(tracer: &forge::tracer::Tracer) -> bool {
+    tracer
+        .captured_log()
+        .iter()
+        .any(|(name, v)| name == "say" && v["text"] == "pong")
+}
+
+/// A managed subscriber crashes once and the warden restarts it. The restart
+/// must re-subscribe: the new instance still receives a post-restart event,
+/// and the bus holds exactly one subscription per event — the dead instance's
+/// channels are forgotten, so no publish logs `subscriber disconnected`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_subscriber_receives_events_without_stale_subscription() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crash_and_ping_agent(
+        "crasher",
+    )))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["crasher"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // The first instance is live and subscribed to both events.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(subscription_count(&bus, "ping", "crasher").await, 1);
+
+    publish_trigger(&bus).await;
+
+    // Wait for the second AgentStarted trace — the restarted instance.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && agent_started_count(&tracer) < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        agent_started_count(&tracer) >= 2,
+        "warden never restarted the crashed subscriber"
+    );
+
+    // (b) Exactly one subscription per event after the restart.
+    assert_eq!(
+        subscription_count(&bus, "ping", "crasher").await,
+        1,
+        "stale `ping` subscription left on the bus after the restart"
+    );
+    assert_eq!(
+        subscription_count(&bus, "trigger", "crasher").await,
+        1,
+        "stale `trigger` subscription left on the bus after the restart"
+    );
+
+    // (a) The restarted instance still receives events published after it.
+    publish_event(&bus, "ping").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !said_pong(&tracer) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        said_pong(&tracer),
+        "the restarted subscriber never received the post-restart ping"
+    );
+
+    // No publish after the restart addressed a dead channel.
+    let log = tracer.captured_log();
+    let restart_at = log
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, v))| name == "AgentStarted" && v["agent"] == "crasher")
+        .map(|(i, _)| i)
+        .nth(1)
+        .unwrap();
+    let disconnected: Vec<&serde_json::Value> = log
+        .iter()
+        .skip(restart_at)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v)
+        .collect();
+    assert!(
+        disconnected.is_empty(),
+        "publishes after the restart hit a stale subscriber: {disconnected:?}"
+    );
+
+    warden.abort();
 }
