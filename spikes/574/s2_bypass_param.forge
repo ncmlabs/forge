@@ -1,0 +1,20 @@
+use
+  llm.reason
+
+task relay
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task accept_via_param
+  gives Text
+  do
+    check = command ["false"]
+    relayed = relay(check.stdout)
+    verdict = reason "the check reported: {relayed}. Is revision A2 correct?"
+    when verdict.sure -> give "verified"
+    else -> give "unverified"
+
+fn main
+  say accept_via_param()
