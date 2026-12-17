@@ -266,6 +266,53 @@ fn run_json_spawned_child_say_lands_in_data_output() {
 }
 
 #[test]
+fn run_json_system_agents_say_lands_in_data_output() {
+    // tests/fixtures/system_say.forge has no `fn main`: the only output comes
+    // from a system's agents (one unsupervised, one warden-managed). Both
+    // `say` lines must land in the run record, and stdout stays one JSON
+    // document (#550).
+    let output = forge_env(
+        &["run", "--json", "tests/fixtures/system_say.forge"],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    assert_eq!(doc["status"], "success");
+    let lines = doc["data"]["output"].as_array().expect("output array");
+    assert_eq!(lines.len(), 2, "each agent says exactly once: {doc}");
+    assert!(lines.iter().any(|l| l == "LONER-SAYS"), "{doc}");
+    assert!(lines.iter().any(|l| l == "GUARDED-SAYS"), "{doc}");
+    assert_eq!(doc["cost"], 0.0);
+}
+
+#[test]
+fn run_system_agents_say_prints_once_without_false_warning() {
+    // Human mode: each `say` line appears exactly once on stdout, and the
+    // system run no longer claims to have produced nothing observable (#550).
+    let output = forge_env(
+        &["run", "tests/fixtures/system_say.forge"],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("LONER-SAYS").count(),
+        1,
+        "unsupervised agent line must print once: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("GUARDED-SAYS").count(),
+        1,
+        "warden-managed agent line must print once: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("without any observable output"),
+        "false warning fired: {stderr}"
+    );
+}
+
+#[test]
 fn run_json_pool_worker_spend_lands_in_cost() {
     let dir = temp_dir("pool-cost");
     let config = priced_mock_config(&dir);
