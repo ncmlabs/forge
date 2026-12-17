@@ -35,7 +35,7 @@ FORGE_MOCK=1 FORGE_TRACE=1 timeout 40 ./target/debug/forge run spikes/574/s4_kno
 
 ## Observed output
 
-Step 1 (clean store) and step 2 (store on disk) are byte-identical on stdout:
+Step 1 (clean store) and step 2 (store on disk) produce the same three lines:
 
 ```
 system 's4': starting
@@ -45,6 +45,9 @@ B_NONE|
 W_SURE|mock response
 EXIT=124
 ```
+
+`keeper_b` and `worker` both handle `FromA` concurrently, so their two lines can appear in either
+order between runs; the content is identical in both runs.
 
 `EXIT=124` is `timeout` killing the run: the two subscribing agents (`keeper_b`, `worker`) `retire`,
 but the process never exits — see "Guarantee owner". All probe output lands before the kill.
