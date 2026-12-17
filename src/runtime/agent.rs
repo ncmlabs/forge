@@ -285,7 +285,14 @@ pub struct AgentProcess {
     context: Arc<Mutex<AgentContext>>,
     executor: TaskExecutor,
     event_bus: Option<SharedEventBus>,
-    event_receivers: Vec<(Option<Spanned<Expr>>, mpsc::Receiver<EventPayload>)>,
+    /// One ordered inbox per agent (#575): every subscription — declared,
+    /// schedule, correlate — delivers into this receiver, in publish order.
+    /// Dropped on shutdown so the bus can forget the agent (#576).
+    event_inbox: Option<mpsc::Receiver<EventPayload>>,
+    /// Declared filters per event name, in declaration order. A published
+    /// event is dispatched once when the list holds an unfiltered entry or
+    /// any filter accepts it.
+    event_filters: HashMap<String, Vec<Option<Spanned<Expr>>>>,
     timer_engine: Arc<Mutex<TimerEngine>>,
     pub timer_rx: mpsc::Receiver<TimerFired>,
     warden_tx: Option<mpsc::Sender<AgentSignal>>,
@@ -454,7 +461,8 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
-            event_receivers: Vec::new(),
+            event_inbox: None,
+            event_filters: HashMap::new(),
             timer_engine,
             timer_rx,
             warden_tx: None,
@@ -803,7 +811,12 @@ impl AgentProcess {
         self
     }
 
-    /// Attach an event bus and register all declared subscriptions.
+    /// Attach an event bus and register this agent's subscriptions.
+    ///
+    /// Every registration — declared `subscribe`, implicit `schedule`
+    /// subscription, correlate source — is grouped by event name and pointed
+    /// at one agent-owned inbox channel, so a published event reaches the
+    /// agent once and in publish order (#575).
     ///
     /// Each declared `schedule` also gets an implicit bus subscription on its
     /// own name — `WakeService` publishes scheduled fires as regular events,
@@ -813,54 +826,68 @@ impl AgentProcess {
     /// forcing every agent author to write an explicit `subscribe` line
     /// alongside each `schedule` block (issue #332).
     pub async fn with_event_bus(mut self, bus: SharedEventBus) -> Self {
-        let mut receivers = Vec::new();
-        {
-            let mut bus_guard = bus.write().await;
-            for sub in &self.decl.subscriptions {
-                let rx = bus_guard.subscribe(
-                    &sub.node.event_name.node,
-                    &self.decl.name.node,
-                    sub.node.filter.clone(),
-                );
-                receivers.push((sub.node.filter.clone(), rx));
-            }
-            for schedule in &self.decl.schedules {
-                // For `mode: wake`, WakeService publishes the schedule's
-                // `emit:` event (or `{name}.tick` fallback) — not the
-                // schedule name itself (#333). Subscribe to the actual
-                // event the dispatcher will publish so the agent's handler
-                // receives it.
-                let event_name = match schedule.node.mode.as_ref().map(|m| m.node) {
-                    Some(crate::ast::ScheduleMode::Wake) => schedule
-                        .node
-                        .emit
-                        .as_ref()
-                        .map(|e| e.node.clone())
-                        .unwrap_or_else(|| format!("{}.tick", schedule.node.name.node)),
-                    _ => schedule.node.name.node.clone(),
-                };
-                let rx = bus_guard.subscribe(&event_name, &self.decl.name.node, None);
-                receivers.push((None, rx));
-            }
-            // Correlate blocks imply a subscription on the source event — the
-            // whole point is routing that event into this agent (#334). When
-            // `emit:` is declared, WakeService/CorrelationDriver publishes the
-            // emit event after rehydration; otherwise the inbound event is
-            // delivered directly, so the agent needs to be on the bus for it.
-            for correlate in &self.decl.correlates {
-                let event_name = correlate
+        let mut filters: HashMap<String, Vec<Option<Spanned<Expr>>>> = HashMap::new();
+        for sub in &self.decl.subscriptions {
+            filters
+                .entry(sub.node.event_name.node.clone())
+                .or_default()
+                .push(sub.node.filter.clone());
+        }
+        for schedule in &self.decl.schedules {
+            // For `mode: wake`, WakeService publishes the schedule's
+            // `emit:` event (or `{name}.tick` fallback) — not the
+            // schedule name itself (#333). Subscribe to the actual
+            // event the dispatcher will publish so the agent's handler
+            // receives it.
+            let event_name = match schedule.node.mode.as_ref().map(|m| m.node) {
+                Some(crate::ast::ScheduleMode::Wake) => schedule
                     .node
                     .emit
                     .as_ref()
                     .map(|e| e.node.clone())
-                    .unwrap_or_else(|| correlate.node.event_type.node.clone());
-                let rx = bus_guard.subscribe(&event_name, &self.decl.name.node, None);
-                receivers.push((None, rx));
+                    .unwrap_or_else(|| format!("{}.tick", schedule.node.name.node)),
+                _ => schedule.node.name.node.clone(),
+            };
+            filters.entry(event_name).or_default().push(None);
+        }
+        // Correlate blocks imply a subscription on the source event — the
+        // whole point is routing that event into this agent (#334). When
+        // `emit:` is declared, WakeService/CorrelationDriver publishes the
+        // emit event after rehydration; otherwise the inbound event is
+        // delivered directly, so the agent needs to be on the bus for it.
+        for correlate in &self.decl.correlates {
+            let event_name = correlate
+                .node
+                .emit
+                .as_ref()
+                .map(|e| e.node.clone())
+                .unwrap_or_else(|| correlate.node.event_type.node.clone());
+            filters.entry(event_name).or_default().push(None);
+        }
+
+        let capacity = crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY;
+        let (tx, rx) = mpsc::channel(capacity);
+        {
+            let mut bus_guard = bus.write().await;
+            // A previous instance of this agent may have died without running
+            // its shutdown path (warden abort, panic): forget its dead
+            // subscriptions before this instance registers (#576).
+            bus_guard.prune_closed();
+            for (event_name, name_filters) in &filters {
+                // The bus never evaluates filters — that is agent-side — so
+                // the registered one only feeds subscription introspection.
+                let bus_filter = name_filters.iter().flatten().next().cloned();
+                bus_guard.subscribe_into(event_name, &self.decl.name.node, bus_filter, tx.clone());
             }
         }
+        // Every live sender belongs to the bus now: dropping ours lets the
+        // receiver observe "all senders dropped" once the bus forgets us.
+        drop(tx);
+
         self.event_bus = Some(bus.clone());
         self.executor = self.executor.with_event_bus(bus);
-        self.event_receivers = receivers;
+        self.event_inbox = Some(rx);
+        self.event_filters = filters;
         self
     }
 
@@ -895,101 +922,66 @@ impl AgentProcess {
             .any(|h| h.node.event.node == "start");
         if has_start_handler {
             match self.dispatch("start", HashMap::new()).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    // Drain any events the start handler emitted into the bus.
+                    self.drain_event_sink().await?;
+                }
                 Err(RuntimeError::RetireSignal) => {
-                    // Agent retired during start. Skip event loop, run cleanup path below.
-                    if let Some(t) = self.executor.tracer() {
-                        t.agent_shutdown(&self.decl.name.node, "retire");
-                    }
+                    // Agent retired during start: publish what it emitted
+                    // before retiring, then shut down.
+                    self.shutdown("retire").await?;
                     return Ok(());
                 }
                 Err(e) => {
-                    if let Some(t) = self.executor.tracer() {
-                        t.agent_shutdown(&self.decl.name.node, "error");
-                    }
+                    self.shutdown("error").await?;
                     return Err(e);
                 }
             }
-            // Drain any events the start handler emitted into the bus.
-            self.drain_event_sink().await?;
         }
 
-        // Merge all receivers into a single stream via a helper channel
-        let (merge_tx, mut merge_rx) = mpsc::channel::<(Option<Spanned<Expr>>, EventPayload)>(64);
-
-        // Spawn forwarders for each subscription receiver
-        let mut handles = Vec::new();
-        for (filter, rx) in self.event_receivers.drain(..) {
-            let tx = merge_tx.clone();
-            handles.push(tokio::spawn(async move {
-                let mut rx = rx;
-                while let Some(payload) = rx.recv().await {
-                    if tx.send((filter.clone(), payload)).await.is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        // Drop our copy so merge_rx closes when all forwarders finish
-        drop(merge_tx);
+        // Read the single inbox directly: every subscription delivers into it
+        // in publish order, and there is no per-subscription forwarder task to
+        // merge, race or join on the way out (#575, #576).
+        let mut inbox = match self.event_inbox.take() {
+            Some(rx) => rx,
+            // No bus attached: an already-closed channel, so `run()` behaves
+            // exactly as it did with no receivers — the timer arm still drives
+            // the loop.
+            None => mpsc::channel(1).1,
+        };
 
         let shutdown_reason: &'static str;
         loop {
-            tokio::select! {
-                msg = merge_rx.recv() => {
+            let step: Result<Option<&'static str>, RuntimeError> = tokio::select! {
+                msg = inbox.recv() => {
                     match msg {
-                        Some((filter, payload)) => {
-                            if self.should_handle(&payload, &filter).await? {
-                                let event_name = payload.event_name.clone();
-                                let mut params = payload.fields.clone();
-                                for (i, val) in payload.args.iter().enumerate() {
-                                    params.entry(format!("arg{}", i))
-                                        .or_insert_with(|| val.clone());
-                                }
-                                params.insert("event".to_string(),
-                                    ConfidentValue::deterministic(
-                                        Value::Record(payload.fields.clone()),
-                                    ));
-
-                                match self.dispatch(&event_name, params).await {
-                                    Ok(_) => {}
-                                    Err(RuntimeError::RetireSignal) => {
-                                        shutdown_reason = "retire";
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        if let Some(t) = self.executor.tracer() {
-                                            t.agent_shutdown(&self.decl.name.node, "error");
-                                        }
-                                        return Err(e);
-                                    }
-                                }
-                                self.drain_event_sink().await?;
-                            }
-                        }
-                        None => {
-                            shutdown_reason = "channel_closed";
-                            break;
-                        }
+                        Some(payload) => self.handle_event_payload(payload).await,
+                        None => Ok(Some("channel_closed")),
                     }
                 }
                 fired = self.timer_rx.recv() => {
-                    if let Some(timer_event) = fired {
-                        match self.handle_timer_fired(timer_event).await {
-                            Ok(()) => {}
-                            Err(RuntimeError::RetireSignal) => {
-                                shutdown_reason = "retire";
-                                break;
-                            }
-                            Err(e) => {
-                                if let Some(t) = self.executor.tracer() {
-                                    t.agent_shutdown(&self.decl.name.node, "error");
-                                }
-                                return Err(e);
+                    match fired {
+                        Some(timer_event) => {
+                            match self.handle_timer_fired(timer_event).await {
+                                Ok(()) => self.drain_event_sink().await.map(|_| None),
+                                Err(RuntimeError::RetireSignal) => Ok(Some("retire")),
+                                Err(e) => Err(e),
                             }
                         }
-                        self.drain_event_sink().await?;
+                        None => Ok(None),
                     }
+                }
+            };
+            match step {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    shutdown_reason = reason;
+                    break;
+                }
+                Err(e) => {
+                    // Publish what the failing handler emitted before giving up.
+                    self.shutdown("error").await?;
+                    return Err(e);
                 }
             }
         }
@@ -1002,21 +994,79 @@ impl AgentProcess {
             mgr.lock().unwrap().shutdown_all();
         }
 
-        // Wait for forwarder tasks to finish
-        for h in handles {
-            let _ = h.await;
-        }
-
         // Cleanup worktree on agent exit (issue #194)
         if let Some(ref branch) = self.worktree_branch {
             let _ = crate::runtime::sandbox::remove_worktree(branch);
         }
 
-        // Emit AgentShutdown lifecycle event (issue #255)
-        if let Some(t) = self.executor.tracer() {
-            t.agent_shutdown(&self.decl.name.node, shutdown_reason);
+        // Publish what the last handler emitted, close the inbox, let the bus
+        // forget this agent, then trace AgentShutdown (issue #255).
+        self.shutdown(shutdown_reason).await?;
+
+        Ok(())
+    }
+
+    /// Dispatch one inbox event: skip it unless a registration for its name is
+    /// unfiltered or one of the registered filters accepts it, then run the
+    /// handler and publish whatever it emitted.
+    async fn handle_event_payload(
+        &mut self,
+        payload: EventPayload,
+    ) -> Result<Option<&'static str>, RuntimeError> {
+        if !self.accepts(&payload).await? {
+            return Ok(None);
         }
 
+        let event_name = payload.event_name.clone();
+        let mut params = payload.fields.clone();
+        for (i, val) in payload.args.iter().enumerate() {
+            params
+                .entry(format!("arg{}", i))
+                .or_insert_with(|| val.clone());
+        }
+        params.insert(
+            "event".to_string(),
+            ConfidentValue::deterministic(Value::Record(payload.fields.clone())),
+        );
+
+        match self.dispatch(&event_name, params).await {
+            Ok(_) => {
+                self.drain_event_sink().await?;
+                Ok(None)
+            }
+            Err(RuntimeError::RetireSignal) => Ok(Some("retire")),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// True when this agent handles the payload: an unfiltered registration for
+    /// its event name, or any registered filter accepting it. Declaring the
+    /// same event twice therefore handles one published event once (#575).
+    async fn accepts(&self, payload: &EventPayload) -> Result<bool, RuntimeError> {
+        let Some(filters) = self.event_filters.get(&payload.event_name) else {
+            return Ok(false);
+        };
+        for filter in filters {
+            if self.should_handle(payload, filter).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Shut the agent down once the bus was attached (#575, #576). Every exit
+    /// from `run()` — retire from `on start`, retire from an event or timer
+    /// handler, error, closed channel — goes through here, so no path forgets
+    /// to publish pending emits and unsubscribe.
+    async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
+        self.drain_event_sink().await?;
+        self.event_inbox = None;
+        if let Some(bus) = self.event_bus.clone() {
+            bus.write().await.prune_closed();
+        }
+        if let Some(t) = self.executor.tracer() {
+            t.agent_shutdown(&self.decl.name.node, reason);
+        }
         Ok(())
     }
 
