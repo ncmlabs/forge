@@ -597,3 +597,217 @@ fn parse_system_declaration_and_build_runtime() {
     let runtime = SystemRuntime::new(&system_decl, &program, providers, None, None);
     assert!(runtime.is_ok());
 }
+
+// ── One ordered inbox per agent (#575); retire shuts an agent down (#576) ────
+
+/// `say` texts captured in order — the observable the ordering tests assert on.
+fn says(tracer: &Tracer) -> Vec<String> {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "say")
+        .filter_map(|(_, v)| v["text"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// #575: one emitter publishes three event types in sequence; a subscriber to
+/// all three must see them in publish order. Before the fix every subscription
+/// got its own bus channel and its own forwarder task, so the merge order was a
+/// scheduling race — the #574 spike saw 4 different outcomes in 10 runs.
+const ORDERED_INBOX_SYSTEM: &str = "\
+event One
+  n: Number
+
+event Two
+  n: Number
+
+event Three
+  n: Number
+
+agent driver
+  on start
+    emit One(n: 1)
+    emit Two(n: 2)
+    emit Three(n: 3)
+
+agent sink
+  subscribe One
+  subscribe Two
+  subscribe Three
+
+  on One(n: Number)
+    say \"One\"
+
+  on Two(n: Number)
+    say \"Two\"
+
+  on Three(n: Number)
+    say \"Three\"
+
+system ordered
+  use
+    d: driver
+    s: sink
+";
+
+/// 200 rounds, multi-threaded on purpose: the bug is a scheduling race,
+/// invisible on a single thread and unlikely to show up in a single run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribed_agent_sees_events_in_publish_order() {
+    for round in 0..200 {
+        let (system_decl, program) = parse_system(ORDERED_INBOX_SYSTEM);
+        let providers = mock_providers();
+        let tracer = Tracer::with_capture();
+        let runtime = SystemRuntime::new(
+            &system_decl,
+            &program,
+            providers,
+            Some(tracer.clone()),
+            None,
+        )
+        .unwrap();
+
+        // `sink` stays subscribed, so the system never runs out of agents and
+        // `start()` cannot return on its own. Watch the captured says instead.
+        let system = tokio::spawn(async move { runtime.start().await });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && says(&tracer).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        system.abort();
+
+        assert_eq!(
+            says(&tracer),
+            vec!["One", "Two", "Three"],
+            "round {round}: subscriber saw events out of publish order"
+        );
+    }
+}
+
+/// #576 spike reproducer: a subscribed agent retires, and the system must still
+/// exit. Before the fix `run()` joined forwarder tasks whose senders the bus
+/// never dropped, so the run hung until `timeout 20` killed it.
+const RETIRE_HANG_SYSTEM: &str = "\
+event Ping
+  n: Number
+
+agent emitter
+  on start
+    emit Ping(n: 1)
+
+agent listener
+  subscribe Ping
+
+  on Ping(n: Number)
+    say \"got ping\"
+    retire
+
+system pingpong
+  use
+    l: listener
+    e: emitter
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_subscriber_lets_the_system_exit() {
+    let (system_decl, program) = parse_system(RETIRE_HANG_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after a subscribed agent retired (#576)");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    let log = tracer.captured_log();
+    assert!(
+        says(&tracer).contains(&"got ping".to_string()),
+        "listener never handled Ping; says={:?}",
+        says(&tracer)
+    );
+    assert!(
+        log.iter()
+            .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "listener"),
+        "retiring agent's AgentShutdown was never traced; log={:?}",
+        log.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+}
+
+/// #576: an `emit` in the same handler as `retire` must still be published —
+/// the retire path used to skip the event-sink drain, so `observer` never ran.
+const EMIT_THEN_RETIRE_SYSTEM: &str = "\
+event Kick
+  k: Number
+
+event Done
+  n: Number
+
+agent kicker
+  on start
+    emit Kick(k: 1)
+
+agent worker
+  subscribe Kick
+
+  on Kick(k: Number)
+    emit Done(n: 1)
+    retire
+
+agent observer
+  subscribe Done
+
+  on Done(n: Number)
+    say \"done seen\"
+    retire
+
+system handoff
+  use
+    k: kicker
+    w: worker
+    o: observer
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_emitted_before_retire_is_published() {
+    let (system_decl, program) = parse_system(EMIT_THEN_RETIRE_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+
+    // Watch the trace rather than `start()`: before the fix the lost event also
+    // hung the run, and a timeout would hide which defect fired.
+    let system = tokio::spawn(async move { runtime.start().await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !says(&tracer).contains(&"done seen".to_string()) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    system.abort();
+
+    assert!(
+        says(&tracer).contains(&"done seen".to_string()),
+        "observer never ran: the event emitted before `retire` was dropped; says={:?}",
+        says(&tracer)
+    );
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "observer"),
+        "observer's AgentShutdown was never traced"
+    );
+}
