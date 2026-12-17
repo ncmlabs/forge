@@ -1,0 +1,50 @@
+# S4 — scoped knowledge: A learns a lesson, B must not see it, then it is corrected (#574).
+# run:   FORGE_MOCK=1 timeout 60 ./target/debug/forge run spikes/574/s4_knowledge.forge
+# ask:   FORGE_MOCK=1 timeout 60 ./target/debug/forge send spikes/574/s4_knowledge.forge ask "retry budget contract"
+# fresh: rm -rf .cache/spike574 (s4_knowledge.md holds the full transcript)
+
+event FromA
+  query: Text
+
+task probe
+  needs label: Text, q: Text
+  gives Text
+  do
+    prior = recall "{q}"
+    when prior.sure -> give "{label}_SURE|{prior}"
+    when prior.unsure -> give "{label}_UNSURE|{prior}"
+    else -> give "{label}_NONE|{prior}"
+
+agent keeper_a
+  knowledge store: ".cache/spike574/ks"
+    project_id: "pkg-a"
+  on start
+    learn "contract lesson ZX-MARKER-574: retry budget is three" category: "CONTRACT"
+    say probe("A_RUN", "retry budget contract")
+    emit FromA(query: "retry budget contract")
+  on correct(text: Text)
+    learn "{text}" category: "CONTRACT"
+  on ask(query: Text)
+    say probe("A_ASK", query)
+
+agent keeper_b
+  knowledge store: ".cache/spike574/ks"
+    project_id: "pkg-b"
+  subscribe FromA
+  on FromA(query: Text)
+    say probe("B", query)
+    retire
+
+agent worker
+  subscribe FromA
+  on FromA(query: Text)
+    answer = reason "Summarize the {query} for objective O1"
+    when answer.sure -> say "W_SURE|{answer}"
+    else -> say "W_OTHER|{answer}"
+    retire
+
+system s4
+  use
+    w: worker
+    b: keeper_b
+    a: keeper_a

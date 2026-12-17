@@ -1,0 +1,19 @@
+# S4 aux — the same store path as keeper_a, but a B-side agent declaring project_id "pkg-a".
+# Demonstrates that `project_id` is a program-supplied filter, not access control.
+# run: FORGE_MOCK=1 timeout 60 ./target/debug/forge send spikes/574/s4_aux_b_as_a.forge ask "retry budget contract"
+# (requires s4_knowledge.forge to have been run at least once, so .cache/spike574/ks/pkg-a exists)
+
+task probe
+  needs q: Text
+  gives Text
+  do
+    prior = recall "{q}"
+    when prior.sure -> give "B_AS_A_SURE|{prior}"
+    when prior.unsure -> give "B_AS_A_UNSURE|{prior}"
+    else -> give "B_AS_A_NONE|{prior}"
+
+agent keeper_b_as_a
+  knowledge store: ".cache/spike574/ks"
+    project_id: "pkg-a"
+  on ask(query: Text)
+    say probe(query)
