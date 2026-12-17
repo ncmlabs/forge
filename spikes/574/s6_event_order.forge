@@ -1,0 +1,21 @@
+# Minimal reproducer: with two subscriptions, dispatch order follows task
+# scheduling, not publication order (run many in parallel to see it).
+event First
+  n: Number
+event Second
+  n: Number
+agent listener
+  subscribe First
+  subscribe Second
+  on First(n: Number)
+    say "first {n}"
+  on Second(n: Number)
+    say "second {n}"
+agent emitter
+  on start
+    emit First(n: 1)
+    emit Second(n: 2)
+system s
+  use
+    l: listener
+    e: emitter

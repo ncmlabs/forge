@@ -1,0 +1,50 @@
+# S6: rebuild objective O1 from events. kinds: started/failed/proposed/verified/completed.
+event History
+  objective: Text
+  package: Text
+  attempt: Number
+  revision: Text
+  kind: Text
+event Report
+  objective: Text
+agent driver
+  on start
+    plan = reason "plan objective O1"
+    pkgs = ["A", "A", "A", "A", "A", "B", "B", "B", "A", "A"]
+    tries = [1, 1, 2, 2, 2, 1, 1, 1, 2, 2]
+    revs = ["", "", "", "A2", "A2", "", "B1", "B1", "A2", "A2"]
+    kinds = ["started", "failed", "started", "proposed", "verified", "started", "proposed", "verified", "completed", "completed"]
+    for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+      emit History(objective: "O1", package: pkgs[i], attempt: tries[i], revision: revs[i], kind: kinds[i])
+    emit Report(objective: "O1")
+agent worker
+  memory persistent
+    last: Text
+  on start
+    a = reason "review revision A2"
+    when a.sure -> say "worker: {a}"
+agent auditor
+  memory
+    a_tries: Number
+    b_tries: Number
+    revs: Text
+    done: Number
+  subscribe History
+  subscribe Report
+  on History(objective: Text, package: Text, attempt: Number, revision: Text, kind: Text)
+    if kind == "started" and package == "A"
+      memory.a_tries = memory.a_tries + 1
+    if kind == "started" and package == "B"
+      memory.b_tries = memory.b_tries + 1
+    if kind == "verified"
+      memory.revs = memory.revs + "{package}={revision} "
+    if kind == "completed"
+      memory.done = memory.done + 1
+  on Report(objective: Text)
+    say "closeout {objective}: A {memory.a_tries} tries, B {memory.b_tries} tries, verified {memory.revs}, completions {memory.done}, duplicates {memory.done - 1}"
+    retire
+system audit
+  use
+    aud: auditor
+    drv: driver
+    w: worker

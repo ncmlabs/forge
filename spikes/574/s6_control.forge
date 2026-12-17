@@ -1,0 +1,30 @@
+# S6 control: the same scripted history, no auditor and no subscriber, so the
+# run terminates and the runtime's own per-run numbers can be read.
+event History
+  objective: Text
+  package: Text
+  attempt: Number
+  revision: Text
+  kind: Text
+event Report
+  objective: Text
+agent driver
+  on start
+    plan = reason "plan objective O1"
+    pkgs = ["A", "A", "A", "A", "A", "B", "B", "B", "A", "A"]
+    tries = [1, 1, 2, 2, 2, 1, 1, 1, 2, 2]
+    revs = ["", "", "", "A2", "A2", "", "B1", "B1", "A2", "A2"]
+    kinds = ["started", "failed", "started", "proposed", "verified", "started", "proposed", "verified", "completed", "completed"]
+    for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+      emit History(objective: "O1", package: pkgs[i], attempt: tries[i], revision: revs[i], kind: kinds[i])
+    emit Report(objective: "O1")
+agent worker
+  memory persistent
+    last: Text
+  on start
+    a = reason "review revision A2"
+    when a.sure -> say "worker: {a}"
+system audit
+  use
+    drv: driver
+    w: worker
