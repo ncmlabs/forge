@@ -1,0 +1,21 @@
+states ObjectivePhase
+  open -> reviewing
+  reviewing -> verified
+  verified -> completed
+
+agent illegal_edge
+  lifecycle: ObjectivePhase
+  on ForceClose
+    requires lifecycle == reviewing on fail: give "no"
+    transition to completed
+
+agent unguarded_move
+  lifecycle: ObjectivePhase
+  on ForceOpen
+    transition to reviewing
+
+agent opaque_move
+  lifecycle: ObjectivePhase
+  on AnyMove
+    requires lifecycle != open on fail: give "opaque"
+    transition to completed
