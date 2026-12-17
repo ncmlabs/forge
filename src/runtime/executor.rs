@@ -133,6 +133,17 @@ impl Env {
 
 // ── Task Executor ─────────────────────────────────────────────────────────────
 
+/// The observable record of one `forge run` (#550): the shared `say` buffer,
+/// the stdout echo flag and the run's cost tracker. `TaskExecutor::run` hands
+/// it to a system's runtime so its agents write into the same record as
+/// `fn main` and spawned children instead of private buffers.
+#[derive(Clone)]
+pub struct RunRecord {
+    pub output: Arc<Mutex<Vec<String>>>,
+    pub stdout_echo: bool,
+    pub cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+}
+
 pub struct TaskExecutor {
     program: Program,
     providers: Arc<ProviderRegistry>,
@@ -1093,13 +1104,20 @@ impl TaskExecutor {
 
         if let Some(system_decl) = system_decl {
             let system_config = self.config.as_ref().and_then(|c| c.system.as_ref());
+            // System agents write into this run's record (#550): same `say`
+            // buffer, stdout echo and cost tracker as `fn main` and children.
             let system_runtime = crate::runtime::system::SystemRuntime::new(
                 system_decl,
                 &self.program,
                 self.providers.clone(),
                 self.tracer.clone(),
                 system_config,
-            )?;
+            )?
+            .with_run_record(
+                self.output.clone(),
+                self.stdout_echo,
+                self.cost_tracker.clone(),
+            );
             system_runtime.start().await?;
             return Ok(ConfidentValue::deterministic(Value::Unit));
         }
