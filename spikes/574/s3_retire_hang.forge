@@ -1,0 +1,16 @@
+# Minimal reproducer: a subscribed agent that retires never finishes shutdown,
+# so the system run never exits (killed by timeout).
+event Ping
+  n: Number
+agent listener
+  subscribe Ping
+  on Ping(n: Number)
+    say "listener got {n}"
+    retire
+agent emitter
+  on start
+    emit Ping(n: 1)
+system s
+  use
+    l: listener
+    e: emitter
