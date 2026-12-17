@@ -3,13 +3,20 @@
 # Both lines must land in the run record (`data.output` under `--json`, stdout
 # in human mode) and clear the "no observable output" warning.
 # No agent subscribes: a subscriber keeps the run alive.
+# Both agents reason on start as well, so the run's cost tracker must see
+# their spend whichever spawn path built them.
+
+use
+  llm.reason
 
 agent loner
   on start
+    greeting = reason "loner greeting"
     say "LONER-SAYS"
 
 agent guarded
   on start
+    greeting = reason "guarded greeting"
     say "GUARDED-SAYS"
 
 warden fixture_warden

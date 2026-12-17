@@ -313,6 +313,40 @@ fn run_system_agents_say_prints_once_without_false_warning() {
 }
 
 #[test]
+fn run_json_system_agents_spend_lands_in_cost_and_summary() {
+    // Both agents in tests/fixtures/system_say.forge reason on start — one
+    // built by the unsupervised path, one by the warden path. Their spend
+    // must reach the run's cost tracker and summary (#550).
+    let dir = temp_dir("system-cost");
+    let config = priced_mock_config(&dir);
+    let output = forge_env(
+        &["run", "--json", "tests/fixtures/system_say.forge"],
+        &[("FORGE_CONFIG", &config)],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    let summary = &doc["data"]["summary"];
+    // Exactly the two agents: `>= 1` would pass if one spawn path dropped
+    // the tracker.
+    assert_eq!(
+        summary["llm_calls"].as_u64(),
+        Some(2),
+        "both system agents' LLM calls must be counted: {doc}"
+    );
+    assert!(summary["tokens_in"].as_u64().unwrap() > 0, "{doc}");
+    assert!(
+        doc["cost"].as_f64().unwrap() > 0.0,
+        "system agent spend must land in the envelope cost: {doc}"
+    );
+    assert_eq!(
+        summary["cost_usd"].as_f64().unwrap(),
+        doc["cost"].as_f64().unwrap(),
+        "data.summary.cost_usd must match the envelope cost: {doc}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_json_pool_worker_spend_lands_in_cost() {
     let dir = temp_dir("pool-cost");
     let config = priced_mock_config(&dir);
