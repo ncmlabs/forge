@@ -890,3 +890,71 @@ async fn prune_closed_removes_empty_event_entries() {
     assert_eq!(bus.subscriber_count("Ping"), 0);
     assert!(bus.subscription_info().is_empty());
 }
+
+/// #575 DoD: the same event declared twice — one filter accepting, one
+/// rejecting — is handled once per published event, not once per declaration,
+/// because both declarations share the agent's single inbox.
+#[tokio::test]
+async fn duplicate_subscription_handles_one_event_once() {
+    let room_filter = |wanted: &str| {
+        spanned(Expr::BinOp(
+            Box::new(spanned(Expr::FieldAccess(
+                Box::new(spanned(Expr::Ident("event".into()))),
+                spanned("room_id".into()),
+            ))),
+            spanned(BinOp::Eq),
+            Box::new(spanned(Expr::Template(vec![spanned(TemplatePart::Text(
+                wanted.into(),
+            ))]))),
+        ))
+    };
+
+    let mut decl = subscribing_agent("listener", "MoveEvent", Some(room_filter("room-001")));
+    decl.subscriptions.push(spanned(SubscribeDecl {
+        event_name: spanned("MoveEvent".into()),
+        filter: Some(room_filter("room-999")),
+    }));
+    // Count dispatches with a `say` instead of the helper's `give`.
+    decl.handlers[0].node.body = vec![spanned(Stmt::Say(spanned(Expr::Template(vec![spanned(
+        TemplatePart::Text("handled".into()),
+    )]))))];
+
+    let tracer = forge::tracer::Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_event_bus(bus.clone())
+    .await;
+
+    // One subscription on the bus for the name, not one per declaration.
+    assert_eq!(bus.read().await.subscriber_count("MoveEvent"), 1);
+
+    {
+        let bus_guard = bus.read().await;
+        bus_guard.publish(&payload_with_fields(
+            "MoveEvent",
+            "emitter",
+            vec![("room_id", "room-001")],
+        ));
+    }
+    bus.write().await.close();
+    agent.run().await.expect("agent run");
+
+    let handled = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "say" && v["text"] == "handled")
+        .count();
+    assert_eq!(
+        handled, 1,
+        "an event declared twice must be handled once when any filter accepts it"
+    );
+}
