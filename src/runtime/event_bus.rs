@@ -54,7 +54,10 @@ pub type SharedEventBus = Arc<RwLock<EventBus>>;
 
 // ── Implementation ──────────────────────────────────────────────────────────
 
-const DEFAULT_CHANNEL_CAPACITY: usize = 64;
+/// Capacity of the channels the bus hands out. An agent sizes its single
+/// inbox (#575) with this too, so one inbox holds as much as one subscription
+/// used to.
+pub const DEFAULT_CHANNEL_CAPACITY: usize = 64;
 
 impl EventBus {
     pub fn new(tracer: Option<Tracer>) -> Self {
@@ -78,15 +81,40 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
     ) -> mpsc::Receiver<EventPayload> {
         let (tx, rx) = mpsc::channel(self.channel_capacity);
+        self.subscribe_into(event_name, agent_id, filter, tx);
+        rx
+    }
+
+    /// Register a subscriber that delivers into a caller-owned channel.
+    ///
+    /// An agent points every one of its subscriptions at a single inbox
+    /// (#575), so the bus keeps no per-subscription channel for it and the
+    /// agent's loop has one ordered queue to read.
+    pub fn subscribe_into(
+        &mut self,
+        event_name: &str,
+        agent_id: &str,
+        filter: Option<Spanned<Expr>>,
+        sender: mpsc::Sender<EventPayload>,
+    ) {
         self.subscribers
             .entry(event_name.to_string())
             .or_default()
             .push(Subscriber {
                 agent_id: agent_id.to_string(),
                 filter,
-                sender: tx,
+                sender,
             });
-        rx
+    }
+
+    /// Forget subscribers whose receiver is gone: a retired agent (#576) or an
+    /// aborted run loop. Without this the bus keeps `try_send`ing into dead
+    /// channels and traces `subscriber disconnected` on every publish.
+    pub fn prune_closed(&mut self) {
+        self.subscribers.retain(|_, subs| {
+            subs.retain(|sub| !sub.sender.is_closed());
+            !subs.is_empty()
+        });
     }
 
     /// Add a routing rule: events from `source_agent` are forwarded to `target_agent`.

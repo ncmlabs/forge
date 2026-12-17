@@ -818,3 +818,75 @@ async fn agent_handler_emit_is_invisible_when_bus_has_no_tracer() {
          executor's tracer into EventBus::new_shared"
     );
 }
+
+// ── One ordered inbox per agent: subscribe_into + prune_closed (#575, #576) ──
+
+/// The primitive behind #575: several event names pointed at one caller-owned
+/// sender arrive in publish order, with no per-subscription channel to merge.
+#[tokio::test]
+async fn subscribe_into_delivers_several_events_to_one_inbox_in_publish_order() {
+    let mut bus = EventBus::new(None);
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(8);
+
+    bus.subscribe_into("One", "sink", None, tx.clone());
+    bus.subscribe_into("Two", "sink", None, tx.clone());
+    bus.subscribe_into("Three", "sink", None, tx);
+    assert_eq!(bus.subscriber_count("One"), 1);
+    assert_eq!(bus.subscriber_count("Three"), 1);
+
+    assert_eq!(bus.publish(&payload("One", "driver")), 1);
+    assert_eq!(bus.publish(&payload("Two", "driver")), 1);
+    assert_eq!(bus.publish(&payload("Three", "driver")), 1);
+
+    let mut names = Vec::new();
+    while let Ok(event) = inbox.try_recv() {
+        names.push(event.event_name);
+    }
+    assert_eq!(names, vec!["One", "Two", "Three"]);
+}
+
+/// `subscribe` still hands out its own channel — other callers and tests rely
+/// on it — and registers through the same path as `subscribe_into`.
+#[tokio::test]
+async fn subscribe_still_creates_a_fresh_channel_per_subscription() {
+    let mut bus = EventBus::new(None);
+    let mut rx1 = bus.subscribe("MoveEvent", "agent-a", None);
+    let mut rx2 = bus.subscribe("MoveEvent", "agent-b", None);
+    assert_eq!(bus.publish(&payload("MoveEvent", "src")), 2);
+    assert_eq!(rx1.recv().await.unwrap().event_name, "MoveEvent");
+    assert_eq!(rx2.recv().await.unwrap().event_name, "MoveEvent");
+}
+
+/// #576: a retired agent's receiver is dropped; the bus must forget the
+/// subscriber instead of `try_send`ing into a dead channel and tracing
+/// `subscriber disconnected` forever.
+#[tokio::test]
+async fn prune_closed_forgets_subscribers_whose_receiver_is_gone() {
+    let mut bus = EventBus::new(None);
+    let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
+    bus.subscribe_into("Ping", "retired", None, tokio::sync::mpsc::channel(8).0);
+    bus.subscribe_into("Ping", "live", None, live_tx);
+    assert_eq!(bus.subscriber_count("Ping"), 2);
+
+    bus.prune_closed();
+
+    assert_eq!(bus.subscriber_count("Ping"), 1);
+    let info = bus.subscription_info();
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0].agent_id, "live");
+
+    // The survivor still receives, and the publish counts one delivery only.
+    assert_eq!(bus.publish(&payload("Ping", "src")), 1);
+    assert_eq!(live_rx.recv().await.unwrap().event_name, "Ping");
+}
+
+/// Pruning the last subscriber for an event drops the event's entry too, so a
+/// later subscribe starts from an empty list.
+#[tokio::test]
+async fn prune_closed_removes_empty_event_entries() {
+    let mut bus = EventBus::new(None);
+    bus.subscribe_into("Ping", "gone", None, tokio::sync::mpsc::channel(8).0);
+    bus.prune_closed();
+    assert_eq!(bus.subscriber_count("Ping"), 0);
+    assert!(bus.subscription_info().is_empty());
+}
