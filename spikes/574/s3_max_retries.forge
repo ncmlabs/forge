@@ -1,0 +1,42 @@
+# Circuit-breaker probe: the worker always crashes, so max_retries 2 per 10s trips.
+event Msg
+  package: Text
+  attempt: Number
+  kind: Text
+
+agent coordinator
+  memory
+    attempt: Number
+  subscribe Msg where kind == "ready"
+  on start
+    memory.attempt = 1
+    emit Msg(package: "A", attempt: 1, kind: "work")
+    say "coord: dispatched A attempt 1"
+  on Msg(package: Text, attempt: Number, kind: Text)
+    memory.attempt = memory.attempt + 1
+    emit Msg(package: package, attempt: memory.attempt, kind: "work")
+    say "coord: worker ready -> re-dispatched {package} attempt {memory.attempt}"
+
+agent implementer
+  subscribe Msg where kind == "work"
+  on start
+    emit Msg(package: "A", attempt: 0, kind: "ready")
+    say "impl: up"
+  on Msg(package: Text, attempt: Number, kind: Text)
+    requires attempt < 1 on fail: crash
+    say "impl: finished {package} attempt {attempt}"
+
+warden boss
+  manages [implementer]
+  on stuck: nudge, self
+  on crash: restart, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 10s then escalate
+
+system breaker
+  use
+    coord: coordinator
+    impl: implementer
