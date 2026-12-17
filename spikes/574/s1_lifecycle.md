@@ -55,8 +55,8 @@ A second 30-run sample: 20 intended / 10 not. Emission order from the single `on
 all `"target_agent":"coordinator"`) but the agent dispatched `Approved`-blocked x3 and
 `Closeout`-blocked x2 **before** the two `RevisionProposed` handlers: `current_revision` was still
 empty, so every approval — including the fresh `A2` — failed `revision == memory.current_revision`.
-In another losing run `Finish` was dispatched second and the coordinator retired before `Approved`
-and `Closeout` were ever dispatched (they were delivered, never handled).
+In another losing run the two `RevisionProposed` handlers ran, then `Finish`, and the coordinator
+retired before `Approved` and `Closeout` were ever dispatched (all of them had been delivered).
 
 **Verdict.** `awkward`. The guards are fail-closed and the *safety* half holds — no false
 verification, no double completion with a confident reviewer, and rejections are traced. The
@@ -85,8 +85,8 @@ terminates even when `retire` is called.
 **Principle notes.**
 - *VIII Accountability*: guard rejection is compiled-in tracing — good, and the exact handler is named.
   But a graceful `retire` is traced as `status: "error"`, so the trace misreports the cause; and an
-  event delivered-but-never-dispatched (losing run 2) leaves no trace at all — the causal history of
-  "the closeout never happened" is not reconstructable from the trace alone.
+  event that was delivered but never dispatched (the second losing run above) leaves no trace at all —
+  the causal history of "the closeout never happened" is not reconstructable from the trace alone.
 - *IV Composition*: `subscribe` and `retire` do not compose; a subscribing agent cannot leave.
 - *V Supervision*: no bounded exit — nothing bounds the hang, and no warden exists to notice it.
 - *II Determinism boundary*: here the nondeterminism is on the orchestration side, not the oracle side:
@@ -95,8 +95,9 @@ terminates even when `retire` is called.
 **Probe shape.** The 50-line cap forced one cut: the issue's example starts `open -> reviewing`. The
 probe declares only `reviewing -> verified -> completed` (the coordinator starts in the first `from`,
 `src/runtime/state_machine.rs:40-46`) and spends those lines on the per-event `say`s and the
-`Finish`/`retire` attempt. Adding `open -> reviewing` needs an `on start` transition (3 lines), because
-a single `requires` cannot cover two states (see `s1_illegal_transition.md`).
+`Finish`/`retire` attempt. Adding `open -> reviewing` costs a fourth `states` line plus a 3-line
+`on start` handler (`requires` + `transition`), because one `requires` cannot cover two states
+(see `s1_illegal_transition.md`).
 
 **Smallest remedy** (not `works`).
 1. Order: carry a monotonically increasing publish sequence on the bus payload and merge by sequence
