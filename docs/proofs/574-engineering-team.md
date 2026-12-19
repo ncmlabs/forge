@@ -19,7 +19,7 @@ The script needs no network and no provider credentials. It pins the mock-only
 `tests/fixtures/engineering_team/mock.config.toml` with `FORGE_CONFIG` for every
 `forge` invocation that does not name its own config (the budget probe pins
 `gaps/budget.config.toml`), unsets `FORGE_APP_CONFIG` (as well as ambient
-`FORGE_MOCK`, `FORGE_BUDGET`, `FORGE_PROVIDER`, `FORGE_TRACE` and
+`FORGE_MOCK`, `FORGE_BUDGET`, `FORGE_PROVIDER`, `FORGE_TRACE`, `FORGE_OUTPUT` and
 `FORGE_STORAGE_ROOT`), and points `HOME` at an empty temporary directory.
 `src/config.rs` resolves `FORGE_CONFIG`, then `FORGE_APP_CONFIG`, then
 `forge.config.toml` in the working directory, then `~/.forge/config.toml`; only
@@ -104,7 +104,7 @@ The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
 | --- | --- | --- | --- | --- | --- |
 | Direct use of an unchecked command result is rejected | language-enforced | `tests/fixtures/engineering_team/errors/unchecked-command.forge` | `forge check tests/fixtures/engineering_team/errors/unchecked-command.forge` | Exit 1 with `E150`: command result `check` used before checking `check.success` | #484 |
 | A failed deterministic check keeps the outcome unverified even when the reviewer is sure | language-enforced that the result is checked; the honest branch is application logic (see `gaps/gate-branch.forge`) | `tests/fixtures/engineering_team/verification.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/verification.forge --json` | `check failed + reviewer sure -> unverified`; `check passed + reviewer sure -> verified` | #484 |
-| Transitions need an exact lifecycle guard and a declared edge | language-enforced | `tests/fixtures/engineering_team/errors/unguarded-transition.forge` and `tests/fixtures/engineering_team/errors/illegal-transition.forge` | `forge check` on both files | Exit 1: `E044` unguarded transition and `E045` illegal `reviewing -> completed` | — |
+| A transition needs a lifecycle guard, and a statically checkable (exact) guard must name a declared edge | language-enforced; an opaque guard is accepted with warning `W040` and its edge is validated at run time only | `tests/fixtures/engineering_team/errors/unguarded-transition.forge` and `tests/fixtures/engineering_team/errors/illegal-transition.forge` | `forge check` on both files | Exit 1: `E044` unguarded transition and `E045` illegal `reviewing -> completed` | — |
 | Ordered inbox, retire/shutdown and system output in `--json` | language-enforced | `tests/fixtures/engineering_team/team.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml FORGE_TRACE=1 forge run tests/fixtures/engineering_team/team.forge --json` from a temp cwd containing `artifacts/` and a seeded `ks` store | Exit 0; record in `data.output`; all agents retire and the system exits; trace has one warden Restart, zero `subscriber disconnected`, zero `channel full` | #575, #576, #550 |
 | Restart on first crash, then escalation on the ladder | language-enforced | `tests/fixtures/engineering_team/recovery/ladder.forge` | `bash tests/fixtures/engineering_team/recovery/ladder.steps.txt` | Exit 0; `crash_restart=1`, `crash_escalate=1`, `subscriber_disconnected=0` | — |
 | Recall is filtered by `project_id` | language-enforced | `tests/fixtures/engineering_team/knowledge/other-scope.forge` and `tests/fixtures/engineering_team/knowledge/recall.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/recall.forge --json` after seeding | Package A recall: `marker=yes`, `other=no`; package B recall: `own=yes`, `marker=no` | — |
@@ -129,8 +129,9 @@ Enforced by the language or runtime:
 
 - `E150` rejects direct use of an unchecked command result in `reason`, `give`
   or `emit`.
-- `E044` rejects a transition without an exact lifecycle guard; `E045` rejects
-  an undeclared transition edge.
+- `E044` rejects a transition without a lifecycle guard; `E045` rejects an
+  undeclared edge when the guard is an exact comparison. A guard the checker
+  cannot read is accepted with warning `W040` and checked at run time.
 - One ordered inbox per agent, `retire` shutting an agent down, and a system
   exiting when all agents have retired; system output appears in `--json`.
 - A warden restarts a crashed agent and escalates on the next failure.
@@ -197,19 +198,22 @@ Left to the program (an author can get any of these wrong):
    see #590 and `src/runtime/agent.rs` / `src/runtime/warded.rs`. Issue: #590.
    Smallest remedy: route every agent exit through one cleanup path and trace
    one `AgentShutdown` with a reason for stopped or panicked agents.
-9. **Recall has no bound, references or provenance; a correction leaves both
-   versions; a low-confidence recall reads as "nothing found".** Reproducers:
+9. **Recall has no caller-chosen bound (the runtime applies a fixed
+   2,000-token budget), no references and no provenance; a correction leaves
+   both versions.** A partial match returns text with reduced confidence; the
+   fixture treats anything below `.sure` as a miss, which is application
+   handling. Reproducers:
    `tests/fixtures/engineering_team/knowledge/same-scope.forge` and
    `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt`. Issue:
    none filed. Smallest remedy: expose entry identity, revision/source and
-   supersession, add the caller-chosen limit to the grammar and runtime, and
-   distinguish a miss from low confidence.
+   supersession, and add the caller-chosen limit to the grammar and runtime.
 10. **A `pure` function may `emit`.** Reproducer: none checked in under
     `tests/fixtures/engineering_team/`; see #593 and
     `src/checker/pure_checker.rs`. Issue: #593. Smallest remedy: reject
     `Stmt::Emit` in `pure_checker`.
-11. **An idle agent with unchanged memory is reported stuck, and `nudge`
-    restarts it.** Reproducer: none checked in under
+11. **An agent whose turns return a value while its memory stays unchanged
+    is reported stuck, and `nudge` restarts it.** Turns that return nothing do
+    not count. Reproducer: none checked in under
     `tests/fixtures/engineering_team/`; the workaround is noted in
     `tests/fixtures/engineering_team/team.forge`, and the behaviour is in
     `src/runtime/agent.rs` and `src/runtime/warded.rs`. Issue: #594. Smallest
@@ -233,12 +237,6 @@ Left to the program (an author can get any of these wrong):
     to the warden.** Evidence: `src/runtime/event_bus.rs`. Issue: none filed.
     Smallest remedy: surface `event_delivery_failed` to the warden or fail the
     run, and make the capacity configurable.
-15. **A wrong guard reports `E045` and hides `E044`.** Evidence:
-    `src/checker/states_checker.rs`,
-    `tests/fixtures/engineering_team/errors/illegal-transition.forge` and
-    `tests/fixtures/engineering_team/errors/unguarded-transition.forge`. Issue:
-    none filed. Smallest remedy: distinguish a missing/incorrect lifecycle
-    guard from an undeclared edge in the diagnostic.
 
 ## 6. Limits of this proof
 
@@ -270,9 +268,8 @@ Left to the program (an author can get any of these wrong):
   established from the recorded fixture previews. `src/runtime/event_bus.rs`
   has a 64-event inbox and traces dropped events without reporting them to the
   warden. Replay needing a configured mock provider (`FORGE_MOCK=1` or a
-  config such as `ET/mock.config.toml`), and a wrong guard reporting `E045`
-  instead of `E044`, are observed from the CLI/checker
-  behaviour rather than asserted as failing checks. Issues #589, #590, #593 and
+  config such as `ET/mock.config.toml`) is observed from the CLI behaviour
+  rather than asserted as a failing check. Issues #589, #590, #593 and
   #594 are recorded from their linked issues and runtime inspection; this
   script has no checked-in reproducer fixtures for them.
 - **Fixture observation.** The auditor's record arrives as one multi-line

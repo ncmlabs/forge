@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Engineering-team proof command and report (#586, #574):
   `bash scripts/proof-engineering-team.sh` runs every fixture under
   `tests/fixtures/engineering_team/` twice in fresh temporary directories,
-  sets `FORGE_MOCK=1` and unsets `FORGE_BUDGET`, compares each `--json`
+  pins a mock-only config with `FORGE_CONFIG` and unsets ambient `FORGE_*`
+  settings, compares each `--json`
   `data.output` with its expected file, checks the `E150`/`E044`/`E045`
   diagnostics and the `W041`-only resume check, checks the team trace for one
   warden Restart and no dropped deliveries, runs the five step scripts (the
