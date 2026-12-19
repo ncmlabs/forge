@@ -118,9 +118,9 @@ check_file_error() {
   work="$(new_workdir)"
   out="$PASS_DIR/check-$(slug "$rel").log"
   (cd "$work" && timeout 60 "$FORGE" check "$ET_DIR/$rel") >"$out" 2>&1 || rc=$?
-  if [ "$rc" -eq 0 ]; then
+  if [ "$rc" -ne 1 ]; then
     cat "$out"
-    echo "forge check unexpectedly exited 0; expected [$expected]"
+    echo "forge check exited $rc; expected exit 1 with [$expected]"
     return 1
   fi
   if ! grep -q "\[$expected\]" "$out"; then
@@ -156,9 +156,9 @@ check_limit_error() {
   out="$PASS_DIR/limit-error.out"
   cp "$ET_DIR/knowledge/limit-error.forge.txt" "$copy"
   (cd "$work" && timeout 60 "$FORGE" check "$copy") >"$out" 2>&1 || rc=$?
-  if [ "$rc" -eq 0 ]; then
+  if [ "$rc" -ne 1 ]; then
     cat "$out"
-    echo "forge check unexpectedly exited 0"
+    echo "forge check exited $rc; expected exit 1 with a parse error"
     return 1
   fi
   if ! grep -q 'parse error' "$out"; then
