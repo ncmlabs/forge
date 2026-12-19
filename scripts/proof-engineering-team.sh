@@ -10,7 +10,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
 
 ET_DIR="${ET_DIR:-$ROOT/tests/fixtures/engineering_team}"
 FORGE="${FORGE:-$ROOT/target/debug/forge}"
@@ -26,16 +25,26 @@ if [ ! -x "$FORGE" ]; then
   exit 1
 fi
 FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+if [ ! -f "$ET_DIR/mock.config.toml" ]; then
+  echo "proof: mock config not found: $ET_DIR/mock.config.toml" >&2
+  exit 1
+fi
 
-export FORGE_MOCK=1
-unset FORGE_BUDGET FORGE_CONFIG FORGE_PROVIDER FORGE_TRACE
+export FORGE_CONFIG="$ET_DIR/mock.config.toml"
+unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_STORAGE_ROOT
 
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
+mkdir -p "$TMP_ROOT/home"
+export HOME="$TMP_ROOT/home"
 
 COUNT=0
 PASS_DIR=""
 CURRENT_PASS=0
+
+new_workdir() {
+  mktemp -d "$PASS_DIR/cwd.XXXXXX"
+}
 
 slug() {
   printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
@@ -87,9 +96,10 @@ PY
 }
 
 check_file_ok() {
-  local rel="$1" out rc=0
+  local rel="$1" out rc=0 work
+  work="$(new_workdir)"
   out="$PASS_DIR/check-$(slug "$rel").log"
-  timeout 60 "$FORGE" check "$ET_DIR/$rel" >"$out" 2>&1 || rc=$?
+  (cd "$work" && timeout 60 "$FORGE" check "$ET_DIR/$rel") >"$out" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$out"
     echo "forge check exit=$rc"
@@ -99,14 +109,15 @@ check_file_ok() {
 }
 
 check_file_error() {
-  local rel="$1" expected out rc=0
+  local rel="$1" expected out rc=0 work
   expected="$(head -n 1 "$ET_DIR/$rel" | grep -oE 'E[0-9]{3}' | head -n 1 || true)"
   if [ -z "$expected" ]; then
     echo "no E-code named in the header of $rel"
     return 1
   fi
+  work="$(new_workdir)"
   out="$PASS_DIR/check-$(slug "$rel").log"
-  timeout 60 "$FORGE" check "$ET_DIR/$rel" >"$out" 2>&1 || rc=$?
+  (cd "$work" && timeout 60 "$FORGE" check "$ET_DIR/$rel") >"$out" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     cat "$out"
     echo "forge check unexpectedly exited 0; expected [$expected]"
@@ -121,8 +132,9 @@ check_file_error() {
 }
 
 check_resume() {
-  local out="$PASS_DIR/check-resume.log" rc=0 codes
-  timeout 60 "$FORGE" check "$ET_DIR/recovery/resume.forge" >"$out" 2>&1 || rc=$?
+  local out="$PASS_DIR/check-resume.log" rc=0 codes work
+  work="$(new_workdir)"
+  (cd "$work" && timeout 60 "$FORGE" check "$ET_DIR/recovery/resume.forge") >"$out" 2>&1 || rc=$?
   if [ "$rc" -ne 2 ]; then
     cat "$out"
     echo "expected exit 2 with W041, got $rc"
@@ -138,10 +150,12 @@ check_resume() {
 }
 
 check_limit_error() {
-  local copy="$PASS_DIR/limit-error.forge"
-  local out="$PASS_DIR/limit-error.out" rc=0
+  local copy out rc=0 work
+  work="$(new_workdir)"
+  copy="$work/limit-error.forge"
+  out="$PASS_DIR/limit-error.out"
   cp "$ET_DIR/knowledge/limit-error.forge.txt" "$copy"
-  timeout 60 "$FORGE" check "$copy" >"$out" 2>&1 || rc=$?
+  (cd "$work" && timeout 60 "$FORGE" check "$copy") >"$out" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     cat "$out"
     echo "forge check unexpectedly exited 0"
@@ -155,11 +169,31 @@ check_limit_error() {
   echo "rc=$rc parse_error=yes"
 }
 
+fresh_store_cwd() {
+  local store_root="$1" work
+  work="$(new_workdir)"
+  mkdir -p "$store_root/ks"
+  ln -s "$store_root/ks" "$work/ks"
+  printf '%s\n' "$work"
+}
+
+stage_team_cwd() {
+  local dir="$1" with_store="$2" work
+  work="$(new_workdir)"
+  ln -s "$ET_DIR/artifacts" "$work/artifacts"
+  if [ "$with_store" = yes ]; then
+    mkdir -p "$dir/ks"
+    ln -s "$dir/ks" "$work/ks"
+  fi
+  printf '%s\n' "$work"
+}
+
 run_knowledge() {
-  local dir="$1" name="$2" rc=0 out err
+  local dir="$1" name="$2" rc=0 out err work
   out="$dir/$name.json"
   err="$dir/$name.err"
-  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/$name.forge" --json) \
+  work="$(fresh_store_cwd "$dir")"
+  (cd "$work" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/$name.forge" --json) \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$err"
@@ -170,10 +204,11 @@ run_knowledge() {
 }
 
 noseed_recall_differs() {
-  local dir="$1" rc=0 out err
+  local dir="$1" rc=0 out err work
   out="$dir/recall.json"
   err="$dir/recall.err"
-  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/recall.forge" --json) \
+  work="$(new_workdir)"
+  (cd "$work" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/recall.forge" --json) \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$err"
@@ -201,11 +236,11 @@ PY
 }
 
 run_json_compare() {
-  local rel="$1" rc=0 out err
+  local rel="$1" rc=0 out err work
   out="$PASS_DIR/run-$(slug "$rel").json"
   err="$PASS_DIR/run-$(slug "$rel").err"
-  mkdir -p "$PASS_DIR/cwd"
-  (cd "$PASS_DIR/cwd" && timeout 60 "$FORGE" run "$ET_DIR/$rel" --json) \
+  work="$(new_workdir)"
+  (cd "$work" && timeout 60 "$FORGE" run "$ET_DIR/$rel" --json) \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$err"
@@ -216,10 +251,10 @@ run_json_compare() {
 }
 
 run_replay() {
-  local rel="$1" out rc=0
+  local rel="$1" out rc=0 work
   out="$PASS_DIR/test-$(slug "$rel").out"
-  mkdir -p "$PASS_DIR/cwd"
-  (cd "$PASS_DIR/cwd" && timeout 60 "$FORGE" test "$ET_DIR/$rel" \
+  work="$(new_workdir)"
+  (cd "$work" && timeout 60 "$FORGE" test "$ET_DIR/$rel" \
     --expect "$ET_DIR/${rel%.forge}.expected.txt") >"$out" 2>&1 || rc=$?
   cat "$out"
   if [ "$rc" -ne 0 ]; then
@@ -229,8 +264,9 @@ run_replay() {
 }
 
 team_seed() {
-  local dir="$1" rc=0 out="$1/seed.json" err="$1/seed.err"
-  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/seed.forge" --json) \
+  local dir="$1" rc=0 out="$1/seed.json" err="$1/seed.err" work
+  work="$(fresh_store_cwd "$dir")"
+  (cd "$work" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/seed.forge" --json) \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$err"
@@ -241,8 +277,9 @@ team_seed() {
 }
 
 team_run_with_trace() {
-  local dir="$1" rc=0 out="$1/team.json" err="$1/trace.txt"
-  (cd "$dir" && env FORGE_TRACE=1 timeout 60 "$FORGE" run "$ET_DIR/team.forge" --json) \
+  local dir="$1" rc=0 out="$1/team.json" err="$1/trace.txt" work
+  work="$(stage_team_cwd "$dir" yes)"
+  (cd "$work" && env FORGE_TRACE=1 timeout 60 "$FORGE" run "$ET_DIR/team.forge" --json) \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$err"
@@ -275,8 +312,9 @@ team_trace_no_channel_full() {
 }
 
 team_replay() {
-  local dir="$1" rc=0 out="$1/replay.out"
-  (cd "$dir" && timeout 60 "$FORGE" test "$ET_DIR/team.forge" \
+  local dir="$1" rc=0 out="$1/replay.out" work
+  work="$(stage_team_cwd "$dir" yes)"
+  (cd "$work" && timeout 60 "$FORGE" test "$ET_DIR/team.forge" \
     --expect "$ET_DIR/team.expected.txt") >"$out" 2>&1 || rc=$?
   cat "$out"
   if [ "$rc" -ne 0 ]; then
@@ -286,10 +324,10 @@ team_replay() {
 }
 
 team_noseed() {
-  local dir="$1" rc=0 out="$1/team.json" err="$1/err"
+  local dir="$1" rc=0 out="$1/team.json" err="$1/err" work
   mkdir -p "$dir"
-  cp -R "$ET_DIR/artifacts" "$dir/artifacts"
-  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/team.forge" --json) \
+  work="$(stage_team_cwd "$dir" no)"
+  (cd "$work" && timeout 60 "$FORGE" run "$ET_DIR/team.forge" --json) \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     cat "$err"
@@ -362,7 +400,6 @@ run_pass() {
 
   dir="$PASS_DIR/team"
   mkdir -p "$dir"
-  cp -R "$ET_DIR/artifacts" "$dir/artifacts"
   check "team:seed" team_seed "$dir"
   check "team:run-output" team_run_with_trace "$dir"
   check "team:trace-one-restart" team_trace_restarts "$dir"

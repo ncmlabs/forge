@@ -14,14 +14,21 @@
 # working enforcement.
 set -uo pipefail
 
-P=tests/fixtures/engineering_team/gaps/budget.forge
-CFG=tests/fixtures/engineering_team/gaps/budget.config.toml
-OUT="$(mktemp)"
-TRACE="$(mktemp)"
-trap 'rm -f "$OUT" "$TRACE"' EXIT
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+P="$ROOT/tests/fixtures/engineering_team/gaps/budget.forge"
+CFG="$ROOT/tests/fixtures/engineering_team/gaps/budget.config.toml"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/home"
+export HOME="$WORK/home"
+unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_STORAGE_ROOT
+OUT="$WORK/out.json"
+TRACE="$WORK/trace.txt"
+cd "$WORK"
 
 timeout 60 env -u FORGE_BUDGET FORGE_CONFIG="$CFG" FORGE_TRACE=1 \
-  ./target/debug/forge run "$P" --json >"$OUT" 2>"$TRACE"
+  "$ROOT/target/debug/forge" run "$P" --json >"$OUT" 2>"$TRACE"
 rc=$?
 echo "exit=$rc"
 
