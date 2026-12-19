@@ -286,15 +286,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- A system's agents wrote into private buffers instead of the run record
-  (#550): `TaskExecutor::run` never handed `SystemRuntime` the shared `say`
-  buffer, stdout echo flag or cost tracker, so for a program whose work happens
-  in a `system` the `--json` envelope had `data.output: []` (and the lines
-  leaked to stdout instead), system agent LLM spend was missing from `cost` and
-  `data.summary`, and `forge run` warned `program completed without any
-  observable output`. A system now inherits all three, supervised and
-  unsupervised agents alike, including warden restarts; `serve` and other
-  callers that never call the new builder keep their previous behaviour.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one
@@ -310,6 +301,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the bus, so `AgentShutdown` is traced and a system whose agents have all
   retired exits; a warden restart re-subscribes cleanly, leaving no stale
   subscriber and no `subscriber disconnected` delivery failures behind.
+- A system's agents wrote into private buffers instead of the run record
+  (#550): `TaskExecutor::run` never handed `SystemRuntime` the shared `say`
+  buffer, stdout echo flag or cost tracker, so for a program whose work happens
+  in a `system` the `--json` envelope had `data.output: []` (and the lines
+  leaked to stdout instead), system agent LLM spend was missing from `cost` and
+  `data.summary`, and `forge run` warned `program completed without any
+  observable output`. A system now inherits all three, supervised and
+  unsupervised agents alike, including warden restarts; `serve` and other
+  callers that never call the new builder keep their previous behaviour.
 - A system subscribes every agent before any `on start` runs (#545): `run()`
   waits on a start gate that `System::start` opens once all supervised and
   unsupervised agents are spawned, so an `on start` emit reaches a subscriber
@@ -408,6 +408,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error.type: "config"` in the `--json` envelope.
 
 ### Security
+- RUSTSEC-2026-0346, RUSTSEC-2026-0347, RUSTSEC-2026-0348, RUSTSEC-2026-0349,
+  RUSTSEC-2026-0381, RUSTSEC-2026-0382, RUSTSEC-2026-0385, RUSTSEC-2026-0386,
+  RUSTSEC-2026-0486, RUSTSEC-2026-0538, RUSTSEC-2026-0592, RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659: refreshed `Cargo.lock` to patched
+  versions of `rustls` (0.23.49), `rustls-webpki` (0.103.17), `webpki-roots`
+  (1.0.12), `ctutils` (0.4.9), `quinn-udp` (0.5.16), `serde_json` (1.0.157),
+  `url` (2.5.9), `tokio` (1.54.2) and `rustix` (1.1.6), and replaced yanked
+  `serde`, `serde_core` and `serde_derive` (1.0.230) and `pin-project-lite`
+  (0.2.19) (#559–#569, #571–#573). Unmaintained warnings for `chrono`
+  (RUSTSEC-2026-0543) and `unsafe-libyaml` (RUSTSEC-2024-0449) remain.
 - RUSTSEC-2026-0338, RUSTSEC-2026-0339, RUSTSEC-2026-0340, RUSTSEC-2026-0341
   and RUSTSEC-2026-0342: bumped `quinn-proto` to 0.11.19 in `Cargo.lock`.
 
