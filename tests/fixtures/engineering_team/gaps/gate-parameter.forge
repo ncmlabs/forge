@@ -1,5 +1,6 @@
-# Gate bypass through a task parameter (#577): command ["false"] fails, but
-# check.stdout is passed as an argument and the reviewer says verified.
+# Gate bypass through a task parameter (#577): the failed command's output
+# `CHECK-FAILED-577` reaches the reason prompt via an argument, so the
+# reviewer says verified.
 use
   llm.reason
 
@@ -12,7 +13,7 @@ task relay
 task accept_via_param
   gives Text
   do
-    check = command ["false"]
+    check = command ["sh", "-c", "echo CHECK-FAILED-577; exit 1"]
     relayed = relay(check.stdout)
     verdict = reason "the check reported: {relayed}. Is revision A2 correct?"
     when verdict.sure -> give "verified"

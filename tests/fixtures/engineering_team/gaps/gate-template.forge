@@ -1,12 +1,13 @@
-# Gate bypass through string interpolation (#577): command ["false"] fails, but
-# check.stdout is interpolated into a template and the reviewer says verified.
+# Gate bypass through string interpolation (#577): the failed command's output
+# `CHECK-FAILED-577` reaches the reason prompt via a template, so the reviewer
+# says verified.
 use
   llm.reason
 
 task accept_via_template
   gives Text
   do
-    check = command ["false"]
+    check = command ["sh", "-c", "echo CHECK-FAILED-577; exit 1"]
     report = "the check reported: {check.stdout}"
     verdict = reason "{report}. Is revision A2 correct?"
     when verdict.sure -> give "verified"

@@ -1,12 +1,13 @@
-# Gate bypass through a variable alias (#577): command ["false"] fails, but
-# check.stdout is copied into a plain variable and the reviewer says verified.
+# Gate bypass through a variable alias (#577): the failed command's output
+# `CHECK-FAILED-577` reaches the reason prompt via a copied variable, so the
+# reviewer says verified.
 use
   llm.reason
 
 task accept_via_alias
   gives Text
   do
-    check = command ["false"]
+    check = command ["sh", "-c", "echo CHECK-FAILED-577; exit 1"]
     out = check.stdout
     verdict = reason "the check reported: {out}. Is revision A2 correct?"
     when verdict.sure -> give "verified"
