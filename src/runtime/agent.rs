@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
@@ -285,6 +286,9 @@ pub struct AgentProcess {
     context: Arc<Mutex<AgentContext>>,
     executor: TaskExecutor,
     event_bus: Option<SharedEventBus>,
+    /// Instance identity the supervisor registered for this process, used to
+    /// unsubscribe only this instance from the bus (#576).
+    instance_id: Option<Uuid>,
     /// One ordered inbox per agent (#575): every subscription — declared,
     /// schedule, correlate — delivers into this receiver, in publish order.
     /// Dropped on shutdown so the bus can forget the agent (#576).
@@ -461,6 +465,7 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
+            instance_id: None,
             event_inbox: None,
             event_filters: HashMap::new(),
             timer_engine,
@@ -811,6 +816,15 @@ impl AgentProcess {
         self
     }
 
+    /// Attach the instance ID the supervisor registered for this process.
+    ///
+    /// Subscriptions are registered with this token so stopping one instance of
+    /// a declaration leaves other instances subscribed (#576).
+    pub fn with_instance_id(mut self, instance_id: Uuid) -> Self {
+        self.instance_id = Some(instance_id);
+        self
+    }
+
     /// Attach an event bus and register this agent's subscriptions.
     ///
     /// Every registration — declared `subscribe`, implicit `schedule`
@@ -877,7 +891,21 @@ impl AgentProcess {
                 // The bus never evaluates filters — that is agent-side — so
                 // the registered one only feeds subscription introspection.
                 let bus_filter = name_filters.iter().flatten().next().cloned();
-                bus_guard.subscribe_into(event_name, &self.decl.name.node, bus_filter, tx.clone());
+                match self.instance_id {
+                    Some(instance_id) => bus_guard.subscribe_instance_into(
+                        event_name,
+                        &self.decl.name.node,
+                        instance_id,
+                        bus_filter,
+                        tx.clone(),
+                    ),
+                    None => bus_guard.subscribe_into(
+                        event_name,
+                        &self.decl.name.node,
+                        bus_filter,
+                        tx.clone(),
+                    ),
+                }
             }
         }
         // Every live sender belongs to the bus now: dropping ours lets the
