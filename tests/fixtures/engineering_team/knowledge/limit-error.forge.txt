@@ -1,0 +1,13 @@
+# S4 aux — bounded / reference recall syntax attempts. `forge check` rejects all of them (#574).
+# Also tried (same E001, replacing the one recall line below):
+#   recall "{q}" limit: 2
+#   recall "{q}" top 3
+#   recall refs "{q}"
+# Grammar: recall_expr = { "recall" ~ _s ~ string_arg }  (grammar/forge.pest:807)
+task probe
+  needs q: Text
+  gives Text
+  do
+    prior = recall "{q}" limit 2
+    when prior.sure -> give "{prior}"
+    else -> give "none"

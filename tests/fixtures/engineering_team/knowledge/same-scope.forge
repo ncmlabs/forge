@@ -1,0 +1,25 @@
+# After the correction, scope pkg-a returns both entries; a second agent that
+# declares project_id pkg-a reads the finding because scope is a filter.
+pure summary_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("retry budget is three") and text.contains("supersedes three")
+      give "supersede=none"
+    give "supersede=unexpected"
+
+agent keeper_b_as_a
+  knowledge store: "ks"
+    project_id: "pkg-a"
+  on start
+    prior = recall "retry budget contract"
+    when prior.sure -> say summary_line(prior)
+    else -> say "supersede=missing"
+    say "scope=filter"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper_b_as_a as "a"

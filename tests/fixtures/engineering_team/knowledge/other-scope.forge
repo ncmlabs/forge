@@ -1,0 +1,15 @@
+# Recall with the same query from scope pkg-b: the seeded finding is filtered out.
+agent keeper_b
+  knowledge store: "ks"
+    project_id: "pkg-b"
+  on start
+    prior = recall "retry budget contract"
+    when prior.sure -> say "marker=yes"
+    else -> say "marker=no"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper_b as "b"

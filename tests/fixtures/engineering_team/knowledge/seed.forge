@@ -1,0 +1,15 @@
+# Seed scope pkg-a with an initial finding and its correction.
+agent keeper_a
+  knowledge store: "ks"
+    project_id: "pkg-a"
+  on start
+    learn "contract lesson ZX-MARKER-574: retry budget is three" category: "CONTRACT"
+    learn "contract lesson ZX-MARKER-574: retry budget is five (supersedes three)" category: "CONTRACT"
+    say "seed=ok"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper_a as "a"

@@ -1,0 +1,15 @@
+# Recall the seeded finding from scope pkg-a in a separate process.
+agent keeper_a
+  knowledge store: "ks"
+    project_id: "pkg-a"
+  on start
+    prior = recall "retry budget contract"
+    when prior.sure -> say "marker=yes"
+    else -> say "marker=no"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper_a as "a"
