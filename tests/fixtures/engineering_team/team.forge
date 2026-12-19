@@ -31,11 +31,20 @@
 #   comparison turns them away — a failed or unsure verdict would be a
 #   different rejection entirely.
 #   B1 passes the check and the objective becomes verified only once both
-#   packages are verified, so a draft B1 cannot close the objective out. The
-#   requester asks for closeout twice because closeout has no delivery ack; the
-#   second request is rejected as a duplicate by an explicit comparison, and the
-#   snapshot is published once that duplicate is recorded, so no count is still
-#   moving when the auditor prints.
+#   packages are verified, so a draft B1 cannot close the objective out. Only
+#   after that transition does the coordinator publish ObjectiveVerified, and
+#   the requester starts closeout from that event; it asks twice because
+#   closeout has no delivery ack, the second request is rejected as a duplicate
+#   by an explicit comparison, and the snapshot is published once that duplicate
+#   is recorded, so no count is still moving when the auditor prints.
+#
+# Known limit: a failing B1 check retries B until the warden escalates, and the coordinator cannot observe that escalation, so the run ends without a record.
+#
+# Recall travels as text, never as prompt: the researcher's answer carries the
+# recalled finding, the coordinator puts it in package A's Work only (package B
+# gets an empty finding), the implementer checks for the marker in the payload
+# it received and reports the Bool in Proposed, and the auditor takes the
+# recorded recall from those reports. The marker never enters a `reason` prompt.
 #
 # Two shapes are deliberate here. The plan's `Rejected(reason)` field is spelled
 # `cause`, because `reason` is a reserved keyword and cannot be an event field
@@ -57,19 +66,20 @@ event Work
   objective: Text
   package: Text
   attempt: Number
-  recalled: Bool
+  finding: Text
 
 event Ready
   objective: Text
   package: Text
   attempt: Number
-  recalled: Bool
+  finding: Text
 
 event Proposed
   objective: Text
   package: Text
   attempt: Number
   revision: Text
+  recalled: Bool
 
 event ProposedAck
   objective: Text
@@ -90,6 +100,9 @@ event Verified
   package: Text
   attempt: Number
   revision: Text
+
+event ObjectiveVerified
+  objective: Text
 
 event Rejected
   objective: Text
@@ -140,10 +153,10 @@ pure recalled_marker
 # memory, the auditor reports what it counted, and identical facts have to
 # render identically.
 task record_text
-  needs attempts_a: Number, attempts_b: Number, verified_a: Text, verified_b: Text, stale: Number, failed_check: Number, duplicate: Number, completions: Number, recalled_a: Bool, recalled_b: Bool
+  needs objective: Text, attempts_a: Number, attempts_b: Number, verified_a: Text, verified_b: Text, stale: Number, failed_check: Number, duplicate: Number, completions: Number, recalled_a: Bool, recalled_b: Bool
   gives Text
   do
-    give "objective=O1\nattempts=A:{attempts_a},B:{attempts_b}\nverified=A:{verified_a},B:{verified_b}\nrejected=stale:{stale},failed_check:{failed_check},duplicate:{duplicate}\ncompletions={completions}\nrecalled=A:{yes_no(recalled_a)},B:{yes_no(recalled_b)}"
+    give "objective={objective}\nattempts=A:{attempts_a},B:{attempts_b}\nverified=A:{verified_a},B:{verified_b}\nrejected=stale:{stale},failed_check:{failed_check},duplicate:{duplicate}\ncompletions={completions}\nrecalled=A:{yes_no(recalled_a)},B:{yes_no(recalled_b)}"
 
 # One real review of one revision: the check command decides `check_passed`,
 # never the oracle (#484/E150), which only reports how sure it is. A review is
@@ -170,6 +183,8 @@ agent coordinator
   memory
     worker_ready: Bool
     contract_ready: Bool
+    finding_a: Text
+    retry_package: Text
     recalled_a: Bool
     recalled_b: Bool
     attempts_a: Number
@@ -191,33 +206,46 @@ agent coordinator
   subscribe Shutdown
   on start
     requires lifecycle == open on fail: give "already-started"
-    emit Work(objective: "O1", package: "A", attempt: 0, recalled: false)
+    emit Work(objective: "O1", package: "A", attempt: 0, finding: "")
     transition to reviewing
 
   # `package == ""` is a worker announcing itself; a package name is the
-  # researcher's answer to the contract work item. Dispatch needs both, so the
-  # order the two ready events arrive in does not matter.
-  on Ready(objective: Text, package: Text, attempt: Number, recalled: Bool)
+  # researcher's answer to the contract work item, carrying the recalled
+  # finding. Dispatch needs both, so the order the two ready events arrive in
+  # does not matter. A restarted worker announces itself again, and the next
+  # attempt goes to the package whose check last failed.
+  on Ready(objective: Text, package: Text, attempt: Number, finding: Text)
     if package == ""
       memory.worker_ready = true
     if package != ""
-      memory.recalled_a = recalled
+      memory.finding_a = finding
       memory.contract_ready = true
     if memory.worker_ready and memory.contract_ready
       memory.worker_ready = false
-      memory.attempts_a = memory.attempts_a + 1
-      emit Work(objective: objective, package: "A", attempt: memory.attempts_a, recalled: memory.recalled_a)
+      if memory.retry_package == "B"
+        memory.attempts_b = memory.attempts_b + 1
+        emit Work(objective: objective, package: "B", attempt: memory.attempts_b, finding: "")
+      else
+        memory.attempts_a = memory.attempts_a + 1
+        emit Work(objective: objective, package: "A", attempt: memory.attempts_a, finding: memory.finding_a)
 
-  # The revision is recorded before it is acked, so a review can only arrive
-  # for a revision this coordinator already knows as current.
-  on Proposed(objective: Text, package: Text, attempt: Number, revision: Text)
+  # The revision and the worker's recall report are recorded before it is
+  # acked, so a review can only arrive for a revision this coordinator already
+  # knows as current, and the snapshot uses what the worker reported.
+  on Proposed(objective: Text, package: Text, attempt: Number, revision: Text, recalled: Bool)
     memory.current = revision
+    if package == "A"
+      memory.recalled_a = recalled
+    if package == "B"
+      memory.recalled_b = recalled
     emit ProposedAck(objective: objective, package: package, attempt: attempt, revision: revision)
 
   # A verified A revision dispatches package B. B is an independent packaging
   # task and the seeded finding belongs to pkg-a, so B's dispatch carries no
-  # recall. A failed or unsure verdict is a failed check, whatever the reason
-  # the reviewer gives for its doubt.
+  # finding. A failed or unsure verdict is a failed check, whatever the reason
+  # the reviewer gives for its doubt; the package is recorded as the retry
+  # target before the rejection is published, so a restarted worker's Ready can
+  # arrive before this agent's own copy of the rejection.
   on Reviewed(objective: Text, package: Text, attempt: Number, revision: Text, check_passed: Bool, reviewer_sure: Bool)
     if revision != memory.current
       emit Rejected(objective: objective, package: package, attempt: attempt, revision: revision, cause: "stale")
@@ -226,26 +254,28 @@ agent coordinator
         memory.verified_a = revision
         emit Verified(objective: objective, package: package, attempt: attempt, revision: revision)
         memory.attempts_b = memory.attempts_b + 1
-        memory.recalled_b = false
-        emit Work(objective: objective, package: "B", attempt: memory.attempts_b, recalled: memory.recalled_b)
+        emit Work(objective: objective, package: "B", attempt: memory.attempts_b, finding: "")
       if package == "B"
         memory.verified_b = revision
         emit Verified(objective: objective, package: package, attempt: attempt, revision: revision)
     else
+      memory.retry_package = package
       emit Rejected(objective: objective, package: package, attempt: attempt, revision: revision, cause: "failed_check")
 
   # The verification it just published is also what advances its own lifecycle,
   # but only once both packages are verified: a verified A alone leaves the
   # objective unverified, so the closeout below cannot close it out early.
+  # ObjectiveVerified is published after the transition and is not handled
+  # here, so closeout cannot overtake the transition by arriving first.
   on Verified(objective: Text, package: Text, attempt: Number, revision: Text)
     requires lifecycle == reviewing on fail: silent
     if memory.verified_a != "" and memory.verified_b != ""
       transition to verified
+      emit ObjectiveVerified(objective: objective)
 
   # Rejections are counted where they are published, including the duplicate the
-  # closeout handler rejected. The duplicate closeout is the last event of the
-  # run, so every count is final when it is counted: that is why the snapshot is
-  # published from this handler.
+  # closeout handler rejected. The snapshot is published once the duplicate
+  # count is written, so every count is final when the auditor prints.
   on Rejected(objective: Text, package: Text, attempt: Number, revision: Text, cause: Text)
     if cause == "stale"
       memory.stale = memory.stale + 1
@@ -253,7 +283,7 @@ agent coordinator
       memory.failed_check = memory.failed_check + 1
     if cause == "duplicate"
       memory.duplicate = memory.duplicate + 1
-      emit Snapshot(objective: objective, record: record_text(memory.attempts_a, memory.attempts_b, memory.verified_a, memory.verified_b, memory.stale, memory.failed_check, memory.duplicate, memory.completions, memory.recalled_a, memory.recalled_b))
+      emit Snapshot(objective: objective, record: record_text(objective, memory.attempts_a, memory.attempts_b, memory.verified_a, memory.verified_b, memory.stale, memory.failed_check, memory.duplicate, memory.completions, memory.recalled_a, memory.recalled_b))
 
   # A request is answered by the completion count: a second request finds the
   # count already at one and is rejected as a duplicate. The count is written
@@ -270,7 +300,8 @@ agent coordinator
 
   # The only transition into the final state, guarded by the exact lifecycle
   # condition. The objective is verified by then, because `on Verified` only
-  # advances once both packages are verified.
+  # advances once both packages are verified and publishes ObjectiveVerified
+  # from the same handler.
   on Completed(objective: Text)
     requires lifecycle == verified on fail: silent
     transition to completed
@@ -285,11 +316,11 @@ agent researcher
   subscribe Shutdown
   # attempt 0 is the contract work item; a dispatched revision is not this
   # agent's work.
-  on Work(objective: Text, package: Text, attempt: Number, recalled: Bool)
+  on Work(objective: Text, package: Text, attempt: Number, finding: Text)
     requires attempt == 0 on fail: silent
     prior = recall "retry budget contract"
-    when prior.sure -> emit Ready(objective: objective, package: package, attempt: 0, recalled: recalled_marker(prior))
-    else -> emit Ready(objective: objective, package: package, attempt: 0, recalled: false)
+    when prior.sure -> emit Ready(objective: objective, package: package, attempt: 0, finding: prior)
+    else -> emit Ready(objective: objective, package: package, attempt: 0, finding: "")
   on Shutdown(objective: Text)
     retire
 
@@ -297,21 +328,21 @@ agent implementer
   memory
     rejections_absorbed: Number
   subscribe Work
-  subscribe Verified
+  subscribe ObjectiveVerified
   subscribe Rejected
   subscribe Shutdown
   on start
-    emit Ready(objective: "O1", package: "", attempt: 0, recalled: false)
-  on Work(objective: Text, package: Text, attempt: Number, recalled: Bool)
+    emit Ready(objective: "O1", package: "", attempt: 0, finding: "")
+  on Work(objective: Text, package: Text, attempt: Number, finding: Text)
     requires attempt != 0 on fail: silent
     revision = "{package}{attempt}"
-    emit Proposed(objective: objective, package: package, attempt: attempt, revision: revision)
-  # closeout has no delivery ack: the requester asks twice, and the second
-  # request is the duplicate the coordinator has to reject.
-  on Verified(objective: Text, package: Text, attempt: Number, revision: Text)
-    if package == "B"
-      emit CloseoutRequested(objective: objective)
-      emit CloseoutRequested(objective: objective)
+    emit Proposed(objective: objective, package: package, attempt: attempt, revision: revision, recalled: recalled_marker(finding))
+  # ObjectiveVerified arrives only after the coordinator's own transition to
+  # verified. closeout has no delivery ack: the requester asks twice, and the
+  # second request is the duplicate the coordinator has to reject.
+  on ObjectiveVerified(objective: Text)
+    emit CloseoutRequested(objective: objective)
+    emit CloseoutRequested(objective: objective)
   # A failed check is this worker's own fault, so it crashes on it: the
   # coordinator has already published the rejection in another handler, and the
   # warden restarts a fresh worker that announces itself. Stale and duplicate
@@ -349,6 +380,9 @@ agent reviewer
     if memory.approved != ""
       memory.approved_package = package
       memory.approved_attempt = attempt
+    else
+      memory.approved_package = ""
+      memory.approved_attempt = 0
   on Shutdown(objective: Text)
     retire
 
@@ -365,18 +399,24 @@ agent auditor
     recalled_a: Bool
     recalled_b: Bool
   subscribe Work
+  subscribe Proposed
   subscribe Verified
   subscribe Rejected
   subscribe Completed
   subscribe Snapshot
   subscribe Shutdown
   # attempt 0 is the contract work item: only dispatched revisions are attempts
-  on Work(objective: Text, package: Text, attempt: Number, recalled: Bool)
+  on Work(objective: Text, package: Text, attempt: Number, finding: Text)
     if attempt != 0 and package == "A"
       memory.attempts_a = memory.attempts_a + 1
-      memory.recalled_a = recalled
     if attempt != 0 and package == "B"
       memory.attempts_b = memory.attempts_b + 1
+  # The auditor takes the recall state from what the implementer reported, not
+  # from the dispatch payload.
+  on Proposed(objective: Text, package: Text, attempt: Number, revision: Text, recalled: Bool)
+    if package == "A"
+      memory.recalled_a = recalled
+    if package == "B"
       memory.recalled_b = recalled
   on Verified(objective: Text, package: Text, attempt: Number, revision: Text)
     if package == "A"
@@ -393,7 +433,7 @@ agent auditor
   on Completed(objective: Text)
     memory.completions = memory.completions + 1
   on Snapshot(objective: Text, record: Text)
-    mine = record_text(memory.attempts_a, memory.attempts_b, memory.verified_a, memory.verified_b, memory.stale, memory.failed_check, memory.duplicate, memory.completions, memory.recalled_a, memory.recalled_b)
+    mine = record_text(objective, memory.attempts_a, memory.attempts_b, memory.verified_a, memory.verified_b, memory.stale, memory.failed_check, memory.duplicate, memory.completions, memory.recalled_a, memory.recalled_b)
     same = mine == record
     say "{mine}\naudit_matches_coordinator={same}"
     emit Shutdown(objective: objective)
