@@ -373,6 +373,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error.type: "config"` in the `--json` envelope.
 
 ### Security
+- RUSTSEC-2026-0346, RUSTSEC-2026-0347, RUSTSEC-2026-0348, RUSTSEC-2026-0349,
+  RUSTSEC-2026-0381, RUSTSEC-2026-0382, RUSTSEC-2026-0385, RUSTSEC-2026-0386,
+  RUSTSEC-2026-0486, RUSTSEC-2026-0538, RUSTSEC-2026-0592, RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659: refreshed `Cargo.lock` to patched
+  versions of `rustls` (0.23.49), `rustls-webpki` (0.103.17), `webpki-roots`
+  (1.0.12), `ctutils` (0.4.9), `quinn-udp` (0.5.16), `serde_json` (1.0.157),
+  `url` (2.5.9), `tokio` (1.54.2) and `rustix` (1.1.6), and replaced yanked
+  `serde`, `serde_core` and `serde_derive` (1.0.230) and `pin-project-lite`
+  (0.2.19) (#559–#569, #571–#573). Unmaintained warnings for `chrono`
+  (RUSTSEC-2026-0543) and `unsafe-libyaml` (RUSTSEC-2024-0449) remain.
 - RUSTSEC-2026-0338, RUSTSEC-2026-0339, RUSTSEC-2026-0340, RUSTSEC-2026-0341
   and RUSTSEC-2026-0342: bumped `quinn-proto` to 0.11.19 in `Cargo.lock`.
 
