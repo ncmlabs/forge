@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# Reproduction command for the engineering-team proof (#574, #586).
+#
+# Runs every checked-in fixture under tests/fixtures/engineering_team/ twice
+# from fresh temporary directories, compares each program's JSON output with
+# its expected file, checks the compile-time and parse diagnostics, inspects
+# the team trace, runs the five step scripts (the 45-second retry-cap probe in
+# the first pass only), and verifies that both passes produced the same
+# observations.  Mock provider only: no network or provider credentials.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+ET_DIR="${ET_DIR:-$ROOT/tests/fixtures/engineering_team}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+
+if [ ! -d "$ET_DIR" ]; then
+  echo "proof: ET_DIR does not exist: $ET_DIR" >&2
+  exit 1
+fi
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+
+if [ ! -x "$FORGE" ]; then
+  echo "proof: forge binary not found: $FORGE (run cargo build first)" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+
+export FORGE_MOCK=1
+unset FORGE_BUDGET FORGE_CONFIG FORGE_PROVIDER FORGE_TRACE
+
+TMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+COUNT=0
+PASS_DIR=""
+CURRENT_PASS=0
+
+slug() {
+  printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
+}
+
+# One small check helper: run the predicate with output captured for the
+# two-pass comparison, print ok/FAIL, and stop on the first failure.
+check() {
+  local name="$1"
+  shift
+  local key log
+  key="$(slug "$name")"
+  log="$PASS_DIR/obs/$key"
+  COUNT=$((COUNT + 1))
+  if "$@" >"$log" 2>&1; then
+    printf 'ok %s\n' "$name"
+  else
+    printf 'FAIL %s\n' "$name"
+    printf 'proof: failed check: %s (pass %s)\n' "$name" "$CURRENT_PASS" >&2
+    sed 's/^/  /' "$log" >&2 || true
+    exit 1
+  fi
+}
+
+compare_json_to_file() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    doc = json.load(f)
+out = doc.get("data", {}).get("output")
+if not isinstance(out, list) or not all(isinstance(line, str) for line in out):
+    print(f"unexpected data.output: {out!r}")
+    sys.exit(1)
+actual = "\n".join(out) + ("\n" if out else "")
+with open(sys.argv[2], encoding="utf-8") as f:
+    expected = f.read()
+if actual != expected:
+    print("expected:")
+    print(expected, end="")
+    print("actual:")
+    print(actual, end="")
+    print(f"expected_repr={expected!r}")
+    print(f"actual_repr={actual!r}")
+    sys.exit(1)
+print(actual, end="")
+PY
+}
+
+check_file_ok() {
+  local rel="$1" out rc=0
+  out="$PASS_DIR/check-$(slug "$rel").log"
+  timeout 60 "$FORGE" check "$ET_DIR/$rel" >"$out" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$out"
+    echo "forge check exit=$rc"
+    return 1
+  fi
+  echo "rc=0"
+}
+
+check_file_error() {
+  local rel="$1" expected out rc=0
+  expected="$(head -n 1 "$ET_DIR/$rel" | grep -oE 'E[0-9]{3}' | head -n 1 || true)"
+  if [ -z "$expected" ]; then
+    echo "no E-code named in the header of $rel"
+    return 1
+  fi
+  out="$PASS_DIR/check-$(slug "$rel").log"
+  timeout 60 "$FORGE" check "$ET_DIR/$rel" >"$out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    cat "$out"
+    echo "forge check unexpectedly exited 0; expected [$expected]"
+    return 1
+  fi
+  if ! grep -q "\[$expected\]" "$out"; then
+    cat "$out"
+    echo "expected diagnostic [$expected], exit=$rc"
+    return 1
+  fi
+  echo "rc=$rc code=$expected"
+}
+
+check_resume() {
+  local out="$PASS_DIR/check-resume.log" rc=0 codes
+  timeout 60 "$FORGE" check "$ET_DIR/recovery/resume.forge" >"$out" 2>&1 || rc=$?
+  if [ "$rc" -ne 2 ]; then
+    cat "$out"
+    echo "expected exit 2 with W041, got $rc"
+    return 1
+  fi
+  codes="$(grep -oE '\[(E|W)[0-9]{3}\]' "$out" | sort -u | tr '\n' ' ' || true)"
+  if [ "$codes" != "[W041] " ]; then
+    cat "$out"
+    echo "expected only [W041], got: $codes"
+    return 1
+  fi
+  echo "rc=2 warning=W041"
+}
+
+check_limit_error() {
+  local copy="$PASS_DIR/limit-error.forge"
+  local out="$PASS_DIR/limit-error.out" rc=0
+  cp "$ET_DIR/knowledge/limit-error.forge.txt" "$copy"
+  timeout 60 "$FORGE" check "$copy" >"$out" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    cat "$out"
+    echo "forge check unexpectedly exited 0"
+    return 1
+  fi
+  if ! grep -q 'parse error' "$out"; then
+    cat "$out"
+    echo "missing parse error (exit=$rc)"
+    return 1
+  fi
+  echo "rc=$rc parse_error=yes"
+}
+
+run_knowledge() {
+  local dir="$1" name="$2" rc=0 out err
+  out="$dir/$name.json"
+  err="$dir/$name.err"
+  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/$name.forge" --json) \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err"
+    echo "forge run exit=$rc"
+    return 1
+  fi
+  compare_json_to_file "$out" "$ET_DIR/knowledge/$name.expected.txt"
+}
+
+noseed_recall_differs() {
+  local dir="$1" rc=0 out err
+  out="$dir/recall.json"
+  err="$dir/recall.err"
+  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/recall.forge" --json) \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err"
+    echo "forge run exit=$rc"
+    return 1
+  fi
+  python3 - "$out" "$ET_DIR/knowledge/recall.expected.txt" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    doc = json.load(f)
+out = doc.get("data", {}).get("output")
+if not isinstance(out, list) or not all(isinstance(line, str) for line in out):
+    print(f"unexpected data.output: {out!r}")
+    sys.exit(1)
+actual = "\n".join(out) + ("\n" if out else "")
+with open(sys.argv[2], encoding="utf-8") as f:
+    expected = f.read()
+print(actual, end="")
+if actual == expected:
+    print("no-seed recall unexpectedly matches the seeded expectation")
+    sys.exit(1)
+PY
+}
+
+run_json_compare() {
+  local rel="$1" rc=0 out err
+  out="$PASS_DIR/run-$(slug "$rel").json"
+  err="$PASS_DIR/run-$(slug "$rel").err"
+  mkdir -p "$PASS_DIR/cwd"
+  (cd "$PASS_DIR/cwd" && timeout 60 "$FORGE" run "$ET_DIR/$rel" --json) \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err"
+    echo "forge run exit=$rc"
+    return 1
+  fi
+  compare_json_to_file "$out" "$ET_DIR/${rel%.forge}.expected.txt"
+}
+
+run_replay() {
+  local rel="$1" out rc=0
+  out="$PASS_DIR/test-$(slug "$rel").out"
+  mkdir -p "$PASS_DIR/cwd"
+  (cd "$PASS_DIR/cwd" && timeout 60 "$FORGE" test "$ET_DIR/$rel" \
+    --expect "$ET_DIR/${rel%.forge}.expected.txt") >"$out" 2>&1 || rc=$?
+  cat "$out"
+  if [ "$rc" -ne 0 ]; then
+    echo "forge test exit=$rc"
+    return 1
+  fi
+}
+
+team_seed() {
+  local dir="$1" rc=0 out="$1/seed.json" err="$1/seed.err"
+  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/seed.forge" --json) \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err"
+    echo "seed exit=$rc"
+    return 1
+  fi
+  compare_json_to_file "$out" "$ET_DIR/knowledge/seed.expected.txt"
+}
+
+team_run_with_trace() {
+  local dir="$1" rc=0 out="$1/team.json" err="$1/trace.txt"
+  (cd "$dir" && env FORGE_TRACE=1 timeout 60 "$FORGE" run "$ET_DIR/team.forge" --json) \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err"
+    echo "team run exit=$rc"
+    return 1
+  fi
+  compare_json_to_file "$out" "$ET_DIR/team.expected.txt"
+}
+
+team_trace_restarts() {
+  local trace="$1/trace.txt" count
+  count="$(grep '"event":"ward_action"' "$trace" \
+    | grep -c '"response":"Restart"' || true)"
+  echo "ward_restart=$count"
+  [ "$count" -eq 1 ]
+}
+
+team_trace_no_disconnect() {
+  local trace="$1/trace.txt" count
+  count="$(grep -c 'subscriber disconnected' "$trace" || true)"
+  echo "subscriber_disconnected=$count"
+  [ "$count" -eq 0 ]
+}
+
+team_trace_no_channel_full() {
+  local trace="$1/trace.txt" count
+  count="$(grep -c 'channel full' "$trace" || true)"
+  echo "channel_full=$count"
+  [ "$count" -eq 0 ]
+}
+
+team_replay() {
+  local dir="$1" rc=0 out="$1/replay.out"
+  (cd "$dir" && timeout 60 "$FORGE" test "$ET_DIR/team.forge" \
+    --expect "$ET_DIR/team.expected.txt") >"$out" 2>&1 || rc=$?
+  cat "$out"
+  if [ "$rc" -ne 0 ]; then
+    echo "team replay exit=$rc"
+    return 1
+  fi
+}
+
+team_noseed() {
+  local dir="$1" rc=0 out="$1/team.json" err="$1/err"
+  mkdir -p "$dir"
+  cp -R "$ET_DIR/artifacts" "$dir/artifacts"
+  (cd "$dir" && timeout 60 "$FORGE" run "$ET_DIR/team.forge" --json) \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err"
+    echo "noseed team run exit=$rc"
+    return 1
+  fi
+  compare_json_to_file "$out" "$ET_DIR/team.noseed.expected.txt"
+}
+
+team_fixtures_no_marker() {
+  if grep -q 'ZX-MARKER-574' "$ET_DIR/team.forge.fixtures.json"; then
+    echo "found ZX-MARKER-574 in team.forge.fixtures.json"
+    return 1
+  fi
+  echo "marker_absent=yes"
+}
+
+run_steps() {
+  local rel="$1" out rc=0
+  out="$(timeout 120 bash "$ROOT/tests/fixtures/engineering_team/$rel" 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" -ne 0 ]; then
+    echo "steps exit=$rc"
+    return 1
+  fi
+}
+
+run_pass() {
+  local pass="$1" file rel name dir
+  CURRENT_PASS="$pass"
+  PASS_DIR="$TMP_ROOT/pass$pass"
+  mkdir -p "$PASS_DIR/obs" "$PASS_DIR/knowledge" "$PASS_DIR/knowledge-noseed"
+  printf '== pass %s ==\n' "$pass"
+
+  while IFS= read -r file; do
+    rel="${file#"$ET_DIR"/}"
+    case "$rel" in
+      errors/*.forge)
+        check "check:$rel" check_file_error "$rel"
+        ;;
+      recovery/resume.forge)
+        check "check:$rel" check_resume
+        ;;
+      *)
+        check "check:$rel" check_file_ok "$rel"
+        ;;
+    esac
+  done < <(find "$ET_DIR" -type f -name '*.forge' | sort)
+
+  check "check:limit-error.forge" check_limit_error
+
+  for name in seed recall other-scope same-scope; do
+    check "knowledge:$name" run_knowledge "$PASS_DIR/knowledge" "$name"
+  done
+  check "knowledge:noseed-recall-differs" \
+    noseed_recall_differs "$PASS_DIR/knowledge-noseed"
+
+  for rel in \
+    verification.forge \
+    gaps/gate-alias.forge \
+    gaps/gate-parameter.forge \
+    gaps/gate-template.forge \
+    gaps/gate-branch.forge
+  do
+    check "run:$rel" run_json_compare "$rel"
+    if [ -f "$ET_DIR/$rel.fixtures.json" ]; then
+      check "test:$rel" run_replay "$rel"
+    fi
+  done
+
+  dir="$PASS_DIR/team"
+  mkdir -p "$dir"
+  cp -R "$ET_DIR/artifacts" "$dir/artifacts"
+  check "team:seed" team_seed "$dir"
+  check "team:run-output" team_run_with_trace "$dir"
+  check "team:trace-one-restart" team_trace_restarts "$dir"
+  check "team:trace-no-disconnect" team_trace_no_disconnect "$dir"
+  check "team:trace-no-channel-full" team_trace_no_channel_full "$dir"
+  check "team:replay" team_replay "$dir"
+  check "team:noseed-output" team_noseed "$PASS_DIR/team-noseed"
+  check "team:fixtures-no-marker" team_fixtures_no_marker
+
+  for rel in \
+    recovery/ladder.steps.txt \
+    recovery/resume.steps.txt \
+    gaps/budget.steps.txt \
+    gaps/task-board.steps.txt
+  do
+    check "steps:$rel" run_steps "$rel"
+  done
+  if [ "$pass" -eq 1 ]; then
+    check "steps:recovery/retry-cap.steps.txt" run_steps "recovery/retry-cap.steps.txt"
+  else
+    printf 'skip steps:recovery/retry-cap.steps.txt (first pass only; ~45 s)\n'
+  fi
+}
+
+run_pass 1
+run_pass 2
+
+COMPARE_FAILED=0
+for f in "$TMP_ROOT/pass1/obs/"*; do
+  b="$(basename "$f")"
+  [ -f "$TMP_ROOT/pass2/obs/$b" ] || continue
+  if ! cmp -s "$f" "$TMP_ROOT/pass2/obs/$b"; then
+    printf 'FAIL two-pass:%s\n' "$b"
+    diff -u "$f" "$TMP_ROOT/pass2/obs/$b" >&2 || true
+    COMPARE_FAILED=1
+  fi
+done
+if [ "$COMPARE_FAILED" -ne 0 ]; then
+  printf 'proof: failed check: two passes produced different outputs\n' >&2
+  exit 1
+fi
+COUNT=$((COUNT + 1))
+printf 'ok two-pass:outputs-match\n'
+printf 'PROOF OK (%d checks, 2 passes)\n' "$COUNT"
