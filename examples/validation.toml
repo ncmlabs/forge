@@ -355,3 +355,51 @@ check = "ok"
 name = "knowledge scope: both entries and self-declared scope filter (#583)"
 paths = ["tests/fixtures/engineering_team/knowledge/same-scope.forge"]
 check = "ok"
+
+[[cases]]
+name = "engineering team: verification boundary (#582)"
+paths = ["tests/fixtures/engineering_team/verification.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: unchecked command error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/unchecked-command.forge"]
+check = "error"
+expect = ["used before checking"]
+
+[[cases]]
+name = "engineering team: illegal transition error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/illegal-transition.forge"]
+check = "error"
+expect = ["illegal transition"]
+
+[[cases]]
+name = "engineering team: unguarded transition error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/unguarded-transition.forge"]
+check = "error"
+expect = ["unguarded transition"]
+
+[[cases]]
+name = "engineering team gap: gate alias (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-alias.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team gap: gate parameter (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-parameter.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team gap: gate template (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-template.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: checked result, dishonest branch (#582)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-branch.forge"]
+check = "ok"
+run = "mock"
