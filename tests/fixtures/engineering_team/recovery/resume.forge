@@ -1,0 +1,45 @@
+# Persistence across processes (#578, #584). Under `forge send` with
+# FORGE_STORAGE_ROOT, `memory persistent` and a non-terminal lifecycle state
+# survive a fresh process, but a terminal state is written and then dropped on
+# restore: the next process rewinds to `waiting` and accepts a second
+# objective. `forge run` opens no storage: it restores nothing, writes nothing.
+# A caller needed the restore to accept any declared state. Every `give` and
+# `say` prints the lifecycle bound at dispatch time, before its own transition.
+
+states Coord
+  waiting -> open
+  open -> closed
+
+agent coordinator
+  lifecycle: Coord
+  memory persistent
+    objective: Text
+    verified: Text
+    completions: Number
+  on open(objective: Text)
+    requires lifecycle == waiting on fail: give "ALREADY_OPEN|lifecycle_before={lifecycle}"
+    memory.objective = objective
+    transition to open
+    give "OPENED|objective={memory.objective}|lifecycle_before={lifecycle}"
+  on verify(revision: Text)
+    requires lifecycle == open on fail: give "NOT_OPEN|lifecycle_before={lifecycle}"
+    memory.verified = revision
+    give "VERIFIED|revision={memory.verified}|lifecycle_before={lifecycle}"
+  on closeout
+    requires lifecycle == open on fail: give "NOT_OPEN|lifecycle_before={lifecycle}"
+    requires memory.completions == 0 on fail: give "ALREADY_COMPLETED|completions={memory.completions}"
+    memory.completions = memory.completions + 1
+    transition to closed
+    give "CLOSED|completions={memory.completions}|lifecycle_before={lifecycle}"
+  on report
+    give "REPORT|objective={memory.objective}|verified={memory.verified}|completions={memory.completions}|lifecycle_before={lifecycle}"
+  on start
+    say "RUN_RESTORED|objective={memory.objective}|verified={memory.verified}|completions={memory.completions}|lifecycle_before={lifecycle}"
+    memory.objective = "X1"
+    memory.verified = "X2"
+    memory.completions = memory.completions + 1
+    say "RUN_WROTE|objective={memory.objective}|verified={memory.verified}|completions={memory.completions}|lifecycle_before={lifecycle}"
+
+system resume
+  use
+    coord: coordinator
