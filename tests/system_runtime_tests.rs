@@ -11,6 +11,7 @@ use forge::config::SystemConfig;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::system::SystemRuntime;
 use forge::tracer::Tracer;
 
@@ -596,4 +597,380 @@ fn parse_system_declaration_and_build_runtime() {
     let providers = mock_providers();
     let runtime = SystemRuntime::new(&system_decl, &program, providers, None, None);
     assert!(runtime.is_ok());
+}
+
+// ── One ordered inbox per agent (#575); retire shuts an agent down (#576) ────
+
+/// `say` texts captured in order — the observable the ordering tests assert on.
+fn says(tracer: &Tracer) -> Vec<String> {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "say")
+        .filter_map(|(_, v)| v["text"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Subscriptions for one event name + agent, from the bus's introspection.
+async fn subscription_count(bus: &SharedEventBus, event_name: &str, agent_id: &str) -> usize {
+    bus.read()
+        .await
+        .subscription_info()
+        .iter()
+        .filter(|s| s.event_name == event_name && s.agent_id == agent_id)
+        .count()
+}
+
+/// Publish an event with no fields.
+async fn publish_event(bus: &SharedEventBus, event_name: &str) {
+    bus.read().await.publish(&EventPayload {
+        event_name: event_name.to_string(),
+        args: vec![],
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+}
+
+/// #575: one emitter publishes three event types in sequence; a subscriber to
+/// all three must see them in publish order. Before the fix every subscription
+/// got its own bus channel and its own forwarder task, so the merge order was a
+/// scheduling race — the #574 spike saw 4 different outcomes in 10 runs.
+const ORDERED_INBOX_SYSTEM: &str = "\
+event One
+  n: Number
+
+event Two
+  n: Number
+
+event Three
+  n: Number
+
+agent driver
+  on start
+    emit One(n: 1)
+    emit Two(n: 2)
+    emit Three(n: 3)
+
+agent sink
+  subscribe One
+  subscribe Two
+  subscribe Three
+
+  on One(n: Number)
+    say \"One\"
+
+  on Two(n: Number)
+    say \"Two\"
+
+  on Three(n: Number)
+    say \"Three\"
+
+system ordered
+  use
+    d: driver
+    s: sink
+";
+
+/// 200 rounds, multi-threaded on purpose: the bug is a scheduling race,
+/// invisible on a single thread and unlikely to show up in a single run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribed_agent_sees_events_in_publish_order() {
+    for round in 0..200 {
+        let (system_decl, program) = parse_system(ORDERED_INBOX_SYSTEM);
+        let providers = mock_providers();
+        let tracer = Tracer::with_capture();
+        let runtime = SystemRuntime::new(
+            &system_decl,
+            &program,
+            providers,
+            Some(tracer.clone()),
+            None,
+        )
+        .unwrap();
+
+        // `sink` stays subscribed, so the system never runs out of agents and
+        // `start()` cannot return on its own. Watch the captured says instead.
+        let system = tokio::spawn(async move { runtime.start().await });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && says(&tracer).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        system.abort();
+
+        assert_eq!(
+            says(&tracer),
+            vec!["One", "Two", "Three"],
+            "round {round}: subscriber saw events out of publish order"
+        );
+    }
+}
+
+/// #576 spike reproducer: a subscribed agent retires, and the system must still
+/// exit. Before the fix `run()` joined forwarder tasks whose senders the bus
+/// never dropped, so the run hung until `timeout 20` killed it.
+const RETIRE_HANG_SYSTEM: &str = "\
+event Ping
+  n: Number
+
+agent emitter
+  on start
+    emit Ping(n: 1)
+
+agent listener
+  subscribe Ping
+
+  on Ping(n: Number)
+    say \"got ping\"
+    retire
+
+system pingpong
+  use
+    l: listener
+    e: emitter
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_subscriber_lets_the_system_exit() {
+    let (system_decl, program) = parse_system(RETIRE_HANG_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after a subscribed agent retired (#576)");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    let log = tracer.captured_log();
+    assert!(
+        says(&tracer).contains(&"got ping".to_string()),
+        "listener never handled Ping; says={:?}",
+        says(&tracer)
+    );
+    assert!(
+        log.iter()
+            .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "listener"),
+        "retiring agent's AgentShutdown was never traced; log={:?}",
+        log.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+}
+
+/// #576: an `emit` in the same handler as `retire` must still be published —
+/// the retire path used to skip the event-sink drain, so `observer` never ran.
+const EMIT_THEN_RETIRE_SYSTEM: &str = "\
+event Kick
+  k: Number
+
+event Done
+  n: Number
+
+agent kicker
+  on start
+    emit Kick(k: 1)
+
+agent worker
+  subscribe Kick
+
+  on Kick(k: Number)
+    emit Done(n: 1)
+    retire
+
+agent observer
+  subscribe Done
+
+  on Done(n: Number)
+    say \"done seen\"
+    retire
+
+system handoff
+  use
+    k: kicker
+    w: worker
+    o: observer
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_emitted_before_retire_is_published() {
+    let (system_decl, program) = parse_system(EMIT_THEN_RETIRE_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+
+    // Watch the trace rather than `start()`: before the fix the lost event also
+    // hung the run, and a timeout would hide which defect fired.
+    let system = tokio::spawn(async move { runtime.start().await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !says(&tracer).contains(&"done seen".to_string()) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    system.abort();
+
+    assert!(
+        says(&tracer).contains(&"done seen".to_string()),
+        "observer never ran: the event emitted before `retire` was dropped; says={:?}",
+        says(&tracer)
+    );
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "observer"),
+        "observer's AgentShutdown was never traced"
+    );
+}
+
+/// #576: an agent that retires from `on start` still publishes the event it
+/// emitted in that handler, and the system exits — the retiring agent is a
+/// subscriber too, so its own inbox has to close for the run to finish.
+const RETIRE_IN_START_SYSTEM: &str = "\
+event Boot
+  n: Number
+
+agent quitter
+  subscribe Boot
+
+  on Boot(n: Number)
+    say \"never\"
+
+  on start
+    emit Boot(n: 1)
+    retire
+
+agent watcher
+  subscribe Boot
+
+  on Boot(n: Number)
+    say \"boot seen\"
+    retire
+
+system boot
+  use
+    q: quitter
+    w: watcher
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_from_on_start_publishes_its_emit_and_shuts_down() {
+    let (system_decl, program) = parse_system(RETIRE_IN_START_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after an agent retired from `on start` (#576)");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    let log = tracer.captured_log();
+    assert_eq!(
+        says(&tracer),
+        vec!["boot seen"],
+        "the emit before `retire` in `on start` never reached the watcher"
+    );
+    assert!(
+        log.iter().any(|(name, v)| name == "AgentShutdown"
+            && v["agent"] == "quitter"
+            && v["reason"] == "retire"),
+        "the agent that retired from `on start` never traced AgentShutdown"
+    );
+}
+
+/// #576: a subscription must not outlive an agent that retired from an **event**
+/// handler. `run()` moves the inbox out of `self`, so `shutdown`'s
+/// `event_inbox = None` was a no-op and `prune_closed` ran while the receiver
+/// was still alive: the retired agent stayed on the bus, and the next publish
+/// hit its dead channel.
+const RETIRE_FROM_EVENT_HANDLER_SYSTEM: &str = "\
+event Stop
+  n: Number
+
+event Done
+  n: Number
+
+agent listener
+  subscribe Stop
+  subscribe Done
+
+  on Stop(n: Number)
+    retire
+
+  on Done(n: Number)
+    say \"stale delivery\"
+
+agent driver
+  on start
+    emit Stop(n: 1)
+
+system handoff
+  use
+    l: listener
+    d: driver
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_from_an_event_handler_leaves_no_stale_subscription() {
+    let (system_decl, program) = parse_system(RETIRE_FROM_EVENT_HANDLER_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+    let bus = runtime.event_bus().clone();
+
+    // Both agents exit once the listener retires, so `start()` returns only
+    // after the retiring agent's `run()` returned and dropped its inbox.
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after a subscribed agent retired (#576)");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    // A publish after the retire must reach nobody: the bus holds no
+    // subscription for the retired agent, and no delivery addresses a dead
+    // channel.
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "Done").await;
+
+    let stop_subs = subscription_count(&bus, "Stop", "listener").await;
+    let done_subs = subscription_count(&bus, "Done", "listener").await;
+    let disconnected: Vec<String> = tracer
+        .captured_log()
+        .iter()
+        .skip(log_len)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .collect();
+
+    assert!(
+        stop_subs == 0 && done_subs == 0 && disconnected.is_empty(),
+        "a retired agent stayed on the bus: Stop={stop_subs} Done={done_subs}, \
+         delivery failures={disconnected:?}"
+    );
 }
