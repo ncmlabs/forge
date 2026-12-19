@@ -3,10 +3,16 @@
 // restart, escalation ladder, scope enforcement, circuit breaker.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use forge::ast::*;
+use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+};
 use forge::runtime::agent::AgentSignal;
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::warded::WardedRuntime;
@@ -879,6 +885,365 @@ async fn restarted_subscriber_receives_events_without_stale_subscription() {
     assert!(
         disconnected.is_empty(),
         "publishes after the restart hit a stale subscriber: {disconnected:?}"
+    );
+
+    warden.abort();
+}
+
+// ── Stopped instance receives nothing; crash cleanup (#576) ─────────────────
+
+/// Provider that blocks its first call in a synchronous receive, so `abort()`
+/// cannot cancel the agent task while it is inside the handler.
+struct BlockingProvider {
+    inner: MockProvider,
+    blocked: AtomicBool,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[async_trait]
+impl LLMProvider for BlockingProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if !self.blocked.swap(true, Ordering::SeqCst) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = self.release.lock().unwrap().recv();
+        }
+        self.inner.complete(request).await
+    }
+}
+
+fn blocking_agent(name: &str) -> AgentDecl {
+    let mut decl = simple_agent(name);
+    decl.subscriptions = vec![
+        sp(SubscribeDecl {
+            event_name: sp("block".to_string()),
+            filter: None,
+        }),
+        sp(SubscribeDecl {
+            event_name: sp("ping".to_string()),
+            filter: None,
+        }),
+    ];
+    decl.handlers = vec![
+        sp(OnHandler {
+            event: sp("block".to_string()),
+            params: vec![],
+            payload_type: None,
+            requires: vec![],
+            body: vec![sp(Stmt::Say(sp(Expr::Reason(ReasonExpr {
+                prompt: Box::new(sp(Expr::Template(vec![sp(TemplatePart::Text(
+                    "block".to_string(),
+                ))]))),
+                phase: None,
+            }))))],
+        }),
+        sp(OnHandler {
+            event: sp("ping".to_string()),
+            params: vec![],
+            payload_type: None,
+            requires: vec![],
+            body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+                TemplatePart::Text("pong".to_string()),
+            )]))))],
+        }),
+    ];
+    decl
+}
+
+fn said_pong_count(tracer: &forge::tracer::Tracer) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "say" && v["text"] == "pong")
+        .count()
+}
+
+/// A stopped instance blocked in a synchronous call must already be off the
+/// bus before the bounded wait and the replacement: an event published after
+/// the replacement registers reaches only the new instance, and the bus keeps
+/// one subscription per event for that agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_blocked_instance_receives_nothing_after_replacement() {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let provider = BlockingProvider {
+        inner: MockProvider::new("blocking").with_default("done"),
+        blocked: AtomicBool::new(false),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+    };
+    let mut registry = ProviderRegistry::new("blocking");
+    registry.register("blocking", Arc::new(provider));
+
+    let program = make_program(vec![TopLevel::Agent(Box::new(blocking_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["worker"],
+            vec![WardPolicy {
+                failure_type: sp(FailureType::Stuck),
+                response: sp(WardResponse::Restart),
+                scope: sp(WardScope::This),
+                after_clauses: vec![],
+            }],
+            None,
+        ),
+        &program,
+        Arc::new(registry),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && subscription_count(&bus, "block", "worker").await == 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    publish_event(&bus, "block").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the agent never entered the blocking handler")
+        .unwrap();
+
+    signals
+        .send(AgentSignal::Stuck {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && started_count(&tracer, "worker") < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        started_count(&tracer, "worker") >= 2,
+        "the warden never replaced the blocked agent"
+    );
+
+    assert_eq!(
+        subscription_count(&bus, "ping", "worker").await,
+        1,
+        "the stopped blocked instance kept a ping subscription beside its replacement"
+    );
+    assert_eq!(
+        subscription_count(&bus, "block", "worker").await,
+        1,
+        "the stopped blocked instance kept a block subscription beside its replacement"
+    );
+
+    publish_event(&bus, "ping").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && said_pong_count(&tracer) < 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        said_pong_count(&tracer),
+        1,
+        "the replacement did not handle the post-replacement event exactly once"
+    );
+
+    // Let the old blocked call return; the stopped instance must still not
+    // handle the event that was published after the replacement registered.
+    let _ = release_tx.send(());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        said_pong_count(&tracer),
+        1,
+        "the old blocked instance handled an event after it was stopped"
+    );
+
+    warden.abort();
+}
+
+/// Provider whose call panics, killing the agent task without running its
+/// orderly shutdown path.
+struct PanicProvider {
+    inner: MockProvider,
+}
+
+#[async_trait]
+impl LLMProvider for PanicProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        panic!("provider panic");
+    }
+}
+
+fn reason_agent(name: &str, event: &str) -> AgentDecl {
+    let mut decl = simple_agent(name);
+    decl.subscriptions = vec![sp(SubscribeDecl {
+        event_name: sp(event.to_string()),
+        filter: None,
+    })];
+    decl.handlers = vec![sp(OnHandler {
+        event: sp(event.to_string()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![sp(Stmt::Say(sp(Expr::Reason(ReasonExpr {
+            prompt: Box::new(sp(Expr::Template(vec![sp(TemplatePart::Text(
+                "boom".to_string(),
+            ))]))),
+            phase: None,
+        }))))],
+    })];
+    decl
+}
+
+fn panic_registry() -> Arc<ProviderRegistry> {
+    let mut registry = ProviderRegistry::new("panicking");
+    registry.register(
+        "panicking",
+        Arc::new(PanicProvider {
+            inner: MockProvider::new("panicking"),
+        }),
+    );
+    Arc::new(registry)
+}
+
+/// A crashed agent's subscription and registry entry are cleaned up where the
+/// crash is picked up, before the failure policy runs: escalation leaves no
+/// subscription (and a later publish meets no dead channel) and no registry
+/// entry; restart leaves exactly one registry entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escalated_crash_leaves_no_subscription_and_no_registry_entry() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(reason_agent(
+        "crasher", "trigger",
+    )))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["crasher"],
+            vec![WardPolicy {
+                failure_type: sp(FailureType::Crash),
+                response: sp(WardResponse::Escalate),
+                scope: sp(WardScope::This),
+                after_clauses: vec![],
+            }],
+            None,
+        ),
+        &program,
+        panic_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let instances = runtime.instance_registry().clone();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && subscription_count(&bus, "trigger", "crasher").await == 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    publish_trigger(&bus).await;
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("warden timed out");
+    assert!(result.unwrap().is_ok(), "escalation must stop gracefully");
+
+    assert!(
+        instances.read().await.find_by_name("crasher").is_empty(),
+        "the escalated crashed instance is still in the registry"
+    );
+    assert_eq!(
+        subscription_count(&bus, "trigger", "crasher").await,
+        0,
+        "the crashed instance is still on the bus"
+    );
+
+    let log_len = tracer.captured_log().len();
+    publish_trigger(&bus).await;
+    let failed: Vec<String> = tracer
+        .captured_log()
+        .iter()
+        .skip(log_len)
+        .filter(|(name, _)| name == "event_delivery_failed")
+        .map(|(_, v)| v.to_string())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "publishing to the escalated agent's event reported delivery failures: {failed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_crash_leaves_exactly_one_registry_entry() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(reason_agent(
+        "crasher", "trigger",
+    )))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["crasher"], vec![crash_restart_policy()], None),
+        &program,
+        panic_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let instances = runtime.instance_registry().clone();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && subscription_count(&bus, "trigger", "crasher").await == 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    publish_trigger(&bus).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && started_count(&tracer, "crasher") < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        started_count(&tracer, "crasher") >= 2,
+        "the warden never restarted the crashed agent"
+    );
+
+    assert_eq!(
+        instances.read().await.find_by_name("crasher").len(),
+        1,
+        "crash followed by restart left more than one registry entry"
+    );
+    assert_eq!(
+        subscription_count(&bus, "trigger", "crasher").await,
+        1,
+        "crash followed by restart left more than one bus subscription"
     );
 
     warden.abort();

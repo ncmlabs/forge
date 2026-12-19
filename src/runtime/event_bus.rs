@@ -107,6 +107,18 @@ impl EventBus {
             });
     }
 
+    /// Remove every subscription registered under `agent_id` (#576).
+    ///
+    /// The warden calls this before awaiting an aborted task or spawning a
+    /// replacement, so a stopped instance receives nothing more even while its
+    /// task is still alive in a synchronous call.
+    pub fn unsubscribe_agent(&mut self, agent_id: &str) {
+        self.subscribers.retain(|_, subs| {
+            subs.retain(|sub| sub.agent_id != agent_id);
+            !subs.is_empty()
+        });
+    }
+
     /// Forget subscribers whose receiver is gone: a retired agent (#576) or an
     /// aborted run loop. Without this the bus keeps `try_send`ing into dead
     /// channels and traces `subscriber disconnected` on every publish.
