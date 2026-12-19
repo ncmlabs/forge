@@ -45,8 +45,11 @@ agent board
       say "item={item} worker={worker} verdict=rejected"
       emit ClaimReply(item: item, worker: worker, granted: false)
   on Done(item: Text, worker: Text)
-    cancel lease
-    memory.status[0] = "done"
+    cancel lease for item
+    if item == "T1"
+      memory.status[0] = "done"
+    else
+      memory.status[1] = "done"
     say "item={item} worker={worker} state=done"
   on lease.expired(item: Text)
     if item == "T1"

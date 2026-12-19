@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# budget (#584) — a configured `[llm.budget]` limit is exceeded and nothing
+# happens. The evidence comes from the runtime, not from the program: the JSON
+# summary reports what was actually spent, and the trace is where a budget
+# reaction would appear as a warden action for a budget failure.
+#
+# Run from the repository root, after `cargo build -q`:
+#   bash tests/fixtures/engineering_team/gaps/budget.steps.txt
+#
+# `FORGE_CONFIG` selects budget.config.toml: it prices the mock provider, so the
+# six calls cost real (mock) money, and it declares the limit they exceed.
+set -uo pipefail
+
+P=tests/fixtures/engineering_team/gaps/budget.forge
+CFG=tests/fixtures/engineering_team/gaps/budget.config.toml
+LIMIT=0.001
+OUT="$(mktemp)"
+TRACE="$(mktemp)"
+
+timeout 60 env FORGE_CONFIG="$CFG" FORGE_TRACE=1 \
+  ./target/debug/forge run "$P" --json >"$OUT" 2>"$TRACE"
+echo "exit=$?"
+
+python3 - "$OUT" "$LIMIT" <<'PY'
+import json, sys
+
+summary = json.load(open(sys.argv[1]))["data"]["summary"]
+limit = float(sys.argv[2])
+cost = summary["cost_usd"]
+print(f"cost_usd={cost}")
+print(f"limit_usd={limit}")
+print(f"over_limit={'yes' if cost > limit else 'no'}")
+print(f"warden_events={summary['warden_events']}")
+PY
+echo "budget_actions=$(grep ward_action "$TRACE" | grep -c '"failure_type":"Budget"')"
+
+# Expected with today's runtime: exit=0, over_limit=yes, warden_events=0,
+# budget_actions=0. The limit is 84x exceeded and the run still succeeds, with
+# no warden action for a budget failure anywhere in the trace. The count is not
+# vacuous: the same pipeline finds two `"failure_type":"Crash"` ward actions in
+# the ladder probe's trace.

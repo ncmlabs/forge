@@ -8,9 +8,6 @@
 use
   llm.reason
 
-event BudgetReaction
-  detail: Text
-
 task probe_call
   needs i: Number
   do
@@ -22,16 +19,11 @@ task probe_call
 agent caller
   memory
     calls: Number
-    reactions: Number
-  subscribe BudgetReaction
-  on BudgetReaction(detail: Text)
-    memory.reactions = memory.reactions + 1
   on start
     for i in [1, 2, 3, 4, 5, 6]
       probe_call(i)
       memory.calls = memory.calls + 1
     say "calls={memory.calls}"
-    say "budget_reactions={memory.reactions}"
     retire
 
 warden foreman
