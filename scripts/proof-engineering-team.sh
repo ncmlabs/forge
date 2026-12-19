@@ -263,19 +263,6 @@ run_replay() {
   fi
 }
 
-team_seed() {
-  local dir="$1" rc=0 out="$1/seed.json" err="$1/seed.err" work
-  work="$(fresh_store_cwd "$dir")"
-  (cd "$work" && timeout 60 "$FORGE" run "$ET_DIR/knowledge/seed.forge" --json) \
-    >"$out" 2>"$err" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    cat "$err"
-    echo "seed exit=$rc"
-    return 1
-  fi
-  compare_json_to_file "$out" "$ET_DIR/knowledge/seed.expected.txt"
-}
-
 team_run_with_trace() {
   local dir="$1" rc=0 out="$1/team.json" err="$1/trace.txt" work
   work="$(stage_team_cwd "$dir" yes)"
@@ -487,7 +474,7 @@ run_pass() {
 
   dir="$PASS_DIR/team"
   mkdir -p "$dir"
-  check "team:seed" team_seed "$dir"
+  check "team:seed" run_knowledge "$dir" seed
   check "team:run-output" team_run_with_trace "$dir"
   check "team:usage-matches-summary" team_usage_reconciles "$dir"
   check "team:trace-one-restart" team_trace_restarts "$dir"

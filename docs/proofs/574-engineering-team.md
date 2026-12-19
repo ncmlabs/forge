@@ -7,8 +7,9 @@ It is a mock-provider proof, not a benchmark of engineering quality.
 ## 1. How to reproduce
 
 Prerequisites: a checkout of this repository, a Rust toolchain capable of
-building the CLI, `bash`, `python3` and coreutils `timeout`. Build once with
-`cargo build`, then run from the repository root:
+building the CLI, `bash`, `python3` 3.11 or newer (for `tomllib` in the budget
+probe), and coreutils `timeout`. Build once with `cargo build`, then run from
+the repository root:
 
 ```bash
 bash scripts/proof-engineering-team.sh
