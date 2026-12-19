@@ -6,6 +6,7 @@
 # session and command data. A clone-dev test run used to leave a tracked
 # knowledge store behind (#479 review).
 .forge-knowledge/
+/ks/
 .forge-data/
 .forge-security-allow
 docs/superpowers/

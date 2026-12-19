@@ -1,0 +1,37 @@
+# Verification boundary (#582): a failed command keeps the outcome unverified
+# even when the reviewer's reason result is .sure; a passing command gives
+# verified.
+use
+  llm.reason
+
+task review_failed
+  needs revision: Text
+  gives Text
+  do
+    check = command ["false"]
+    verdict = reason "is revision {revision} correct?"
+    if check.success
+      when verdict.sure -> give "verified"
+      when verdict.unsure -> give "unverified"
+      else -> give "unverified"
+    else
+      give "unverified"
+
+task review_passed
+  needs revision: Text
+  gives Text
+  do
+    check = command ["true"]
+    verdict = reason "is revision {revision} correct?"
+    if check.success
+      when verdict.sure -> give "verified"
+      when verdict.unsure -> give "unverified"
+      else -> give "unverified"
+    else
+      give "unverified"
+
+fn main
+  failed = review_failed("A2")
+  say "check failed + reviewer sure -> {failed}"
+  passed = review_passed("A2")
+  say "check passed + reviewer sure -> {passed}"

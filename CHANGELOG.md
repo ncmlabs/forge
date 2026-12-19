@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Engineering-team proof command and report (#586, #574):
+  `bash scripts/proof-engineering-team.sh` runs every fixture under
+  `tests/fixtures/engineering_team/` twice in fresh temporary directories,
+  pins a mock-only config with `FORGE_CONFIG` and unsets ambient `FORGE_*`
+  settings, compares each `--json`
+  `data.output` with its expected file, checks the `E150`/`E044`/`E045`
+  diagnostics and the `W041`-only resume check, checks the team trace for one
+  warden Restart and no dropped deliveries, runs the five step scripts (the
+  45-second retry-cap probe in the first pass only), and fails if the two
+  passes' observations differ. `docs/proofs/574-engineering-team.md` gives the
+  capability matrix, language-enforced versus application-owned behaviour,
+  ranked gaps and the per-path recommendation.
 - `emit` in `fn main` is now a check error, `E165` (#532): the runtime has no
   event bus there, so the program could only fail with `emit outside agent` at
   run time. The new emit checker pass covers nested `if`/`else`, `for`, `when`

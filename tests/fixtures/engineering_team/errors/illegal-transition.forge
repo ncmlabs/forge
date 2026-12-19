@@ -1,0 +1,12 @@
+# Lifecycle boundary (#582): E045 rejects a transition with no matching edge
+# (`reviewing -> completed` is not declared in ObjectivePhase).
+states ObjectivePhase
+  open -> reviewing
+  reviewing -> verified
+  verified -> completed
+
+agent illegal_edge
+  lifecycle: ObjectivePhase
+  on ForceClose
+    requires lifecycle == reviewing on fail: give "no"
+    transition to completed

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# resume (#578, #584) — persistence across processes with `forge send`.
+#
+# Run from the repository root, after `cargo build -q`:
+#   bash tests/fixtures/engineering_team/recovery/resume.steps.txt > "$TMP/out.txt"
+#
+# Every step runs in its own OS process against one fresh storage root
+# (FORGE_STORAGE_ROOT under a fresh mktemp -d), so nothing is carried in shell
+# state. stdout is exactly the transcript below, in step order; it is compared
+# with resume.expected.txt at the end (the diff and the OK line go to stderr).
+#
+# `forge check tests/fixtures/engineering_team/recovery/resume.forge` exits 2
+# with W041 (terminal state `closed`): a state that appears only as a `to` is
+# both what #578 loses on restore and what the states checker warns about, so a
+# checker-clean program cannot reproduce #578.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+ET_DIR="${ET_DIR:-$SCRIPT_DIR/..}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+if [ ! -x "$FORGE" ]; then
+  echo "resume: forge binary not found: $FORGE" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+P="$ET_DIR/recovery/resume.forge"
+EXPECTED="$ET_DIR/recovery/resume.expected.txt"
+CFG="$ET_DIR/mock.config.toml"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+TRANSCRIPT="$TMP/transcript.txt"
+export FORGE_STORAGE_ROOT="$TMP/store"
+mkdir -p "$TMP/home"
+export HOME="$TMP/home"
+unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_OUTPUT
+export FORGE_CONFIG="$CFG"
+
+step() {
+  local work
+  work="$(mktemp -d "$TMP/cwd.XXXXXX")"
+  (cd "$work" && timeout 60 "$FORGE" "$@" 2>/dev/null) | tee -a "$TRANSCRIPT"
+}
+
+step send "$P" open "O1"   # process 1: memory and lifecycle are written
+step send "$P" verify "A2" # process 2: objective=O1 and lifecycle=open survived
+step send "$P" report
+step send "$P" closeout    # process 4: transitions into the terminal `closed`
+step send "$P" report      # process 5: #578 — `closed` was written, restore dropped it
+step send "$P" open "O2"   # consequence: the rewound coordinator takes a second objective
+step send "$P" closeout    # the memory guard still holds: no second completion
+step run "$P"              # forge run opens no agent-state storage: restores nothing
+step run "$P"              # a second run keeps nothing either (the same two lines)
+step send "$P" report      # and neither run touched the send store
+
+diff -u "$EXPECTED" "$TRANSCRIPT" >&2
+echo "resume: transcript matches $EXPECTED" >&2

@@ -102,6 +102,7 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | ----- | ----- | ------ |
 | [#483](https://github.com/ncmlabs/forge/issues/483) | bench: LLM authoring benchmark — pass@1 / pass@3-repair across models (supersedes #168) (part 1 corpus done) | Open |
 | [#484](https://github.com/ncmlabs/forge/issues/484) | checker: deterministic gate beats oracle — failed command cannot be overruled by reason | Done ✅ |
+| [#574](https://github.com/ncmlabs/forge/issues/574) | proof: multi-agent engineering workflow, capability matrix and gap ranking (slices #582–#586) | Done ✅ |
 
 ## Suggested order
 

@@ -1,0 +1,92 @@
+# Claimable task board (#584): a board agent holds two tasks, grants the first
+# claim, rejects the second, and expires a granted claim whose owner goes
+# silent using a lease timer. Requests and replies are chained through
+# acknowledgements, so the verdict never depends on two publishers racing.
+# T1 is completed on the success path and starts no lease timer, so a slow
+# machine cannot expire T1 before its Done arrives; only T2, whose owner goes
+# silent after the grant, starts the one-second lease that expires.
+# Today's FORGE gives this board no durability: `forge run` opens no agent-state
+# storage, so the claim table dies with the process and a timer is in-process
+# only.
+
+event Claim
+  item: Text
+  worker: Text
+
+event ClaimReply
+  item: Text
+  worker: Text
+  granted: Bool
+
+event Ack
+  worker: Text
+
+event Done
+  item: Text
+  worker: Text
+
+agent board
+  memory
+    owners: Text[2]
+    status: Text[2]
+  timer lease: 1s
+  subscribe Claim
+  subscribe Done
+  on Claim(item: Text, worker: Text)
+    if item == "T1" and memory.owners[0] == ""
+      memory.owners[0] = worker
+      memory.status[0] = "granted"
+      say "item={item} worker={worker} verdict=granted"
+      emit ClaimReply(item: item, worker: worker, granted: true)
+    else if item == "T2" and memory.owners[1] == ""
+      memory.owners[1] = worker
+      memory.status[1] = "granted"
+      start lease for item
+      say "item={item} worker={worker} verdict=granted"
+      emit ClaimReply(item: item, worker: worker, granted: true)
+    else
+      say "item={item} worker={worker} verdict=rejected"
+      emit ClaimReply(item: item, worker: worker, granted: false)
+  on Done(item: Text, worker: Text)
+    if item == "T1"
+      memory.status[0] = "done"
+    else
+      memory.status[1] = "done"
+    say "item={item} worker={worker} state=done"
+  on lease.expired(item: Text)
+    memory.status[1] = "expired"
+    say "lease=expired item={item} owner={memory.owners[1]}"
+    say "ownership=T1:{memory.owners[0]}:{memory.status[0]}"
+    say "ownership=T2:{memory.owners[1]}:{memory.status[1]}"
+    retire
+
+agent w1
+  subscribe ClaimReply where worker == "w1"
+  subscribe Ack where worker == "w2"
+  on start
+    emit Claim(item: "T1", worker: "w1")
+  on ClaimReply(item: Text, worker: Text, granted: Bool)
+    emit Ack(worker: "w1")
+  on Ack(worker: Text)
+    emit Done(item: "T1", worker: "w1")
+    retire
+
+agent w2
+  subscribe Ack where worker == "w1"
+  subscribe ClaimReply where worker == "w2"
+  subscribe Done
+  on Ack(worker: Text)
+    emit Claim(item: "T1", worker: "w2")
+  on ClaimReply(item: Text, worker: Text, granted: Bool)
+    if granted
+      retire
+    else
+      emit Ack(worker: "w2")
+  on Done(item: Text, worker: Text)
+    emit Claim(item: "T2", worker: "w2")
+
+system board_system
+  use
+    board: board
+    first: w1
+    second: w2

@@ -340,3 +340,104 @@ name = "CLI json: skill LLM call is billed in the run summary (#479)"
 paths = ["tests/fixtures/skill_llm.forge"]
 check = "ok"
 config = "tests/fixtures/sentinel/forge.config.toml"
+
+[[cases]]
+name = "knowledge scope: seed finding and correction in pkg-a (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/seed.forge"]
+check = "ok"
+
+[[cases]]
+name = "knowledge scope: recall seeded finding from pkg-a (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/recall.forge"]
+check = "ok"
+
+[[cases]]
+name = "knowledge scope: recall from pkg-b is filtered (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/other-scope.forge"]
+check = "ok"
+
+[[cases]]
+name = "knowledge scope: both entries and self-declared scope filter (#583)"
+paths = ["tests/fixtures/engineering_team/knowledge/same-scope.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: verification boundary (#582)"
+paths = ["tests/fixtures/engineering_team/verification.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: unchecked command error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/unchecked-command.forge"]
+check = "error"
+expect = ["used before checking"]
+
+[[cases]]
+name = "engineering team: illegal transition error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/illegal-transition.forge"]
+check = "error"
+expect = ["illegal transition"]
+
+[[cases]]
+name = "engineering team: unguarded transition error (#582)"
+paths = ["tests/fixtures/engineering_team/errors/unguarded-transition.forge"]
+check = "error"
+expect = ["unguarded transition"]
+
+[[cases]]
+name = "engineering team gap: gate alias (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-alias.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team gap: gate parameter (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-parameter.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team gap: gate template (#577)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-template.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: checked result, dishonest branch (#582)"
+paths = ["tests/fixtures/engineering_team/gaps/gate-branch.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: warden escalation ladder (#584)"
+paths = ["tests/fixtures/engineering_team/recovery/ladder.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: retry cap probe, never terminates (#579)"
+paths = ["tests/fixtures/engineering_team/recovery/retry-cap.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: coordinator resume, terminal state lost (#578)"
+paths = ["tests/fixtures/engineering_team/recovery/resume.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team gap: configured budget not enforced (#584)"
+paths = ["tests/fixtures/engineering_team/gaps/budget.forge"]
+check = "ok"
+run = "mock"
+config = "tests/fixtures/engineering_team/gaps/budget.config.toml"
+
+[[cases]]
+name = "engineering team gap: claimable task board (#584)"
+paths = ["tests/fixtures/engineering_team/gaps/task-board.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: integrated workflow end to end (#585)"
+paths = ["tests/fixtures/engineering_team/team.forge"]
+check = "ok"
