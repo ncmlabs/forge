@@ -12,8 +12,9 @@
 #   researcher  — recalls the seeded contract finding for package A
 #   implementer — proposes A1 (still a draft), crashes on the failed-check
 #                 rejection, proposes A2 after the warden restart, then B1
-#   reviewer    — runs the real check command on the revision file and repeats
-#                 its last approval until the coordinator verifies a successor
+#   reviewer    — runs the real check command on the revision file and, when a
+#                 successor for the same package arrives, re-delivers its
+#                 previous verdict twice before reviewing the successor
 #   auditor     — rebuilds the story from events, prints the record, compares
 #                 it with the coordinator's snapshot, shuts the team down
 #
@@ -25,11 +26,12 @@
 #   rejection is published first); the warden restarts it once, the coordinator
 #   dispatches attempt 2 out of its own memory — the pkg-a recall survives the
 #   crash — and A2 passes the check, so the reviewer's first approval is A2.
-#   The B1 cycle re-asserts that A2 approval twice and A2 is current no more:
-#   both re-assertions are approvals, check passed and reviewer sure, for a
-#   revision that was superseded, so both are rejected as stale, and only that
-#   comparison turns them away — a failed or unsure verdict would be a
-#   different rejection entirely.
+#   When A2 becomes package A's current revision, the reviewer re-delivers its
+#   verdict on A1 twice before reviewing A2. Both are rejected as stale because
+#   A1 is no longer package A's current revision, and the comparison runs before
+#   the verdict is looked at. A1's own check failed, so these late verdicts are
+#   not approvals; a passing approval of a superseded revision is not exercised
+#   by this example.
 #   B1 passes the check and the objective becomes verified only once both
 #   packages are verified, so a draft B1 cannot close the objective out. Only
 #   after that transition does the coordinator publish ObjectiveVerified, and
@@ -192,7 +194,8 @@ agent coordinator
     recalled_b: Bool
     attempts_a: Number
     attempts_b: Number
-    current: Text
+    current_a: Text
+    current_b: Text
     verified_a: Text
     verified_b: Text
     stale: Number
@@ -232,25 +235,32 @@ agent coordinator
         memory.attempts_a = memory.attempts_a + 1
         emit Work(objective: objective, package: "A", attempt: memory.attempts_a, finding: memory.finding_a)
 
-  # The revision and the worker's recall report are recorded before it is
-  # acked, so a review can only arrive for a revision this coordinator already
-  # knows as current, and the snapshot uses what the worker reported.
+  # The revision and the worker's recall report are recorded per package before
+  # it is acked, so a review can only arrive for a revision this coordinator
+  # already knows as that package's current revision, and the snapshot uses what
+  # the worker reported.
   on Proposed(objective: Text, package: Text, attempt: Number, revision: Text, recalled: Bool)
-    memory.current = revision
     if package == "A"
+      memory.current_a = revision
       memory.recalled_a = recalled
     if package == "B"
+      memory.current_b = revision
       memory.recalled_b = recalled
     emit ProposedAck(objective: objective, package: package, attempt: attempt, revision: revision)
 
   # A verified A revision dispatches package B. B is an independent packaging
   # task and the seeded finding belongs to pkg-a, so B's dispatch carries no
-  # finding. A failed or unsure verdict is a failed check, whatever the reason
-  # the reviewer gives for its doubt; the package is recorded as the retry
-  # target before the rejection is published, so a restarted worker's Ready can
-  # arrive before this agent's own copy of the rejection.
+  # finding. A verdict on a revision that is not its package's current revision
+  # is stale whatever it says: the comparison runs before check_passed or
+  # reviewer_sure is looked at. A failed or unsure verdict on the current
+  # revision is a failed check, whatever the reason the reviewer gives for its
+  # doubt; the package is recorded as the retry target before the rejection is
+  # published, so a restarted worker's Ready can arrive before this agent's own
+  # copy of the rejection.
   on Reviewed(objective: Text, package: Text, attempt: Number, revision: Text, check_passed: Bool, reviewer_sure: Bool)
-    if revision != memory.current
+    if package == "A" and revision != memory.current_a
+      emit Rejected(objective: objective, package: package, attempt: attempt, revision: revision, cause: "stale")
+    else if package == "B" and revision != memory.current_b
       emit Rejected(objective: objective, package: package, attempt: attempt, revision: revision, cause: "stale")
     else if check_passed and reviewer_sure
       if package == "A"
@@ -364,28 +374,25 @@ agent implementer
 
 agent reviewer
   memory
-    approved: Text
-    approved_package: Text
-    approved_attempt: Number
+    last_package: Text
+    last_revision: Text
+    last_attempt: Number
   subscribe ProposedAck
   subscribe Shutdown
-  # Only a revision whose check passed is stored, and nothing here confirms an
-  # approval directly, so the last approval is re-asserted on every later cycle
-  # until a review replaces it. A re-assertion has no delivery ack either, so it
-  # is published twice, exactly like the closeout request. A1 fails its check,
-  # so the first stored approval is A2; on the B1 cycle that A2 approval is
-  # re-asserted twice, and A2 is no longer current by then.
+  # On a successor for the same package, the reviewer re-delivers its verdict on
+  # the previous revision twice before reviewing the successor. The coordinator
+  # has already recorded the new revision by the time ProposedAck arrives, so a
+  # late verdict on a superseded revision is rejected as stale whatever it says.
+  # A1 fails its check, so the two late verdicts on A1 are not approvals; a
+  # passing approval of a superseded revision is not exercised by this example.
   on ProposedAck(objective: Text, package: Text, attempt: Number, revision: Text)
-    if memory.approved != ""
-      review_revision(objective, memory.approved_package, memory.approved_attempt, memory.approved)
-      review_revision(objective, memory.approved_package, memory.approved_attempt, memory.approved)
-    memory.approved = review_revision(objective, package, attempt, revision)
-    if memory.approved != ""
-      memory.approved_package = package
-      memory.approved_attempt = attempt
-    else
-      memory.approved_package = ""
-      memory.approved_attempt = 0
+    if memory.last_package == package and memory.last_revision != "" and memory.last_revision != revision
+      review_revision(objective, memory.last_package, memory.last_attempt, memory.last_revision)
+      review_revision(objective, memory.last_package, memory.last_attempt, memory.last_revision)
+    memory.last_package = package
+    memory.last_attempt = attempt
+    memory.last_revision = revision
+    review_revision(objective, package, attempt, revision)
   on Shutdown(objective: Text)
     retire
 

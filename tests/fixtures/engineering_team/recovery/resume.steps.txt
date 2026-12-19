@@ -15,15 +15,32 @@
 # checker-clean program cannot reproduce #578.
 set -euo pipefail
 
-P=tests/fixtures/engineering_team/recovery/resume.forge
-EXPECTED=tests/fixtures/engineering_team/recovery/resume.expected.txt
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+ET_DIR="${ET_DIR:-$SCRIPT_DIR/..}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+if [ ! -x "$FORGE" ]; then
+  echo "resume: forge binary not found: $FORGE" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+P="$ET_DIR/recovery/resume.forge"
+EXPECTED="$ET_DIR/recovery/resume.expected.txt"
+CFG="$ET_DIR/mock.config.toml"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 TRANSCRIPT="$TMP/transcript.txt"
 export FORGE_STORAGE_ROOT="$TMP/store"
+mkdir -p "$TMP/home"
+export HOME="$TMP/home"
+unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE
+export FORGE_CONFIG="$CFG"
 
 step() {
-  FORGE_MOCK=1 timeout 60 ./target/debug/forge "$@" 2>/dev/null | tee -a "$TRANSCRIPT"
+  local work
+  work="$(mktemp -d "$TMP/cwd.XXXXXX")"
+  (cd "$work" && timeout 60 "$FORGE" "$@" 2>/dev/null) | tee -a "$TRANSCRIPT"
 }
 
 step send "$P" open "O1"   # process 1: memory and lifecycle are written

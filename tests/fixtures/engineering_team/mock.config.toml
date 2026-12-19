@@ -1,0 +1,10 @@
+# Mock-only config pinned by scripts/proof-engineering-team.sh (#574).
+# Pinning it with FORGE_CONFIG keeps ambient configuration (FORGE_APP_CONFIG,
+# checkout forge.config.toml, ~/.forge/config.toml) out of the proof.
+
+[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+model = "mock-model"

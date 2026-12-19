@@ -1,17 +1,35 @@
 #!/usr/bin/env bash
-# task-board (#584) — claimable task board with a 1s lease. The run is bounded
-# by `timeout 30` so a stalled machine cannot hang CI before the lease expires.
+# task-board (#584) — claimable task board with a 1s lease on the task whose
+# owner goes silent. The run is bounded by `timeout 30` so a stalled machine
+# cannot hang CI before the lease expires.
 #
 # Run from the repository root, after `cargo build -q`:
 #   bash tests/fixtures/engineering_team/gaps/task-board.steps.txt
 set -uo pipefail
 
-P=tests/fixtures/engineering_team/gaps/task-board.forge
-EXPECTED=tests/fixtures/engineering_team/gaps/task-board.expected.txt
-OUT="$(mktemp)"
-trap 'rm -f "$OUT"' EXIT
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+ET_DIR="${ET_DIR:-$SCRIPT_DIR/..}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+if [ ! -x "$FORGE" ]; then
+  echo "task-board: forge binary not found: $FORGE" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+P="$ET_DIR/gaps/task-board.forge"
+EXPECTED="$ET_DIR/gaps/task-board.expected.txt"
+CFG="$ET_DIR/mock.config.toml"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/home"
+export HOME="$WORK/home"
+unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_STORAGE_ROOT
+export FORGE_CONFIG="$CFG"
+OUT="$WORK/out.json"
+cd "$WORK"
 
-timeout 30 env FORGE_MOCK=1 ./target/debug/forge run "$P" --json >"$OUT" 2>/dev/null
+timeout 30 "$FORGE" run "$P" --json >"$OUT" 2>/dev/null
 rc=$?
 echo "exit=$rc"
 
