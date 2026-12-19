@@ -112,7 +112,8 @@ bash scripts/check-forge-examples.sh
 cargo test && cargo fmt --check && cargo clippy --all-targets -- -D warnings
 ```
 
-Every new `.forge` gets an `examples/validation.toml` case. Bypass programs are `check = "ok"`;
+Every new `.forge` gets an `examples/validation.toml` case, appended by the slice that adds the
+file (the example gate fails on an unlisted fixture); slice 5 checks the list is complete. Bypass programs are `check = "ok"`;
 only real diagnostics are `check = "error"`. Stateful and intentionally non-terminating probes get
 checker coverage there and run only through the script. Real-LLM validation is skipped on purpose.
 
