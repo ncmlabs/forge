@@ -1409,7 +1409,7 @@ subscribe <EventName> where <expr>
 
 ### Delivery Order and Shutdown
 
-An agent has one ordered inbox: every event it subscribes to arrives through a single queue, in the order it was published. An agent subscribed to `One`, `Two` and `Three`, whose emitter publishes them in that order, handles them in that order — event names never race each other. Declaring the same event twice handles one published event once, if any of its `where` filters accepts it.
+An agent has one ordered inbox: every event it subscribes to arrives through a single queue, in the order it was published. An agent subscribed to `One`, `Two` and `Three`, whose emitter publishes them in that order, handles them in that order — event names never race each other. Declaring the same event twice handles one published event once, if any of its `where` filters accepts it. The order is guaranteed for events from one publisher: the `emit` statements of a single handler run in the order written. Events published concurrently by different agents may interleave differently between runs.
 
 `retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and a system whose agents have all retired exits.
 

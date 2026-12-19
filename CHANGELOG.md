@@ -278,9 +278,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one
-  inbox channel with the bus — declared subscriptions, schedules and
-  correlates all deliver into it in publish order — and `where` filters still
-  apply, with an event declared twice handled once if any filter accepts it.
+  inbox channel with the bus — declared subscriptions, schedules and correlates
+  all deliver into it in the order one publisher emitted them, so concurrent
+  publishes from different agents may still interleave differently between runs
+  — and `where` filters still apply, with an event declared twice handled once
+  if any filter accepts it.
 - A subscribed agent that retired hung the system and dropped an `emit` made in
   the same handler (#576): `run()` joined forwarder tasks whose senders the bus
   never dropped, and the retire path skipped the event-sink drain. A retiring
