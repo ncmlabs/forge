@@ -289,6 +289,45 @@ team_run_with_trace() {
   compare_json_to_file "$out" "$ET_DIR/team.expected.txt"
 }
 
+team_usage_reconciles() {
+  local dir="$1"
+  python3 - "$dir/team.json" "$dir/trace.txt" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    summary = json.load(f)["data"]["summary"]
+events = []
+with open(sys.argv[2], encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("event") == "llm_response":
+            events.append(event)
+calls = len(events)
+tokens_in = sum(int(event.get("tokens_in", 0)) for event in events)
+tokens_out = sum(int(event.get("tokens_out", 0)) for event in events)
+print(f"trace_calls={calls} summary_llm_calls={summary['llm_calls']}")
+print(f"trace_tokens_in={tokens_in} summary_tokens_in={summary['tokens_in']}")
+print(f"trace_tokens_out={tokens_out} summary_tokens_out={summary['tokens_out']}")
+if (
+    calls != summary["llm_calls"]
+    or tokens_in != summary["tokens_in"]
+    or tokens_out != summary["tokens_out"]
+    or calls == 0
+    or tokens_in == 0
+    or tokens_out == 0
+):
+    print("fresh team usage mismatch or zero tokens")
+    sys.exit(1)
+PY
+}
+
 team_trace_restarts() {
   local trace="$1/trace.txt" count
   count="$(grep '"event":"ward_action"' "$trace" \
@@ -321,6 +360,54 @@ team_replay() {
     echo "team replay exit=$rc"
     return 1
   fi
+}
+
+team_replay_usage_zero() {
+  local dir="$1" rc=0 out="$1/replay-usage.json" err="$1/replay-usage.err" work
+  work="$(stage_team_cwd "$dir" yes)"
+  (cd "$work" && timeout 60 "$FORGE" test "$ET_DIR/team.forge" --json) \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$err"
+    echo "team replay usage run exit=$rc"
+    return 1
+  fi
+  python3 - "$out" "$ET_DIR/team.expected.txt" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    doc = json.load(f)
+data = doc.get("data", {})
+summary = data.get("summary")
+if not isinstance(summary, dict):
+    print(f"replay output does not expose data.summary: {doc!r}")
+    sys.exit(1)
+output = data.get("output")
+if not isinstance(output, list) or not all(isinstance(line, str) for line in output):
+    print(f"unexpected data.output: {output!r}")
+    sys.exit(1)
+actual = "\n".join(output) + ("\n" if output else "")
+with open(sys.argv[2], encoding="utf-8") as f:
+    expected = f.read()
+if actual != expected:
+    print("replay output mismatch")
+    print(f"expected={expected!r}")
+    print(f"actual={actual!r}")
+    sys.exit(1)
+print(f"replay_llm_calls={summary['llm_calls']}")
+print(f"replay_tokens_in={summary['tokens_in']}")
+print(f"replay_tokens_out={summary['tokens_out']}")
+print(f"replay_cost_usd={summary['cost_usd']}")
+if (
+    summary["llm_calls"] <= 0
+    or summary["tokens_in"] != 0
+    or summary["tokens_out"] != 0
+    or summary["cost_usd"] != 0
+):
+    print("replay usage must report zero tokens and cost with at least one call")
+    sys.exit(1)
+PY
 }
 
 team_noseed() {
@@ -402,10 +489,12 @@ run_pass() {
   mkdir -p "$dir"
   check "team:seed" team_seed "$dir"
   check "team:run-output" team_run_with_trace "$dir"
+  check "team:usage-matches-summary" team_usage_reconciles "$dir"
   check "team:trace-one-restart" team_trace_restarts "$dir"
   check "team:trace-no-disconnect" team_trace_no_disconnect "$dir"
   check "team:trace-no-channel-full" team_trace_no_channel_full "$dir"
   check "team:replay" team_replay "$dir"
+  check "team:replay-usage-zero" team_replay_usage_zero "$dir"
   check "team:noseed-output" team_noseed "$PASS_DIR/team-noseed"
   check "team:fixtures-no-marker" team_fixtures_no_marker
 
