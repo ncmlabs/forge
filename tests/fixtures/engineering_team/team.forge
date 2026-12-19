@@ -166,11 +166,9 @@ task record_text
 # One real review of one revision: the check command decides `check_passed`,
 # never the oracle (#484/E150), which only reports how sure it is. A review is
 # emitted from inside the confidence dispatch, which is the only place a
-# confidence level can be read. The revision comes back as the result only when
-# the command passed it: a failed check is never an approval.
+# confidence level can be read.
 task review_revision
   needs objective: Text, package: Text, attempt: Number, revision: Text
-  gives Text
   do
     check = command ["sh", "-c", "cd tests/fixtures/engineering_team 2>/dev/null || true; grep -qs '^revision: {revision}$' artifacts/{revision}.txt && grep -qs '^status: ready$' artifacts/{revision}.txt"]
     verdict = reason "is revision {revision} correct?"
@@ -179,9 +177,6 @@ task review_revision
       passed = true
     when verdict.sure -> emit Reviewed(objective: objective, package: package, attempt: attempt, revision: revision, check_passed: passed, reviewer_sure: true)
     else -> emit Reviewed(objective: objective, package: package, attempt: attempt, revision: revision, check_passed: passed, reviewer_sure: false)
-    if passed
-      give revision
-    give ""
 
 agent coordinator
   lifecycle: ObjectivePhase
@@ -360,10 +355,11 @@ agent implementer
   # coordinator has already published the rejection in another handler, and the
   # warden restarts a fresh worker that announces itself. Stale and duplicate
   # rejections are not the worker's fault, and the count of them is written
-  # rather than returned: an agent whose memory never changes trips the stuck
-  # detector (src/runtime/agent.rs:213), and every warden response to a stuck
-  # signal restarts the agent (src/runtime/warded.rs:671), which would drop this
-  # worker's inbox before `Shutdown` reaches it.
+  # rather than returned: the stuck detector counts consecutive turns that
+  # return a value while memory is unchanged (src/runtime/agent.rs:640,698,213),
+  # and a handler that returns nothing records no turn at all. Every warden
+  # response to a stuck signal restarts the agent (src/runtime/warded.rs:671),
+  # which would drop this worker's inbox before `Shutdown` reaches it.
   on Rejected(objective: Text, package: Text, attempt: Number, revision: Text, cause: Text)
     requires cause != "failed_check" on fail: crash
     memory.rejections_absorbed = memory.rejections_absorbed + 1
