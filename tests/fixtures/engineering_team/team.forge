@@ -1,0 +1,403 @@
+# Engineering team proof (#585): one system runs the worked example end to end
+# and the auditor prints one final record.
+#
+# Objective O1 walks the whole loop — recall, implement, review, reject, retry
+# after a crash, verify, close out — under FORGE_MOCK=1 with no sleeps: every
+# ordering below is caused by the event order, not by timing.
+#
+# Cast (all five agents are bound by the system, so two-phase startup #545
+# guarantees that every subscription exists before any `on start` publishes):
+#   coordinator — owns the objective lifecycle, dispatches work, records
+#                 verdicts, publishes the final snapshot
+#   researcher  — recalls the seeded contract finding for package A
+#   implementer — proposes A1 (still a draft), crashes on the failed-check
+#                 rejection, proposes A2 after the warden restart, then B1
+#   reviewer    — runs the real check command on the revision file and repeats
+#                 the one verdict the coordinator never confirmed
+#   auditor     — rebuilds the story from events, prints the record, compares
+#                 it with the coordinator's snapshot, shuts the team down
+#
+# Worked example:
+#   A1 is proposed while `artifacts/A1.txt` is still a draft; the real check
+#   fails and the coordinator rejects it as failed_check while the reviewer
+#   stays .sure — a confident reviewer does not override a failed command.
+#   The implementer crashes on that rejection (a separate handler, so the
+#   rejection is published first); the warden restarts it once, the coordinator
+#   dispatches attempt 2 out of its own memory — the pkg-a recall survives the
+#   crash — and A2 passes the check.
+#   Each later review cycle re-asserts the still-unconfirmed A1 verdict, which
+#   by then names a revision the retry superseded: two more rejections, both
+#   caused by the revision mismatch.
+#   B1 passes the check, the objective becomes verified, and the requester asks
+#   for closeout twice because closeout has no delivery ack; the lifecycle
+#   guard rejects the second request as a duplicate, and the snapshot is
+#   published once that duplicate is recorded, so no count is still moving.
+#
+# One naming note: the plan's `Rejected(reason)` field is spelled `cause` here,
+# because `reason` is a reserved keyword and cannot be an event field name.
+#
+# The reviewer's check is a real command on the revision file: it passes only
+# for a revision that is marked ready. The proof runs in a scratch root that
+# holds the fixture's own files; a run started from a checkout root finds them
+# under tests/fixtures/, so the command cds into the fixture directory when
+# that path exists and is a no-op in the scratch root.
+use
+  llm.reason
+
+event Work
+  objective: Text
+  package: Text
+  attempt: Number
+  recalled: Bool
+
+event Ready
+  objective: Text
+  package: Text
+  attempt: Number
+  recalled: Bool
+
+event Proposed
+  objective: Text
+  package: Text
+  attempt: Number
+  revision: Text
+
+event ProposedAck
+  objective: Text
+  package: Text
+  attempt: Number
+  revision: Text
+
+event Reviewed
+  objective: Text
+  package: Text
+  attempt: Number
+  revision: Text
+  check_passed: Bool
+  reviewer_sure: Bool
+
+event Verified
+  objective: Text
+  package: Text
+  attempt: Number
+  revision: Text
+
+event Rejected
+  objective: Text
+  package: Text
+  attempt: Number
+  revision: Text
+  cause: Text
+
+event CloseoutRequested
+  objective: Text
+
+event Completed
+  objective: Text
+
+event Snapshot
+  objective: Text
+  record: Text
+
+event Shutdown
+  objective: Text
+
+# A completed objective holds its state: the self-loop keeps the lifecycle
+# non-terminal, the same idiom the other lifecycles in this repository use.
+states ObjectivePhase
+  open -> reviewing
+  reviewing -> verified
+  verified -> completed
+  completed -> completed
+
+pure yes_no
+  needs flag: Bool
+  gives Text
+  do
+    if flag
+      give "yes"
+    give "no"
+
+# The recall answer the coordinator dispatches with: the seeded finding is the
+# one that carries the pkg-a marker, and the marker itself never enters a
+# prompt.
+pure recalled_marker
+  needs text: Text
+  gives Bool
+  do
+    give text.contains("ZX-MARKER-574")
+
+# A guard failure can only `give`; the duplicate rejection is emitted from this
+# pure helper, so the lifecycle guard is what rejects the second closeout and
+# the rejection still reaches the event bus.
+pure duplicate_closeout
+  needs objective: Text
+  gives Text
+  do
+    emit Rejected(objective: objective, package: "", attempt: 0, revision: "", cause: "duplicate")
+    give "duplicate"
+
+# One formatter for both sides of the comparison: the coordinator reports its
+# memory, the auditor reports what it counted, and identical facts have to
+# render identically.
+task record_text
+  needs attempts_a: Number, attempts_b: Number, verified_a: Text, verified_b: Text, stale: Number, failed_check: Number, duplicate: Number, completions: Number, recalled_a: Bool, recalled_b: Bool
+  gives Text
+  do
+    give "objective=O1\nattempts=A:{attempts_a},B:{attempts_b}\nverified=A:{verified_a},B:{verified_b}\nrejected=stale:{stale},failed_check:{failed_check},duplicate:{duplicate}\ncompletions={completions}\nrecalled=A:{yes_no(recalled_a)},B:{yes_no(recalled_b)}"
+
+# One real review of one revision: the check command decides `check_passed`,
+# never the oracle (#484/E150), which only reports how sure it is. A review is
+# emitted from inside the confidence dispatch, which is the only place a
+# confidence level can be read.
+task review_revision
+  needs objective: Text, package: Text, attempt: Number, revision: Text
+  gives Text
+  do
+    check = command ["sh", "-c", "cd tests/fixtures/engineering_team 2>/dev/null || true; grep -qs '^revision: {revision}$' artifacts/{revision}.txt && grep -qs '^status: ready$' artifacts/{revision}.txt"]
+    verdict = reason "is revision {revision} correct?"
+    passed = false
+    if check.success
+      passed = true
+    when verdict.sure -> emit Reviewed(objective: objective, package: package, attempt: attempt, revision: revision, check_passed: passed, reviewer_sure: true)
+    else -> emit Reviewed(objective: objective, package: package, attempt: attempt, revision: revision, check_passed: passed, reviewer_sure: false)
+    give "reviewed {revision}"
+
+agent coordinator
+  lifecycle: ObjectivePhase
+  memory
+    worker_ready: Bool
+    contract_ready: Bool
+    recalled_a: Bool
+    recalled_b: Bool
+    attempts_a: Number
+    attempts_b: Number
+    current: Text
+    verified_a: Text
+    verified_b: Text
+    stale: Number
+    failed_check: Number
+    duplicate: Number
+    completions: Number
+  subscribe Ready
+  subscribe Proposed
+  subscribe Reviewed
+  subscribe Verified
+  subscribe Rejected
+  subscribe CloseoutRequested
+  subscribe Shutdown
+  on start
+    requires lifecycle == open on fail: give "already-started"
+    emit Work(objective: "O1", package: "A", attempt: 0, recalled: false)
+    transition to reviewing
+
+  # `package == ""` is a worker announcing itself; a package name is the
+  # researcher's answer to the contract work item. Dispatch needs both, so the
+  # order the two ready events arrive in does not matter.
+  on Ready(objective: Text, package: Text, attempt: Number, recalled: Bool)
+    if package == ""
+      memory.worker_ready = true
+    if package != ""
+      memory.recalled_a = recalled
+      memory.contract_ready = true
+    if memory.worker_ready and memory.contract_ready
+      memory.worker_ready = false
+      memory.attempts_a = memory.attempts_a + 1
+      emit Work(objective: objective, package: "A", attempt: memory.attempts_a, recalled: memory.recalled_a)
+
+  # The revision is recorded before it is acked, so a review can only arrive
+  # for a revision this coordinator already knows as current.
+  on Proposed(objective: Text, package: Text, attempt: Number, revision: Text)
+    memory.current = revision
+    emit ProposedAck(objective: objective, package: package, attempt: attempt, revision: revision)
+
+  # A verified A revision dispatches package B. B is an independent packaging
+  # task and the seeded finding belongs to pkg-a, so B's dispatch carries no
+  # recall. A failed or unsure verdict is a failed check, whatever the reason
+  # the reviewer gives for its doubt.
+  on Reviewed(objective: Text, package: Text, attempt: Number, revision: Text, check_passed: Bool, reviewer_sure: Bool)
+    if revision != memory.current
+      emit Rejected(objective: objective, package: package, attempt: attempt, revision: revision, cause: "stale")
+    else if check_passed and reviewer_sure
+      if package == "A"
+        memory.verified_a = revision
+        emit Verified(objective: objective, package: package, attempt: attempt, revision: revision)
+        memory.attempts_b = memory.attempts_b + 1
+        memory.recalled_b = false
+        emit Work(objective: objective, package: "B", attempt: memory.attempts_b, recalled: memory.recalled_b)
+      if package == "B"
+        memory.verified_b = revision
+        emit Verified(objective: objective, package: package, attempt: attempt, revision: revision)
+    else
+      emit Rejected(objective: objective, package: package, attempt: attempt, revision: revision, cause: "failed_check")
+
+  # The verification it just published is also what advances its own lifecycle.
+  # Package B's verification arrives when the objective is already verified, and
+  # that is not a state change.
+  on Verified(objective: Text, package: Text, attempt: Number, revision: Text)
+    requires lifecycle == reviewing on fail: silent
+    transition to verified
+
+  # Rejections are counted where they are published, including the duplicate
+  # that the closeout guard emitted from a pure helper. The duplicate closeout
+  # is the last event of the run, so every count is final when it is counted:
+  # that is why the snapshot is published from this handler.
+  on Rejected(objective: Text, package: Text, attempt: Number, revision: Text, cause: Text)
+    if cause == "stale"
+      memory.stale = memory.stale + 1
+    if cause == "failed_check"
+      memory.failed_check = memory.failed_check + 1
+    if cause == "duplicate"
+      memory.duplicate = memory.duplicate + 1
+      emit Snapshot(objective: objective, record: record_text(memory.attempts_a, memory.attempts_b, memory.verified_a, memory.verified_b, memory.stale, memory.failed_check, memory.duplicate, memory.completions, memory.recalled_a, memory.recalled_b))
+
+  # A second closeout request arrives when the objective is already completed:
+  # the lifecycle guard is what rejects it, as a duplicate.
+  on CloseoutRequested(objective: Text)
+    requires lifecycle == verified on fail: give duplicate_closeout(objective)
+    memory.completions = memory.completions + 1
+    emit Completed(objective: objective)
+    transition to completed
+
+  on Shutdown(objective: Text)
+    retire
+
+agent researcher
+  knowledge store: "ks"
+    project_id: "pkg-a"
+  subscribe Work
+  subscribe Shutdown
+  # attempt 0 is the contract work item; a dispatched revision is not this
+  # agent's work.
+  on Work(objective: Text, package: Text, attempt: Number, recalled: Bool)
+    requires attempt == 0 on fail: silent
+    prior = recall "retry budget contract"
+    when prior.sure -> emit Ready(objective: objective, package: package, attempt: 0, recalled: recalled_marker(prior))
+    else -> emit Ready(objective: objective, package: package, attempt: 0, recalled: false)
+  on Shutdown(objective: Text)
+    retire
+
+agent implementer
+  memory
+    rejections_absorbed: Number
+  subscribe Work
+  subscribe Verified
+  subscribe Rejected
+  subscribe Shutdown
+  on start
+    emit Ready(objective: "O1", package: "", attempt: 0, recalled: false)
+  on Work(objective: Text, package: Text, attempt: Number, recalled: Bool)
+    requires attempt != 0 on fail: silent
+    revision = "{package}{attempt}"
+    emit Proposed(objective: objective, package: package, attempt: attempt, revision: revision)
+  # closeout has no delivery ack: the requester asks twice, and the second
+  # request is the duplicate the coordinator has to reject.
+  on Verified(objective: Text, package: Text, attempt: Number, revision: Text)
+    if package == "B"
+      emit CloseoutRequested(objective: objective)
+      emit CloseoutRequested(objective: objective)
+  # A failed check is this worker's own fault, so it crashes on it: the
+  # coordinator has already published the rejection in another handler, and the
+  # warden restarts a fresh worker that announces itself. Stale and duplicate
+  # rejections are not the worker's fault, and the count of them is written
+  # rather than returned: an agent whose memory never changes trips the stuck
+  # detector (src/runtime/agent.rs:213), and every warden response to a stuck
+  # signal restarts the agent (src/runtime/warded.rs:671), which would drop this
+  # worker's inbox before `Shutdown` reaches it.
+  on Rejected(objective: Text, package: Text, attempt: Number, revision: Text, cause: Text)
+    requires cause != "failed_check" on fail: crash
+    memory.rejections_absorbed = memory.rejections_absorbed + 1
+  on Shutdown(objective: Text)
+    retire
+  if stuck for 3 turns
+    escalate to human
+
+agent reviewer
+  memory
+    outstanding: Text
+    outstanding_package: Text
+    outstanding_attempt: Number
+  subscribe ProposedAck
+  subscribe Shutdown
+  # A review has no delivery ack either, so every review cycle re-reviews the
+  # oldest revision the coordinator never confirmed, then reviews the revision
+  # that was just acked. Scalar memory holds one such revision; nothing here
+  # confirms A1 (the coordinator rejects it instead of verifying it), so it is
+  # re-reviewed before A2 and again before B1 — both times against a revision
+  # that is no longer current.
+  on ProposedAck(objective: Text, package: Text, attempt: Number, revision: Text)
+    if memory.outstanding != ""
+      review_revision(objective, memory.outstanding_package, memory.outstanding_attempt, memory.outstanding)
+    review_revision(objective, package, attempt, revision)
+    if memory.outstanding == ""
+      memory.outstanding = revision
+      memory.outstanding_package = package
+      memory.outstanding_attempt = attempt
+  on Shutdown(objective: Text)
+    retire
+
+agent auditor
+  memory
+    attempts_a: Number
+    attempts_b: Number
+    verified_a: Text
+    verified_b: Text
+    stale: Number
+    failed_check: Number
+    duplicate: Number
+    completions: Number
+    recalled_a: Bool
+    recalled_b: Bool
+  subscribe Work
+  subscribe Verified
+  subscribe Rejected
+  subscribe Completed
+  subscribe Snapshot
+  subscribe Shutdown
+  # attempt 0 is the contract work item: only dispatched revisions are attempts
+  on Work(objective: Text, package: Text, attempt: Number, recalled: Bool)
+    if attempt != 0 and package == "A"
+      memory.attempts_a = memory.attempts_a + 1
+      memory.recalled_a = recalled
+    if attempt != 0 and package == "B"
+      memory.attempts_b = memory.attempts_b + 1
+      memory.recalled_b = recalled
+  on Verified(objective: Text, package: Text, attempt: Number, revision: Text)
+    if package == "A"
+      memory.verified_a = revision
+    if package == "B"
+      memory.verified_b = revision
+  on Rejected(objective: Text, package: Text, attempt: Number, revision: Text, cause: Text)
+    if cause == "stale"
+      memory.stale = memory.stale + 1
+    if cause == "failed_check"
+      memory.failed_check = memory.failed_check + 1
+    if cause == "duplicate"
+      memory.duplicate = memory.duplicate + 1
+  on Completed(objective: Text)
+    memory.completions = memory.completions + 1
+  on Snapshot(objective: Text, record: Text)
+    mine = record_text(memory.attempts_a, memory.attempts_b, memory.verified_a, memory.verified_b, memory.stale, memory.failed_check, memory.duplicate, memory.completions, memory.recalled_a, memory.recalled_b)
+    same = mine == record
+    say "{mine}\naudit_matches_coordinator={same}"
+    emit Shutdown(objective: objective)
+  on Shutdown(objective: Text)
+    retire
+
+warden supervisor
+  manages [implementer]
+  on stuck: nudge, self
+  on crash: restart, self
+    after 2: escalate
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system engineering_team
+  use
+    coord: coordinator
+    research: researcher
+    impl: implementer
+    review: reviewer
+    audit: auditor
