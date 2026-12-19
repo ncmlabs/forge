@@ -1,0 +1,38 @@
+# Fixture for #550: a system-only program (no `fn main`). The only output
+# comes from two agents' `on start` — one unsupervised, one warden-managed.
+# Both lines must land in the run record (`data.output` under `--json`, stdout
+# in human mode) and clear the "no observable output" warning.
+# No agent subscribes: a subscriber keeps the run alive.
+# Both agents reason on start as well, so the run's cost tracker must see
+# their spend whichever spawn path built them.
+
+use
+  llm.reason
+
+agent loner
+  on start
+    greeting = reason "loner greeting"
+    say "LONER-SAYS"
+
+agent guarded
+  on start
+    greeting = reason "guarded greeting"
+    say "GUARDED-SAYS"
+
+warden fixture_warden
+  manages [guarded]
+  on stuck: nudge, self
+    after 3: escalate
+  on crash: restart, self
+  on hallucination: nudge, self
+  on contradiction: nudge, self
+    after 2: escalate
+  on budget: nudge, self
+    after 1: escalate
+  on timeout: restart, self
+  max_retries 3 per 1h then escalate
+
+system fixture_system
+  use
+    solo: loner
+    watched: guarded

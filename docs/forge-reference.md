@@ -1407,6 +1407,12 @@ subscribe <EventName>
 subscribe <EventName> where <expr>
 ```
 
+### Delivery Order and Shutdown
+
+An agent has one ordered inbox: every event it subscribes to arrives through a single queue, in the order it was published. An agent subscribed to `One`, `Two` and `Three`, whose emitter publishes them in that order, handles them in that order — event names never race each other. Declaring the same event twice handles one published event once, if any of its `where` filters accepts it. The order is guaranteed for events from one publisher: the `emit` statements of a single handler run in the order written. Events published concurrently by different agents may interleave differently between runs. An agent's inbox holds 64 events; an event published to a full inbox is dropped and traced as `event_delivery_failed` with reason `channel full`.
+
+`retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and a system whose agents have all retired exits.
+
 ### Examples
 
 **Declaring events:**
@@ -3177,7 +3183,7 @@ A command line clap cannot parse exits `1` in both modes — never clap's defaul
 | `parse` | `{file, ast}` (the debug AST tree) |
 | `check` | `{files, diagnostics:[{code, severity, file, line, col, end_line, end_col, message, label, help}]}` — `line`/`col` are `null` when the diagnostic names a file that was not parsed (no span to translate), never a fake `1:1` |
 | `explain` | `{code, title, explain}` or `{codes:[{code, title}]}` with `--list` |
-| `run`, `trace`, `test` | `{file, output:[say lines], result, summary}` — `say` never writes to stdout in JSON mode, wherever it runs: `fn main`, a spawned agent, or a pool worker (their lines join the same `output`). `cost` covers the whole run, spawned children and pool workers included. `summary` is the end-of-run summary below. `test` replays recorded fixtures (#478) and adds `{fixtures, expect, matched}` with `--expect` |
+| `run`, `trace`, `test` | `{file, output:[say lines], result, summary}` — `say` never writes to stdout in JSON mode, wherever it runs: `fn main`, a spawned agent, a pool worker, or a `system`'s agents (their lines join the same `output`). `cost` covers the whole run, spawned children, pool workers and system agents included. `summary` is the end-of-run summary below. `test` replays recorded fixtures (#478) and adds `{fixtures, expect, matched}` with `--expect` |
 | `cost` | `{file, operations:[{kind, location, estimated_tokens_in, estimated_tokens_out, estimated_cost_usd}], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — the same estimate as `run --dry-run` (#477), but `cost` runs no checker and never blocks, so there is no `blocked`/`diagnostics`/`warnings` case; its human output stays the cost table. The envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd` |
 | `run --dry-run` | `{dry_run: true, file, operations:[…], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — nothing is executed, so there is no `output`/`result`; the envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd` |
 | `build` | `{path, output_name, binary_path, program_kind, release, dry_run, built}` |

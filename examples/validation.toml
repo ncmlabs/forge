@@ -283,6 +283,11 @@ paths = ["tests/fixtures/spawn_child_say.forge"]
 check = "ok"
 
 [[cases]]
+name = "CLI json: system agents that say (#550)"
+paths = ["tests/fixtures/system_say.forge"]
+check = "ok"
+
+[[cases]]
 name = "check --manifest: declared skill + self-contained sources (#495)"
 paths = [
   "tests/fixtures/skill-project/main.forge",

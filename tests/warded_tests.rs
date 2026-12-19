@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use forge::ast::*;
 use forge::llm::registry::ProviderRegistry;
-use forge::runtime::event_bus::EventPayload;
+use forge::runtime::agent::AgentSignal;
+use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::warded::WardedRuntime;
 use forge::runtime::warden::*;
 
@@ -733,4 +734,351 @@ async fn spawn_after_the_start_gate_opened_does_not_wait() {
         "agent spawned under an open gate never ran `on start`"
     );
     drop(gate_tx);
+}
+
+// ── One inbox per agent: a restart re-subscribes cleanly (#576) ─────────────
+
+/// Build an agent that subscribes to "trigger" and "ping": it crashes on
+/// `trigger` (undefined variable) and says "pong" on `ping`.
+fn crash_and_ping_agent(name: &str) -> AgentDecl {
+    let mut decl = crashing_agent(name);
+    decl.subscriptions.push(sp(SubscribeDecl {
+        event_name: sp("ping".to_string()),
+        filter: None,
+    }));
+    decl.handlers.push(sp(OnHandler {
+        event: sp("ping".to_string()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+            TemplatePart::Text("pong".to_string()),
+        )]))))],
+    }));
+    decl
+}
+
+/// Publish an event with no fields.
+async fn publish_event(bus: &SharedEventBus, event_name: &str) {
+    let bus_guard = bus.read().await;
+    bus_guard.publish(&EventPayload {
+        event_name: event_name.to_string(),
+        args: vec![],
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+}
+
+/// Subscriptions for one event name + agent, from the bus's introspection.
+async fn subscription_count(bus: &SharedEventBus, event_name: &str, agent_id: &str) -> usize {
+    bus.read()
+        .await
+        .subscription_info()
+        .iter()
+        .filter(|s| s.event_name == event_name && s.agent_id == agent_id)
+        .count()
+}
+
+fn agent_started_count(tracer: &forge::tracer::Tracer) -> usize {
+    started_count(tracer, "crasher")
+}
+
+/// `AgentStarted` traces for one managed agent — its instance count.
+fn started_count(tracer: &forge::tracer::Tracer, agent: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == agent)
+        .count()
+}
+
+fn said_pong(tracer: &forge::tracer::Tracer) -> bool {
+    tracer
+        .captured_log()
+        .iter()
+        .any(|(name, v)| name == "say" && v["text"] == "pong")
+}
+
+/// A managed subscriber crashes once and the warden restarts it. The restart
+/// must re-subscribe: the new instance still receives a post-restart event,
+/// and the bus holds exactly one subscription per event — the dead instance's
+/// channels are forgotten, so no publish logs `subscriber disconnected`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_subscriber_receives_events_without_stale_subscription() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crash_and_ping_agent(
+        "crasher",
+    )))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["crasher"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // The first instance is live and subscribed to both events.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(subscription_count(&bus, "ping", "crasher").await, 1);
+
+    publish_trigger(&bus).await;
+
+    // Wait for the second AgentStarted trace — the restarted instance.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && agent_started_count(&tracer) < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        agent_started_count(&tracer) >= 2,
+        "warden never restarted the crashed subscriber"
+    );
+
+    // (b) Exactly one subscription per event after the restart.
+    assert_eq!(
+        subscription_count(&bus, "ping", "crasher").await,
+        1,
+        "stale `ping` subscription left on the bus after the restart"
+    );
+    assert_eq!(
+        subscription_count(&bus, "trigger", "crasher").await,
+        1,
+        "stale `trigger` subscription left on the bus after the restart"
+    );
+
+    // (a) The restarted instance still receives events published after it.
+    publish_event(&bus, "ping").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !said_pong(&tracer) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        said_pong(&tracer),
+        "the restarted subscriber never received the post-restart ping"
+    );
+
+    // No publish after the restart addressed a dead channel.
+    let log = tracer.captured_log();
+    let restart_at = log
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, v))| name == "AgentStarted" && v["agent"] == "crasher")
+        .map(|(i, _)| i)
+        .nth(1)
+        .unwrap();
+    let disconnected: Vec<&serde_json::Value> = log
+        .iter()
+        .skip(restart_at)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v)
+        .collect();
+    assert!(
+        disconnected.is_empty(),
+        "publishes after the restart hit a stale subscriber: {disconnected:?}"
+    );
+
+    warden.abort();
+}
+
+/// A live bystander subscribed to "ping": says "pong", never crashes.
+fn ping_agent(name: &str) -> AgentDecl {
+    let mut decl = simple_agent(name);
+    decl.subscriptions.push(sp(SubscribeDecl {
+        event_name: sp("ping".to_string()),
+        filter: None,
+    }));
+    decl.handlers.push(sp(OnHandler {
+        event: sp("ping".to_string()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+            TemplatePart::Text("pong".to_string()),
+        )]))))],
+    }));
+    decl
+}
+
+fn crash_restart_all_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Crash),
+        response: sp(WardResponse::Restart),
+        scope: sp(WardScope::All),
+        after_clauses: vec![],
+    }
+}
+
+fn stuck_escalate_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Stuck),
+        response: sp(WardResponse::Escalate),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
+/// True once a supervision snapshot lists `agent` as degraded. The warden
+/// traces that snapshot after `stop_agent` returns, so it also means the stop
+/// finished.
+fn degraded(tracer: &forge::tracer::Tracer, agent: &str) -> bool {
+    tracer.captured_log().iter().any(|(name, v)| {
+        name == "supervision_tree"
+            && v["degraded_agents"]
+                .as_array()
+                .is_some_and(|agents| agents.iter().any(|a| a == agent))
+    })
+}
+
+/// Escalation stops an agent and spawns nothing, so no later spawn prunes its
+/// subscription: `stop_agent` must forget it itself, or every later publish
+/// keeps addressing the dead channel (#576).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escalated_agent_leaves_no_subscription_and_no_dead_delivery() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(ping_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![stuck_escalate_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // The agent is live and subscribed before the escalation.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(subscription_count(&bus, "ping", "worker").await, 1);
+
+    signals
+        .send(AgentSignal::Stuck {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !degraded(&tracer, "worker") {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        degraded(&tracer, "worker"),
+        "the warden never escalated 'worker'"
+    );
+
+    // The bus forgot the escalated agent, and a later publish meets no dead
+    // channel.
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "ping").await;
+    let subs = subscription_count(&bus, "ping", "worker").await;
+    let disconnected: Vec<String> = tracer
+        .captured_log()
+        .iter()
+        .skip(log_len)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .collect();
+
+    assert!(
+        subs == 0 && disconnected.is_empty(),
+        "the escalated agent stayed on the bus: ping subs={subs}, \
+         delivery failures={disconnected:?}"
+    );
+
+    warden.abort();
+}
+
+/// A scope-`all` restart stops and respawns every managed agent. `stop_agent`
+/// only aborted the task and returned, so the replacement registered with the
+/// bus before the aborted run loop had dropped its inbox: the live bystander
+/// kept its old subscription beside the new one, and the next publish hit the
+/// dead channel as well as the new instance (#576).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_all_restart_leaves_one_subscription_per_event_for_a_bystander() {
+    let program = make_program(vec![
+        TopLevel::Agent(Box::new(crash_and_ping_agent("crasher"))),
+        TopLevel::Agent(Box::new(ping_agent("bystander"))),
+    ]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["crasher", "bystander"],
+            vec![crash_restart_all_policy()],
+            None,
+        ),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // Both first instances are live and subscribed.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(subscription_count(&bus, "trigger", "crasher").await, 1);
+    assert_eq!(subscription_count(&bus, "ping", "bystander").await, 1);
+
+    publish_trigger(&bus).await;
+
+    // The crasher's failure restarts it and, by scope `all`, the bystander.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && (started_count(&tracer, "crasher") < 2 || started_count(&tracer, "bystander") < 2)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        started_count(&tracer, "crasher") >= 2 && started_count(&tracer, "bystander") >= 2,
+        "the scope-`all` restart never respawned both agents"
+    );
+
+    // Exactly one subscription per event per agent after the group restart.
+    let crasher_subs = subscription_count(&bus, "trigger", "crasher").await;
+    let bystander_subs = subscription_count(&bus, "ping", "bystander").await;
+
+    // The restarted bystander still receives events, and no publish addresses
+    // a dead channel.
+    let bystander_handled_ping = || {
+        tracer.captured_log().iter().any(|(name, v)| {
+            name == "HandlerCompleted" && v["agent"] == "bystander" && v["handler"] == "ping"
+        })
+    };
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "ping").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !bystander_handled_ping() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let disconnected: Vec<String> = tracer
+        .captured_log()
+        .iter()
+        .skip(log_len)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .collect();
+
+    assert!(
+        crasher_subs == 1
+            && bystander_subs == 1
+            && bystander_handled_ping()
+            && disconnected.is_empty(),
+        "the scope-`all` restart left stale subscriptions: crasher trigger={crasher_subs} \
+         bystander ping={bystander_subs}, ping handled={}, delivery failures={disconnected:?}",
+        bystander_handled_ping()
+    );
+
+    warden.abort();
 }

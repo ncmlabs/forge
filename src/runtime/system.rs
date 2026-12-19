@@ -4,7 +4,7 @@
 // wires event routing between them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,7 +19,7 @@ use crate::runtime::agent::{AgentProcess, AgentSignal};
 use crate::runtime::agent_lifecycle::AgentLifecycle;
 use crate::runtime::clock::{Clock, SharedClock, SystemClock};
 use crate::runtime::event_bus::{EventBus, SharedEventBus};
-use crate::runtime::executor::RuntimeError;
+use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::wake_service::{
@@ -58,6 +58,9 @@ pub struct SystemRuntime {
     event_bus: SharedEventBus,
     instance_registry: SharedInstanceRegistry,
     storage: Option<crate::runtime::storage::SharedStorage>,
+    /// The starting `forge run`'s record (#550). `None` — a system started
+    /// outside `forge run` (`serve`) — keeps each agent's private buffers.
+    run_record: Option<RunRecord>,
     blueprints: HashMap<String, AgentBlueprint>,
     warded_runtimes: Vec<WardedRuntime>,
     unsupervised_blueprints: Vec<String>, // aliases not covered by any warden
@@ -232,6 +235,7 @@ impl SystemRuntime {
             event_bus,
             instance_registry,
             storage: None,
+            run_record: None,
             blueprints,
             warded_runtimes,
             unsupervised_blueprints,
@@ -385,6 +389,28 @@ impl SystemRuntime {
         self
     }
 
+    /// Hand the starting run's observable record (#550) to every agent this
+    /// system spawns, supervised and unsupervised, so their `say` lines land in
+    /// `data.output` (and stdout stays clean under `--json`) and their LLM
+    /// spend counts toward the run. Call before `.start()`.
+    pub fn with_run_record(
+        mut self,
+        output: Arc<Mutex<Vec<String>>>,
+        stdout_echo: bool,
+        cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    ) -> Self {
+        let record = RunRecord {
+            output,
+            stdout_echo,
+            cost_tracker,
+        };
+        for wr in &mut self.warded_runtimes {
+            wr.set_run_record(record.clone());
+        }
+        self.run_record = Some(record);
+        self
+    }
+
     /// Wire a shared knowledge store into all agents that declare knowledge.
     /// Call BEFORE `.start()` so agents use the same instance as the endpoint executor.
     pub fn with_shared_knowledge_store(mut self, ks: SharedKnowledgeStore) -> Self {
@@ -506,6 +532,15 @@ impl SystemRuntime {
             Some(self.instance_registry.clone()),
             blueprint.shared_knowledge_store.clone(),
         );
+
+        // Write into the starting run's record (#550) — same buffer, echo and
+        // cost tracker as `fn main` and spawned children.
+        if let Some(ref record) = self.run_record {
+            process = process
+                .with_shared_output(record.output.clone())
+                .with_stdout_echo(record.stdout_echo)
+                .with_cost_tracker_opt(record.cost_tracker.clone());
+        }
 
         // Attach skill executor if available (#276)
         if let Some(ref se) = blueprint.skill_executor {
