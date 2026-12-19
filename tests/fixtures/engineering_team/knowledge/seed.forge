@@ -1,11 +1,43 @@
-# Seed scope pkg-a with an initial finding and its correction.
+# Seed scope pkg-a with an initial finding and its correction, and pkg-b with
+# a different finding; each agent confirms its own recall in-process.
+pure marker_a_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-MARKER-574")
+      give "seed_a=ok"
+    give "seed_a=missing"
+
+pure marker_b_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-OTHER-574")
+      give "seed_b=ok"
+    give "seed_b=missing"
+
 agent keeper_a
   knowledge store: "ks"
     project_id: "pkg-a"
   on start
     learn "contract lesson ZX-MARKER-574: retry budget is three" category: "CONTRACT"
     learn "contract lesson ZX-MARKER-574: retry budget is five (supersedes three)" category: "CONTRACT"
-    say "seed=ok"
+    prior = recall "retry budget contract"
+    when prior.sure -> say marker_a_line(prior)
+    else -> say "seed_a=missing"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+agent keeper_b
+  knowledge store: "ks"
+    project_id: "pkg-b"
+  on start
+    learn "layout lesson ZX-OTHER-574: retry budget contract lives in module b" category: "CONTRACT"
+    prior = recall "retry budget contract"
+    when prior.sure -> say marker_b_line(prior)
+    else -> say "seed_b=missing"
     retire
 
   if stuck for 3 turns
@@ -13,3 +45,4 @@ agent keeper_a
 
 fn main
   spawn keeper_a as "a"
+  spawn keeper_b as "b"

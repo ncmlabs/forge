@@ -1,4 +1,12 @@
-# Recall with the same query from scope pkg-b: the seeded finding is filtered out.
+# Recall from scope pkg-b: it sees its own finding and not scope pkg-a's.
+pure own_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-OTHER-574")
+      give "own=yes"
+    give "own=no"
+
 pure marker_line
   needs text: Text
   gives Text
@@ -12,6 +20,8 @@ agent keeper_b
     project_id: "pkg-b"
   on start
     prior = recall "retry budget contract"
+    when prior.sure -> say own_line(prior)
+    else -> say "own=no"
     when prior.sure -> say marker_line(prior)
     else -> say "marker=no"
     retire

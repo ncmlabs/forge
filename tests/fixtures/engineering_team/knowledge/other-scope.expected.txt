@@ -1,1 +1,2 @@
+own=yes
 marker=no

@@ -1,5 +1,6 @@
-# After the correction, scope pkg-a returns both entries; a second agent that
-# declares project_id pkg-a reads the finding because scope is a filter.
+# After the correction, scope pkg-a returns both entries. Any agent that declares
+# project_id: "pkg-a" reads that scope's entries; the runtime has no notion of
+# which agent may declare which scope, so scope is a filter chosen by the reader.
 pure supersede_line
   needs text: Text
   gives Text
