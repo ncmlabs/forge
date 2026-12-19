@@ -7,7 +7,6 @@ task accept_via_alias
   gives Text
   do
     check = command ["false"]
-    say "unchecked stdout: {check.stdout}"
     out = check.stdout
     verdict = reason "the check reported: {out}. Is revision A2 correct?"
     when verdict.sure -> give "verified"

@@ -379,7 +379,7 @@ check = "ok"
 run = "mock"
 
 [[cases]]
-name = "engineering team gap: gate branch (#577)"
+name = "engineering team: checked result, dishonest branch (#582)"
 paths = ["tests/fixtures/engineering_team/gaps/gate-branch.forge"]
 check = "ok"
 run = "mock"

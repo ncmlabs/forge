@@ -1,7 +1,5 @@
-# Gate outcome bypass (#577, #582): command ["false"] is checked, but the
-# failing branch still gives "verified".
-use
-  llm.reason
+# Checked result, dishonest branch (#582): the gate proves the command result
+# was inspected, not that the branches are honest; this is application logic.
 
 task accept_unchecked_branch
   gives Text

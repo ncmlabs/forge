@@ -1,4 +1,4 @@
-# Command gate boundary (#582, #431): E150 rejects a reason prompt that reads
+# Command gate boundary (#582, #484): E150 rejects a reason prompt that reads
 # check.stdout before check.success is checked.
 use
   llm.reason

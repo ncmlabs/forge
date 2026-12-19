@@ -1,51 +1,10 @@
 # Lifecycle boundary (#582): E044 rejects a transition in a handler without an
 # exact `requires lifecycle == <state>` guard.
-event RevisionProposed
-  revision: Text
-event Approved
-  revision: Text
-event Closeout
-  package: Text
-event Finish
-  package: Text
 states ObjectivePhase
   reviewing -> verified
   verified -> completed
-agent coordinator
+
+agent unguarded_edge
   lifecycle: ObjectivePhase
-  memory
-    current_revision: Text
-    completions: Number
-  subscribe RevisionProposed
-  subscribe Approved
-  subscribe Closeout
-  subscribe Finish
-  on RevisionProposed(revision: Text)
-    memory.current_revision = revision
-    say "proposed {revision} current={memory.current_revision}"
-  on Approved(revision: Text)
-    requires lifecycle == reviewing on fail: give "not-reviewing"
-    requires revision == memory.current_revision on fail: give "stale"
-    say "approved {revision} lifecycle={lifecycle}"
-    transition to verified
-  on Closeout(package: Text)
-    memory.completions = memory.completions + 1
-    say "closeout {package} revision={memory.current_revision} completions={memory.completions}"
+  on Closeout
     transition to completed
-  on Finish(package: Text)
-    say "final completions={memory.completions} revision={memory.current_revision}"
-    retire
-agent driver
-  on start
-    emit RevisionProposed(revision: "A1")
-    emit RevisionProposed(revision: "A2")
-    emit Approved(revision: "A1")
-    emit Approved(revision: "A1")
-    emit Approved(revision: "A2")
-    emit Closeout(package: "A")
-    emit Closeout(package: "A")
-    emit Finish(package: "A")
-system objective_o1
-  use
-    coord: coordinator
-    drv: driver
