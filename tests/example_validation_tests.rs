@@ -365,6 +365,15 @@ fn assert_expected_diagnostics(case: &ValidationCase, diagnostics: &[Diagnostic]
 }
 
 async fn run_mock_case(programs: &[forge::ast::Program], case: &ValidationCase) {
+    let config = match &case.config {
+        Some(rel) => {
+            let path = repo_root().join(rel);
+            forge::config::ForgeConfig::load(&path).unwrap_or_else(|e| {
+                panic!("case `{}` could not load config `{rel}`: {e}", case.name)
+            })
+        }
+        None => forge::config::ForgeConfig::default_mock_config(),
+    };
     for program in programs {
         let mut providers = ProviderRegistry::new("mock");
         providers.register(
@@ -372,7 +381,7 @@ async fn run_mock_case(programs: &[forge::ast::Program], case: &ValidationCase) 
             Arc::new(MockProvider::new("mock").with_default("mock response")),
         );
         let executor = TaskExecutor::new(program.clone(), Arc::new(providers), None)
-            .with_config(forge::config::ForgeConfig::default_mock_config())
+            .with_config(config.clone())
             .with_command_manager(Arc::new(Mutex::new(CommandManager::new())));
         executor
             .run()

@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# budget (#584) — a configured `[llm.budget]` limit is exceeded and nothing
+# happens. The evidence comes from the runtime, not from the program: the JSON
+# summary reports what was actually spent, and the trace is where a budget
+# reaction would appear as a warden action for a budget failure.
+#
+# Run from the repository root, after `cargo build -q`:
+#   bash tests/fixtures/engineering_team/gaps/budget.steps.txt
+#
+# `FORGE_CONFIG` selects budget.config.toml: it prices the mock provider, so the
+# six calls cost real (mock) money, and it declares the limit they exceed.
+# The subprocess runs with FORGE_BUDGET unset because an ambient FORGE_BUDGET
+# overrides the configured limit, which would let the comparison pass with
+# working enforcement.
+set -uo pipefail
+
+P=tests/fixtures/engineering_team/gaps/budget.forge
+CFG=tests/fixtures/engineering_team/gaps/budget.config.toml
+OUT="$(mktemp)"
+TRACE="$(mktemp)"
+trap 'rm -f "$OUT" "$TRACE"' EXIT
+
+timeout 60 env -u FORGE_BUDGET FORGE_CONFIG="$CFG" FORGE_TRACE=1 \
+  ./target/debug/forge run "$P" --json >"$OUT" 2>"$TRACE"
+rc=$?
+echo "exit=$rc"
+
+python3 - "$OUT" "$CFG" <<'PY'
+import json, sys, tomllib
+
+summary = json.load(open(sys.argv[1]))["data"]["summary"]
+limit = float(tomllib.load(open(sys.argv[2], "rb"))["llm"]["budget"]["max_cost_usd"])
+cost = summary["cost_usd"]
+print(f"cost_usd={cost}")
+print(f"limit_usd={limit}")
+print(f"over_limit={'yes' if cost > limit else 'no'}")
+print(f"warden_events={summary['warden_events']}")
+if cost <= limit or summary["warden_events"] != 0:
+    sys.exit(1)
+PY
+py_rc=$?
+budget_actions="$(grep ward_action "$TRACE" | grep -c '"failure_type":"Budget"' || true)"
+echo "budget_actions=$budget_actions"
+
+status=0
+[ "$rc" -eq 0 ] || status=1
+[ "$py_rc" -eq 0 ] || status=1
+[ "$budget_actions" -eq 0 ] || status=1
+exit "$status"
+
+# Expected with today's runtime: exit=0, over_limit=yes, warden_events=0,
+# budget_actions=0. The limit is 84x exceeded and the run still succeeds, with
+# no warden action for a budget failure anywhere in the trace. The count is not
+# vacuous: the same pipeline finds two `"failure_type":"Crash"` ward actions in
+# the ladder probe's trace.

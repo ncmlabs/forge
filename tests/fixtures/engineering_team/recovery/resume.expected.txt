@@ -1,0 +1,12 @@
+OPENED|objective=O1|lifecycle_before=waiting
+VERIFIED|revision=A2|lifecycle_before=open
+REPORT|objective=O1|verified=A2|completions=0|lifecycle_before=open
+CLOSED|completions=1|lifecycle_before=open
+REPORT|objective=O1|verified=A2|completions=1|lifecycle_before=waiting
+OPENED|objective=O2|lifecycle_before=waiting
+ALREADY_COMPLETED|completions=1
+RUN_RESTORED|objective=|verified=|completions=0|lifecycle_before=waiting
+RUN_WROTE|objective=X1|verified=X2|completions=1|lifecycle_before=waiting
+RUN_RESTORED|objective=|verified=|completions=0|lifecycle_before=waiting
+RUN_WROTE|objective=X1|verified=X2|completions=1|lifecycle_before=waiting
+REPORT|objective=O2|verified=A2|completions=1|lifecycle_before=open

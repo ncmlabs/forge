@@ -410,6 +410,34 @@ check = "ok"
 run = "mock"
 
 [[cases]]
+name = "engineering team: warden escalation ladder (#584)"
+paths = ["tests/fixtures/engineering_team/recovery/ladder.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
+name = "engineering team: retry cap probe, never terminates (#579)"
+paths = ["tests/fixtures/engineering_team/recovery/retry-cap.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team: coordinator resume, terminal state lost (#578)"
+paths = ["tests/fixtures/engineering_team/recovery/resume.forge"]
+check = "ok"
+
+[[cases]]
+name = "engineering team gap: configured budget not enforced (#584)"
+paths = ["tests/fixtures/engineering_team/gaps/budget.forge"]
+check = "ok"
+run = "mock"
+config = "tests/fixtures/engineering_team/gaps/budget.config.toml"
+
+[[cases]]
+name = "engineering team gap: claimable task board (#584)"
+paths = ["tests/fixtures/engineering_team/gaps/task-board.forge"]
+check = "ok"
+
+[[cases]]
 name = "engineering team: integrated workflow end to end (#585)"
 paths = ["tests/fixtures/engineering_team/team.forge"]
 check = "ok"
