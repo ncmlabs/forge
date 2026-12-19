@@ -1,11 +1,7 @@
 ---
 issue: 574
-tier: M
-protocol_version: 2
-plan: 574-engineering-team-proof
 base: origin/development
 integration_branch: feature/574-engineering-team-proof
-slices: 5
 ---
 
 # Plan — #574 multi-agent engineering workflow proof, written in FORGE
@@ -81,15 +77,15 @@ audit_matches_coordinator=true
 
 Without the seed the record must read `recalled=A:no,B:no` (`ET/team.noseed.expected.txt`).
 
-Knowledge: store path `ks` relative to the working directory, scopes `pkg-a` and `pkg-b`, marker
-`ZX-MARKER-574`. Shutdown: every subscriber has an `on Shutdown` handler that only retires.
+Knowledge: store path `ks` relative to the working directory, scopes `pkg-a` and `pkg-b`, markers
+`ZX-MARKER-574` (in `pkg-a`) and `ZX-OTHER-574` (in `pkg-b`). Shutdown: every subscriber has an `on Shutdown` handler that only retires.
 
 ## Slices
 
 | # | Owns | Contract | Depends on | Risk |
 |---|---|---|---|---|
 | 1 Integrated workflow | `ET/team.forge`, `ET/artifacts/{A1,A2,B1}.txt`, `ET/team.expected.txt`, `ET/team.noseed.expected.txt`, `ET/team.forge.fixtures.json` | The worked example end to end: A1 fails its check with a sure reviewer; crash once, retry as attempt 2; stale A1 approval twice; A2 and B1 verified; closeout twice; package A's worker recalls the seeded finding; auditor prints the record; all retire; exit 0 | #550, #575, #576 merged; slice 4 merged | high |
-| 2 Verification boundaries | `ET/verification.forge`, `ET/verification.expected.txt`, `ET/verification.forge.fixtures.json` (only if it calls a provider); `ET/errors/{unchecked-command,illegal-transition,unguarded-transition}.forge`; `ET/gaps/gate-{alias,parameter,template,branch}.forge` + expected | E150, E045, E044 are compile errors; the four #577 shapes compile and return `verified` on a failed check | none | low |
+| 2 Verification boundaries | `ET/verification.forge`, `ET/verification.expected.txt`, `ET/verification.forge.fixtures.json` (only if it calls a provider); `ET/errors/{unchecked-command,illegal-transition,unguarded-transition}.forge`; `ET/gaps/gate-{alias,parameter,template,branch}.forge` + expected | E150, E045, E044 are compile errors; three #577 shapes (alias, parameter, template) compile and carry a failed command's output into a `reason` prompt, returning `verified`; one program checks the result but its failing branch still returns `verified` (application logic) | none | low |
 | 3 Recovery, persistence, budget, task board | `ET/recovery/{ladder,retry-cap,resume}.forge`, `ET/gaps/{budget,task-board}.forge` + expected | Ladder: Restart then Escalate. Retry cap: #579, with positive evidence of repeated probing. Resume: `forge send` keeps non-terminal state, loses terminal state (#578); `forge run` keeps nothing. Budget: a configured limit is exceeded and nothing happens. Task board: one agent holds tasks, two workers claim, the first claim owns and the second is rejected; the notes state what cannot be expressed (durability under `forge run`, claim expiry) | #575, #576 merged | high |
 | 4 Knowledge | `ET/knowledge/{seed,recall,other-scope,same-scope}.forge` + expected, `ET/knowledge/limit-error.forge.txt` | Seed in one process, recall in another; other scope sees nothing; a correction leaves both versions; declaring the other `project_id` reads it (filter, not access control); bounded recall is a parse error | none | low |
 | 5 Reproduction and report | `scripts/proof-engineering-team.sh`, `ET/mock.config.toml`, `examples/validation.toml`, `docs/proofs/574-engineering-team.md`, `CHANGELOG.md`, `roadmap.md` | One command runs everything twice in separate temp roots and compares stable records; runs the no-seed control and the parse-error fixture; reconciles trace usage with `data.summary`; capability matrix; gap ranking; adoption recommendation per path | slices 1–4 | low |
@@ -102,7 +98,7 @@ Each slice is reviewed independently before it is integrated.
 # per slice (paths expanded in each issue)
 forge check <file>                                   # exit 0, or the expected diagnostic
 FORGE_MOCK=1 forge run <file> --json                 # deterministic programs: compare data.output with <name>.expected.txt
-forge test ET/<name>.forge --expect ET/<name>.expected.txt   # only where <name>.forge.fixtures.json is owned
+FORGE_MOCK=1 forge test ET/<name>.forge --expect ET/<name>.expected.txt   # only where <name>.forge.fixtures.json is owned
 FORGE_MOCK=1 FORGE_TRACE=1 forge run ET/team.forge --json    # exit 0, no timeout
 cp ET/knowledge/limit-error.forge.txt "$TMP/limit-error.forge" && forge check "$TMP/limit-error.forge"   # parse error expected
 
