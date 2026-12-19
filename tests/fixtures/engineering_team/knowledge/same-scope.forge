@@ -1,0 +1,35 @@
+# After the correction, scope pkg-a returns both entries. Any agent that declares
+# project_id: "pkg-a" reads that scope's entries; the runtime has no notion of
+# which agent may declare which scope, so scope is a filter chosen by the reader.
+pure supersede_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("retry budget is three") and text.contains("retry budget is five")
+      give "supersede=none"
+    give "supersede=unexpected"
+
+pure scope_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-MARKER-574")
+      give "scope=filter"
+    give "scope=enforced"
+
+agent keeper_b_as_a
+  knowledge store: "ks"
+    project_id: "pkg-a"
+  on start
+    prior = recall "retry budget contract"
+    when prior.sure -> say supersede_line(prior)
+    else -> say "supersede=missing"
+    when prior.sure -> say scope_line(prior)
+    else -> say "scope=enforced"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper_b_as_a as "a"

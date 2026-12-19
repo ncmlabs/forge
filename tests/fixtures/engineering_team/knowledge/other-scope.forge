@@ -1,0 +1,33 @@
+# Recall from scope pkg-b: it sees its own finding and not scope pkg-a's.
+pure own_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-OTHER-574")
+      give "own=yes"
+    give "own=no"
+
+pure marker_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-MARKER-574")
+      give "marker=yes"
+    give "marker=no"
+
+agent keeper_b
+  knowledge store: "ks"
+    project_id: "pkg-b"
+  on start
+    prior = recall "retry budget contract"
+    when prior.sure -> say own_line(prior)
+    else -> say "own=no"
+    when prior.sure -> say marker_line(prior)
+    else -> say "marker=no"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper_b as "b"
