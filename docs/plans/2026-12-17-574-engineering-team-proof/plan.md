@@ -135,3 +135,15 @@ The driver and the auditor could agree because both encode the expected story. M
 command exit codes, real warden interventions counted from the trace, completion counted from
 events, process exit status asserted, cross-process observations for knowledge and resume, and
 negative controls in the script (edit one expected count, or omit the seed; the run must fail).
+
+## As built: differences from the frozen contract
+
+| Planned | Built | Why |
+|---|---|---|
+| `Rejected(reason)` | `Rejected(cause)` | `reason` is a reserved keyword and cannot be an event field |
+| Lifecycle ends at `completed` | Extra self-loop `completed -> completed` | A terminal state raises W041, and the fixture must pass `forge check` cleanly |
+| The lifecycle guard rejects the second closeout | A completion count plus a lifecycle comparison rejects it; the guarded transition is in its own handler | A failed `requires` cannot publish an event (#593) |
+| Events as listed | One more event, `ObjectiveVerified`, published after the coordinator becomes verified; closeout is triggered by it | The bus delivers one event to its subscribers one at a time, so a reply could arrive before the publisher handled its own event |
+| Stale approval of `A1`, twice | Approval of `A2` re-asserted twice after `B1` became current | `A1` fails its check, so it cannot be an approval |
+| The marker never reaches the worker | The finding travels in package A's `Work` event and the implementer reports receiving it; it never enters a `reason` prompt | Decision 16 needs the worker to receive the finding |
+| Goldens enforced by the slices | Enforced by `scripts/proof-engineering-team.sh` and the per-probe `*.steps.txt` scripts | The example gate checks that a program runs, not what it prints |
