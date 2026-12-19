@@ -611,6 +611,15 @@ fn says(tracer: &Tracer) -> Vec<String> {
         .collect()
 }
 
+/// True once `agent` traced `AgentShutdown` — it is traced last on the way
+/// out, after any `say` the retiring handler made.
+fn agent_shutdown(tracer: &Tracer, agent: &str) -> bool {
+    tracer
+        .captured_log()
+        .iter()
+        .any(|(name, v)| name == "AgentShutdown" && v["agent"] == agent)
+}
+
 /// Subscriptions for one event name + agent, from the bus's introspection.
 async fn subscription_count(bus: &SharedEventBus, event_name: &str, agent_id: &str) -> usize {
     bus.read()
@@ -813,8 +822,10 @@ async fn event_emitted_before_retire_is_published() {
     // Watch the trace rather than `start()`: before the fix the lost event also
     // hung the run, and a timeout would hide which defect fired.
     let system = tokio::spawn(async move { runtime.start().await });
+    // Wait for the shutdown trace, not the `say`: the observer can be between
+    // its `say` and its retirement, so the say alone is not synchronization.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && !says(&tracer).contains(&"done seen".to_string()) {
+    while Instant::now() < deadline && !agent_shutdown(&tracer, "observer") {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     system.abort();
@@ -825,10 +836,7 @@ async fn event_emitted_before_retire_is_published() {
         says(&tracer)
     );
     assert!(
-        tracer
-            .captured_log()
-            .iter()
-            .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "observer"),
+        agent_shutdown(&tracer, "observer"),
         "observer's AgentShutdown was never traced"
     );
 }
