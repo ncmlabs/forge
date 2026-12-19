@@ -779,10 +779,15 @@ async fn subscription_count(bus: &SharedEventBus, event_name: &str, agent_id: &s
 }
 
 fn agent_started_count(tracer: &forge::tracer::Tracer) -> usize {
+    started_count(tracer, "crasher")
+}
+
+/// `AgentStarted` traces for one managed agent — its instance count.
+fn started_count(tracer: &forge::tracer::Tracer, agent: &str) -> usize {
     tracer
         .captured_log()
         .iter()
-        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == "crasher")
+        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == agent)
         .count()
 }
 
@@ -873,6 +878,121 @@ async fn restarted_subscriber_receives_events_without_stale_subscription() {
     assert!(
         disconnected.is_empty(),
         "publishes after the restart hit a stale subscriber: {disconnected:?}"
+    );
+
+    warden.abort();
+}
+
+/// A live bystander subscribed to "ping": says "pong", never crashes.
+fn ping_agent(name: &str) -> AgentDecl {
+    let mut decl = simple_agent(name);
+    decl.subscriptions.push(sp(SubscribeDecl {
+        event_name: sp("ping".to_string()),
+        filter: None,
+    }));
+    decl.handlers.push(sp(OnHandler {
+        event: sp("ping".to_string()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+            TemplatePart::Text("pong".to_string()),
+        )]))))],
+    }));
+    decl
+}
+
+fn crash_restart_all_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Crash),
+        response: sp(WardResponse::Restart),
+        scope: sp(WardScope::All),
+        after_clauses: vec![],
+    }
+}
+
+/// A scope-`all` restart stops and respawns every managed agent. `stop_agent`
+/// only aborted the task and returned, so the replacement registered with the
+/// bus before the aborted run loop had dropped its inbox: the live bystander
+/// kept its old subscription beside the new one, and the next publish hit the
+/// dead channel as well as the new instance (#576).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_all_restart_leaves_one_subscription_per_event_for_a_bystander() {
+    let program = make_program(vec![
+        TopLevel::Agent(Box::new(crash_and_ping_agent("crasher"))),
+        TopLevel::Agent(Box::new(ping_agent("bystander"))),
+    ]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["crasher", "bystander"],
+            vec![crash_restart_all_policy()],
+            None,
+        ),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // Both first instances are live and subscribed.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(subscription_count(&bus, "trigger", "crasher").await, 1);
+    assert_eq!(subscription_count(&bus, "ping", "bystander").await, 1);
+
+    publish_trigger(&bus).await;
+
+    // The crasher's failure restarts it and, by scope `all`, the bystander.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && (started_count(&tracer, "crasher") < 2 || started_count(&tracer, "bystander") < 2)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        started_count(&tracer, "crasher") >= 2 && started_count(&tracer, "bystander") >= 2,
+        "the scope-`all` restart never respawned both agents"
+    );
+
+    // Exactly one subscription per event per agent after the group restart.
+    let crasher_subs = subscription_count(&bus, "trigger", "crasher").await;
+    let bystander_subs = subscription_count(&bus, "ping", "bystander").await;
+
+    // The restarted bystander still receives events, and no publish addresses
+    // a dead channel.
+    let bystander_handled_ping = || {
+        tracer.captured_log().iter().any(|(name, v)| {
+            name == "HandlerCompleted" && v["agent"] == "bystander" && v["handler"] == "ping"
+        })
+    };
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "ping").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !bystander_handled_ping() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let disconnected: Vec<String> = tracer
+        .captured_log()
+        .iter()
+        .skip(log_len)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .collect();
+
+    assert!(
+        crasher_subs == 1
+            && bystander_subs == 1
+            && bystander_handled_ping()
+            && disconnected.is_empty(),
+        "the scope-`all` restart left stale subscriptions: crasher trigger={crasher_subs} \
+         bystander ping={bystander_subs}, ping handled={}, delivery failures={disconnected:?}",
+        bystander_handled_ping()
     );
 
     warden.abort();

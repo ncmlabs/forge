@@ -386,6 +386,12 @@ impl WardedRuntime {
     }
 
     /// Stop an agent by aborting its tokio task and unregistering from the instance registry.
+    /// Waits for the aborted task to finish: every caller spawns a replacement
+    /// right after, and `spawn_one` prunes dead subscriptions when it
+    /// registers the new instance, so the old run loop must have dropped its
+    /// inbox first — otherwise its subscription survives beside the new one
+    /// (#576). No lock is held across the await and the aborted task owns no
+    /// handle into this runtime, so waiting cannot deadlock.
     async fn stop_agent(&mut self, name: &str) {
         if let Some(agent) = self.agents.remove(name) {
             self.instance_registry
@@ -393,6 +399,7 @@ impl WardedRuntime {
                 .await
                 .unregister(&agent.instance_id);
             agent.handle.abort();
+            let _ = agent.handle.await;
         }
     }
 
