@@ -1,10 +1,18 @@
 # Recall with the same query from scope pkg-b: the seeded finding is filtered out.
+pure marker_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-MARKER-574")
+      give "marker=yes"
+    give "marker=no"
+
 agent keeper_b
   knowledge store: "ks"
     project_id: "pkg-b"
   on start
     prior = recall "retry budget contract"
-    when prior.sure -> say "marker=yes"
+    when prior.sure -> say marker_line(prior)
     else -> say "marker=no"
     retire
 

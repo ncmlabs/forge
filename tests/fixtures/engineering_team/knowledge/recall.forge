@@ -1,10 +1,18 @@
 # Recall the seeded finding from scope pkg-a in a separate process.
+pure marker_line
+  needs text: Text
+  gives Text
+  do
+    if text.contains("ZX-MARKER-574")
+      give "marker=yes"
+    give "marker=no"
+
 agent keeper_a
   knowledge store: "ks"
     project_id: "pkg-a"
   on start
     prior = recall "retry budget contract"
-    when prior.sure -> say "marker=yes"
+    when prior.sure -> say marker_line(prior)
     else -> say "marker=no"
     retire
 
