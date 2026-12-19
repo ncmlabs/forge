@@ -326,14 +326,17 @@ fn run_json_system_agents_spend_lands_in_cost_and_summary() {
     assert_exit(&output, 0);
     let doc = parse_stdout(&output);
     let summary = &doc["data"]["summary"];
-    // Exactly the two agents: `>= 1` would pass if one spawn path dropped
-    // the tracker.
+    // Exactly the two agents. `llm_calls` is traced, not billed: it only shows
+    // both agents ran.
     assert_eq!(
         summary["llm_calls"].as_u64(),
         Some(2),
         "both system agents' LLM calls must be counted: {doc}"
     );
-    assert!(summary["tokens_in"].as_u64().unwrap() > 0, "{doc}");
+    // The fixture's two agents spend 3+4 tokens in and 3+3 out. These exact
+    // totals are what fail if either spawn path drops the cost tracker (#550).
+    assert_eq!(summary["tokens_in"].as_u64(), Some(7), "{doc}");
+    assert_eq!(summary["tokens_out"].as_u64(), Some(6), "{doc}");
     assert!(
         doc["cost"].as_f64().unwrap() > 0.0,
         "system agent spend must land in the envelope cost: {doc}"
