@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# task-board (#584) — claimable task board with a 1s lease. The run is bounded
-# by `timeout 30` so a stalled machine cannot hang CI before the lease expires.
+# task-board (#584) — claimable task board with a 1s lease on the task whose
+# owner goes silent. The run is bounded by `timeout 30` so a stalled machine
+# cannot hang CI before the lease expires.
 #
 # Run from the repository root, after `cargo build -q`:
 #   bash tests/fixtures/engineering_team/gaps/task-board.steps.txt

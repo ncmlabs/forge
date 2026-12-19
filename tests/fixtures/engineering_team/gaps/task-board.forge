@@ -2,6 +2,9 @@
 # claim, rejects the second, and expires a granted claim whose owner goes
 # silent using a lease timer. Requests and replies are chained through
 # acknowledgements, so the verdict never depends on two publishers racing.
+# T1 is completed on the success path and starts no lease timer, so a slow
+# machine cannot expire T1 before its Done arrives; only T2, whose owner goes
+# silent after the grant, starts the one-second lease that expires.
 # Today's FORGE gives this board no durability: `forge run` opens no agent-state
 # storage, so the claim table dies with the process and a timer is in-process
 # only.
@@ -33,7 +36,6 @@ agent board
     if item == "T1" and memory.owners[0] == ""
       memory.owners[0] = worker
       memory.status[0] = "granted"
-      start lease for item
       say "item={item} worker={worker} verdict=granted"
       emit ClaimReply(item: item, worker: worker, granted: true)
     else if item == "T2" and memory.owners[1] == ""
