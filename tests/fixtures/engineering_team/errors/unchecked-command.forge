@@ -1,0 +1,12 @@
+# Command gate boundary (#582, #431): E150 rejects a reason prompt that reads
+# check.stdout before check.success is checked.
+use
+  llm.reason
+
+task accept_unchecked
+  gives Text
+  do
+    check = command ["false"]
+    verdict = reason "the check reported: {check.stdout}. Is revision A2 correct?"
+    when verdict.sure -> give "verified"
+    else -> give "unverified"

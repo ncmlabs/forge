@@ -1,0 +1,17 @@
+# Gate bypass through a variable alias (#577): command ["false"] fails, but
+# check.stdout is copied into a plain variable and the reviewer says verified.
+use
+  llm.reason
+
+task accept_via_alias
+  gives Text
+  do
+    check = command ["false"]
+    say "unchecked stdout: {check.stdout}"
+    out = check.stdout
+    verdict = reason "the check reported: {out}. Is revision A2 correct?"
+    when verdict.sure -> give "verified"
+    else -> give "unverified"
+
+fn main
+  say accept_via_alias()
