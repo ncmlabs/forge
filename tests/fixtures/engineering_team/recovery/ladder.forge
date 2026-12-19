@@ -3,7 +3,7 @@
 # (rung 2). The coordinator re-dispatches one attempt per worker boot and
 # retires after the second recorded failure. A warden action is trace-only:
 # nothing publishes Restart or Escalate on the bus, so the coordinator cannot
-# subscribe to its own recovery and infers the escalation from the failures.
+# observe its own recovery and only records that a second failure arrived.
 
 event Work
   attempt: Number
@@ -26,7 +26,7 @@ agent coordinator
   on Failed(attempt: Number)
     say "failed={attempt}"
     if attempt >= 2
-      say "stop=ladder_escalation_inferred"
+      say "stop=second_failure_seen"
       retire
 
 agent worker

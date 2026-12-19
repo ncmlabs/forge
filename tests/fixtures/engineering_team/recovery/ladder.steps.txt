@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# ladder (#584) — warden escalation ladder: Restart on the first crash, Escalate
+# on the second, and no subscriber disconnect. The coordinator only observes
+# that a second failure arrived; it cannot see the trace-only ward action.
+#
+# Run from the repository root, after `cargo build -q`:
+#   bash tests/fixtures/engineering_team/recovery/ladder.steps.txt
+set -uo pipefail
+
+P=tests/fixtures/engineering_team/recovery/ladder.forge
+EXPECTED=tests/fixtures/engineering_team/recovery/ladder.expected.txt
+OUT="$(mktemp)"
+TRACE="$(mktemp)"
+trap 'rm -f "$OUT" "$TRACE"' EXIT
+
+timeout 30 env FORGE_MOCK=1 FORGE_TRACE=1 ./target/debug/forge run "$P" --json >"$OUT" 2>"$TRACE"
+rc=$?
+echo "exit=$rc"
+
+python3 - "$OUT" "$EXPECTED" <<'PY'
+import json, sys
+
+data = json.load(open(sys.argv[1]))["data"]
+expected = open(sys.argv[2]).read().splitlines()
+if data["output"] != expected:
+    print("data.output mismatch")
+    print(f"expected={expected}")
+    print(f"actual={data['output']}")
+    sys.exit(1)
+print("data.output matches expected")
+PY
+out_rc=$?
+
+restarts="$(grep '"event":"ward_action"' "$TRACE" | grep '"failure_type":"Crash"' | grep -c '"response":"Restart"' || true)"
+escalations="$(grep '"event":"ward_action"' "$TRACE" | grep '"failure_type":"Crash"' | grep -c '"response":"Escalate"' || true)"
+disconnects="$(grep -c 'subscriber disconnected' "$TRACE" || true)"
+echo "crash_restart=$restarts"
+echo "crash_escalate=$escalations"
+echo "subscriber_disconnected=$disconnects"
+
+status=0
+[ "$rc" -eq 0 ] || status=1
+[ "$out_rc" -eq 0 ] || status=1
+[ "$restarts" -eq 1 ] || status=1
+[ "$escalations" -eq 1 ] || status=1
+[ "$disconnects" -eq 0 ] || status=1
+exit "$status"
