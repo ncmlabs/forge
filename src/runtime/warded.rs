@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 
 use crate::runtime::agent::{AgentProcess, AgentSignal};
 use crate::runtime::event_bus::{EventBus, SharedEventBus};
-use crate::runtime::executor::RuntimeError;
+use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
@@ -72,6 +72,9 @@ pub struct WardedRuntime {
     event_bus: SharedEventBus,
     instance_registry: SharedInstanceRegistry,
     storage: Option<crate::runtime::storage::SharedStorage>,
+    /// The starting `forge run`'s record (#550); `None` keeps each agent's
+    /// private buffers.
+    run_record: Option<RunRecord>,
     signal_tx: mpsc::Sender<AgentSignal>,
     signal_rx: mpsc::Receiver<AgentSignal>,
     start: Instant,
@@ -155,6 +158,7 @@ impl WardedRuntime {
             start: Instant::now(),
             degraded_agents: HashSet::new(),
             storage: None,
+            run_record: None,
             shared_snapshots: None,
             start_gate: None,
         }
@@ -225,6 +229,7 @@ impl WardedRuntime {
             start: Instant::now(),
             degraded_agents: HashSet::new(),
             storage: None,
+            run_record: None,
             shared_snapshots: None,
             start_gate: None,
         }
@@ -269,6 +274,12 @@ impl WardedRuntime {
     /// Inject shared storage so agents can use data.store/data.get.
     pub fn set_storage(&mut self, storage: crate::runtime::storage::SharedStorage) {
         self.storage = Some(storage);
+    }
+
+    /// Hand the starting run's observable record (#550) to every agent spawned
+    /// from here, including warden restarts. Call before `spawn_all`.
+    pub fn set_run_record(&mut self, record: RunRecord) {
+        self.run_record = Some(record);
     }
 
     /// Hand the system start gate to every agent spawned from here (#545).
@@ -352,6 +363,14 @@ impl WardedRuntime {
             blueprint.shared_knowledge_store.clone(),
         )
         .with_warden_signal(self.signal_tx.clone());
+
+        // Write into the starting run's record (#550), including warden restarts.
+        if let Some(ref record) = self.run_record {
+            process = process
+                .with_shared_output(record.output.clone())
+                .with_stdout_echo(record.stdout_echo)
+                .with_cost_tracker_opt(record.cost_tracker.clone());
+        }
 
         // Attach skill executor if available (#276)
         if let Some(ref se) = blueprint.skill_executor {
