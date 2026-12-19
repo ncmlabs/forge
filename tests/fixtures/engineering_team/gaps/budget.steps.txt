@@ -9,6 +9,9 @@
 #
 # `FORGE_CONFIG` selects budget.config.toml: it prices the mock provider, so the
 # six calls cost real (mock) money, and it declares the limit they exceed.
+# The subprocess runs with FORGE_BUDGET unset because an ambient FORGE_BUDGET
+# overrides the configured limit, which would let the comparison pass with
+# working enforcement.
 set -uo pipefail
 
 P=tests/fixtures/engineering_team/gaps/budget.forge
@@ -17,7 +20,7 @@ OUT="$(mktemp)"
 TRACE="$(mktemp)"
 trap 'rm -f "$OUT" "$TRACE"' EXIT
 
-timeout 60 env FORGE_CONFIG="$CFG" FORGE_TRACE=1 \
+timeout 60 env -u FORGE_BUDGET FORGE_CONFIG="$CFG" FORGE_TRACE=1 \
   ./target/debug/forge run "$P" --json >"$OUT" 2>"$TRACE"
 rc=$?
 echo "exit=$rc"
