@@ -382,16 +382,16 @@ impl WardedRuntime {
         }
 
         let context_ref = process.context().clone();
-        let instance_id =
-            self.instance_registry
-                .write()
-                .await
-                .register_with_context(name, None, context_ref);
-
+        // Lock order: instance registry, then event bus (no path takes them in
+        // reverse). Keep the registry write guard until the subscriptions exist
+        // so no observer sees a live instance before it is on the bus (#575).
+        let mut registry = self.instance_registry.write().await;
+        let instance_id = registry.register_with_context(name, None, context_ref);
         process = process
             .with_instance_id(instance_id)
             .with_event_bus(self.event_bus.clone())
             .await;
+        drop(registry);
 
         let handle = tokio::spawn(async move { process.run().await });
 

@@ -14,7 +14,8 @@ use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
 use forge::runtime::agent::{AgentProcess, AgentSignal};
-use forge::runtime::event_bus::{EventPayload, SharedEventBus};
+use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
+use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::warded::WardedRuntime;
 use forge::runtime::warden::*;
 
@@ -1713,4 +1714,53 @@ async fn retired_agent_leaves_no_instance_registry_entry() {
         instances.read().await.find_by_name("worker").is_empty(),
         "a retired agent is still listed in the instance registry"
     );
+}
+
+/// A concurrent observer that sees a supervised instance in the registry must
+/// always find its subscriptions already on the bus (#575). No deterministic
+/// hook exists between registration and subscription, so repeat spawn/observe
+/// rounds with many subscriptions to widen the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observed_instance_always_has_its_subscription() {
+    for round in 0..300 {
+        let mut decl = simple_agent("worker");
+        decl.handlers.clear();
+        decl.subscriptions.push(sp(SubscribeDecl {
+            event_name: sp("ping".to_string()),
+            filter: None,
+        }));
+        for i in 0..200 {
+            decl.subscriptions.push(sp(SubscribeDecl {
+                event_name: sp(format!("filler_{i}")),
+                filter: None,
+            }));
+        }
+        let program = make_program(vec![TopLevel::Agent(Box::new(decl))]);
+        let bus: SharedEventBus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
+        let instances = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let mut runtime = WardedRuntime::with_shared_infrastructure(
+            test_warden("boss", vec!["worker"], vec![], None),
+            &program,
+            mock_registry(),
+            None,
+            bus.clone(),
+            instances.clone(),
+            None,
+        );
+
+        let spawn = tokio::spawn(async move { runtime.spawn_all().await });
+        loop {
+            if !instances.read().await.find_by_name("worker").is_empty() {
+                let subs = subscription_count(&bus, "ping", "worker").await;
+                assert!(
+                    subs >= 1,
+                    "round {round}: the instance was visible in the registry \
+                     before its bus subscription existed"
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        spawn.await.unwrap().unwrap();
+    }
 }
