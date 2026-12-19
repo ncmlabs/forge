@@ -436,3 +436,8 @@ config = "tests/fixtures/engineering_team/gaps/budget.config.toml"
 name = "engineering team gap: claimable task board (#584)"
 paths = ["tests/fixtures/engineering_team/gaps/task-board.forge"]
 check = "ok"
+
+[[cases]]
+name = "engineering team: integrated workflow end to end (#585)"
+paths = ["tests/fixtures/engineering_team/team.forge"]
+check = "ok"

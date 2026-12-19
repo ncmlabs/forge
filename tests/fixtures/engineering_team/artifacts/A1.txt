@@ -1,0 +1,4 @@
+revision: A1
+package: A
+status: draft
+summary: retry budget contract, first pass; checks not run yet

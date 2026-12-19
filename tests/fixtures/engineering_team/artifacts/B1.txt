@@ -1,0 +1,4 @@
+revision: B1
+package: B
+status: ready
+summary: packaging task, independent of the pkg-a contract
