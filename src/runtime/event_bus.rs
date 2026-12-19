@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, RwLock};
+use uuid::Uuid;
 
 use crate::ast::{Expr, Spanned};
 use crate::runtime::confidence::ConfidentValue;
@@ -35,6 +36,10 @@ pub struct SubscriptionInfo {
 /// A registered subscriber on the bus.
 pub struct Subscriber {
     pub agent_id: String,
+    /// Identity of the concrete agent instance behind this subscription.
+    /// `agent_id` is the declaration name shared by every instance; this token
+    /// lets a supervisor remove only the instance it stopped (#576).
+    pub instance_id: Option<Uuid>,
     pub filter: Option<Spanned<Expr>>,
     pub sender: mpsc::Sender<EventPayload>,
 }
@@ -54,7 +59,10 @@ pub type SharedEventBus = Arc<RwLock<EventBus>>;
 
 // ── Implementation ──────────────────────────────────────────────────────────
 
-const DEFAULT_CHANNEL_CAPACITY: usize = 64;
+/// Capacity of the channels the bus hands out. An agent sizes its single
+/// inbox (#575) with this too, so one inbox holds as much as one subscription
+/// used to.
+pub const DEFAULT_CHANNEL_CAPACITY: usize = 64;
 
 impl EventBus {
     pub fn new(tracer: Option<Tracer>) -> Self {
@@ -78,15 +86,80 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
     ) -> mpsc::Receiver<EventPayload> {
         let (tx, rx) = mpsc::channel(self.channel_capacity);
+        self.subscribe_into(event_name, agent_id, filter, tx);
+        rx
+    }
+
+    /// Register a subscriber that delivers into a caller-owned channel.
+    ///
+    /// An agent points every one of its subscriptions at a single inbox
+    /// (#575), so the bus keeps no per-subscription channel for it and the
+    /// agent's loop has one ordered queue to read.
+    pub fn subscribe_into(
+        &mut self,
+        event_name: &str,
+        agent_id: &str,
+        filter: Option<Spanned<Expr>>,
+        sender: mpsc::Sender<EventPayload>,
+    ) {
+        self.push_subscriber(event_name, agent_id, None, filter, sender);
+    }
+
+    /// Register a subscription identified by a concrete agent instance.
+    ///
+    /// The declaration name in `agent_id` stays what routing and traces use;
+    /// `instance_id` is what `unsubscribe_instance` matches.
+    pub fn subscribe_instance_into(
+        &mut self,
+        event_name: &str,
+        agent_id: &str,
+        instance_id: Uuid,
+        filter: Option<Spanned<Expr>>,
+        sender: mpsc::Sender<EventPayload>,
+    ) {
+        self.push_subscriber(event_name, agent_id, Some(instance_id), filter, sender);
+    }
+
+    fn push_subscriber(
+        &mut self,
+        event_name: &str,
+        agent_id: &str,
+        instance_id: Option<Uuid>,
+        filter: Option<Spanned<Expr>>,
+        sender: mpsc::Sender<EventPayload>,
+    ) {
         self.subscribers
             .entry(event_name.to_string())
             .or_default()
             .push(Subscriber {
                 agent_id: agent_id.to_string(),
+                instance_id,
                 filter,
-                sender: tx,
+                sender,
             });
-        rx
+    }
+
+    /// Remove every subscription belonging to one agent instance (#576).
+    ///
+    /// The warden calls this before awaiting an aborted task or spawning a
+    /// replacement, so a stopped instance receives nothing more even while its
+    /// task is still alive in a synchronous call. Other instances of the same
+    /// declaration keep their subscriptions.
+    pub fn unsubscribe_instance(&mut self, instance_id: &Uuid) {
+        self.subscribers.retain(|_, subs| {
+            subs.retain(|sub| sub.instance_id.as_ref() != Some(instance_id));
+            !subs.is_empty()
+        });
+    }
+
+    /// Forget subscribers whose receiver is gone: a retired agent (#576) or an
+    /// aborted run loop. Without this the bus keeps `try_send`ing into dead
+    /// channels and traces `subscriber disconnected` on every publish.
+    pub fn prune_closed(&mut self) {
+        self.subscribers.retain(|_, subs| {
+            subs.retain(|sub| !sub.sender.is_closed());
+            !subs.is_empty()
+        });
     }
 
     /// Add a routing rule: events from `source_agent` are forwarded to `target_agent`.
@@ -308,6 +381,7 @@ mod tests {
             .or_default()
             .push(Subscriber {
                 agent_id: "agent-a".into(),
+                instance_id: None,
                 filter: None,
                 sender: tx,
             });

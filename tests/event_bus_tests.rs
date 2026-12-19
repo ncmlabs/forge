@@ -818,3 +818,173 @@ async fn agent_handler_emit_is_invisible_when_bus_has_no_tracer() {
          executor's tracer into EventBus::new_shared"
     );
 }
+
+// ── One ordered inbox per agent: subscribe_into + prune_closed (#575, #576) ──
+
+/// The primitive behind #575: several event names pointed at one caller-owned
+/// sender arrive in publish order, with no per-subscription channel to merge.
+#[tokio::test]
+async fn subscribe_into_delivers_several_events_to_one_inbox_in_publish_order() {
+    let mut bus = EventBus::new(None);
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(8);
+
+    bus.subscribe_into("One", "sink", None, tx.clone());
+    bus.subscribe_into("Two", "sink", None, tx.clone());
+    bus.subscribe_into("Three", "sink", None, tx);
+    assert_eq!(bus.subscriber_count("One"), 1);
+    assert_eq!(bus.subscriber_count("Three"), 1);
+
+    assert_eq!(bus.publish(&payload("One", "driver")), 1);
+    assert_eq!(bus.publish(&payload("Two", "driver")), 1);
+    assert_eq!(bus.publish(&payload("Three", "driver")), 1);
+
+    let mut names = Vec::new();
+    while let Ok(event) = inbox.try_recv() {
+        names.push(event.event_name);
+    }
+    assert_eq!(names, vec!["One", "Two", "Three"]);
+}
+
+/// `subscribe` still hands out its own channel — other callers and tests rely
+/// on it — and registers through the same path as `subscribe_into`.
+#[tokio::test]
+async fn subscribe_still_creates_a_fresh_channel_per_subscription() {
+    let mut bus = EventBus::new(None);
+    let mut rx1 = bus.subscribe("MoveEvent", "agent-a", None);
+    let mut rx2 = bus.subscribe("MoveEvent", "agent-b", None);
+    assert_eq!(bus.publish(&payload("MoveEvent", "src")), 2);
+    assert_eq!(rx1.recv().await.unwrap().event_name, "MoveEvent");
+    assert_eq!(rx2.recv().await.unwrap().event_name, "MoveEvent");
+}
+
+/// #576: a retired agent's receiver is dropped; the bus must forget the
+/// subscriber instead of `try_send`ing into a dead channel and tracing
+/// `subscriber disconnected` forever.
+#[tokio::test]
+async fn prune_closed_forgets_subscribers_whose_receiver_is_gone() {
+    let mut bus = EventBus::new(None);
+    let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
+    bus.subscribe_into("Ping", "retired", None, tokio::sync::mpsc::channel(8).0);
+    bus.subscribe_into("Ping", "live", None, live_tx);
+    assert_eq!(bus.subscriber_count("Ping"), 2);
+
+    bus.prune_closed();
+
+    assert_eq!(bus.subscriber_count("Ping"), 1);
+    let info = bus.subscription_info();
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0].agent_id, "live");
+
+    // The survivor still receives, and the publish counts one delivery only.
+    assert_eq!(bus.publish(&payload("Ping", "src")), 1);
+    assert_eq!(live_rx.recv().await.unwrap().event_name, "Ping");
+}
+
+/// Pruning the last subscriber for an event drops the event's entry too, so a
+/// later subscribe starts from an empty list.
+#[tokio::test]
+async fn prune_closed_removes_empty_event_entries() {
+    let mut bus = EventBus::new(None);
+    bus.subscribe_into("Ping", "gone", None, tokio::sync::mpsc::channel(8).0);
+    bus.prune_closed();
+    assert_eq!(bus.subscriber_count("Ping"), 0);
+    assert!(bus.subscription_info().is_empty());
+}
+
+/// #575 DoD: the same event declared twice — one filter accepting, one
+/// rejecting — is handled once per published event, not once per declaration,
+/// because both declarations share the agent's single inbox.
+#[tokio::test]
+async fn duplicate_subscription_handles_one_event_once() {
+    let room_filter = |wanted: &str| {
+        spanned(Expr::BinOp(
+            Box::new(spanned(Expr::FieldAccess(
+                Box::new(spanned(Expr::Ident("event".into()))),
+                spanned("room_id".into()),
+            ))),
+            spanned(BinOp::Eq),
+            Box::new(spanned(Expr::Template(vec![spanned(TemplatePart::Text(
+                wanted.into(),
+            ))]))),
+        ))
+    };
+
+    let mut decl = subscribing_agent("listener", "MoveEvent", Some(room_filter("room-001")));
+    decl.subscriptions.push(spanned(SubscribeDecl {
+        event_name: spanned("MoveEvent".into()),
+        filter: Some(room_filter("room-999")),
+    }));
+    // Count dispatches with a `say` instead of the helper's `give`.
+    decl.handlers[0].node.body = vec![spanned(Stmt::Say(spanned(Expr::Template(vec![spanned(
+        TemplatePart::Text("handled".into()),
+    )]))))];
+
+    let tracer = forge::tracer::Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_event_bus(bus.clone())
+    .await;
+
+    // One subscription on the bus for the name, not one per declaration.
+    assert_eq!(bus.read().await.subscriber_count("MoveEvent"), 1);
+
+    {
+        let bus_guard = bus.read().await;
+        bus_guard.publish(&payload_with_fields(
+            "MoveEvent",
+            "emitter",
+            vec![("room_id", "room-001")],
+        ));
+    }
+    bus.write().await.close();
+    agent.run().await.expect("agent run");
+
+    let handled = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "say" && v["text"] == "handled")
+        .count();
+    assert_eq!(
+        handled, 1,
+        "an event declared twice must be handled once when any filter accepts it"
+    );
+}
+
+/// #575/#576 correction: two instances of one declaration share the same
+/// `agent_id` (the declaration name) but own different inbox channels.
+/// Removing one instance must leave the other subscribed and receiving.
+#[tokio::test]
+async fn unsubscribe_instance_keeps_other_instance_of_same_declaration_subscribed() {
+    let mut bus = EventBus::new(None);
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(8);
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(8);
+    let id_a = uuid::Uuid::new_v4();
+    let id_b = uuid::Uuid::new_v4();
+
+    bus.subscribe_instance_into("Ping", "worker", id_a, None, tx_a);
+    bus.subscribe_instance_into("Ping", "worker", id_b, None, tx_b);
+    assert_eq!(bus.subscriber_count("Ping"), 2);
+
+    bus.unsubscribe_instance(&id_a);
+
+    assert_eq!(
+        bus.subscriber_count("Ping"),
+        1,
+        "unsubscribing one instance removed the other instance of the same declaration"
+    );
+    assert_eq!(bus.publish(&payload("Ping", "src")), 1);
+    assert!(
+        rx_a.try_recv().is_err(),
+        "the removed instance still received an event"
+    );
+    assert_eq!(rx_b.recv().await.unwrap().event_name, "Ping");
+}
