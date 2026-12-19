@@ -979,6 +979,11 @@ impl AgentProcess {
                     break;
                 }
                 Err(e) => {
+                    // Hand the inbox back so `shutdown` drops the receiver
+                    // after draining what the failing handler emitted: the bus
+                    // then sees the channel closed and forgets this agent
+                    // (#576).
+                    self.event_inbox = Some(inbox);
                     // Publish what the failing handler emitted before giving up.
                     self.shutdown("error").await?;
                     return Err(e);
@@ -1000,7 +1005,11 @@ impl AgentProcess {
         }
 
         // Publish what the last handler emitted, close the inbox, let the bus
-        // forget this agent, then trace AgentShutdown (issue #255).
+        // forget this agent, then trace AgentShutdown (issue #255). The inbox
+        // goes back to `self` first: `run()` took it out for the loop, so
+        // `shutdown` must own it again to drop the receiver after the drain,
+        // before `prune_closed` runs (#576).
+        self.event_inbox = Some(inbox);
         self.shutdown(shutdown_reason).await?;
 
         Ok(())

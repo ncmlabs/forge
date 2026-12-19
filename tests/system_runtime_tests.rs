@@ -11,6 +11,7 @@ use forge::config::SystemConfig;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::system::SystemRuntime;
 use forge::tracer::Tracer;
 
@@ -610,6 +611,26 @@ fn says(tracer: &Tracer) -> Vec<String> {
         .collect()
 }
 
+/// Subscriptions for one event name + agent, from the bus's introspection.
+async fn subscription_count(bus: &SharedEventBus, event_name: &str, agent_id: &str) -> usize {
+    bus.read()
+        .await
+        .subscription_info()
+        .iter()
+        .filter(|s| s.event_name == event_name && s.agent_id == agent_id)
+        .count()
+}
+
+/// Publish an event with no fields.
+async fn publish_event(bus: &SharedEventBus, event_name: &str) {
+    bus.read().await.publish(&EventPayload {
+        event_name: event_name.to_string(),
+        args: vec![],
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+}
+
 /// #575: one emitter publishes three event types in sequence; a subscriber to
 /// all three must see them in publish order. Before the fix every subscription
 /// got its own bus channel and its own forwarder task, so the merge order was a
@@ -872,5 +893,84 @@ async fn retiring_from_on_start_publishes_its_emit_and_shuts_down() {
             && v["agent"] == "quitter"
             && v["reason"] == "retire"),
         "the agent that retired from `on start` never traced AgentShutdown"
+    );
+}
+
+/// #576: a subscription must not outlive an agent that retired from an **event**
+/// handler. `run()` moves the inbox out of `self`, so `shutdown`'s
+/// `event_inbox = None` was a no-op and `prune_closed` ran while the receiver
+/// was still alive: the retired agent stayed on the bus, and the next publish
+/// hit its dead channel.
+const RETIRE_FROM_EVENT_HANDLER_SYSTEM: &str = "\
+event Stop
+  n: Number
+
+event Done
+  n: Number
+
+agent listener
+  subscribe Stop
+  subscribe Done
+
+  on Stop(n: Number)
+    retire
+
+  on Done(n: Number)
+    say \"stale delivery\"
+
+agent driver
+  on start
+    emit Stop(n: 1)
+
+system handoff
+  use
+    l: listener
+    d: driver
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_from_an_event_handler_leaves_no_stale_subscription() {
+    let (system_decl, program) = parse_system(RETIRE_FROM_EVENT_HANDLER_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+    let bus = runtime.event_bus().clone();
+
+    // Both agents exit once the listener retires, so `start()` returns only
+    // after the retiring agent's `run()` returned and dropped its inbox.
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after a subscribed agent retired (#576)");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    // A publish after the retire must reach nobody: the bus holds no
+    // subscription for the retired agent, and no delivery addresses a dead
+    // channel.
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "Done").await;
+
+    let stop_subs = subscription_count(&bus, "Stop", "listener").await;
+    let done_subs = subscription_count(&bus, "Done", "listener").await;
+    let disconnected: Vec<String> = tracer
+        .captured_log()
+        .iter()
+        .skip(log_len)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .collect();
+
+    assert!(
+        stop_subs == 0 && done_subs == 0 && disconnected.is_empty(),
+        "a retired agent stayed on the bus: Stop={stop_subs} Done={done_subs}, \
+         delivery failures={disconnected:?}"
     );
 }
