@@ -1,0 +1,20 @@
+# Budget probe config (#584). `[llm.budget]` is what the probe is about; the
+# priced mock provider makes six calls exceed it many times over without a real
+# provider. `max_cost_usd` is 0.001 and every priced mock call costs about 0.01,
+# so the limit is passed on the first call if anything enforced it.
+
+[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = 0.001
+max_total_tokens = 100
+alert_at_pct = 10
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[providers.mock.capabilities]
+cost_per_1k_input = 1.0
+cost_per_1k_output = 1.0

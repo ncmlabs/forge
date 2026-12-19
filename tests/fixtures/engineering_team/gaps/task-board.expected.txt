@@ -1,0 +1,7 @@
+item=T1 worker=w1 verdict=granted
+item=T1 worker=w2 verdict=rejected
+item=T1 worker=w1 state=done
+item=T2 worker=w2 verdict=granted
+lease=expired item=T2 owner=w2
+ownership=T1:w1:done
+ownership=T2:w2:expired

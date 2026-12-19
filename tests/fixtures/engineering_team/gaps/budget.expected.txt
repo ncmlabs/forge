@@ -1,0 +1,8 @@
+call=1 verdict=sure
+call=2 verdict=sure
+call=3 verdict=sure
+call=4 verdict=sure
+call=5 verdict=sure
+call=6 verdict=sure
+calls=6
+budget_reactions=0

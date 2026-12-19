@@ -1,0 +1,48 @@
+# Budget probe (#584): budget.config.toml declares `[llm.budget]` and prices
+# the mock provider, but the parsed limit never reaches dispatch. Six mock calls
+# exceed it many times over and nothing happens: no error, no warden `on budget`
+# action, exit 0. The caller needed the limit wired into the call path — a
+# refusal, or a budget failure published so the warden's `on budget` can fire;
+# today it only reacts to a signal that nothing raises.
+
+use
+  llm.reason
+
+event BudgetReaction
+  detail: Text
+
+task probe_call
+  needs i: Number
+  do
+    verdict = reason "budget probe call {i}: is revision A2 correct?"
+    when verdict.sure -> say "call={i} verdict=sure"
+    when verdict.unsure -> say "call={i} verdict=unsure"
+    else -> say "call={i} verdict=unreliable"
+
+agent caller
+  memory
+    calls: Number
+    reactions: Number
+  subscribe BudgetReaction
+  on BudgetReaction(detail: Text)
+    memory.reactions = memory.reactions + 1
+  on start
+    for i in [1, 2, 3, 4, 5, 6]
+      probe_call(i)
+      memory.calls = memory.calls + 1
+    say "calls={memory.calls}"
+    say "budget_reactions={memory.reactions}"
+    retire
+
+warden foreman
+  manages [caller]
+  on budget: downgrade, self
+  on stuck: nudge, self
+  on crash: restart, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on timeout: restart, self
+
+system budget
+  use
+    caller: caller
