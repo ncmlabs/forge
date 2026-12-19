@@ -958,3 +958,33 @@ async fn duplicate_subscription_handles_one_event_once() {
         "an event declared twice must be handled once when any filter accepts it"
     );
 }
+
+/// #575/#576 correction: two instances of one declaration share the same
+/// `agent_id` (the declaration name) but own different inbox channels.
+/// Removing one instance must leave the other subscribed and receiving.
+#[tokio::test]
+async fn unsubscribe_instance_keeps_other_instance_of_same_declaration_subscribed() {
+    let mut bus = EventBus::new(None);
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(8);
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(8);
+    let id_a = uuid::Uuid::new_v4();
+    let id_b = uuid::Uuid::new_v4();
+
+    bus.subscribe_instance_into("Ping", "worker", id_a, None, tx_a);
+    bus.subscribe_instance_into("Ping", "worker", id_b, None, tx_b);
+    assert_eq!(bus.subscriber_count("Ping"), 2);
+
+    bus.unsubscribe_instance(&id_a);
+
+    assert_eq!(
+        bus.subscriber_count("Ping"),
+        1,
+        "unsubscribing one instance removed the other instance of the same declaration"
+    );
+    assert_eq!(bus.publish(&payload("Ping", "src")), 1);
+    assert!(
+        rx_a.try_recv().is_err(),
+        "the removed instance still received an event"
+    );
+    assert_eq!(rx_b.recv().await.unwrap().event_name, "Ping");
+}

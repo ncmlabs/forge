@@ -13,7 +13,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
-use forge::runtime::agent::AgentSignal;
+use forge::runtime::agent::{AgentProcess, AgentSignal};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::warded::WardedRuntime;
 use forge::runtime::warden::*;
@@ -1446,4 +1446,271 @@ async fn scope_all_restart_leaves_one_subscription_per_event_for_a_bystander() {
     );
 
     warden.abort();
+}
+
+// ── Same declaration, two instances: stopping one keeps the other (#576) ────
+
+/// Two live instances of one declaration share the declaration name on the
+/// bus. Escalating the supervised instance must remove only its subscriptions:
+/// the other instance stays alive, subscribed, and still handles a later event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_supervised_instance_keeps_other_instance_subscribed_and_alive() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(ping_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![stuck_escalate_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let mut twin = AgentProcess::new(
+        ping_agent("worker"),
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        make_program(vec![]),
+        None,
+        None,
+        None,
+    )
+    .with_event_bus(bus.clone())
+    .await;
+    let twin_handle = tokio::spawn(async move { twin.run().await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && subscription_count(&bus, "ping", "worker").await < 2
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        subscription_count(&bus, "ping", "worker").await,
+        2,
+        "the supervised instance and its twin did not both subscribe"
+    );
+
+    signals
+        .send(AgentSignal::Stuck {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !degraded(&tracer, "worker") {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        degraded(&tracer, "worker"),
+        "the warden never escalated 'worker'"
+    );
+
+    assert_eq!(
+        subscription_count(&bus, "ping", "worker").await,
+        1,
+        "stopping the supervised instance removed the same-declaration instance's subscription"
+    );
+    assert!(
+        !twin_handle.is_finished(),
+        "stopping the supervised instance closed the same-declaration instance's inbox"
+    );
+
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "ping").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && !tracer
+            .captured_log()
+            .iter()
+            .skip(log_len)
+            .any(|(name, v)| name == "say" && v["text"] == "pong")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .skip(log_len)
+            .any(|(name, v)| name == "say" && v["text"] == "pong"),
+        "the remaining same-declaration instance did not handle the later event"
+    );
+
+    warden.abort();
+    twin_handle.abort();
+}
+
+/// Build a declaration that handles `trigger` with a reason call (so a
+/// panicking provider crashes only the supervised instance) and says "pong"
+/// on `ping`.
+fn reason_and_ping_agent(name: &str) -> AgentDecl {
+    let mut decl = reason_agent(name, "trigger");
+    decl.subscriptions.push(sp(SubscribeDecl {
+        event_name: sp("ping".to_string()),
+        filter: None,
+    }));
+    decl.handlers.push(sp(OnHandler {
+        event: sp("ping".to_string()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+            TemplatePart::Text("pong".to_string()),
+        )]))))],
+    }));
+    decl
+}
+
+fn mock_provider_registry() -> Arc<ProviderRegistry> {
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(MockProvider::new("mock").with_default("mock response")),
+    );
+    Arc::new(registry)
+}
+
+/// Crashing the supervised instance must likewise leave a same-declaration
+/// instance alive and subscribed: the crash cleanup forgets only the crashed
+/// instance's subscriptions, not every instance sharing the declaration name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crashing_supervised_instance_keeps_other_instance_subscribed_and_alive() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(reason_and_ping_agent(
+        "worker",
+    )))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["worker"],
+            vec![WardPolicy {
+                failure_type: sp(FailureType::Crash),
+                response: sp(WardResponse::Escalate),
+                scope: sp(WardScope::This),
+                after_clauses: vec![],
+            }],
+            None,
+        ),
+        &program,
+        panic_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let instances = runtime.instance_registry().clone();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // The twin uses the same declaration but a provider that does not panic.
+    let mut twin = AgentProcess::new(
+        reason_and_ping_agent("worker"),
+        None,
+        mock_provider_registry(),
+        Some(tracer.clone()),
+        make_program(vec![]),
+        None,
+        None,
+        None,
+    )
+    .with_event_bus(bus.clone())
+    .await;
+    let twin_handle = tokio::spawn(async move { twin.run().await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && (subscription_count(&bus, "trigger", "worker").await < 2
+            || subscription_count(&bus, "ping", "worker").await < 2)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        subscription_count(&bus, "trigger", "worker").await,
+        2,
+        "the supervised instance and its twin did not both subscribe"
+    );
+
+    publish_trigger(&bus).await;
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("warden timed out");
+    assert!(result.unwrap().is_ok(), "escalation must stop gracefully");
+
+    assert!(
+        instances.read().await.find_by_name("worker").is_empty(),
+        "the crashed supervised instance is still in the registry"
+    );
+    assert_eq!(
+        subscription_count(&bus, "ping", "worker").await,
+        1,
+        "the crashed instance's cleanup removed its same-declaration twin's subscription"
+    );
+    assert!(
+        !twin_handle.is_finished(),
+        "the crashed instance's cleanup closed its same-declaration twin's inbox"
+    );
+
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "ping").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && !tracer
+            .captured_log()
+            .iter()
+            .skip(log_len)
+            .any(|(name, v)| name == "say" && v["text"] == "pong")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .skip(log_len)
+            .any(|(name, v)| name == "say" && v["text"] == "pong"),
+        "the remaining same-declaration instance did not handle the later event"
+    );
+
+    twin_handle.abort();
+}
+
+/// A supervised agent that retires cleanly must lose its instance registry
+/// entry when the monitoring loop sees the normal exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_agent_leaves_no_instance_registry_entry() {
+    let mut decl = simple_agent("worker");
+    decl.handlers = vec![sp(OnHandler {
+        event: sp("start".to_string()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![sp(Stmt::Retire(Box::new(RetireStmt {
+            target: None,
+            knowledge_export: None,
+        })))],
+    })];
+    let program = make_program(vec![TopLevel::Agent(Box::new(decl))]);
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![], None),
+        &program,
+        mock_registry(),
+        None,
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let instances = runtime.instance_registry().clone();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), runtime.run()).await;
+    assert!(result.is_ok(), "warden timed out waiting for retired agent");
+    assert!(result.unwrap().is_ok(), "warden returned error");
+    assert!(
+        instances.read().await.find_by_name("worker").is_empty(),
+        "a retired agent is still listed in the instance registry"
+    );
 }

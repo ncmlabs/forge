@@ -362,14 +362,17 @@ impl WardedRuntime {
             process = process.with_start_gate(gate.clone());
         }
 
-        process = process.with_event_bus(self.event_bus.clone()).await;
-
         let context_ref = process.context().clone();
         let instance_id =
             self.instance_registry
                 .write()
                 .await
                 .register_with_context(name, None, context_ref);
+
+        process = process
+            .with_instance_id(instance_id)
+            .with_event_bus(self.event_bus.clone())
+            .await;
 
         let handle = tokio::spawn(async move { process.run().await });
 
@@ -404,7 +407,10 @@ impl WardedRuntime {
                     .write()
                     .await
                     .unregister(&agent.instance_id);
-                self.event_bus.write().await.unsubscribe_agent(name);
+                self.event_bus
+                    .write()
+                    .await
+                    .unsubscribe_instance(&agent.instance_id);
                 agent.handle.abort();
                 stopped.push((name.clone(), agent.handle));
             }
@@ -437,9 +443,12 @@ impl WardedRuntime {
     /// Forget a finished instance when its task exits: remove it from the
     /// instance registry and drop its bus subscriptions, before the failure
     /// policy runs (#576).
-    async fn forget_finished_instance(&mut self, name: &str, instance_id: &Uuid) {
+    async fn forget_finished_instance(&mut self, instance_id: &Uuid) {
         self.instance_registry.write().await.unregister(instance_id);
-        self.event_bus.write().await.unsubscribe_agent(name);
+        self.event_bus
+            .write()
+            .await
+            .unsubscribe_instance(instance_id);
     }
 
     /// The main monitoring loop.
@@ -513,10 +522,10 @@ impl WardedRuntime {
                     match result {
                         Ok(Ok(())) => {
                             // Normal exit — agent finished cleanly
-                            self.agents.remove(&name);
+                            self.forget_finished_instance(&instance_id).await;
                         }
                         Ok(Err(runtime_err)) => {
-                            self.forget_finished_instance(&name, &instance_id).await;
+                            self.forget_finished_instance(&instance_id).await;
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
@@ -525,7 +534,7 @@ impl WardedRuntime {
                             self.handle_signal(fs).await?;
                         }
                         Err(join_err) => {
-                            self.forget_finished_instance(&name, &instance_id).await;
+                            self.forget_finished_instance(&instance_id).await;
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
