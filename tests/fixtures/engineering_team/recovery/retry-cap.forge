@@ -1,0 +1,32 @@
+# Retry cap probe (issue #579). The worker crashes on every turn, so the
+# warden's `max_retries 2 per 10s then escalate` trips its circuit breaker.
+# After the trip the warden stops the agents, marks them degraded and then
+# probes the half-open circuit every cooldown cycle forever: `then escalate`
+# is parsed and ignored, so the run never reaches a terminal state and never
+# exits. A caller needed one terminal `Escalate` ward action at the cap plus
+# a worded exit instead of an unbounded probe loop.
+
+event Probe
+  n: Number
+
+agent worker
+  subscribe Probe
+  on start
+    emit Probe(n: 1)
+  on Probe(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+warden foreman
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 10s then escalate
+
+system breaker
+  use
+    work: worker

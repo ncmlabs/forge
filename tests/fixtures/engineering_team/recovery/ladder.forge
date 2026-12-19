@@ -1,0 +1,56 @@
+# Warden escalation ladder (#584). The worker always crashes: the warden
+# restarts it once (rung 1), then escalates and removes it from supervision
+# (rung 2). The coordinator re-dispatches one attempt per worker boot and
+# retires after the second recorded failure. A warden action is trace-only:
+# nothing publishes Restart or Escalate on the bus, so the coordinator cannot
+# subscribe to its own recovery and infers the escalation from the failures.
+
+event Work
+  attempt: Number
+
+event Boot
+  attempt: Number
+
+event Failed
+  attempt: Number
+
+agent coordinator
+  memory
+    dispatches: Number
+  subscribe Boot
+  subscribe Failed
+  on Boot(attempt: Number)
+    memory.dispatches = memory.dispatches + 1
+    emit Work(attempt: memory.dispatches)
+    say "dispatch={memory.dispatches}"
+  on Failed(attempt: Number)
+    say "failed={attempt}"
+    if attempt >= 2
+      say "stop=ladder_escalation_inferred"
+      retire
+
+agent worker
+  subscribe Work
+  subscribe Failed
+  on start
+    emit Boot(attempt: 1)
+  on Work(attempt: Number)
+    emit Failed(attempt: attempt)
+  on Failed(attempt: Number)
+    requires attempt < 0 on fail: crash
+    say "worker=finished"
+
+warden foreman
+  manages [worker]
+  on crash: restart, self
+    after 2: escalate
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system ladder
+  use
+    coord: coordinator
+    work: worker
