@@ -2,8 +2,9 @@
 # claim, rejects the second, and expires a granted claim whose owner goes
 # silent using a lease timer. Requests and replies are chained through
 # acknowledgements, so the verdict never depends on two publishers racing.
-# Today's FORGE gives this board no durability: `forge run` opens no storage, so
-# the claim table dies with the process and a timer is in-process only.
+# Today's FORGE gives this board no durability: `forge run` opens no agent-state
+# storage, so the claim table dies with the process and a timer is in-process
+# only.
 
 event Claim
   item: Text

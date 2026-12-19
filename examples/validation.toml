@@ -436,4 +436,3 @@ config = "tests/fixtures/engineering_team/gaps/budget.config.toml"
 name = "engineering team gap: claimable task board (#584)"
 paths = ["tests/fixtures/engineering_team/gaps/task-board.forge"]
 check = "ok"
-run = "mock"
