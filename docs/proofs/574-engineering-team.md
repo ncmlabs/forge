@@ -45,9 +45,9 @@ The worked example in `tests/fixtures/engineering_team/team.forge` is:
    `.sure`; the coordinator rejects it as `failed_check` and the objective
    stays unverified. The implementer crashes on that rejection, the warden
    restarts it once, and the coordinator dispatches attempt 2 from memory.
-3. `A2` passes the check; during the package-B cycle the reviewer's old `A1`
-   approval is re-asserted twice and both are rejected as `stale` by an
-   explicit revision comparison. `B1` passes, and the objective becomes
+3. `A2` passes the check; during the package-B cycle the reviewer re-asserts
+   its approval of `A2` twice, after `B1` has become the current revision,
+   and both are rejected as `stale` by an explicit revision comparison. `B1` passes, and the objective becomes
    verified only after both packages are verified.
 4. Closeout is requested twice; the second request is rejected as `duplicate`
    by an explicit completion count plus lifecycle comparison, because a failed
@@ -76,15 +76,18 @@ golden file.
 
 ## 3. Capability matrix
 
+The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
+#550, #575 and #576, which this proof branch carries.
+
 | Capability | Status | Evidence file | Command | Observed | Issue |
 | --- | --- | --- | --- | --- | --- |
 | Direct use of an unchecked command result is rejected | language-enforced | `tests/fixtures/engineering_team/errors/unchecked-command.forge` | `forge check tests/fixtures/engineering_team/errors/unchecked-command.forge` | Exit 1 with `E150`: command result `check` used before checking `check.success` | #484 |
-| A failed deterministic check keeps the outcome unverified even when the reviewer is sure | language-enforced | `tests/fixtures/engineering_team/verification.forge` | `FORGE_MOCK=1 forge run tests/fixtures/engineering_team/verification.forge --json` | `check failed + reviewer sure -> unverified`; `check passed + reviewer sure -> verified` | #484 |
+| A failed deterministic check keeps the outcome unverified even when the reviewer is sure | language-enforced that the result is checked; the honest branch is application logic (see `gaps/gate-branch.forge`) | `tests/fixtures/engineering_team/verification.forge` | `FORGE_MOCK=1 forge run tests/fixtures/engineering_team/verification.forge --json` | `check failed + reviewer sure -> unverified`; `check passed + reviewer sure -> verified` | #484 |
 | Transitions need an exact lifecycle guard and a declared edge | language-enforced | `tests/fixtures/engineering_team/errors/unguarded-transition.forge` and `tests/fixtures/engineering_team/errors/illegal-transition.forge` | `forge check` on both files | Exit 1: `E044` unguarded transition and `E045` illegal `reviewing -> completed` | — |
 | Ordered inbox, retire/shutdown and system output in `--json` | language-enforced | `tests/fixtures/engineering_team/team.forge` | `FORGE_MOCK=1 FORGE_TRACE=1 forge run tests/fixtures/engineering_team/team.forge --json` from a temp cwd containing `artifacts/` and a seeded `ks` store | Exit 0; record in `data.output`; all agents retire and the system exits; trace has one warden Restart, zero `subscriber disconnected`, zero `channel full` | #575, #576, #550 |
 | Restart on first crash, then escalation on the ladder | language-enforced | `tests/fixtures/engineering_team/recovery/ladder.forge` | `bash tests/fixtures/engineering_team/recovery/ladder.steps.txt` | Exit 0; `crash_restart=1`, `crash_escalate=1`, `subscriber_disconnected=0` | — |
 | Recall is filtered by `project_id` | language-enforced | `tests/fixtures/engineering_team/knowledge/other-scope.forge` and `tests/fixtures/engineering_team/knowledge/recall.forge` | `FORGE_MOCK=1 forge run tests/fixtures/engineering_team/knowledge/recall.forge --json` after seeding | Package A recall: `marker=yes`, `other=no`; package B recall: `own=yes`, `marker=no` | — |
-| Approval of a superseded revision is rejected | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `rejected=stale:2`; both re-assertions of the old `A1` approval are turned away by explicit revision comparison | — |
+| Approval of a superseded revision is rejected | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `rejected=stale:2`; both re-assertions of the `A2` approval, made after `B1` became current, are turned away by explicit revision comparison | — |
 | Both packages must be verified before the objective is verified | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `verified=A:A2,B:B1`; objective advances only once both packages are recorded verified | — |
 | Duplicate closeout is rejected | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `completions=1`, `duplicate:1`; explicit completion count plus lifecycle comparison, because a failed `requires` cannot publish an event | — |
 | Cross-publisher ordering and audit bookkeeping | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `ProposedAck` and `ObjectiveVerified` acknowledgements order the exchange; `audit_matches_coordinator=true`; `attempts=A:2,B:1` | — |
