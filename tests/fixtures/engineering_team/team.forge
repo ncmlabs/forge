@@ -38,7 +38,10 @@
 #   by an explicit comparison, and the snapshot is published once that duplicate
 #   is recorded, so no count is still moving when the auditor prints.
 #
-# Known limit: a failing B1 check retries B until the warden escalates, and the coordinator cannot observe that escalation, so the run ends without a record.
+# Known limit: a package whose check never passes makes the worker crash until
+# the warden escalates and removes it. The coordinator cannot observe that
+# escalation, so the other agents keep waiting for Shutdown: the run prints no
+# record and does not exit by itself; it has to be ended from outside.
 #
 # Recall travels as text, never as prompt: the researcher's answer carries the
 # recalled finding, the coordinator puts it in package A's Work only (package B
