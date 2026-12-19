@@ -13,7 +13,7 @@
 #   implementer — proposes A1 (still a draft), crashes on the failed-check
 #                 rejection, proposes A2 after the warden restart, then B1
 #   reviewer    — runs the real check command on the revision file and repeats
-#                 the one verdict the coordinator never confirmed
+#                 its last approval until the coordinator verifies a successor
 #   auditor     — rebuilds the story from events, prints the record, compares
 #                 it with the coordinator's snapshot, shuts the team down
 #
@@ -24,17 +24,26 @@
 #   The implementer crashes on that rejection (a separate handler, so the
 #   rejection is published first); the warden restarts it once, the coordinator
 #   dispatches attempt 2 out of its own memory — the pkg-a recall survives the
-#   crash — and A2 passes the check.
-#   Each later review cycle re-asserts the still-unconfirmed A1 verdict, which
-#   by then names a revision the retry superseded: two more rejections, both
-#   caused by the revision mismatch.
-#   B1 passes the check, the objective becomes verified, and the requester asks
-#   for closeout twice because closeout has no delivery ack; the lifecycle
-#   guard rejects the second request as a duplicate, and the snapshot is
-#   published once that duplicate is recorded, so no count is still moving.
+#   crash — and A2 passes the check, so the reviewer's first approval is A2.
+#   The B1 cycle re-asserts that A2 approval twice and A2 is current no more:
+#   both re-assertions are approvals, check passed and reviewer sure, for a
+#   revision that was superseded, so both are rejected as stale, and only that
+#   comparison turns them away — a failed or unsure verdict would be a
+#   different rejection entirely.
+#   B1 passes the check and the objective becomes verified only once both
+#   packages are verified, so a draft B1 cannot close the objective out. The
+#   requester asks for closeout twice because closeout has no delivery ack; the
+#   second request is rejected as a duplicate by an explicit comparison, and the
+#   snapshot is published once that duplicate is recorded, so no count is still
+#   moving when the auditor prints.
 #
-# One naming note: the plan's `Rejected(reason)` field is spelled `cause` here,
-# because `reason` is a reserved keyword and cannot be an event field name.
+# Two shapes are deliberate here. The plan's `Rejected(reason)` field is spelled
+# `cause`, because `reason` is a reserved keyword and cannot be an event field
+# name. And a failed `requires` cannot publish an event (fail policies are
+# silent|log|escalate|crash|give) while a `requires` cannot sit inside an `if`
+# body, so the duplicate closeout is rejected by an explicit comparison in the
+# handler and `transition to completed` is guarded in its own handler, where the
+# exact `requires lifecycle == verified` holds.
 #
 # The reviewer's check is a real command on the revision file: it passes only
 # for a revision that is marked ready. The proof runs in a scratch root that
@@ -127,16 +136,6 @@ pure recalled_marker
   do
     give text.contains("ZX-MARKER-574")
 
-# A guard failure can only `give`; the duplicate rejection is emitted from this
-# pure helper, so the lifecycle guard is what rejects the second closeout and
-# the rejection still reaches the event bus.
-pure duplicate_closeout
-  needs objective: Text
-  gives Text
-  do
-    emit Rejected(objective: objective, package: "", attempt: 0, revision: "", cause: "duplicate")
-    give "duplicate"
-
 # One formatter for both sides of the comparison: the coordinator reports its
 # memory, the auditor reports what it counted, and identical facts have to
 # render identically.
@@ -149,7 +148,8 @@ task record_text
 # One real review of one revision: the check command decides `check_passed`,
 # never the oracle (#484/E150), which only reports how sure it is. A review is
 # emitted from inside the confidence dispatch, which is the only place a
-# confidence level can be read.
+# confidence level can be read. The revision comes back as the result only when
+# the command passed it: a failed check is never an approval.
 task review_revision
   needs objective: Text, package: Text, attempt: Number, revision: Text
   gives Text
@@ -161,7 +161,9 @@ task review_revision
       passed = true
     when verdict.sure -> emit Reviewed(objective: objective, package: package, attempt: attempt, revision: revision, check_passed: passed, reviewer_sure: true)
     else -> emit Reviewed(objective: objective, package: package, attempt: attempt, revision: revision, check_passed: passed, reviewer_sure: false)
-    give "reviewed {revision}"
+    if passed
+      give revision
+    give ""
 
 agent coordinator
   lifecycle: ObjectivePhase
@@ -185,6 +187,7 @@ agent coordinator
   subscribe Verified
   subscribe Rejected
   subscribe CloseoutRequested
+  subscribe Completed
   subscribe Shutdown
   on start
     requires lifecycle == open on fail: give "already-started"
@@ -231,17 +234,18 @@ agent coordinator
     else
       emit Rejected(objective: objective, package: package, attempt: attempt, revision: revision, cause: "failed_check")
 
-  # The verification it just published is also what advances its own lifecycle.
-  # Package B's verification arrives when the objective is already verified, and
-  # that is not a state change.
+  # The verification it just published is also what advances its own lifecycle,
+  # but only once both packages are verified: a verified A alone leaves the
+  # objective unverified, so the closeout below cannot close it out early.
   on Verified(objective: Text, package: Text, attempt: Number, revision: Text)
     requires lifecycle == reviewing on fail: silent
-    transition to verified
+    if memory.verified_a != "" and memory.verified_b != ""
+      transition to verified
 
-  # Rejections are counted where they are published, including the duplicate
-  # that the closeout guard emitted from a pure helper. The duplicate closeout
-  # is the last event of the run, so every count is final when it is counted:
-  # that is why the snapshot is published from this handler.
+  # Rejections are counted where they are published, including the duplicate the
+  # closeout handler rejected. The duplicate closeout is the last event of the
+  # run, so every count is final when it is counted: that is why the snapshot is
+  # published from this handler.
   on Rejected(objective: Text, package: Text, attempt: Number, revision: Text, cause: Text)
     if cause == "stale"
       memory.stale = memory.stale + 1
@@ -251,12 +255,24 @@ agent coordinator
       memory.duplicate = memory.duplicate + 1
       emit Snapshot(objective: objective, record: record_text(memory.attempts_a, memory.attempts_b, memory.verified_a, memory.verified_b, memory.stale, memory.failed_check, memory.duplicate, memory.completions, memory.recalled_a, memory.recalled_b))
 
-  # A second closeout request arrives when the objective is already completed:
-  # the lifecycle guard is what rejects it, as a duplicate.
+  # A request is answered by the completion count: a second request finds the
+  # count already at one and is rejected as a duplicate. The count is written
+  # here, before any event round-trips, so the second request sees it whatever
+  # the order the two requests are handled in — testing the lifecycle here
+  # instead would depend on this agent's own `Completed` having come back
+  # through the bus first.
   on CloseoutRequested(objective: Text)
-    requires lifecycle == verified on fail: give duplicate_closeout(objective)
-    memory.completions = memory.completions + 1
-    emit Completed(objective: objective)
+    if memory.completions != 0
+      emit Rejected(objective: objective, package: "", attempt: 0, revision: "", cause: "duplicate")
+    if memory.completions == 0 and lifecycle == verified
+      memory.completions = memory.completions + 1
+      emit Completed(objective: objective)
+
+  # The only transition into the final state, guarded by the exact lifecycle
+  # condition. The objective is verified by then, because `on Verified` only
+  # advances once both packages are verified.
+  on Completed(objective: Text)
+    requires lifecycle == verified on fail: silent
     transition to completed
 
   on Shutdown(objective: Text)
@@ -314,25 +330,25 @@ agent implementer
 
 agent reviewer
   memory
-    outstanding: Text
-    outstanding_package: Text
-    outstanding_attempt: Number
+    approved: Text
+    approved_package: Text
+    approved_attempt: Number
   subscribe ProposedAck
   subscribe Shutdown
-  # A review has no delivery ack either, so every review cycle re-reviews the
-  # oldest revision the coordinator never confirmed, then reviews the revision
-  # that was just acked. Scalar memory holds one such revision; nothing here
-  # confirms A1 (the coordinator rejects it instead of verifying it), so it is
-  # re-reviewed before A2 and again before B1 — both times against a revision
-  # that is no longer current.
+  # Only a revision whose check passed is stored, and nothing here confirms an
+  # approval directly, so the last approval is re-asserted on every later cycle
+  # until a review replaces it. A re-assertion has no delivery ack either, so it
+  # is published twice, exactly like the closeout request. A1 fails its check,
+  # so the first stored approval is A2; on the B1 cycle that A2 approval is
+  # re-asserted twice, and A2 is no longer current by then.
   on ProposedAck(objective: Text, package: Text, attempt: Number, revision: Text)
-    if memory.outstanding != ""
-      review_revision(objective, memory.outstanding_package, memory.outstanding_attempt, memory.outstanding)
-    review_revision(objective, package, attempt, revision)
-    if memory.outstanding == ""
-      memory.outstanding = revision
-      memory.outstanding_package = package
-      memory.outstanding_attempt = attempt
+    if memory.approved != ""
+      review_revision(objective, memory.approved_package, memory.approved_attempt, memory.approved)
+      review_revision(objective, memory.approved_package, memory.approved_attempt, memory.approved)
+    memory.approved = review_revision(objective, package, attempt, revision)
+    if memory.approved != ""
+      memory.approved_package = package
+      memory.approved_attempt = attempt
   on Shutdown(objective: Text)
     retire
 
