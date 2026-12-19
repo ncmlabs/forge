@@ -266,6 +266,90 @@ fn run_json_spawned_child_say_lands_in_data_output() {
 }
 
 #[test]
+fn run_json_system_agents_say_lands_in_data_output() {
+    // tests/fixtures/system_say.forge has no `fn main`: the only output comes
+    // from a system's agents (one unsupervised, one warden-managed). Both
+    // `say` lines must land in the run record, and stdout stays one JSON
+    // document (#550).
+    let output = forge_env(
+        &["run", "--json", "tests/fixtures/system_say.forge"],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    assert_eq!(doc["status"], "success");
+    let lines = doc["data"]["output"].as_array().expect("output array");
+    assert_eq!(lines.len(), 2, "each agent says exactly once: {doc}");
+    assert!(lines.iter().any(|l| l == "LONER-SAYS"), "{doc}");
+    assert!(lines.iter().any(|l| l == "GUARDED-SAYS"), "{doc}");
+    assert_eq!(doc["cost"], 0.0);
+}
+
+#[test]
+fn run_system_agents_say_prints_once_without_false_warning() {
+    // Human mode: each `say` line appears exactly once on stdout, and the
+    // system run no longer claims to have produced nothing observable (#550).
+    let output = forge_env(
+        &["run", "tests/fixtures/system_say.forge"],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("LONER-SAYS").count(),
+        1,
+        "unsupervised agent line must print once: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("GUARDED-SAYS").count(),
+        1,
+        "warden-managed agent line must print once: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("without any observable output"),
+        "false warning fired: {stderr}"
+    );
+}
+
+#[test]
+fn run_json_system_agents_spend_lands_in_cost_and_summary() {
+    // Both agents in tests/fixtures/system_say.forge reason on start — one
+    // built by the unsupervised path, one by the warden path. Their spend
+    // must reach the run's cost tracker and summary (#550).
+    let dir = temp_dir("system-cost");
+    let config = priced_mock_config(&dir);
+    let output = forge_env(
+        &["run", "--json", "tests/fixtures/system_say.forge"],
+        &[("FORGE_CONFIG", &config)],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    let summary = &doc["data"]["summary"];
+    // Exactly the two agents. `llm_calls` is traced, not billed: it only shows
+    // both agents ran.
+    assert_eq!(
+        summary["llm_calls"].as_u64(),
+        Some(2),
+        "both system agents' LLM calls must be counted: {doc}"
+    );
+    // The fixture's two agents spend 3+4 tokens in and 3+3 out. These exact
+    // totals are what fail if either spawn path drops the cost tracker (#550).
+    assert_eq!(summary["tokens_in"].as_u64(), Some(7), "{doc}");
+    assert_eq!(summary["tokens_out"].as_u64(), Some(6), "{doc}");
+    assert!(
+        doc["cost"].as_f64().unwrap() > 0.0,
+        "system agent spend must land in the envelope cost: {doc}"
+    );
+    assert_eq!(
+        summary["cost_usd"].as_f64().unwrap(),
+        doc["cost"].as_f64().unwrap(),
+        "data.summary.cost_usd must match the envelope cost: {doc}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_json_pool_worker_spend_lands_in_cost() {
     let dir = temp_dir("pool-cost");
     let config = priced_mock_config(&dir);

@@ -275,6 +275,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A system's agents wrote into private buffers instead of the run record
+  (#550): `TaskExecutor::run` never handed `SystemRuntime` the shared `say`
+  buffer, stdout echo flag or cost tracker, so for a program whose work happens
+  in a `system` the `--json` envelope had `data.output: []` (and the lines
+  leaked to stdout instead), system agent LLM spend was missing from `cost` and
+  `data.summary`, and `forge run` warned `program completed without any
+  observable output`. A system now inherits all three, supervised and
+  unsupervised agents alike, including warden restarts; `serve` and other
+  callers that never call the new builder keep their previous behaviour.
 - A system subscribes every agent before any `on start` runs (#545): `run()`
   waits on a start gate that `System::start` opens once all supervised and
   unsupervised agents are spawned, so an `on start` emit reaches a subscriber
