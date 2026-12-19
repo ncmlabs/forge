@@ -1,10 +1,9 @@
 # Persistence across processes (#578, #584). Under `forge send` with
 # FORGE_STORAGE_ROOT, `memory persistent` and a non-terminal lifecycle state
 # survive a fresh process, but a terminal state is written and then dropped on
-# restore: the next process rewinds to `waiting` and accepts a second
-# objective. `forge run` opens no storage: it restores nothing, writes nothing.
-# A caller needed the restore to accept any declared state. Every `give` and
-# `say` prints the lifecycle bound at dispatch time, before its own transition.
+# restore: the next process rewinds to `waiting` and takes a second objective.
+# `forge run` opens no storage, so it restores nothing and writes nothing. A
+# caller needed the restore to accept any declared state.
 
 states Coord
   waiting -> open
