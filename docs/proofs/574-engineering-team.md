@@ -116,12 +116,12 @@ The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
 | Gate bypass through alias, parameter and template | gap | `tests/fixtures/engineering_team/gaps/gate-alias.forge`, `tests/fixtures/engineering_team/gaps/gate-parameter.forge` and `tests/fixtures/engineering_team/gaps/gate-template.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run <file> --json` and `forge test <file> --expect <expected>` | `forge check` exits 0 for all three; each run prints `verified` despite the failed command | #577 |
 | Terminal lifecycle state is dropped on restore | gap | `tests/fixtures/engineering_team/recovery/resume.forge` | `forge check tests/fixtures/engineering_team/recovery/resume.forge` and `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` | Check exits 2 with only `W041`; transcript reports `lifecycle_before=waiting` after `CLOSED` and allows `OPENED\|objective=O2`; only the memory guard reports `ALREADY_COMPLETED\|completions=1` | #578 |
 | `max_retries ... then escalate` terminates | gap | `tests/fixtures/engineering_team/recovery/retry-cap.forge` | `bash tests/fixtures/engineering_team/recovery/retry-cap.steps.txt` | `exit=124` (killed by timeout); `restarts_before_the_trip=2`, `terminal_escalations=0`, `probe_cycles_started=3`, `probes_died_retrying=2` | #579 |
-| Configured budget is enforced | gap | `tests/fixtures/engineering_team/gaps/budget.forge` and `tests/fixtures/engineering_team/gaps/budget.config.toml` | `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Exit 0; `data.output` matches `budget.expected.txt`; `cost_usd=0.08399999886751175` against `limit_usd=0.001` (`over_limit=yes`); `warden_events=0`, `budget_actions=0` | none filed |
-| Recall has a caller-chosen bound | gap | `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt` | Copy to a temporary `.forge` file and `forge check` | Exit 1 with `E001` parse error at `recall "{q}" limit 2` | none filed |
-| Corrected knowledge supersedes the old entry and scope is access control | gap | `tests/fixtures/engineering_team/knowledge/same-scope.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/same-scope.forge --json` | `supersede=none` (both the original and corrected text are returned); `scope=filter` (`project_id` is self-declared, not access control) | none filed |
+| Configured budget is enforced | gap | `tests/fixtures/engineering_team/gaps/budget.forge` and `tests/fixtures/engineering_team/gaps/budget.config.toml` | `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Exit 0; `data.output` matches `budget.expected.txt`; `cost_usd=0.08399999886751175` against `limit_usd=0.001` (`over_limit=yes`); `warden_events=0`, `budget_actions=0` | #602 |
+| Recall has a caller-chosen bound | gap | `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt` | Copy to a temporary `.forge` file and `forge check` | Exit 1 with `E001` parse error at `recall "{q}" limit 2` | #604 |
+| Corrected knowledge supersedes the old entry and scope is access control | gap | `tests/fixtures/engineering_team/knowledge/same-scope.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/same-scope.forge --json` | `supersede=none` (both the original and corrected text are returned); `scope=filter` (`project_id` is self-declared, not access control) | #604 |
 | Run usage matches the trace summary and replay spends nothing | CLI summary and accounting | `tests/fixtures/engineering_team/team.forge` | Team command above and `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge test tests/fixtures/engineering_team/team.forge --json` | Fresh run: 5 `llm_response` trace events sum to `tokens_in=25`, `tokens_out=15`, matching `data.summary` `llm_calls=5`, `tokens_in=25`, `tokens_out=15`; replay: `data.summary` reports `llm_calls=5`, `tokens_in=0`, `tokens_out=0`, `cost_usd=0` | — |
-| Cost, confidence and warden actions are attributable per role and attempt | gap | `tests/fixtures/engineering_team/team.forge` and `tests/fixtures/engineering_team/gaps/budget.forge` | Team command above and `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Summary exposes `cost_usd`, `duration_ms`, `llm_calls`, `tokens_in`, `tokens_out` and confidence min/p50; trace carries `prompt_len` only, no agent instance identity or per-agent cost; warden actions are trace-only | none filed |
-| `forge run` keeps agent-state storage | gap | `tests/fixtures/engineering_team/recovery/resume.forge` and `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` and `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | `forge run` restores nothing and writes nothing (`RUN_RESTORED\|objective=\|verified=\|completions=0\|lifecycle_before=waiting` on both runs); the task board and its lease timer live only in-process | none filed |
+| Cost, confidence and warden actions are attributable per role and attempt | gap | `tests/fixtures/engineering_team/team.forge` and `tests/fixtures/engineering_team/gaps/budget.forge` | Team command above and `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Summary exposes `cost_usd`, `duration_ms`, `llm_calls`, `tokens_in`, `tokens_out` and confidence min/p50; trace carries `prompt_len` only, no agent instance identity or per-agent cost; warden actions are trace-only | #605, #603 |
+| `forge run` keeps agent-state storage | gap | `tests/fixtures/engineering_team/recovery/resume.forge` and `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` and `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | `forge run` restores nothing and writes nothing (`RUN_RESTORED\|objective=\|verified=\|completions=0\|lifecycle_before=waiting` on both runs); the task board and its lease timer live only in-process | #601 |
 
 ## 4. What the language enforced and what the program had to do itself
 
@@ -173,18 +173,17 @@ Left to the program (an author can get any of these wrong):
    end the run instead of probing the half-open circuit forever.
 4. **`forge run` opens no agent-state storage.** Reproducers:
    `tests/fixtures/engineering_team/recovery/resume.forge`,
-   `tests/fixtures/engineering_team/gaps/task-board.forge`. Issue: none filed.
+   `tests/fixtures/engineering_team/gaps/task-board.forge`. Issue: #601.
    Smallest remedy: wire the existing storage into `forge run` for
    `memory persistent` agents, lifecycle state and task-board state.
 5. **A configured budget is parsed and never enforced.** Reproducer:
    `tests/fixtures/engineering_team/gaps/budget.forge` with
-   `tests/fixtures/engineering_team/gaps/budget.config.toml`. Issue: none
-   filed. Smallest remedy: connect `[llm.budget]` `max_cost_usd` to dispatch,
+   `tests/fixtures/engineering_team/gaps/budget.config.toml`. Issue: #602. Smallest remedy: connect `[llm.budget]` `max_cost_usd` to dispatch,
    either refusing calls or publishing a budget failure the warden's
    `on budget` can handle.
 6. **Warden actions are trace-only.** Reproducers:
    `tests/fixtures/engineering_team/team.forge` and
-   `tests/fixtures/engineering_team/recovery/ladder.forge`. Issue: none filed.
+   `tests/fixtures/engineering_team/recovery/ladder.forge`. Issue: #603.
    Smallest remedy: publish restart and escalation outcomes as events so a
    coordinator can observe them; today a package that can never pass ends
    without a record and has to be ended from outside.
@@ -205,7 +204,7 @@ Left to the program (an author can get any of these wrong):
    handling. Reproducers:
    `tests/fixtures/engineering_team/knowledge/same-scope.forge` and
    `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt`. Issue:
-   none filed. Smallest remedy: expose entry identity, revision/source and
+   #604. Smallest remedy: expose entry identity, revision/source and
    supersession, and add the caller-chosen limit to the grammar and runtime.
 10. **A `pure` function may `emit`.** Reproducer: none checked in under
     `tests/fixtures/engineering_team/`; see #593 and
@@ -223,18 +222,18 @@ Left to the program (an author can get any of these wrong):
     Evidence: the trace from `tests/fixtures/engineering_team/team.forge` and
     `tests/fixtures/engineering_team/team.forge.fixtures.json`; `prompt_len` is
     recorded, not prompt content, so "marker not in prompt" is shown from the
-    recorded fixture previews. Issue: none filed. Smallest remedy: bind agent
+    recorded fixture previews. Issue: #605. Smallest remedy: bind agent
     instance and attempt identity, plus cost, to LLM trace events and the run
     summary.
 13. **Replay with `forge test` still needs a configured mock provider.**
     Reproducers: `tests/fixtures/engineering_team/verification.forge` and
-    `tests/fixtures/engineering_team/team.forge`. Issue: none filed. Smallest
+    `tests/fixtures/engineering_team/team.forge`. Issue: #606. Smallest
     remedy: let a fixture whose calls name `provider: mock` select the mock
     provider on replay without an external config or environment variable; the
     proof pins `ET/mock.config.toml` in `FORGE_CONFIG`, so replay does not need
     `FORGE_MOCK=1`.
 14. **An inbox holds 64 events, and a dropped event is traced but not reported
-    to the warden.** Evidence: `src/runtime/event_bus.rs`. Issue: none filed.
+    to the warden.** Evidence: `src/runtime/event_bus.rs`. Issue: #607.
     Smallest remedy: surface `event_delivery_failed` to the warden or fail the
     run, and make the capacity configurable.
 
@@ -304,7 +303,7 @@ Left to the program (an author can get any of these wrong):
   store until those gaps are addressed.
 - **Cost, confidence and supervision.** Run summaries are usable for mock-run
   totals and confidence. Treat per-agent/per-attempt attribution as
-  unavailable, budget enforcement as absent (no issue filed yet), and warden
+  unavailable, budget enforcement as absent (#602), and warden
   outcomes as trace-only: a coordinator can rely on recovery happening, but
   not on observing or recording the escalation.
 - **Overall path for a small team.** Usable now for a proof-of-concept team
