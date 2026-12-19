@@ -1,11 +1,7 @@
 ---
 issue: 574
-tier: M
-protocol_version: 2
-plan: 574-engineering-team-proof
 base: origin/development
 integration_branch: feature/574-engineering-team-proof
-slices: 5
 ---
 
 # Plan — #574 multi-agent engineering workflow proof, written in FORGE
