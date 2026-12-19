@@ -13,14 +13,28 @@ set -uo pipefail
 
 P=tests/fixtures/engineering_team/recovery/retry-cap.forge
 TRACE="$(mktemp)"
+trap 'rm -f "$TRACE"' EXIT
 
 timeout 45 env FORGE_MOCK=1 FORGE_TRACE=1 ./target/debug/forge run "$P" >"$TRACE" 2>&1
-echo "exit=$? (124 = killed by timeout; the program never terminates)"
+rc=$?
+echo "exit=$rc (124 = killed by timeout; the program never terminates)"
 
-echo -n "restarts_before_the_trip="; grep -c '"response":"Restart"' "$TRACE"
-echo -n "terminal_escalations="; grep -c '"response":"Escalate"' "$TRACE"
-echo -n "probe_cycles_started="; grep -c 'half-open recovery' "$TRACE"
-echo -n "probes_died_retrying="; grep -c 'died during recovery, retrying' "$TRACE"
+restarts="$(grep -c '"response":"Restart"' "$TRACE" || true)"
+escalations="$(grep -c '"response":"Escalate"' "$TRACE" || true)"
+cycles="$(grep -c 'half-open recovery' "$TRACE" || true)"
+died="$(grep -c 'died during recovery, retrying' "$TRACE" || true)"
+echo "restarts_before_the_trip=$restarts"
+echo "terminal_escalations=$escalations"
+echo "probe_cycles_started=$cycles"
+echo "probes_died_retrying=$died"
+
+status=0
+[ "$rc" -eq 124 ] || status=1
+[ "$restarts" -eq 2 ] || status=1
+[ "$escalations" -eq 0 ] || status=1
+[ "$cycles" -ge 3 ] || status=1
+[ "$died" -ge 2 ] || status=1
+exit "$status"
 
 # Trace pattern to count: 'died during recovery, retrying', one line per probe
 # that was spawned and died, plus 'half-open recovery' for every cycle started.

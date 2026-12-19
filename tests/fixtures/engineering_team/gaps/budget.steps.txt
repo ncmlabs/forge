@@ -13,26 +13,37 @@ set -uo pipefail
 
 P=tests/fixtures/engineering_team/gaps/budget.forge
 CFG=tests/fixtures/engineering_team/gaps/budget.config.toml
-LIMIT=0.001
 OUT="$(mktemp)"
 TRACE="$(mktemp)"
+trap 'rm -f "$OUT" "$TRACE"' EXIT
 
 timeout 60 env FORGE_CONFIG="$CFG" FORGE_TRACE=1 \
   ./target/debug/forge run "$P" --json >"$OUT" 2>"$TRACE"
-echo "exit=$?"
+rc=$?
+echo "exit=$rc"
 
-python3 - "$OUT" "$LIMIT" <<'PY'
-import json, sys
+python3 - "$OUT" "$CFG" <<'PY'
+import json, sys, tomllib
 
 summary = json.load(open(sys.argv[1]))["data"]["summary"]
-limit = float(sys.argv[2])
+limit = float(tomllib.load(open(sys.argv[2], "rb"))["llm"]["budget"]["max_cost_usd"])
 cost = summary["cost_usd"]
 print(f"cost_usd={cost}")
 print(f"limit_usd={limit}")
 print(f"over_limit={'yes' if cost > limit else 'no'}")
 print(f"warden_events={summary['warden_events']}")
+if cost <= limit or summary["warden_events"] != 0:
+    sys.exit(1)
 PY
-echo "budget_actions=$(grep ward_action "$TRACE" | grep -c '"failure_type":"Budget"')"
+py_rc=$?
+budget_actions="$(grep ward_action "$TRACE" | grep -c '"failure_type":"Budget"' || true)"
+echo "budget_actions=$budget_actions"
+
+status=0
+[ "$rc" -eq 0 ] || status=1
+[ "$py_rc" -eq 0 ] || status=1
+[ "$budget_actions" -eq 0 ] || status=1
+exit "$status"
 
 # Expected with today's runtime: exit=0, over_limit=yes, warden_events=0,
 # budget_actions=0. The limit is 84x exceeded and the run still succeeds, with
