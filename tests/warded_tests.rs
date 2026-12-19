@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use forge::ast::*;
 use forge::llm::registry::ProviderRegistry;
+use forge::runtime::agent::AgentSignal;
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::warded::WardedRuntime;
 use forge::runtime::warden::*;
@@ -909,6 +910,90 @@ fn crash_restart_all_policy() -> WardPolicy {
         scope: sp(WardScope::All),
         after_clauses: vec![],
     }
+}
+
+fn stuck_escalate_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Stuck),
+        response: sp(WardResponse::Escalate),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
+/// True once a supervision snapshot lists `agent` as degraded. The warden
+/// traces that snapshot after `stop_agent` returns, so it also means the stop
+/// finished.
+fn degraded(tracer: &forge::tracer::Tracer, agent: &str) -> bool {
+    tracer.captured_log().iter().any(|(name, v)| {
+        name == "supervision_tree"
+            && v["degraded_agents"]
+                .as_array()
+                .is_some_and(|agents| agents.iter().any(|a| a == agent))
+    })
+}
+
+/// Escalation stops an agent and spawns nothing, so no later spawn prunes its
+/// subscription: `stop_agent` must forget it itself, or every later publish
+/// keeps addressing the dead channel (#576).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escalated_agent_leaves_no_subscription_and_no_dead_delivery() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(ping_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![stuck_escalate_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // The agent is live and subscribed before the escalation.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(subscription_count(&bus, "ping", "worker").await, 1);
+
+    signals
+        .send(AgentSignal::Stuck {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !degraded(&tracer, "worker") {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        degraded(&tracer, "worker"),
+        "the warden never escalated 'worker'"
+    );
+
+    // The bus forgot the escalated agent, and a later publish meets no dead
+    // channel.
+    let log_len = tracer.captured_log().len();
+    publish_event(&bus, "ping").await;
+    let subs = subscription_count(&bus, "ping", "worker").await;
+    let disconnected: Vec<String> = tracer
+        .captured_log()
+        .iter()
+        .skip(log_len)
+        .filter(|(name, v)| {
+            name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
+        })
+        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .collect();
+
+    assert!(
+        subs == 0 && disconnected.is_empty(),
+        "the escalated agent stayed on the bus: ping subs={subs}, \
+         delivery failures={disconnected:?}"
+    );
+
+    warden.abort();
 }
 
 /// A scope-`all` restart stops and respawns every managed agent. `stop_agent`

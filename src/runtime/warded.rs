@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -386,12 +386,11 @@ impl WardedRuntime {
     }
 
     /// Stop an agent by aborting its tokio task and unregistering from the instance registry.
-    /// Waits for the aborted task to finish: every caller spawns a replacement
-    /// right after, and `spawn_one` prunes dead subscriptions when it
-    /// registers the new instance, so the old run loop must have dropped its
-    /// inbox first — otherwise its subscription survives beside the new one
-    /// (#576). No lock is held across the await and the aborted task owns no
-    /// handle into this runtime, so waiting cannot deadlock.
+    /// Then forget its bus subscription: a replacement's `spawn_one` would
+    /// prune it, but an escalation stops an agent and never replaces it, so
+    /// `stop_agent` must do it itself (#576). The wait for the aborted task is
+    /// bounded: `abort()` only lands at the task's next `.await`, and a task
+    /// inside a synchronous call must not stall the supervision loop.
     async fn stop_agent(&mut self, name: &str) {
         if let Some(agent) = self.agents.remove(name) {
             self.instance_registry
@@ -399,7 +398,14 @@ impl WardedRuntime {
                 .await
                 .unregister(&agent.instance_id);
             agent.handle.abort();
-            let _ = agent.handle.await;
+            if !join_stopped(agent.handle, STOP_JOIN_LIMIT).await {
+                eprintln!(
+                    "[warden] {}: agent '{}' did not stop within {:?}; continuing \
+                     without waiting for it",
+                    self.warden.decl.name.node, name, STOP_JOIN_LIMIT,
+                );
+            }
+            self.event_bus.write().await.prune_closed();
         }
     }
 
@@ -747,5 +753,66 @@ async fn poll_agents(
         }
         // None finished yet, yield and try again
         tokio::task::yield_now().await;
+    }
+}
+
+/// How long `stop_agent` waits for an aborted run loop to end. `abort()` only
+/// takes effect at the task's next `.await`: a handler inside a synchronous
+/// call (`file.read` on stalled storage) cannot be cancelled, and the warden
+/// must not stop supervising every other agent for it.
+const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
+
+/// Wait up to `limit` for an aborted task to finish. `true` when it ended in
+/// time, `false` when it did not — the caller carries on either way.
+async fn join_stopped(handle: JoinHandle<Result<(), RuntimeError>>, limit: Duration) -> bool {
+    tokio::time::timeout(limit, handle).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn join_stopped_times_out_on_an_uncancellable_task() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        // A synchronous call: `abort()` cannot interrupt it, so the join must
+        // give up rather than block the caller for the full sleep.
+        let handle = tokio::spawn(async move {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        });
+        // Abort only once the task is inside the blocking call: aborting one
+        // that has not been polled yet cancels it before the sleep begins and
+        // would make this look cancellable.
+        entered_rx.await.unwrap();
+        handle.abort();
+
+        let started = Instant::now();
+        let stopped = join_stopped(handle, Duration::from_millis(200)).await;
+        let waited = started.elapsed();
+
+        assert!(
+            !stopped,
+            "a task blocked in a sync call reported as stopped"
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "join_stopped waited {waited:?}, not the 200ms limit"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn join_stopped_reports_a_cancellable_task() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(())
+        });
+        handle.abort();
+
+        assert!(
+            join_stopped(handle, Duration::from_millis(200)).await,
+            "an aborted task blocked on an await never reported as stopped"
+        );
     }
 }
