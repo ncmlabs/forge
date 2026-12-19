@@ -9,9 +9,17 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
-P="$ROOT/tests/fixtures/engineering_team/recovery/ladder.forge"
-EXPECTED="$ROOT/tests/fixtures/engineering_team/recovery/ladder.expected.txt"
-CFG="$ROOT/tests/fixtures/engineering_team/mock.config.toml"
+ET_DIR="${ET_DIR:-$SCRIPT_DIR/..}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+if [ ! -x "$FORGE" ]; then
+  echo "ladder: forge binary not found: $FORGE" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+P="$ET_DIR/recovery/ladder.forge"
+EXPECTED="$ET_DIR/recovery/ladder.expected.txt"
+CFG="$ET_DIR/mock.config.toml"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/home"
@@ -22,7 +30,7 @@ OUT="$WORK/out.json"
 TRACE="$WORK/trace.txt"
 cd "$WORK"
 
-timeout 30 env FORGE_TRACE=1 "$ROOT/target/debug/forge" run "$P" --json >"$OUT" 2>"$TRACE"
+timeout 30 env FORGE_TRACE=1 "$FORGE" run "$P" --json >"$OUT" 2>"$TRACE"
 rc=$?
 echo "exit=$rc"
 

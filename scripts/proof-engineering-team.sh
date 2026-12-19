@@ -347,7 +347,7 @@ team_fixtures_no_marker() {
 
 run_steps() {
   local rel="$1" out rc=0
-  out="$(timeout 120 bash "$ROOT/tests/fixtures/engineering_team/$rel" 2>&1)" || rc=$?
+  out="$(ET_DIR="$ET_DIR" FORGE="$FORGE" timeout 120 bash "$ET_DIR/$rel" 2>&1)" || rc=$?
   printf '%s\n' "$out"
   if [ "$rc" -ne 0 ]; then
     echo "steps exit=$rc"

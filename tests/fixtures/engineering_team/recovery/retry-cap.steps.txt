@@ -13,8 +13,16 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
-P="$ROOT/tests/fixtures/engineering_team/recovery/retry-cap.forge"
-CFG="$ROOT/tests/fixtures/engineering_team/mock.config.toml"
+ET_DIR="${ET_DIR:-$SCRIPT_DIR/..}"
+FORGE="${FORGE:-$ROOT/target/debug/forge}"
+ET_DIR="$(cd "$ET_DIR" && pwd)"
+if [ ! -x "$FORGE" ]; then
+  echo "retry-cap: forge binary not found: $FORGE" >&2
+  exit 1
+fi
+FORGE="$(cd "$(dirname "$FORGE")" && pwd)/$(basename "$FORGE")"
+P="$ET_DIR/recovery/retry-cap.forge"
+CFG="$ET_DIR/mock.config.toml"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/home"
@@ -24,7 +32,7 @@ export FORGE_CONFIG="$CFG"
 TRACE="$WORK/trace.txt"
 cd "$WORK"
 
-timeout 45 env FORGE_TRACE=1 "$ROOT/target/debug/forge" run "$P" >"$TRACE" 2>&1
+timeout 45 env FORGE_TRACE=1 "$FORGE" run "$P" >"$TRACE" 2>&1
 rc=$?
 echo "exit=$rc (124 = killed by timeout; the program never terminates)"
 
