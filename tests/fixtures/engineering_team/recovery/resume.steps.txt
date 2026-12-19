@@ -33,7 +33,7 @@ step send "$P" closeout    # process 4: transitions into the terminal `closed`
 step send "$P" report      # process 5: #578 — `closed` was written, restore dropped it
 step send "$P" open "O2"   # consequence: the rewound coordinator takes a second objective
 step send "$P" closeout    # the memory guard still holds: no second completion
-step run "$P"              # forge run opens no storage: restores nothing
+step run "$P"              # forge run opens no agent-state storage: restores nothing
 step run "$P"              # a second run keeps nothing either (the same two lines)
 step send "$P" report      # and neither run touched the send store
 

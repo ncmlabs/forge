@@ -2,8 +2,8 @@
 # FORGE_STORAGE_ROOT, `memory persistent` and a non-terminal lifecycle state
 # survive a fresh process, but a terminal state is written and then dropped on
 # restore: the next process rewinds to `waiting` and takes a second objective.
-# `forge run` opens no storage, so it restores nothing and writes nothing. A
-# caller needed the restore to accept any declared state.
+# `forge run` opens no agent-state storage, so it restores nothing and writes
+# nothing. A caller needed the restore to accept any declared state.
 
 states Coord
   waiting -> open
