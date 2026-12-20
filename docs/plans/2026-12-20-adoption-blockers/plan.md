@@ -1,7 +1,5 @@
 ---
 issues: [577, 578, 579, 601, 602]
-tier: L
-protocol_version: 2
 base: origin/development @ 899e880
 integration_branch: feature/577-adoption-blockers
 slices: [A, B, C, D, E, F]
@@ -26,7 +24,6 @@ of a handler, any UI.
 
 | # | Point | Options considered | Decision | Why | Dissent / limit kept |
 |---|---|---|---|---|---|
-| 1 | Tier | M (four fixes) / L | **L** | Six slices; spend enforcement and durable state are consequence-heavy | Needs owner design approval before dispatch |
 | 2 | #577 what propagates | Name-level rule documented as insufficient / propagate through local expressions | Unchecked-ness follows the **command origin** through binds, field reads, parentheses, templates and, coarsely, constructors and collections (reusing the existing expression walker) | Principle I: an oracle must not overrule a failed check through a rename | No field-sensitive collection analysis, no memory provenance |
 | 3 | #577 task boundary | Interprocedural summaries / reject at the call site | An unchecked value as a task or function **argument is E150 at the call site** | Closes parameter laundering without callee analysis | A helper that only logs its argument now needs the gate first; `say x.stdout` stays allowed |
 | 4 | #577 what clears | Any mention / dispatch on the result | Dispatch on the origin's `.success` or `.exit_code` (or the supported confidence dispatch on the intact result) clears the origin **and every alias derived from it**. A rendered template never carries the gate: `when report.sure` does not bless a command interpolated into `report`. Branches join conservatively | Keeps the documented gate convention; closes the template bypass | `gaps/gate-branch.forge` (checked result, dishonest branch) stays application logic |
