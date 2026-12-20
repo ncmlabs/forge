@@ -221,7 +221,18 @@ impl ForgeStorage {
         if !Self::run_storage_configured(config) {
             return Ok(None);
         }
-        Self::open_from_config(config, None, filename).map(Some)
+        let root = Self::resolve_root(config, None);
+        match Self::open_from_config(config, None, filename) {
+            Ok(storage) => Ok(Some(storage)),
+            Err(StorageError::Open(e))
+                if matches!(e.as_ref(), redb::DatabaseError::DatabaseAlreadyOpen) =>
+            {
+                Err(StorageError::RootInUse {
+                    root: root.display().to_string(),
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Open the canonical wake-secret store used by both `forge wake` and
@@ -871,6 +882,10 @@ pub enum StorageError {
     NotADatabase {
         path: String,
     },
+    /// The storage root is already open by another process (#601).
+    RootInUse {
+        root: String,
+    },
     Transaction(Box<redb::TransactionError>),
     Table(Box<redb::TableError>),
     Commit(Box<redb::CommitError>),
@@ -939,6 +954,11 @@ impl std::fmt::Display for StorageError {
                 f,
                 "storage '{path}' is not a redb database file (magic mismatch) — it may be \
                  truncated or clobbered; rotate it: `mv <dir> .forge-data.bak-$(date +%s)`"
+            ),
+            StorageError::RootInUse { root } => write!(
+                f,
+                "storage root '{root}' is in use by another forge process; use a different \
+                 FORGE_STORAGE_ROOT or stop that process"
             ),
             StorageError::Transaction(e) => write!(f, "storage transaction: {e}"),
             StorageError::Table(e) => write!(f, "storage table: {e}"),

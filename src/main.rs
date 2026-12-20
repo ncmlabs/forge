@@ -1568,7 +1568,10 @@ fn open_forge_run_storage(
         config.storage.as_ref(),
         forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
     )
-    .map_err(|e| anyhow::anyhow!("failed to open storage: {}", e))?;
+    .map_err(|e| match e {
+        forge::runtime::storage::StorageError::RootInUse { .. } => anyhow::anyhow!("{e}"),
+        other => anyhow::anyhow!("failed to open storage: {other}"),
+    })?;
     Ok(storage.map(Arc::new))
 }
 
@@ -2254,7 +2257,19 @@ async fn run_program(
         out.done(&blocked);
     }
 
-    let run_storage = open_forge_run_storage(&config_clone)?;
+    let run_storage = match open_forge_run_storage(&config_clone) {
+        Ok(storage) => storage,
+        Err(e) => {
+            if !out.json {
+                eprintln!("runtime error: {}", e);
+            }
+            let summary = run_summary(&cost_tracker, Some(&tracer));
+            summary.report(out);
+            let env = run_error_envelope(command, &fname, Vec::new(), e.to_string(), &summary)
+                .with_warnings(warnings.clone());
+            out.done(&env);
+        }
+    };
     let session_mgr =
         forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
@@ -2432,7 +2447,19 @@ async fn run_manifest(
     let composed =
         forge::compose::merge_programs(&source_files).map_err(|errs| compose_failure(&errs))?;
 
-    let run_storage = open_forge_run_storage(&config_clone)?;
+    let run_storage = match open_forge_run_storage(&config_clone) {
+        Ok(storage) => storage,
+        Err(e) => {
+            if !out.json {
+                eprintln!("runtime error: {}", e);
+            }
+            let summary = run_summary(&cost_tracker, Some(&tracer));
+            summary.report(out);
+            let env = run_error_envelope(command, &fname, Vec::new(), e.to_string(), &summary)
+                .with_warnings(warnings.clone());
+            out.done(&env);
+        }
+    };
     let session_mgr =
         forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));

@@ -757,3 +757,50 @@ fn cli_run_resumes_seeded_default_sessions_directory() {
         "an empty directory must stay empty when no storage or sessions exist"
     );
 }
+
+#[test]
+fn cli_run_reports_storage_root_in_use_by_another_process() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let fixture = format!("{root}/tests/fixtures/adoption/resume.forge");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let tmp = tempfile::tempdir().unwrap();
+    let storage_root = tmp.path().join("shared-root");
+    std::fs::create_dir_all(&storage_root).unwrap();
+    let holder = ForgeStorage::open(&storage_root.join("store.redb")).expect("hold store lock");
+
+    let work = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.current_dir(&work)
+        .env("FORGE_CONFIG", &mock_config)
+        .env("HOME", &home)
+        .env("FORGE_MOCK", "1")
+        .env("FORGE_STORAGE_ROOT", &storage_root)
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_TRACE")
+        .args(["run", "--json", &fixture]);
+    let output = cmd.output().expect("run forge binary");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    let doc: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON envelope ({e}): {stdout}"));
+    assert_eq!(doc["status"], "error");
+    assert_eq!(doc["command"], "run");
+    assert_eq!(doc["error"]["type"], "runtime");
+    let expected = format!(
+        "storage root '{}' is in use by another forge process; use a different FORGE_STORAGE_ROOT or stop that process",
+        storage_root.display()
+    );
+    assert_eq!(doc["error"]["message"], expected);
+    drop(holder);
+}

@@ -510,7 +510,10 @@ async fn main() -> anyhow::Result<()> {{
         config.storage.as_ref(),
         forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
     )
-    .map_err(|e| anyhow::anyhow!("failed to open storage: {{}}", e))?;
+    .map_err(|e| match e {{
+        forge::runtime::storage::StorageError::RootInUse {{ .. }} => anyhow::anyhow!("{{}}", e),
+        other => anyhow::anyhow!("failed to open storage: {{}}", other),
+    }})?;
     let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(None).await;
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
