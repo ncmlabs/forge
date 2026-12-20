@@ -1191,8 +1191,8 @@ model = mock-model
 `[llm.budget]` declares one shared budget for a run. `max_cost_usd` is
 enforced across agents, tasks, pools, skills, embeddings and warden restarts
 (including agents created by a wake); `max_total_tokens` is accepted but
-**not enforced**. `alert_at_pct` controls the warning printed when spend
-reaches that percentage of the limit.
+**not enforced**. `alert_at_pct` controls the warning printed once per tracker
+when spend reaches that percentage of the limit.
 
 ```toml
 [llm.budget]
@@ -1205,10 +1205,20 @@ at startup naming the field. `FORGE_BUDGET` overrides `max_cost_usd` after the
 config file is loaded (and is validated the same way). With no configured
 limit the tracker only accumulates usage for the summary, exactly as before.
 
+The budget applies to `forge run` (single file and manifest), `forge send`,
+`forge test`, `forge trace`, `forge serve`, `forge agent` and generated
+binaries. `forge test` replays stored responses at zero cost, so replay never
+charges the budget. `data.embed` / `data.search` are server-only capabilities
+and are only reachable under `forge serve`; their embedding calls share the
+serving process's tracker.
+
 Enforcement is a **post-call stop**, not an exact ceiling:
 
 - Before a paid-capable LLM, skill or embedding call, an exhausted tracker
-  refuses dispatch with `budget exceeded: spent $X of $Y`.
+  refuses dispatch only when the provider(s) that call resolves to — its
+  default, phase chain or capability choice plus fallback chain — can charge.
+  An unrelated priced provider in the registry does not block a free call.
+  The refusal error is `budget exceeded: spent $X of $Y`.
 - After a response, its usage is recorded and traced first; if the record
   reaches or crosses the limit (equality fails: `>=`), the call fails with the
   same error before its result is bound, tool calls run or the handler
@@ -1228,6 +1238,13 @@ is classified once as `budget` (never also `crash`), and whatever `on budget`
 says — including `restart`, `downgrade` or no policy — the action taken is a
 terminal `Escalate`: the supervision group is stopped and the budget error is
 returned. A restart against an exhausted shared budget would loop.
+
+Under `forge serve` the budget is for the process lifetime and is shared by the
+HTTP executor and the system runtime's agents. Once exhausted, a request that
+needs a paid call fails with the budget error as its normal runtime-error
+response; requests that need no paid call keep working and the server stays
+up. The system's agents follow the same warden/unsupervised budget rules as a
+`forge run`. `forge agent` uses the same tracker for the REPL session.
 
 ### Environment Variable Overrides
 
@@ -1450,8 +1467,9 @@ no recorded response for provider 'mock' (prompt starts: "…"); re-record with:
 - Fixtures are keyed by request content plus occurrence order, not by call
   site. Identical prompts replay in arrival order, so re-record after changing
   the program, its inputs, or its control flow.
-- Embedding providers are not recorded or replayed. Programs that use
-  `data.embed` / `data.search` still reach the embedding endpoint.
+- Embedding providers are not recorded or replayed. `data.embed` /
+  `data.search` are server-only and only reachable under `forge serve`; those
+  programs still reach the embedding endpoint.
 - Missing-fixture errors get a diagnostic code with the JSON envelope (#475).
 - Manifest runs are not supported yet: `--record` and `forge test` take a single
   `.forge` file, and `--manifest` plus `--record` is rejected.
