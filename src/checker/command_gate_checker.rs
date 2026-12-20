@@ -93,6 +93,8 @@ impl AbstractValue {
     }
 }
 
+type LoopCacheKey = Vec<(String, Option<AbstractValue>)>;
+
 /// One flat map of visible names (R3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
@@ -123,6 +125,7 @@ fn check_with_source(program: &Program, file: &str, source: Option<&str>) -> Vec
         suppress_diagnostics: false,
         active_flow_stage: None,
         try_snapshots: Vec::new(),
+        loop_cache: HashMap::new(),
     };
 
     for item in &program.items {
@@ -221,6 +224,7 @@ struct Checker<'a> {
     suppress_diagnostics: bool,
     active_flow_stage: Option<FlowStageExports>,
     try_snapshots: Vec<Vec<State>>,
+    loop_cache: HashMap<Site, Vec<(LoopCacheKey, State)>>,
 }
 
 #[derive(Clone)]
@@ -339,7 +343,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Match(m) => self.check_match(m.as_ref(), state),
             Stmt::IfElse(ie) => self.check_if(ie.as_ref(), state),
-            Stmt::For(f) => self.check_for(f.as_ref(), state),
+            Stmt::For(f) => self.check_for((stmt.span.start, stmt.span.end), f.as_ref(), state),
             Stmt::Spawn(spawn) => self.check_spawn(spawn.as_ref(), state),
             Stmt::Retire(retire) => {
                 let mut state = state;
@@ -456,7 +460,25 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_for(&mut self, f: &ForLoop, mut state: State) -> Option<State> {
+    fn check_for(&mut self, loop_span: Site, f: &ForLoop, mut state: State) -> Option<State> {
+        let cache_enabled = self.suppress_diagnostics;
+        let cache_key = if cache_enabled {
+            self.loop_cache_key(loop_span, &state)
+        } else {
+            None
+        };
+        if cache_enabled {
+            if let Some(key) = &cache_key {
+                if let Some((_, cached)) = self
+                    .loop_cache
+                    .get(&loop_span)
+                    .and_then(|entries| entries.iter().find(|(entry, _)| entry == key))
+                {
+                    return Some(apply_cached_loop_state(&state, cached, key));
+                }
+            }
+        }
+
         let iterable_value = self.eval_expr(&f.iterable, &mut state);
         let pre_loop = state;
         let loop_value = iterable_value.ordinary_assignment();
@@ -489,6 +511,14 @@ impl<'a> Checker<'a> {
             Some(back_edge) => join_states(vec![pre_loop, back_edge]),
             None => pre_loop,
         };
+        if cache_enabled {
+            if let Some(key) = cache_key {
+                self.loop_cache
+                    .entry(loop_span)
+                    .or_default()
+                    .push((key, after_loop.clone()));
+            }
+        }
         Some(after_loop)
     }
 
@@ -998,6 +1028,23 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn loop_cache_key(&self, loop_span: Site, state: &State) -> Option<LoopCacheKey> {
+        // Key on the entry values for names mentioned in the loop (plus the
+        // implicit `_pipe`); unrelated outer bindings are preserved on reuse.
+        let text = self.source?.get(loop_span.0..loop_span.1)?;
+        let mut candidates = identifiers_in(text);
+        candidates.insert("_pipe".to_string());
+        let mut key: Vec<(String, Option<AbstractValue>)> = candidates
+            .into_iter()
+            .map(|name| {
+                let value = state.bindings.get(&name).cloned();
+                (name, value)
+            })
+            .collect();
+        key.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(key)
+    }
+
     fn emit_stage_exports(
         &mut self,
         state: &State,
@@ -1181,6 +1228,42 @@ fn collect_stmt_export_names(stmt: &Spanned<Stmt>, names: &mut HashSet<String>) 
         Stmt::For(_) | Stmt::Match(_) => {}
         _ => {}
     }
+}
+
+fn identifiers_in(text: &str) -> HashSet<String> {
+    let bytes = text.as_bytes();
+    let mut names = HashSet::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            names.insert(text[start..index].to_string());
+        } else {
+            index += 1;
+        }
+    }
+    names
+}
+
+fn apply_cached_loop_state(state: &State, cached: &State, key: &LoopCacheKey) -> State {
+    let mut result = state.clone();
+    for (name, _) in key {
+        match cached.bindings.get(name) {
+            Some(value) => {
+                result.bindings.insert(name.clone(), value.clone());
+            }
+            None => {
+                result.bindings.remove(name);
+            }
+        }
+    }
+    result
 }
 
 // ── Abstract domain operations (R1, R2, R7, R8 gate removal) ────
@@ -3472,6 +3555,43 @@ task t
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "n=80 loop checker took {:?}",
+            started.elapsed()
+        );
+    }
+
+    fn nested_loop_perf_source(n: usize) -> String {
+        let mut src = String::from("task t\n  gives Text\n  do\n    x = command \"false\"\n");
+        for i in 0..=n {
+            src.push_str(&format!("    a{i} = \"clean\"\n"));
+        }
+        src.push_str("    b0 = x.stdout\n");
+        for i in 1..=n {
+            src.push_str(&format!("    b{i} = \"clean\"\n"));
+        }
+        src.push_str("    for i in [1]\n");
+        for i in (1..=n).rev() {
+            src.push_str(&format!("      a{i} = a{}\n", i - 1));
+        }
+        src.push_str("      a0 = x.stdout\n");
+        src.push_str("      for j in [1]\n");
+        for i in (1..=n).rev() {
+            src.push_str(&format!("        b{i} = b{}\n", i - 1));
+        }
+        for i in 1..=n {
+            src.push_str(&format!("      b{i} = \"clean\"\n"));
+        }
+        src.push_str("    give \"done\"\n");
+        src
+    }
+
+    #[test]
+    fn r8_nested_loop_fixed_point_performance() {
+        let src = nested_loop_perf_source(80);
+        let started = std::time::Instant::now();
+        assert_clean(&src);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "nested n=80 loop checker took {:?}",
             started.elapsed()
         );
     }
