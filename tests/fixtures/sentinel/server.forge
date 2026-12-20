@@ -154,32 +154,29 @@ task get_build_status
 
 # ── Composition Analysis Tasks ───────────────────────────────────
 #
-# exec >> reason — pipe CLI output directly into LLM reasoning.
-# The _pipe variable carries the previous stage's output.
+# exec >> reason — gate exec confidence with when, then pipe CLI output
+# directly into LLM reasoning. The _pipe variable carries the previous stage's output.
 # Demonstrates: >>, reason, classify
 
 task analyze_velocity
   gives Text
   do
-    analysis = exec "git log --since=7.days --oneline" >> reason "Analyze this commit velocity data. How active is development? Rate as high/medium/low and explain briefly:\n{_pipe}"
-    when analysis.sure -> give analysis
-    when analysis.unsure -> give "Uncertain analysis: {analysis}"
+    output = exec "git log --since=7.days --oneline"
+    when output.sure -> give output >> reason "Analyze this commit velocity data. How active is development? Rate as high/medium/low and explain briefly:\n{_pipe}"
     else -> give "Could not analyze velocity"
 
 task analyze_churn
   gives Text
   do
-    analysis = exec "git diff --stat HEAD~10" >> reason "Analyze this code churn from git diff stat. Identify the hottest files and potential risk areas. Be concise:\n{_pipe}"
-    when analysis.sure -> give analysis
-    when analysis.unsure -> give "Uncertain analysis: {analysis}"
+    output = exec "git diff --stat HEAD~10"
+    when output.sure -> give output >> reason "Analyze this code churn from git diff stat. Identify the hottest files and potential risk areas. Be concise:\n{_pipe}"
     else -> give "Could not analyze churn"
 
 task analyze_branches
   gives Text
   do
-    analysis = exec "git branch -a" >> reason "Analyze branch hygiene. How many branches exist? Any stale ones? Rate as clean/moderate/messy:\n{_pipe}"
-    when analysis.sure -> give analysis
-    when analysis.unsure -> give "Uncertain analysis: {analysis}"
+    output = exec "git branch -a"
+    when output.sure -> give output >> reason "Analyze branch hygiene. How many branches exist? Any stale ones? Rate as clean/moderate/messy:\n{_pipe}"
     else -> give "Could not analyze branches"
 
 task classify_health
