@@ -532,6 +532,12 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
+                        Some(AgentSignal::Shutdown) => {
+                            let names: Vec<String> = self.agents.keys().cloned().collect();
+                            self.stop_agents(&names).await;
+                            self.update_shared_snapshot().await;
+                            break;
+                        }
                         None => break,
                     }
                 }
@@ -565,124 +571,11 @@ impl WardedRuntime {
                 }
             }
 
-            // Check circuit breaker after every signal
-            let now = self.timestamp_ms();
-            if self.warden.circuit_breaker_tripped(now) {
-                // Graceful degradation: stop all agents, mark as degraded
-                eprintln!(
-                    "[warden] CIRCUIT BREAKER: warden '{}' tripped — stopping all agents. \
-                     Deterministic endpoints continue serving.",
-                    self.warden.decl.name.node,
-                );
-                let names: Vec<String> = self.agents.keys().cloned().collect();
-                self.stop_agents(&names).await;
-                for name in names {
-                    self.degraded_agents.insert(name);
-                }
-                self.trace_supervision_tree();
-                self.update_shared_snapshot().await;
-
-                // Half-open recovery: sleep → probe → resume instead of dying
-                loop {
-                    match self.half_open_recovery().await {
-                        Ok(true) => continue, // still failing, retry after next cooldown
-                        Ok(false) => break,   // recovered, resume main monitoring loop
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-
             // Update shared snapshot after state changes
             self.update_shared_snapshot().await;
         }
 
         Ok(())
-    }
-
-    /// Compute the cooldown duration for half-open recovery.
-    /// Uses half the max_retries window, clamped to [5s, 120s].
-    fn cooldown_duration(&self) -> std::time::Duration {
-        if let Some(ref mr) = self.warden.decl.max_retries {
-            let window_ms = duration_to_ms(&mr.node.window.node);
-            let cooldown_ms = (window_ms / 2).clamp(5_000, 120_000);
-            std::time::Duration::from_millis(cooldown_ms)
-        } else {
-            std::time::Duration::from_secs(30)
-        }
-    }
-
-    /// Attempt half-open circuit breaker recovery.
-    /// Returns Ok(true) to keep retrying, Ok(false) when recovered.
-    async fn half_open_recovery(&mut self) -> Result<bool, RuntimeError> {
-        let cooldown = self.cooldown_duration();
-        eprintln!(
-            "[warden] {}: half-open recovery — sleeping {:?} before probe",
-            self.warden.decl.name.node, cooldown,
-        );
-        tokio::time::sleep(cooldown).await;
-
-        // Reset retry tracker so circuit breaker is no longer tripped
-        self.warden.retry_tracker.reset_all();
-
-        // Pick a probe agent from blueprints
-        let probe_name = match self.blueprints.keys().next() {
-            Some(name) => name.clone(),
-            None => return Ok(false), // no blueprints, nothing to recover
-        };
-
-        // Spawn the probe agent
-        if let Err(e) = self.spawn_one(&probe_name).await {
-            eprintln!(
-                "[warden] {}: probe spawn failed: {}",
-                self.warden.decl.name.node, e
-            );
-            return Ok(true); // keep trying
-        }
-
-        // Give the probe 10 seconds to stay alive
-        let probe_timeout = std::time::Duration::from_secs(10);
-        tokio::time::sleep(probe_timeout).await;
-
-        // Check if probe agent survived
-        if let Some(agent) = self.agents.get(&probe_name) {
-            if agent.handle.is_finished() {
-                // Probe died — clean up and retry
-                self.agents.remove(&probe_name);
-                eprintln!(
-                    "[warden] {}: probe agent '{}' died during recovery, retrying",
-                    self.warden.decl.name.node, probe_name,
-                );
-                self.update_shared_snapshot().await;
-                return Ok(true);
-            }
-        } else {
-            // Agent was somehow removed, retry
-            return Ok(true);
-        }
-
-        // Probe succeeded — spawn remaining agents and resume
-        eprintln!(
-            "[warden] {}: probe succeeded, resuming all agents",
-            self.warden.decl.name.node,
-        );
-        self.degraded_agents.clear();
-        let remaining: Vec<String> = self
-            .blueprints
-            .keys()
-            .filter(|n| !self.agents.contains_key(*n))
-            .cloned()
-            .collect();
-        for name in remaining {
-            if let Err(e) = self.spawn_one(&name).await {
-                eprintln!(
-                    "[warden] {}: failed to respawn '{}' after recovery: {}",
-                    self.warden.decl.name.node, name, e,
-                );
-            }
-        }
-        self.trace_supervision_tree();
-        self.update_shared_snapshot().await;
-        Ok(false) // recovered — resume main monitoring loop
     }
 
     /// Handle a failure signal: resolve policy, execute response, apply scope.
@@ -700,10 +593,52 @@ impl WardedRuntime {
         let action = self.warden.handle_failure(&signal, overrides, now);
 
         if let Some(action) = action {
+            if self.warden.circuit_breaker_tripped(now) {
+                return self.retry_limit_exceeded(&agent_name, now).await;
+            }
             self.execute_action(action).await?;
         }
 
         Ok(())
+    }
+
+    /// Terminal `max_retries ... then escalate`: stop the whole supervision
+    /// group, keep the tripped snapshot, and return the retry-limit error.
+    async fn retry_limit_exceeded(
+        &mut self,
+        agent_name: &str,
+        now_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        eprintln!(
+            "[warden] CIRCUIT BREAKER: warden '{}' tripped — terminal escalation for agent '{}'",
+            self.warden.decl.name.node, agent_name,
+        );
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        self.stop_agents(&names).await;
+        for name in names {
+            self.degraded_agents.insert(name);
+        }
+        self.degraded_agents.insert(agent_name.to_string());
+        self.trace_supervision_tree();
+        self.update_shared_snapshot().await;
+
+        let (retries, window) = match self.warden.decl.max_retries.as_ref() {
+            Some(mr) => {
+                let window = &mr.node.window.node;
+                let retries = self
+                    .warden
+                    .retry_tracker
+                    .group_count_in_window(now_ms, duration_to_ms(window));
+                (retries, duration_label(window))
+            }
+            None => (0, String::new()),
+        };
+        Err(RuntimeError::RetryLimitExceeded {
+            warden: self.warden.decl.name.node.clone(),
+            agent: agent_name.to_string(),
+            retries,
+            window,
+        })
     }
 
     /// Execute a WardAction: nudge/restart/replace/escalate + scope.
@@ -829,6 +764,16 @@ const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
 /// time, `false` when it did not — the caller carries on either way.
 async fn join_stopped(handle: JoinHandle<Result<(), RuntimeError>>, limit: Duration) -> bool {
     tokio::time::timeout(limit, handle).await.is_ok()
+}
+
+fn duration_label(d: &crate::ast::Duration) -> String {
+    let suffix = match d.unit {
+        DurationUnit::Seconds => "s",
+        DurationUnit::Minutes => "m",
+        DurationUnit::Hours => "h",
+        DurationUnit::Days => "d",
+    };
+    format!("{}{}", d.value, suffix)
 }
 
 #[cfg(test)]

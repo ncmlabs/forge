@@ -287,6 +287,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `max_retries ... then escalate` now terminates instead of probing the
+  circuit forever (#579): the failure that reaches the rolling-window threshold
+  traces one terminal `Escalate`, stops every agent of the warden group, and
+  returns `RuntimeError::RetryLimitExceeded` from the warded runtime and from
+  the system run. `forge run` exits 1 with the runtime-error envelope preserving
+  earlier output and the usage summary; under `serve` the system stops with its
+  tripped supervision snapshot kept and the server stays up. `SystemRuntime`
+  now awaits finished warden handles, stops remaining warden runtimes,
+  unsupervised agents, detached children and wake service on that error, and a
+  wake for an agent of the terminated system is rejected. Automatic half-open
+  probe recovery is removed; the `after N: escalate` ladder is unchanged.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one

@@ -2123,7 +2123,7 @@ warden <name>
 | `manages [...]` | Yes | List of agent or task names this warden supervises |
 | `on <failure>: <response>, <scope>` | No | Policy for a specific failure type |
 | `after <N>: <response>` | No | Escalation step after N occurrences |
-| `max_retries <N> per <duration> then escalate` | No | Rate-limited retry cap |
+| `max_retries <N> per <duration> then escalate` | No | Terminal rate-limited retry cap |
 
 ### Failure Types
 
@@ -2166,6 +2166,20 @@ on stuck: nudge, self
 ```
 
 This means: on first stuck, nudge the agent. After 3 stuck occurrences, restart it. After 5, escalate.
+
+### Retry Cap
+
+`max_retries <N> per <duration> then escalate` counts failures across the whole
+warden group in the rolling window. The Nth failure in the window trips the cap
+and is terminal: the warden traces one `Escalate` action for the failing agent,
+stops every agent in the supervision group, and the system ends with a runtime
+error. In `forge run` that is a runtime-error envelope with the output produced
+so far and the usage summary, and exit code `1`; under `serve` the agent system
+stops, its last supervision snapshot keeps the tripped state, and the HTTP
+server keeps running. A later wake for an agent of the terminated system is
+rejected instead of spawning. `max_retries 0` allows no restart: the first
+failure trips the cap. The `after N: escalate` ladder is separate and keeps its
+non-terminal behaviour.
 
 ### Compiler Enforcement
 
