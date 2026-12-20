@@ -138,6 +138,17 @@ pub fn default_contradiction_policy() -> WardPolicy {
     }
 }
 
+/// Built-in default for budget failures when no `on budget` policy is
+/// declared: an exhausted shared run budget escalates terminally (#602).
+pub fn default_budget_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: Spanned::new(FailureType::Budget, Span { start: 0, end: 0 }),
+        response: Spanned::new(WardResponse::Escalate, Span { start: 0, end: 0 }),
+        scope: Spanned::new(WardScope::This, Span { start: 0, end: 0 }),
+        after_clauses: vec![],
+    }
+}
+
 /// Given a policy and the current retry count, determine the effective response
 /// by walking the escalation ladder.
 pub fn effective_response(policy: &WardPolicy, retry_count: u64) -> WardResponse {
@@ -184,6 +195,10 @@ impl Warden {
         let fallback;
         let policy = match resolve_policy(&self.decl, agent_overrides, signal.failure_type) {
             Some(p) => p,
+            None if signal.failure_type == FailureType::Budget => {
+                fallback = default_budget_policy();
+                &fallback
+            }
             None if signal.failure_type == FailureType::Contradiction => {
                 fallback = default_contradiction_policy();
                 &fallback
@@ -198,7 +213,12 @@ impl Warden {
         // `max_retries ... then escalate` is terminal: the failure that trips
         // the rolling-window breaker is traced as one Escalate instead of the
         // policy response, and the runtime stops the supervision group.
-        let response = if self.circuit_breaker_tripped(timestamp_ms) {
+        // Budget exhaustion is always terminal too: a restart or downgrade
+        // against an exhausted shared budget would spin, so the trace names
+        // the Escalate action actually taken (#602 decision 15).
+        let response = if signal.failure_type == FailureType::Budget
+            || self.circuit_breaker_tripped(timestamp_ms)
+        {
             WardResponse::Escalate
         } else {
             effective_response(policy, retry_count)

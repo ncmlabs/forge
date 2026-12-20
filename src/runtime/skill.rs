@@ -82,4 +82,10 @@ pub enum SkillError {
 
     #[error("LLM provider error during skill execution: {0}")]
     ProviderError(String),
+
+    /// The shared run budget stopped a skill LLM call (#602). Kept distinct
+    /// from `ProviderError` so a provider error whose text happens to mention
+    /// a budget is never mistaken for the runtime's typed budget stop.
+    #[error("{0}")]
+    Budget(#[from] crate::llm::cost_tracker::BudgetError),
 }

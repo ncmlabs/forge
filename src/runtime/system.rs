@@ -267,13 +267,21 @@ impl SystemRuntime {
         if let Some(ref lc) = self.agent_lifecycle {
             return lc.clone();
         }
-        let lc = Arc::new(AgentLifecycle::new(
+        let mut lc = AgentLifecycle::new(
             Arc::new(self.blueprints.clone()),
             self.instance_registry.clone(),
             self.event_bus.clone(),
             self.storage.clone(),
             self.max_agents,
-        ));
+        );
+        if let Some(tracker) = self
+            .run_record
+            .as_ref()
+            .and_then(|record| record.cost_tracker.as_ref())
+        {
+            lc = lc.with_cost_tracker(tracker.clone());
+        }
+        let lc = Arc::new(lc);
         self.agent_lifecycle = Some(lc.clone());
         lc
     }
@@ -693,7 +701,8 @@ impl SystemRuntime {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => match e {
                             e @ (RuntimeError::Storage { .. }
-                            | RuntimeError::DuplicateAgentState { .. }) => {
+                            | RuntimeError::DuplicateAgentState { .. }
+                            | RuntimeError::BudgetExceeded { .. }) => {
                                 self.stop_system_work(&mut warded_handles, &mut wake_handle)
                                     .await;
                                 return Err(e);

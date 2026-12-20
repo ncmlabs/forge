@@ -63,11 +63,61 @@ impl SkillExecutor {
         self
     }
 
+    /// Refuse a paid-capable skill LLM call before dispatch once the shared run
+    /// budget is exhausted (#602). Zero-cost mock providers are never refused.
+    fn ensure_budget(&self) -> Result<(), SkillError> {
+        let Some(ref tracker) = self.cost_tracker else {
+            return Ok(());
+        };
+        if !tracker.is_exhausted() {
+            return Ok(());
+        }
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, None) {
+            return Ok(());
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer((**tracer).clone());
+        }
+        tracker.check_exhausted().map_err(SkillError::Budget)
+    }
+
     /// Record one skill LLM call's tokens and cost in the run's tracker (#479).
-    /// Budget enforcement stays out of this path: the tracker only accumulates.
-    fn track_usage(&self, tokens_in: u32, tokens_out: u32, cost_usd: f32) {
+    /// Returns the budget error when the record crosses the limit (#602).
+    fn track_usage(
+        &self,
+        tokens_in: u32,
+        tokens_out: u32,
+        cost_usd: f32,
+    ) -> Result<(), SkillError> {
         if let Some(ref tracker) = self.cost_tracker {
-            let _ = tracker.record_usage(tokens_in, tokens_out, cost_usd);
+            if let Some(ref tracer) = self.tracer {
+                tracker.attach_tracer((**tracer).clone());
+            }
+            if tracker
+                .record_usage(tokens_in, tokens_out, cost_usd)
+                .is_err()
+            {
+                return Err(SkillError::Budget(tracker.budget_error()));
+            }
+        }
+        Ok(())
+    }
+
+    fn admission(&self) -> Option<&CostTracker> {
+        let tracker = self.cost_tracker.as_deref()?;
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, None) {
+            return None;
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer((**tracer).clone());
+        }
+        Some(tracker)
+    }
+
+    fn map_provider_error(e: crate::llm::ProviderError) -> SkillError {
+        match e {
+            crate::llm::ProviderError::Budget(budget) => SkillError::Budget(budget),
+            other => SkillError::ProviderError(other.to_string()),
         }
     }
 
@@ -251,16 +301,15 @@ impl SkillExecutor {
             tracer.llm_request("skill", user);
         }
 
+        self.ensure_budget()?;
         let request = CompletionRequest::simple(user).with_system(system.to_string());
         let response = self
             .providers
-            .resolve_and_complete(request, None)
+            .resolve_and_complete_admitted(request, None, self.admission())
             .await
-            .map_err(|e| SkillError::ProviderError(e.to_string()))?;
+            .map_err(Self::map_provider_error)?;
 
         let confidence = response.estimate_confidence().min(*default_confidence);
-        self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
-
         if let Some(ref tracer) = self.tracer {
             tracer.llm_response(&LLMResponseInfo {
                 operation: "skill",
@@ -274,6 +323,8 @@ impl SkillExecutor {
                 phase: None,
             });
         }
+        let usage = self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
+        usage?;
 
         Ok(ConfidentValue::from_skill(
             crate::runtime::confidence::Value::Text(response.content),
@@ -295,16 +346,15 @@ impl SkillExecutor {
                 tracer.llm_request("skill_tool", &prompt);
             }
 
+            self.ensure_budget()?;
             let request = CompletionRequest::simple(&prompt)
                 .with_system(system.to_string())
                 .with_tools(tools.to_vec());
             let response = self
                 .providers
-                .resolve_and_complete(request, None)
+                .resolve_and_complete_admitted(request, None, self.admission())
                 .await
-                .map_err(|e| SkillError::ProviderError(e.to_string()))?;
-
-            self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
+                .map_err(Self::map_provider_error)?;
 
             if let Some(ref tracer) = self.tracer {
                 let confidence = response.estimate_confidence().min(*default_confidence);
@@ -320,6 +370,9 @@ impl SkillExecutor {
                     phase: None,
                 });
             }
+            let usage =
+                self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
+            usage?;
 
             // If no tool calls, the LLM is done
             if response.tool_calls.is_empty() {

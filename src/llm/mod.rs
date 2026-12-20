@@ -194,6 +194,10 @@ pub enum ProviderError {
     /// Fixture record/replay failure (#478). The message is already user-facing.
     #[error("{0}")]
     Fixture(String),
+
+    /// The shared run budget stopped a provider attempt before dispatch (#602).
+    #[error("{0}")]
+    Budget(#[from] crate::llm::cost_tracker::BudgetError),
 }
 
 // ── Tool-use types (issue #40 — skill bridge) ───────────────────────────────
@@ -264,6 +268,11 @@ pub struct EmbeddingResponse {
 pub trait EmbeddingProvider: Send + Sync {
     fn name(&self) -> &str;
     fn embedding_dimensions(&self) -> usize;
+    /// Price per 1K tokens for budget admission. Unknown providers default to
+    /// a positive price (treated as paid); free providers return `0.0`.
+    fn cost_per_1k_tokens(&self) -> f32 {
+        0.001
+    }
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError>;
 }
 

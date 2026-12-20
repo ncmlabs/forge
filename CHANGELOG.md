@@ -287,6 +287,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `[llm.budget].max_cost_usd` now stops a run (#602): `forge run`, `forge
+  send`, `forge test`, `forge trace`, `forge serve`, `forge agent` and built
+  binaries build one shared cost tracker from the config (after the
+  `FORGE_BUDGET` override) across agents, tasks, pools, skills, embeddings,
+  warden restarts and wake-created agents. Generated binaries resolve the disk
+  config first, else the embedded config, apply environment overrides once,
+  and fail at startup on invalid config rather than falling back to mock.
+  Admission is checked before every provider attempt, including fallback
+  chains, and only when the call's resolved providers can charge.
+  `forge test` replay reports zero cost. After a response its `llm_response`
+  trace is emitted and usage recorded, then a record that reaches or crosses
+  the limit fails with `budget exceeded: spent $X of $Y` and follows with the
+  `budget_exceeded` trace. An exhausted tracker refuses later paid calls
+  before dispatch, and exhaustion latches. A zero limit refuses paid calls
+  from the start while zero-cost calls (including a free mock embedding) never
+  exhaust. Limits and `cost_per_1k_*` prices must be finite and non-negative
+  at config load; non-finite or negative reported charges fail closed with a
+  budget configured. Budget admission and accounting are separate steps:
+  calls already admitted when the limit is reached are charged. Without a
+  warden the run ends with the runtime-error envelope and exit 1; with a
+  warden the failure is classified once as `budget`, always escalates
+  terminally, and returns the budget error. `try ... or` and provider fallback
+  re-raise the error; skill budget failures use a typed error. The tracker
+  accumulates sub-microdollar charges instead of truncating each call, formats
+  tiny amounts distinguishably, warns once per tracker, and emits one
+  `budget_exceeded` trace event. `max_total_tokens` remains unenforced.
+  Sessions are limited by their own per-session budget and are not part of the
+  shared limit; provider health checks are not counted. See #617.
 - `forge run` now resumes stored agent state when storage is opted into
   (#601): a non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root`
   opens the shared store and restores agent memory and lifecycle state by

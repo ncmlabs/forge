@@ -168,6 +168,10 @@ impl EmbeddingProvider for MockEmbeddingProvider {
         self.dimensions
     }
 
+    fn cost_per_1k_tokens(&self) -> f32 {
+        0.0
+    }
+
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
         // Deterministic fake vectors: hash each text to produce a fixed-length f32 vector.
         // Similar texts won't produce similar vectors, but this is sufficient for testing

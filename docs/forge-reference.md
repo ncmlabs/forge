@@ -1186,6 +1186,79 @@ type = mock
 model = mock-model
 ```
 
+#### Run Budget
+
+`[llm.budget]` declares one shared budget for a run. `max_cost_usd` is
+enforced across agents, tasks, pools, skills, embeddings and warden restarts
+(including agents created by a wake); `max_total_tokens` is accepted but
+**not enforced**. `alert_at_pct` controls the warning printed once per tracker
+when spend reaches that percentage of the limit.
+
+```toml
+[llm.budget]
+max_cost_usd = 0.50
+alert_at_pct = 80
+```
+
+Limits must be finite and non-negative; anything else is a configuration error
+at startup naming the field. `FORGE_BUDGET` overrides `max_cost_usd` after the
+config file is loaded (and is validated the same way). With no configured
+limit the tracker only accumulates usage for the summary, exactly as before.
+Configured provider and embedding `cost_per_1k_*` prices must also be finite
+and non-negative; a non-finite or negative charge reported with a budget
+configured fails closed and latches exhaustion.
+
+The budget applies to `forge run` (single file and manifest), `forge send`,
+`forge test`, `forge trace`, `forge serve`, `forge agent` and generated
+binaries. `forge test` replays stored responses at zero cost, so replay never
+charges the budget. `data.embed` / `data.search` are server-only capabilities
+and are only reachable under `forge serve`; their embedding calls share the
+serving process's tracker. Embedding providers report their price for
+admission, so a zero-price mock embedding call is not refused by a zero or
+exhausted budget. Generated binaries resolve the disk config first, else the
+embedded config, apply the environment overrides once to that choice, and fail
+at startup on an invalid config instead of silently falling back to mock.
+
+Enforcement is a **post-call stop**, not an exact ceiling:
+
+- Before a paid-capable LLM, skill or embedding call, an exhausted tracker
+  refuses dispatch only when the provider(s) that call resolves to — its
+  default, phase chain or capability choice plus fallback chain — can charge.
+  Admission is checked before every provider attempt, so exhaustion while a
+  primary call is in flight stops the chain before a fallback is dispatched.
+  An unrelated priced provider in the registry does not block a free call.
+  The refusal error is `budget exceeded: spent $X of $Y`.
+- After a response, its `llm_response` trace is emitted first and its usage is
+  recorded; if the record reaches or crosses the limit (equality fails: `>=`),
+  the `budget_exceeded` trace follows, then the call fails with the same error
+  before its result is bound, tool calls run or the handler continues.
+- Budget admission and accounting are separate steps: admission refuses future
+  paid calls once exhausted, while accounting charges every call already
+  admitted when the limit is reached, including calls already in flight.
+- Exhaustion latches for the rest of the run. A limit of `0` refuses paid
+  calls from the start; a zero-cost call (a plain mock provider) is never
+  refused and never exhausts the budget.
+- The budget error is never converted into success: `try ... or` and provider
+  fallback re-raise it. The first trip emits one `budget_exceeded` trace event
+  with `spent` and `limit`.
+
+Without a warden the run ends with the runtime-error envelope and exit code
+`1`, preserving earlier output and the usage summary. With a warden the failure
+is classified once as `budget` (never also `crash`), and whatever `on budget`
+says — including `restart`, `downgrade` or no policy — the action taken is a
+terminal `Escalate`: the supervision group is stopped and the budget error is
+returned. A restart against an exhausted shared budget would loop.
+
+Under `forge serve` the budget is for the process lifetime and is shared by the
+HTTP executor and the system runtime's agents. Once exhausted, a request that
+needs a paid call fails with the budget error as its normal runtime-error
+response; requests that need no paid call keep working and the server stays
+up. The system's agents follow the same warden/unsupervised budget rules as a
+`forge run`. `forge agent` uses the same tracker for the REPL session.
+
+Sessions are limited by their own per-session budget and are not part of the
+shared limit; provider health checks are not counted. See #617.
+
 ### Environment Variable Overrides
 
 Environment variables override configuration file settings:
@@ -1195,12 +1268,14 @@ Environment variables override configuration file settings:
 | `FORGE_CONFIG=path` | Specify a custom configuration file path |
 | `FORGE_MOCK=1` | Enable mock provider (deterministic, for testing) |
 | `FORGE_PROVIDER=name` | Override the default provider at runtime |
+| `FORGE_BUDGET=usd` | Override `[llm.budget].max_cost_usd` (finite, non-negative) |
 
 **Example:**
 ```bash
 FORGE_PROVIDER=openai-local forge run script.forge
 FORGE_CONFIG=/etc/forge/prod.toml forge run script.forge
 FORGE_MOCK=1 forge test suite.forge
+FORGE_BUDGET=0.25 forge run script.forge
 ```
 
 ### CLI Commands
@@ -1405,8 +1480,9 @@ no recorded response for provider 'mock' (prompt starts: "…"); re-record with:
 - Fixtures are keyed by request content plus occurrence order, not by call
   site. Identical prompts replay in arrival order, so re-record after changing
   the program, its inputs, or its control flow.
-- Embedding providers are not recorded or replayed. Programs that use
-  `data.embed` / `data.search` still reach the embedding endpoint.
+- Embedding providers are not recorded or replayed. `data.embed` /
+  `data.search` are server-only and only reachable under `forge serve`; those
+  programs still reach the embedding endpoint.
 - Missing-fixture errors get a diagnostic code with the JSON envelope (#475).
 - Manifest runs are not supported yet: `--record` and `forge test` take a single
   `.forge` file, and `--manifest` plus `--record` is rejected.
@@ -2181,6 +2257,11 @@ warden <name>
 | `contradiction` | Agent output contradicted a verified claim or prior state |
 | `budget` | Agent exceeded its token or cost budget |
 | `timeout` | Agent did not respond within the allowed time |
+
+Budget exhaustion is always terminal: regardless of the declared `on budget`
+response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the
+warden traces one `Escalate` action for the failing agent, stops the group, and
+returns the typed budget error. See **Run Budget** under configuration.
 
 ### Responses
 

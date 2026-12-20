@@ -2189,10 +2189,10 @@ async fn run_program(
     };
 
     // The run's LLM cost lands in the envelope's `cost` and `data.summary`
-    // (#475/#479). Budget enforcement is unchanged: nothing on this path aborts
-    // on budget, the tracker only accumulates. Built before the skill executor
-    // so skill LLM calls are billed too.
-    let cost_tracker = forge::llm::cost_tracker::CostTracker::new(None, 100);
+    // (#475/#479) and its configured budget stops dispatch and crosses once
+    // spent (#602). Built before the skill executor so skill LLM calls share
+    // the same tracker.
+    let cost_tracker = config_clone.cost_tracker();
 
     // Build skill executor to get capability signatures for compile-time validation
     let (skill_exec, skill_sigs) = build_skill_executor(
@@ -2365,8 +2365,9 @@ async fn run_manifest(
         forge::tracer::Tracer::counting()
     };
 
-    // Built before the skill executor so skill LLM calls are billed too (#479).
-    let cost_tracker = forge::llm::cost_tracker::CostTracker::new(None, 100);
+    // Built before the skill executor so skill LLM calls share the run's
+    // tracker and budget (#479/#602).
+    let cost_tracker = config_clone.cost_tracker();
 
     // Build skill executor with project-level declarations
     let (skill_exec, skill_sigs) = build_skill_executor(
@@ -2700,13 +2701,14 @@ fn try_build_executor_multi(
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
     let providers = Arc::new(registry);
 
-    // Build/serve paths carry no run cost tracker (#479): there is no run
-    // summary to bill into.
+    // One tracker for the serving process (#602): shared by the HTTP executor
+    // and the system runtime's agents for the process lifetime.
+    let cost_tracker = config.cost_tracker();
     let (skill_exec, skill_sigs) = build_skill_executor(
         &config,
         &providers,
         tracer.as_ref(),
-        None,
+        Some(&cost_tracker),
         manifest,
         base_dir,
     );
@@ -2779,7 +2781,8 @@ fn try_build_executor_multi(
     )
     .with_config(config.clone())
     .with_command_manager(cmd_mgr)
-    .with_session_manager(session_mgr);
+    .with_session_manager(session_mgr)
+    .with_cost_tracker(cost_tracker);
     if let Some(ref se) = skill_exec {
         executor = executor.with_skill_executor(se.clone());
     }
@@ -2824,13 +2827,14 @@ fn try_build_executor(
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
     let providers = Arc::new(registry);
 
-    // Build/serve paths carry no run cost tracker (#479): there is no run
-    // summary to bill into.
+    // One tracker for the serving process (#602): shared by the HTTP executor
+    // and the system runtime's agents for the process lifetime.
+    let cost_tracker = config.cost_tracker();
     let (skill_exec, skill_sigs) = build_skill_executor(
         &config,
         &providers,
         tracer.as_ref(),
-        None,
+        Some(&cost_tracker),
         manifest,
         base_dir,
     );
@@ -2882,7 +2886,8 @@ fn try_build_executor(
         forge::runtime::executor::TaskExecutor::new(program, Arc::clone(&providers), tracer)
             .with_config(config.clone())
             .with_command_manager(cmd_mgr)
-            .with_session_manager(session_mgr);
+            .with_session_manager(session_mgr)
+            .with_cost_tracker(cost_tracker);
     if let Some(ref se) = skill_exec {
         executor = executor.with_skill_executor(se.clone());
     }
@@ -3304,6 +3309,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     } else {
         None
     };
+    let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
 
@@ -3316,7 +3322,8 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         storage,
         None,
         None,
-    );
+    )
+    .with_cost_tracker_opt(Some(cost_tracker));
 
     // Print banner
     let handler_names: Vec<&str> = agent_decl
@@ -3622,6 +3629,7 @@ async fn send_to_agent(
     // Always open storage in CLI mode — even non-persistent agents need
     // memory to survive across forge-send invocations
     let storage = Some(open_forge_storage(&config)?);
+    let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
 
@@ -3629,10 +3637,6 @@ async fn send_to_agent(
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry = Arc::new(
         tokio::sync::RwLock::new(forge::runtime::instance_registry::InstanceRegistry::new()),
     );
-
-    // A `send` handler can call `reason`; accumulating its spend here is what
-    // lets the envelope report a measured `cost` instead of `null` (#475).
-    let cost_tracker = forge::llm::cost_tracker::CostTracker::new(None, 100);
 
     let agent = AgentProcess::new(
         agent_decl.clone(),

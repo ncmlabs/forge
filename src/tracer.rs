@@ -463,6 +463,18 @@ impl Tracer {
         );
     }
 
+    /// The run budget latch tripped (#602). Emitted once when the tracker first
+    /// becomes exhausted, with the spend that reached or crossed the limit.
+    pub fn budget_exceeded(&self, spent: f32, limit: f32) {
+        self.emit(
+            "budget_exceeded",
+            serde_json::json!({
+                "spent": spent,
+                "limit": limit,
+            }),
+        );
+    }
+
     pub fn schedule_errored(&self, agent: &str, schedule: &str, error: &str, retry_count: u32) {
         self.emit(
             "schedule_errored",
