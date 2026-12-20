@@ -719,26 +719,49 @@ impl<'a> Checker<'a> {
             return;
         }
         let info = self.origins.get(&origin);
-        let (name, line) = match info.and_then(|i| i.first_binding.as_ref()) {
-            Some((name, line)) => (name.clone(), *line),
-            None => (
-                "command".to_string(),
-                info.map(|i| i.created_line).unwrap_or(1),
+        let kind = info
+            .map(|origin| origin.kind)
+            .unwrap_or(OriginKind::CommandRecord);
+        let (name, line) = match info {
+            Some(origin) => match &origin.first_binding {
+                Some((name, line)) => (Some(name.clone()), *line),
+                None => (None, origin.created_line),
+            },
+            None => (None, 1),
+        };
+        let subject = match &name {
+            Some(name) => format!("command result '{name}' (line {line})"),
+            None => format!("command result (line {line})"),
+        };
+        let checking = match (kind, &name) {
+            (OriginKind::CommandRecord, Some(name)) => format!("checking '{name}.success'"),
+            (OriginKind::CommandRecord, None) => "checking its success field".to_string(),
+            (OriginKind::Exec, Some(name)) => {
+                format!("checking confidence with 'when {name}.sure'")
+            }
+            (OriginKind::Exec, None) => {
+                "checking confidence with 'when <binding>.sure'".to_string()
+            }
+        };
+        let help = match (kind, &name) {
+            (OriginKind::CommandRecord, Some(name)) => format!(
+                "branch on {name}.success (or {name}.exit_code) first; inside the failure branch an oracle may explain the failure, not decide it"
             ),
+            (OriginKind::CommandRecord, None) => "bind the command result, then branch on its .success field first; inside the failure branch an oracle may explain the failure, not decide it".to_string(),
+            (OriginKind::Exec, Some(name)) => format!(
+                "use 'when {name}.sure -> ...' first (confidence dispatch); an exec result is gated by confidence, not an exit-status field, and inside the failure branch an oracle may explain the failure, not decide it"
+            ),
+            (OriginKind::Exec, None) => "bind the exec result, then use 'when <binding>.sure -> ...' first (confidence dispatch); an exec result is gated by confidence, not an exit-status field".to_string(),
         };
         self.diagnostics.push(
             Diagnostic::error(
                 "E150",
                 self.file,
-                format!(
-                    "command result '{name}' (line {line}) used before checking '{name}.success'"
-                ),
+                format!("{subject} used before {checking}"),
                 span.start..span.end,
                 "this decision may overrule a failed command",
             )
-            .with_help(
-                "branch on x.success (or x.exit_code) first; inside the failure branch an oracle may explain the failure, not decide it",
-            ),
+            .with_help(help),
         );
     }
 }
@@ -972,6 +995,13 @@ mod tests {
     static TEST_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     fn gate_errors(src: &str) -> Vec<String> {
+        gate_diagnostics(src)
+            .into_iter()
+            .map(|d| d.message)
+            .collect()
+    }
+
+    fn gate_diagnostics(src: &str) -> Vec<Diagnostic> {
         let program = parse(src).expect("parse failed");
         let path = std::env::temp_dir().join(format!(
             "forge-gate-test-{}-{}.forge",
@@ -984,7 +1014,6 @@ mod tests {
         diagnostics
             .into_iter()
             .filter(|d| d.code == "E150")
-            .map(|d| d.message)
             .collect()
     }
 
@@ -1751,6 +1780,64 @@ agent a
         assert_eq!(
             msgs[0],
             "command result 'x' (line 4) used before checking 'x.success'"
+        );
+    }
+
+    #[test]
+    fn unnamed_origin_diagnostic_omits_variable_name() {
+        let src = "task t\n  gives Text\n  do\n    give (command \"false\").stdout\n";
+        let msgs = gate_errors(src);
+        assert_eq!(msgs.len(), 1, "expected one E150, got: {msgs:?}");
+        assert!(
+            msgs[0].starts_with("command result (line 4) used before checking"),
+            "unexpected message: {}",
+            msgs[0]
+        );
+        assert!(
+            !msgs[0].contains("'command'"),
+            "unnamed origin must not invent a variable name: {}",
+            msgs[0]
+        );
+    }
+
+    #[test]
+    fn exec_origin_diagnostic_names_confidence_dispatch() {
+        let src = "task t\n  gives Text\n  do\n    x = exec \"false\"\n    give x\n";
+        let diagnostics = gate_diagnostics(src);
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "expected one E150, got: {:?}",
+            diagnostics
+        );
+        let diagnostic = &diagnostics[0];
+        assert_eq!(
+            diagnostic.message,
+            "command result 'x' (line 4) used before checking confidence with 'when x.sure'"
+        );
+        assert!(
+            !diagnostic.message.contains(".success"),
+            "exec has no .success field: {}",
+            diagnostic.message
+        );
+        let help = diagnostic.help.as_deref().unwrap_or("");
+        assert!(
+            help.contains("when x.sure") && !help.contains(".success"),
+            "exec help must name confidence dispatch, got: {help}"
+        );
+    }
+
+    #[test]
+    fn exec_piped_into_oracle_prompt_is_flagged() {
+        assert_flagged(
+            r#"
+task summarize_dir
+  gives Text
+  do
+    summary = exec "ls -la" >> reason "List the file count from: {_pipe}"
+    when summary.sure -> give summary
+    else -> give "could not summarize"
+"#,
         );
     }
 

@@ -2481,6 +2481,13 @@ result = command ["cargo", "test"]
 when result.sure -> give result.stdout
 ```
 
+An unchecked `command` or `exec` result must be gated before it is piped into an oracle prompt: `exec "ls -la" >> reason "...{_pipe}"` is E150 until the result is gated, for example:
+
+```forge
+output = exec "ls -la"
+when output.sure -> give output >> reason "List the file count from: {_pipe}"
+```
+
 Limitations of the static rule:
 
 - Propagation is coarse: field-sensitive collection analysis, callee summaries and memory provenance are not tracked, so passing an unchecked value into a task flags the call site but the task's own body is not analysed against that caller's origin.
@@ -2693,6 +2700,13 @@ task run_tests
 ```
 
 `if result.success` counts for both branches and for every statement after the `if`, and it also satisfies the `uncertain` gate on the same variable, so `give result.stdout` needs no extra `when result.sure`. The same origin follows aliases of the result (`out = result.stdout`), so gating `result` clears `out` too, but an alias of the whole result is not itself a gate (`r2 = r; if r2.success` clears nothing), a name that may hold several results clears nothing, and a template containing the command output never gates. Passing an unchecked value as an argument to a task or function call is E150 at the call site; the same rule applies to `spawn` options and alias expressions, and `say` of an unchecked value stays allowed.
+
+An unchecked `command` or `exec` result must be gated before it is piped into an oracle prompt; `exec "ls -la" >> reason "...{_pipe}"` is E150 until the `exec` result is gated:
+
+```forge
+output = exec "ls -la"
+when output.sure -> give output >> reason "List the file count from: {_pipe}"
+```
 
 The field gate is only valid on a foreground `command` record, because only that value has `.success` / `.exit_code`:
 

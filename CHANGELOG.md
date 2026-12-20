@@ -301,8 +301,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stages in `>>` chains resolve stage values, and `spawn` options/aliases are
   sinks evaluated before the spawn binding. Parenthesised `command` / `exec`
   expressions, endpoint bodies and agent `if stuck` bodies are checked too.
-  The message names the first bound variable and its source line, and `say` of
-  an unchecked value stays allowed.
+  The message names the first bound variable and its source line (or omits the
+  name when the origin is unbound); an `exec` origin points at confidence
+  dispatch with `when x.sure` instead of `.success`. `say` of an unchecked value
+  stays allowed.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one
