@@ -287,6 +287,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `[llm.budget].max_cost_usd` now stops a run (#602): `forge run`, `forge
+  send`, `forge trace` and built binaries build one shared cost tracker from
+  the config (after the `FORGE_BUDGET` override) across agents, tasks, pools,
+  skills, embeddings, warden restarts and wake-created agents. Usage is
+  recorded and traced first, then the crossing call fails with `budget
+  exceeded: spent $X of $Y`; an exhausted tracker refuses later paid calls
+  before dispatch, and exhaustion latches. A zero limit refuses paid calls
+  from the start while zero-cost calls never exhaust. Limits must be finite
+  and non-negative at config load. Without a warden the run ends with the
+  runtime-error envelope and exit 1; with a warden the failure is classified
+  once as `budget`, always escalates terminally, and returns the budget error.
+  `try ... or` and provider fallback re-raise the error. The tracker now
+  accumulates sub-microdollar charges instead of truncating each call, and the
+  first trip emits one `budget_exceeded` trace event. `max_total_tokens`
+  remains unenforced.
 - `forge run` now resumes stored agent state when storage is opted into
   (#601): a non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root`
   opens the shared store and restores agent memory and lifecycle state by

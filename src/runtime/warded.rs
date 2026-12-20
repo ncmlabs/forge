@@ -574,6 +574,18 @@ impl WardedRuntime {
                                 self.update_shared_snapshot().await;
                                 return Err(runtime_err);
                             }
+                            // Budget exhaustion is classified once as Budget,
+                            // never also as Crash; it terminates the group and
+                            // returns the typed budget error (#602).
+                            if matches!(&runtime_err, RuntimeError::BudgetExceeded { .. }) {
+                                let fs = FailureSignal {
+                                    agent_name: name,
+                                    failure_type: FailureType::Budget,
+                                    detail: runtime_err.to_string(),
+                                };
+                                let _ = self.handle_signal(fs).await;
+                                return Err(runtime_err);
+                            }
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
@@ -616,6 +628,9 @@ impl WardedRuntime {
         let action = self.warden.handle_failure(&signal, overrides, now);
 
         if let Some(action) = action {
+            if action.failure_type == FailureType::Budget {
+                return self.terminal_budget(&agent_name).await;
+            }
             if self.warden.circuit_breaker_tripped(now) {
                 return self.retry_limit_exceeded(&agent_name, now).await;
             }
@@ -623,6 +638,53 @@ impl WardedRuntime {
         }
 
         Ok(())
+    }
+
+    /// Terminal budget stop (#602 decision 15): stop every agent in the group
+    /// with the existing bounded stop, keep the degraded snapshot, and return
+    /// the typed budget error. No restart or downgrade runs against an
+    /// exhausted shared run budget.
+    async fn terminal_budget(&mut self, agent_name: &str) -> Result<(), RuntimeError> {
+        eprintln!(
+            "[warden] BUDGET EXHAUSTED: warden '{}' terminal escalation for agent '{}'",
+            self.warden.decl.name.node, agent_name,
+        );
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "[warden] {}: stop did not finish within {:?}; continuing to return the budget error",
+                self.warden.decl.name.node, STOP_JOIN_LIMIT,
+            );
+        }
+        for name in names {
+            self.degraded_agents.insert(name);
+        }
+        self.degraded_agents.insert(agent_name.to_string());
+        self.trace_supervision_tree();
+        self.update_shared_snapshot().await;
+
+        let Some(tracker) = self
+            .run_record
+            .as_ref()
+            .and_then(|record| record.cost_tracker.as_ref())
+        else {
+            return Err(RuntimeError::BudgetExceeded {
+                spent: 0.0,
+                budget: 0.0,
+            });
+        };
+        match tracker.check_exhausted() {
+            Err(crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget }) => {
+                Err(RuntimeError::BudgetExceeded { spent, budget })
+            }
+            Ok(()) => Err(RuntimeError::BudgetExceeded {
+                spent: tracker.summary().total_cost_usd,
+                budget: tracker.summary().budget_usd.unwrap_or(0.0),
+            }),
+        }
     }
 
     /// Terminal `max_retries ... then escalate`: stop the whole supervision

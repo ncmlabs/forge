@@ -506,6 +506,7 @@ async fn main() -> anyhow::Result<()> {{
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
     let config = resolve_config();
+    let cost_tracker = config.cost_tracker();
     let storage = forge::runtime::storage::ForgeStorage::open_opt_in_from_config(
         config.storage.as_ref(),
         forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
@@ -520,7 +521,7 @@ async fn main() -> anyhow::Result<()> {{
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_command_manager(cmd_mgr);
+    ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker);
     if let Some(storage) = storage {{
         executor = executor.with_storage(Arc::new(storage));
     }}
@@ -887,6 +888,7 @@ async fn main() -> anyhow::Result<()> {{
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
     let config = resolve_config();
     let storage_config = config.storage.clone();
+    let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
 
@@ -914,7 +916,8 @@ async fn main() -> anyhow::Result<()> {{
         storage,
         Some(instance_registry),
         None,
-    );
+    )
+    .with_cost_tracker_opt(Some(cost_tracker));
 
     match cli.command {{
 {match_arms}
@@ -1094,6 +1097,7 @@ async fn main() -> anyhow::Result<()> {{
 
     let registry = forge::llm::registry::ProviderRegistry::from_config(config.clone())
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
+    let cost_tracker = config.cost_tracker();
 
     // Startup health check: test all provider connectivity
     let health_results = registry.health_check_all().await;
@@ -1121,7 +1125,8 @@ async fn main() -> anyhow::Result<()> {{
     let _ = session_mgr.resume_all().await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr);
+    ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
+    .with_cost_tracker(cost_tracker);
 
     let event_bus = forge::runtime::event_bus::EventBus::new_shared(None);
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry =

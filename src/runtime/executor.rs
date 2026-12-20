@@ -62,6 +62,9 @@ pub enum RuntimeError {
         window: String,
     },
 
+    #[error("budget exceeded: spent ${spent:.4} of ${budget:.4}")]
+    BudgetExceeded { spent: f32, budget: f32 },
+
     #[error("storage error for key '{key}': {message}")]
     Storage { key: String, message: String },
 
@@ -1143,13 +1146,74 @@ impl TaskExecutor {
 
     /// Run the program starting from `fn main`, or from a `system` declaration
     /// if no `fn main` is present.
-    /// Accumulate an LLM call's tokens and cost into the run tracker (#475),
-    /// when one is attached. Budget enforcement is unchanged: the run path does
-    /// not abort on `BudgetError`, the tracker only feeds the run summary.
-    fn track_usage(&self, tokens_in: u32, tokens_out: u32, cost_usd: f32) {
-        if let Some(ref tracker) = self.cost_tracker {
-            let _ = tracker.record_usage(tokens_in, tokens_out, cost_usd);
+    fn budget_runtime_error(tracker: &crate::llm::cost_tracker::CostTracker) -> RuntimeError {
+        match tracker.check_exhausted() {
+            Err(crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget }) => {
+                RuntimeError::BudgetExceeded { spent, budget }
+            }
+            Ok(()) => RuntimeError::BudgetExceeded {
+                spent: tracker.summary().total_cost_usd,
+                budget: tracker.summary().budget_usd.unwrap_or(0.0),
+            },
         }
+    }
+
+    /// Refuse a paid-capable LLM call before dispatch once the run budget is
+    /// exhausted (#602). Zero-cost mock providers are never refused by a zero
+    /// limit: their calls cannot spend anything.
+    fn ensure_llm_budget(&self) -> Result<(), RuntimeError> {
+        let Some(ref tracker) = self.cost_tracker else {
+            return Ok(());
+        };
+        if !tracker.is_exhausted() {
+            return Ok(());
+        }
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers) {
+            return Ok(());
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Err(Self::budget_runtime_error(tracker))
+    }
+
+    /// Refuse an exhausted run's embedding call before dispatch. The embedding
+    /// provider is not part of the chat provider registry, so it is always
+    /// treated as paid-capable.
+    fn ensure_embedding_budget(&self) -> Result<(), RuntimeError> {
+        let Some(ref tracker) = self.cost_tracker else {
+            return Ok(());
+        };
+        if !tracker.is_exhausted() {
+            return Ok(());
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Err(Self::budget_runtime_error(tracker))
+    }
+
+    /// Accumulate an LLM call's tokens and cost into the run tracker (#475),
+    /// returning the typed budget error when the record crosses the limit
+    /// (#602). Callers trace the response first, then propagate this result.
+    fn track_usage(
+        &self,
+        tokens_in: u32,
+        tokens_out: u32,
+        cost_usd: f32,
+    ) -> Result<(), RuntimeError> {
+        if let Some(ref tracker) = self.cost_tracker {
+            if let Some(ref tracer) = self.tracer {
+                tracker.attach_tracer(tracer.clone());
+            }
+            match tracker.record_usage(tokens_in, tokens_out, cost_usd) {
+                Ok(()) => {}
+                Err(crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget }) => {
+                    return Err(RuntimeError::BudgetExceeded { spent, budget });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn run(&self) -> Result<ConfidentValue, RuntimeError> {
@@ -1251,6 +1315,13 @@ impl TaskExecutor {
                 }
                 if let Some(ref storage) = self.storage {
                     runtime = runtime.with_shared_storage(storage.clone());
+                }
+                if self.cost_tracker.is_some() {
+                    runtime = runtime.with_run_record(
+                        self.output.clone(),
+                        self.stdout_echo,
+                        self.cost_tracker.clone(),
+                    );
                 }
                 Ok(Some(runtime))
             }
@@ -2565,9 +2636,27 @@ impl TaskExecutor {
                                         texts: vec![content.clone()],
                                         model: None,
                                     };
+                                    self.ensure_embedding_budget()?;
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.embed: {e}"))
                                     })?;
+                                    // Record and trace before the result is published (#602).
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_response(&LLMResponseInfo {
+                                            operation: "embed",
+                                            provider: provider.name(),
+                                            model: &resp.model_used,
+                                            tokens_in: resp.tokens_used,
+                                            tokens_out: 0,
+                                            cost_usd: resp.cost_usd,
+                                            confidence: 1.0,
+                                            agent_name: self.agent_name.as_deref(),
+                                            phase: None,
+                                        });
+                                    }
+                                    usage?;
                                     let embedding =
                                         resp.embeddings.into_iter().next().ok_or_else(|| {
                                             RuntimeError::FlowError(
@@ -2601,22 +2690,6 @@ impl TaskExecutor {
                                             RuntimeError::FlowError(format!("data.embed: {e}"))
                                         })?;
 
-                                    // Emit trace event for cost tracking
-                                    self.track_usage(resp.tokens_used, 0, resp.cost_usd);
-                                    if let Some(ref tracer) = self.tracer {
-                                        tracer.llm_response(&LLMResponseInfo {
-                                            operation: "embed",
-                                            provider: provider.name(),
-                                            model: &resp.model_used,
-                                            tokens_in: resp.tokens_used,
-                                            tokens_out: 0,
-                                            cost_usd: resp.cost_usd,
-                                            confidence: 1.0,
-                                            agent_name: self.agent_name.as_deref(),
-                                            phase: None,
-                                        });
-                                    }
-
                                     return Ok(ConfidentValue::deterministic(Value::Text(id)));
                                 }
                                 "search" => {
@@ -2649,9 +2722,27 @@ impl TaskExecutor {
                                         texts: vec![query.clone()],
                                         model: None,
                                     };
+                                    self.ensure_embedding_budget()?;
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
+                                    // Record and trace before the result is published (#602).
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_response(&LLMResponseInfo {
+                                            operation: "search",
+                                            provider: provider.name(),
+                                            model: &resp.model_used,
+                                            tokens_in: resp.tokens_used,
+                                            tokens_out: 0,
+                                            cost_usd: resp.cost_usd,
+                                            confidence: 1.0,
+                                            agent_name: self.agent_name.as_deref(),
+                                            phase: None,
+                                        });
+                                    }
+                                    usage?;
                                     let query_embedding =
                                         resp.embeddings.into_iter().next().ok_or_else(|| {
                                             RuntimeError::FlowError(
@@ -2687,22 +2778,6 @@ impl TaskExecutor {
                                         })
                                         .collect();
 
-                                    // Emit trace event for cost tracking
-                                    self.track_usage(resp.tokens_used, 0, resp.cost_usd);
-                                    if let Some(ref tracer) = self.tracer {
-                                        tracer.llm_response(&LLMResponseInfo {
-                                            operation: "search",
-                                            provider: provider.name(),
-                                            model: &resp.model_used,
-                                            tokens_in: resp.tokens_used,
-                                            tokens_out: 0,
-                                            cost_usd: resp.cost_usd,
-                                            confidence: best_score,
-                                            agent_name: self.agent_name.as_deref(),
-                                            phase: None,
-                                        });
-                                    }
-
                                     // Confidence derived from best cosine similarity score
                                     return Ok(ConfidentValue::derived(
                                         Value::List(items),
@@ -2737,19 +2812,31 @@ impl TaskExecutor {
                                             .unwrap_or_else(|| format!("_{}", arg_map.len()));
                                         arg_map.insert(key, val);
                                     }
+                                    self.ensure_llm_budget()?;
                                     // #375: a failing skill must not crash the handler. Demote
                                     // SkillError to a zero-confidence ConfidentValue so that
                                     // `when sure / else` dispatch routes failure through
-                                    // `else`, mirroring `reason`/`classify` semantics.
-                                    return Ok(skill_executor
+                                    // `else`, mirroring `reason`/`classify` semantics. A budget
+                                    // error is never demoted into application failure (#602).
+                                    let result = skill_executor
                                         .execute(&skill_name, &method_name, &arg_map)
-                                        .await
-                                        .unwrap_or_else(|e| {
-                                            ConfidentValue::from_skill_error(format!(
-                                                "skill.{}.{}: {}",
-                                                skill_name, method_name, e
-                                            ))
-                                        }));
+                                        .await;
+                                    return match result {
+                                        Ok(val) => Ok(val),
+                                        Err(e) if e.to_string().contains("budget exceeded") => {
+                                            let Some(ref tracker) = self.cost_tracker else {
+                                                return Err(RuntimeError::BudgetExceeded {
+                                                    spent: 0.0,
+                                                    budget: 0.0,
+                                                });
+                                            };
+                                            Err(Self::budget_runtime_error(tracker))
+                                        }
+                                        Err(e) => Ok(ConfidentValue::from_skill_error(format!(
+                                            "skill.{}.{}: {}",
+                                            skill_name, method_name, e
+                                        ))),
+                                    };
                                 } else {
                                     return Err(RuntimeError::Unsupported(
                                         "skill calls require a skill executor — configure [skills] in forge.config.toml".to_string(),
@@ -3418,6 +3505,7 @@ impl TaskExecutor {
 
                 // ── LLM expressions ───────────────────────────────────────────
                 Expr::Reason(reason) => {
+                    self.ensure_llm_budget()?;
                     let prompt = self.eval_expr(&reason.prompt, env).await?;
                     let prompt_text = format!("{}", prompt.value);
                     let phase = reason.phase.as_ref().map(|s| s.node.clone());
@@ -3447,7 +3535,11 @@ impl TaskExecutor {
                         .await
                         .map_err(|e| RuntimeError::LLMError(e.to_string()))?;
                     let confidence = response.estimate_confidence();
-                    self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
 
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
@@ -3462,6 +3554,7 @@ impl TaskExecutor {
                             phase: phase.as_deref(),
                         });
                     }
+                    usage?;
 
                     Ok(ConfidentValue::from_llm(
                         Value::Text(response.content),
@@ -3470,6 +3563,7 @@ impl TaskExecutor {
                 }
 
                 Expr::Classify(classify) => {
+                    self.ensure_llm_budget()?;
                     let input = self.eval_expr(&classify.input, env).await?;
                     let labels: Vec<String> =
                         classify.labels.iter().map(|l| l.node.clone()).collect();
@@ -3500,7 +3594,11 @@ impl TaskExecutor {
                         .await
                         .map_err(|e| RuntimeError::LLMError(e.to_string()))?;
                     let confidence = response.estimate_confidence();
-                    self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
 
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
@@ -3515,6 +3613,7 @@ impl TaskExecutor {
                             phase: phase.as_deref(),
                         });
                     }
+                    usage?;
 
                     Ok(ConfidentValue::from_llm(
                         Value::Text(response.content.trim().to_string()),
@@ -3628,6 +3727,7 @@ impl TaskExecutor {
                 // ── Composition ───────────────────────────────────────────────
                 Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
                     Ok(val) => Ok(val),
+                    Err(e @ RuntimeError::BudgetExceeded { .. }) => Err(e),
                     Err(_) => self.eval_expr(fallback, env).await,
                 },
 

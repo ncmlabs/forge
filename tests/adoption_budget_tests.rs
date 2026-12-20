@@ -1,0 +1,811 @@
+// Regression tests for #602: the configured run budget stops the run.
+//
+// Decisions 13, 14, 15, 16, 20 and the tracker-sharing part of 17: post-call
+// stop, one shared latched tracker, budget is never converted into success,
+// terminal budget escalation with a warden, validated limits, accumulating
+// sub-microdollar charges, and wake-created agents sharing the run tracker.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use forge::ast::{Program, TopLevel};
+use forge::config::ForgeConfig;
+use forge::llm::cost_tracker::{BudgetError, CostTracker};
+use forge::llm::providers::mock::MockProvider;
+use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
+    LLMProvider, ProviderCapabilities, ProviderError,
+};
+use forge::runtime::agent_lifecycle::AgentLifecycle;
+use forge::runtime::event_bus::{EventBus, EventPayload};
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
+use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::skill::{LoadedSkill, SkillManifest};
+use forge::runtime::skill_executor::SkillExecutor;
+use forge::runtime::skill_registry::SkillRegistry;
+use forge::runtime::system::SystemRuntime;
+use forge::runtime::vector_index::VectorIndex;
+use forge::runtime::warded::AgentBlueprint;
+use forge::tracer::Tracer;
+use forge::types::{CapabilitySignature, ForgeType};
+
+// ── Helpers: priced, counting mock providers ─────────────────────────────────
+
+struct CountingProvider {
+    name: String,
+    inner: MockProvider,
+    calls: Arc<AtomicUsize>,
+}
+
+impl CountingProvider {
+    fn new(name: &str, calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            name: name.to_string(),
+            inner: MockProvider::new(name)
+                .with_default("mock response")
+                .with_cost(Some(1.0), Some(1.0)),
+            calls,
+        }
+    }
+}
+
+#[async_trait]
+impl LLMProvider for CountingProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.complete(req).await
+    }
+}
+
+fn priced_providers(name: &str) -> (Arc<ProviderRegistry>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new(name);
+    registry.register(name, Arc::new(CountingProvider::new(name, calls.clone())));
+    (Arc::new(registry), calls)
+}
+
+fn parse_program(src: &str) -> Program {
+    forge::parser::parse(src).expect("test program must parse")
+}
+
+fn system_decl(program: &Program) -> forge::ast::SystemDecl {
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("source must declare a system")
+}
+
+struct PricedEmbeddingProvider {
+    calls: Arc<AtomicUsize>,
+    cost_usd: f32,
+}
+
+#[async_trait]
+impl EmbeddingProvider for PricedEmbeddingProvider {
+    fn name(&self) -> &str {
+        "priced-embed"
+    }
+
+    fn embedding_dimensions(&self) -> usize {
+        4
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(EmbeddingResponse {
+            embeddings: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            model_used: "priced-embed-model".to_string(),
+            tokens_used: 10,
+            cost_usd: self.cost_usd,
+        })
+    }
+}
+
+// ── Tracker contract (decisions 14, 16, 20) ──────────────────────────────────
+
+#[test]
+fn tracker_accumulates_sub_microdollar_charges_and_exhausts() {
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let mut crossed = false;
+    for _ in 0..3000 {
+        if tracker.record_usage(0, 0, 0.0000004).is_err() {
+            crossed = true;
+            break;
+        }
+    }
+    assert!(
+        crossed,
+        "sub-microdollar charges must accumulate to the limit"
+    );
+    assert!(tracker.is_exhausted());
+    assert!(tracker.summary().total_cost_usd >= 0.001);
+}
+
+#[test]
+fn tracker_exhaustion_latches_for_clones() {
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let clone = tracker.clone();
+    assert!(matches!(
+        tracker.record_usage(0, 0, 0.002),
+        Err(BudgetError::Exceeded { .. })
+    ));
+    assert!(tracker.is_exhausted());
+    assert!(clone.is_exhausted());
+    // Later zero-cost calls never clear the latch.
+    clone.record_usage(0, 0, 0.0).unwrap();
+    assert!(tracker.is_exhausted());
+}
+
+#[test]
+fn zero_limit_is_exhausted_from_the_start_and_refuses_paid_calls() {
+    let tracker = CostTracker::new(Some(0.0), 100);
+    assert!(tracker.is_exhausted());
+    assert!(matches!(
+        tracker.check_exhausted(),
+        Err(BudgetError::Exceeded { budget, .. }) if budget == 0.0
+    ));
+    assert!(matches!(
+        tracker.record_usage(10, 10, 0.01),
+        Err(BudgetError::Exceeded { .. })
+    ));
+}
+
+#[test]
+fn zero_cost_calls_never_exhaust() {
+    let tracker = CostTracker::new(Some(0.001), 100);
+    for _ in 0..1000 {
+        tracker.record_usage(1, 1, 0.0).unwrap();
+    }
+    assert!(!tracker.is_exhausted());
+    assert_eq!(tracker.summary().total_cost_usd, 0.0);
+    assert_eq!(tracker.summary().total_tokens_in, 1000);
+
+    let zero_budget = CostTracker::new(Some(0.0), 100);
+    zero_budget.record_usage(1, 1, 0.0).unwrap();
+    assert_eq!(zero_budget.summary().total_cost_usd, 0.0);
+}
+
+#[test]
+fn negative_and_nan_limits_are_rejected_at_config_load() {
+    for value in ["-0.5", "nan", "inf"] {
+        let toml = format!(
+            r#"[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = {value}
+
+[providers.mock]
+type = "mock"
+"#
+        );
+        let err = ForgeConfig::from_toml_str(&toml)
+            .expect_err(&format!("limit {value} must be rejected"))
+            .to_string();
+        assert!(
+            err.contains("max_cost_usd"),
+            "error must name the field: {err}"
+        );
+    }
+}
+
+// ── Task program: post-call stop (decision 13) ──────────────────────────────
+
+#[tokio::test]
+async fn crossing_call_is_recorded_but_not_used_and_the_next_is_not_dispatched() {
+    let program = parse_program(
+        r#"
+use
+  llm.reason
+
+task probe_call
+  needs i: Number
+  do
+    verdict = reason "budget probe call {i}"
+    say "after-call={i}"
+    give "ok"
+
+fn main
+  say "before"
+  probe_call(1)
+  probe_call(2)
+"#,
+    );
+    let (providers, calls) = priced_providers("mock");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the crossing call must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { spent, budget } if spent > budget && budget == 0.001),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the crossing call may be dispatched"
+    );
+    let outputs = executor.outputs();
+    assert_eq!(outputs, vec!["before".to_string()]);
+    assert!(tracker.summary().total_cost_usd > 0.001);
+    assert!(tracker.summary().total_tokens_in > 0);
+
+    let log = tracer.captured_log();
+    assert_eq!(
+        log.iter()
+            .filter(|(name, _)| name == "llm_response")
+            .count(),
+        1,
+        "the crossing call's usage must be traced"
+    );
+    let budget_events: Vec<_> = log
+        .iter()
+        .filter(|(name, _)| name == "budget_exceeded")
+        .collect();
+    assert_eq!(budget_events.len(), 1, "one budget_exceeded event");
+    assert!(budget_events[0].1["spent"].as_f64().unwrap() > 0.001);
+    assert!((budget_events[0].1["limit"].as_f64().unwrap() - 0.001).abs() < 1e-6);
+}
+
+// ── try/or and provider fallback never convert the budget error ─────────────
+
+#[tokio::test]
+async fn try_or_re_raises_budget_exceeded_instead_of_using_fallback() {
+    let program = parse_program(
+        r#"
+use
+  llm.reason
+
+fn main
+  result = try reason "budget probe" or "fallback"
+  say result
+"#,
+    );
+    let (providers, calls) = priced_providers("mock");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let executor = TaskExecutor::new(program, providers, None).with_cost_tracker(tracker.clone());
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("try/or must not turn budget exhaustion into a fallback");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(executor.outputs().is_empty());
+}
+
+#[tokio::test]
+async fn provider_fallback_chain_does_not_make_a_second_call_after_exhaustion() {
+    let calls_primary = Arc::new(AtomicUsize::new(0));
+    let calls_fallback = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new("primary");
+    registry.register(
+        "primary",
+        Arc::new(CountingProvider::new("primary", calls_primary.clone())),
+    );
+    registry.register(
+        "fallback",
+        Arc::new(CountingProvider::new("fallback", calls_fallback.clone())),
+    );
+    registry.set_fallback("primary", "fallback");
+    registry.set_phase_chain("plan", vec!["primary".to_string(), "fallback".to_string()]);
+
+    let program = parse_program(
+        r#"
+use
+  llm.reason
+
+fn main
+  say reason "budget probe" for plan
+"#,
+    );
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let executor = TaskExecutor::new(program, Arc::new(registry), None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+
+    let err = executor.run().await.expect_err("budget must stop the run");
+    assert!(matches!(err, RuntimeError::BudgetExceeded { .. }));
+    assert_eq!(calls_primary.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        calls_fallback.load(Ordering::SeqCst),
+        0,
+        "fallback must not be called after exhaustion"
+    );
+}
+
+// ── System without a warden propagates the budget error (decision 15) ───────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_without_warden_returns_budget_error_beside_an_idle_sibling() {
+    let src = r#"
+use
+  llm.reason
+
+event Idle
+  n: Number
+
+agent worker
+  on start
+    say "worker-before"
+    result = reason "cross the budget"
+    say "worker-after"
+
+agent sibling
+  subscribe Idle
+  on Idle(n: Number)
+    say "idle"
+
+system s
+  use
+    w: worker
+    b: sibling
+"#;
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let (providers, calls) = priced_providers("mock");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let tracer = Tracer::with_capture();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let runtime = SystemRuntime::new(&decl, &program, providers, Some(tracer.clone()), None)
+        .expect("system builds")
+        .with_run_record(output.clone(), false, Some(tracker.clone()));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("the system must not hang beside an idle sibling");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "unexpected result: {result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(output.lock().unwrap().as_slice(), ["worker-before"]);
+    let log = tracer.captured_log();
+    assert_eq!(
+        log.iter().filter(|(n, _)| n == "budget_exceeded").count(),
+        1
+    );
+}
+
+// ── Warded budget: always one terminal Budget Escalate (decision 15) ────────
+
+fn warded_budget_source(budget_policy: &str) -> String {
+    format!(
+        r#"
+use
+  llm.reason
+
+agent worker
+  on start
+    say "before-budget"
+    result = reason "cross the budget"
+    say "after-budget"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on timeout: restart, self
+{budget_policy}
+
+system guarded
+  use
+    work: worker
+"#
+    )
+}
+
+async fn assert_warded_budget_terminal(budget_policy: &str) {
+    let src = warded_budget_source(budget_policy);
+    let program = parse_program(&src);
+    let decl = system_decl(&program);
+    let (providers, calls) = priced_providers("mock");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let tracer = Tracer::with_capture();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let runtime = SystemRuntime::new(&decl, &program, providers, Some(tracer.clone()), None)
+        .expect("system builds")
+        .with_run_record(output.clone(), false, Some(tracker.clone()));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("the warded system must terminate at the budget");
+    match result {
+        Err(RuntimeError::BudgetExceeded { spent, budget }) => {
+            assert!(spent > budget, "spent {spent} must exceed budget {budget}");
+            assert_eq!(budget, 0.001);
+        }
+        other => panic!("expected BudgetExceeded, got {other:?} ({budget_policy:?})"),
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "no restart or retry dispatch"
+    );
+    assert_eq!(
+        output.lock().unwrap().as_slice(),
+        ["before-budget"],
+        "the handler must not continue after the crossing call"
+    );
+
+    let log = tracer.captured_log();
+    let budget_actions: Vec<_> = log
+        .iter()
+        .filter(|(name, v)| name == "ward_action" && v["failure_type"].as_str() == Some("Budget"))
+        .collect();
+    assert_eq!(
+        budget_actions.len(),
+        1,
+        "exactly one Budget classification; policy={budget_policy:?}"
+    );
+    assert_eq!(
+        budget_actions[0].1["response"].as_str(),
+        Some("Escalate"),
+        "the trace must name the action really taken"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|(name, v)| name == "ward_action" && v["response"].as_str() == Some("Restart"))
+            .count(),
+        0,
+        "budget exhaustion must never restart"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|(name, v)| name == "ward_action" && v["failure_type"].as_str() == Some("Crash"))
+            .count(),
+        0,
+        "budget must not also be counted as crash"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|(name, v)| name == "AgentStarted" && v["agent"].as_str() == Some("worker"))
+            .count(),
+        1,
+        "no respawn after the terminal budget escalation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warded_budget_policy_restart_still_escalates_and_stops() {
+    assert_warded_budget_terminal("  on budget: restart, self\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warded_budget_policy_downgrade_still_escalates_and_stops() {
+    assert_warded_budget_terminal("  on budget: downgrade, self\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warded_budget_without_policy_still_escalates_and_stops() {
+    assert_warded_budget_terminal("").await;
+}
+
+// ── Skills and embeddings cross the same shared tracker ─────────────────────
+
+#[tokio::test]
+async fn skill_llm_call_that_crosses_returns_budget_exceeded() {
+    let mut registry = ProviderRegistry::new("mock");
+    let calls = Arc::new(AtomicUsize::new(0));
+    registry.register(
+        "mock",
+        Arc::new(CountingProvider::new("mock", calls.clone())),
+    );
+    let tracker = CostTracker::new(Some(0.001), 100);
+
+    let mut skills = SkillRegistry::new();
+    skills.register(LoadedSkill {
+        manifest: SkillManifest {
+            name: "demo".to_string(),
+            description: "demo skill".to_string(),
+            capabilities: vec![],
+            legacy_signature: Some(CapabilitySignature {
+                inputs: vec![ForgeType::Text],
+                output: ForgeType::Text,
+            }),
+            default_confidence: 0.9,
+            timeout_secs: 30,
+            allowed_tools: vec![],
+        },
+        instructions: "Do the demo task.".to_string(),
+        path: PathBuf::from("demo/SKILL.md"),
+    });
+    let skill_executor = Arc::new(
+        SkillExecutor::new(Arc::new(registry), Arc::new(Mutex::new(skills)))
+            .with_cost_tracker(tracker.clone()),
+    );
+    let program = parse_program(
+        r#"
+use
+  skill.demo.run
+
+fn main
+  result = skill.demo.run("hello")
+  say result
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let executor = TaskExecutor::new(program, providers, None)
+        .with_cost_tracker(tracker.clone())
+        .with_skill_executor(skill_executor)
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the crossing skill call must fail");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(executor.outputs().is_empty());
+    assert!(tracker.is_exhausted());
+}
+
+#[tokio::test]
+async fn embedding_call_that_crosses_returns_budget_exceeded_without_publishing() {
+    let program = parse_program(
+        r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("hello")
+  say id
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let embed_provider: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider {
+        calls: embed_calls.clone(),
+        cost_usd: 0.01,
+    });
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let executor = TaskExecutor::new(program, providers, None)
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(embed_provider, vector_index.clone())
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the crossing embedding call must fail");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+    assert!(executor.outputs().is_empty());
+    assert_eq!(
+        vector_index.lock().await.entry_count(),
+        0,
+        "the crossing embedding must not be published to the index"
+    );
+    assert!(tracker.is_exhausted());
+}
+
+// ── Wake-created agent shares the run's tracker (decision 17) ───────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_created_agent_uses_the_run_cost_tracker() {
+    let src = r#"
+use
+  llm.reason
+
+agent waker
+  subscribe Wake
+  on Wake
+    result = reason "wake budget call"
+    say result
+"#;
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent declaration");
+    let (providers, calls) = priced_providers("mock");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(256);
+    let tracer = Tracer::with_live(tx);
+
+    let mut blueprints = HashMap::new();
+    blueprints.insert(
+        "waker".to_string(),
+        AgentBlueprint {
+            decl,
+            states: None,
+            program: program.clone(),
+            registry: providers,
+            tracer: Some(tracer),
+            skill_executor: None,
+            shared_knowledge_store: None,
+        },
+    );
+    let instance_registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
+    let lifecycle = AgentLifecycle::new(
+        Arc::new(blueprints),
+        instance_registry,
+        bus.clone(),
+        None,
+        None,
+    )
+    .with_cost_tracker(tracker.clone());
+
+    lifecycle
+        .rehydrate_or_spawn("waker")
+        .await
+        .expect("wake agent spawns");
+    bus.read().await.publish(&EventPayload {
+        event_name: "Wake".to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+
+    let mut saw_budget = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_budget {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(msg)) => {
+                let event: serde_json::Value =
+                    serde_json::from_str(&msg).expect("trace event json");
+                if event["event"] == "budget_exceeded" {
+                    saw_budget = true;
+                }
+            }
+            Ok(Err(_)) => break,
+            Err(_) => panic!("wake-created agent never tripped the shared tracker"),
+        }
+    }
+    assert!(saw_budget);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(tracker.is_exhausted());
+    assert!(tracker.summary().total_cost_usd > 0.001);
+}
+
+// ── CLI: forge run with the budget fixture and overrides ────────────────────
+
+fn forge_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_forge")
+}
+
+fn run_fixture(config: &Path, extra_env: &[(&str, &str)]) -> std::process::Output {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let program = root.join("tests/fixtures/engineering_team/gaps/budget.forge");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = Command::new(forge_bin());
+    cmd.arg("run")
+        .arg("--json")
+        .arg(&program)
+        .current_dir(dir.path())
+        .env("FORGE_CONFIG", config)
+        .env("HOME", dir.path())
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("run forge binary")
+}
+
+fn json_stdout(output: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON envelope ({e}): {stdout}"))
+}
+
+#[test]
+fn cli_budget_fixture_exits_one_after_exactly_one_llm_call() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = root.join("tests/fixtures/engineering_team/gaps/budget.config.toml");
+    let output = run_fixture(&config, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json_stdout(&output);
+    assert_eq!(doc["status"], "error");
+    assert_eq!(doc["error"]["type"], "runtime");
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("budget exceeded: spent $")),
+        "unexpected error envelope: {doc}"
+    );
+    assert_eq!(doc["data"]["summary"]["llm_calls"].as_u64(), Some(1));
+    assert!(doc["data"]["summary"]["cost_usd"].as_f64().unwrap() > 0.001);
+}
+
+#[test]
+fn cli_plain_mock_config_without_budget_runs_all_six_calls() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = root.join("tests/fixtures/engineering_team/mock.config.toml");
+    let output = run_fixture(&config, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json_stdout(&output);
+    assert_eq!(doc["status"], "success");
+    assert_eq!(doc["data"]["summary"]["llm_calls"].as_u64(), Some(6));
+    let output_lines: Vec<&str> = doc["data"]["output"]
+        .as_array()
+        .expect("output array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        output_lines.contains(&"call=6 verdict=sure"),
+        "{output_lines:?}"
+    );
+    assert!(output_lines.contains(&"calls=6"), "{output_lines:?}");
+}
+
+#[test]
+fn cli_forge_budget_zero_with_priced_config_dispatches_nothing() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = root.join("tests/fixtures/engineering_team/gaps/budget.config.toml");
+    let output = run_fixture(&config, &[("FORGE_BUDGET", "0")]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json_stdout(&output);
+    assert_eq!(doc["status"], "error");
+    assert_eq!(doc["data"]["summary"]["llm_calls"].as_u64(), Some(0));
+    assert_eq!(doc["data"]["summary"]["cost_usd"].as_f64(), Some(0.0));
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("budget exceeded: spent $0.0000 of $0.0000")),
+        "unexpected error envelope: {doc}"
+    );
+}

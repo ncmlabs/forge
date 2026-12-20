@@ -80,6 +80,9 @@ pub struct AgentLifecycle {
     spawned: Arc<Mutex<HashMap<String, SpawnedAgent>>>,
     /// Set once the owning system has stopped; a later wake must not spawn.
     terminated: Arc<AtomicBool>,
+    /// The owning run's shared cost tracker (#602): a wake-created agent's LLM
+    /// calls count against the same budget as the rest of the run.
+    cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
 }
 
 struct SpawnedAgent {
@@ -105,7 +108,14 @@ impl AgentLifecycle {
             max_agents,
             spawned: Arc::new(Mutex::new(HashMap::new())),
             terminated: Arc::new(AtomicBool::new(false)),
+            cost_tracker: None,
         }
+    }
+
+    /// Share the owning run's cost tracker with wake-created agents (#602).
+    pub fn with_cost_tracker(mut self, tracker: crate::llm::cost_tracker::CostTracker) -> Self {
+        self.cost_tracker = Some(tracker);
+        self
     }
 
     /// Mark the owning system as terminated so later wakes are rejected.
@@ -186,6 +196,9 @@ impl AgentLifecycle {
             Some(self.instance_registry.clone()),
             blueprint.shared_knowledge_store.clone(),
         );
+        if let Some(ref tracker) = self.cost_tracker {
+            process = process.with_cost_tracker_opt(Some(tracker.clone()));
+        }
         if let Some(ref se) = blueprint.skill_executor {
             process = process.with_skill_executor(se.clone());
         }

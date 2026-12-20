@@ -267,6 +267,19 @@ pub struct CapabilityOverride {
 }
 
 impl ForgeConfig {
+    /// Build the run's shared cost tracker from the validated `[llm.budget]`
+    /// section (after `FORGE_BUDGET` overrides). No configured limit keeps the
+    /// tracker unlimited, matching the pre-#602 behaviour.
+    pub fn cost_tracker(&self) -> crate::llm::cost_tracker::CostTracker {
+        match self.llm.budget.as_ref() {
+            Some(budget) => crate::llm::cost_tracker::CostTracker::new(
+                budget.max_cost_usd,
+                budget.alert_at_pct.unwrap_or(100),
+            ),
+            None => crate::llm::cost_tracker::CostTracker::new(None, 100),
+        }
+    }
+
     /// Parse a ForgeConfig from a TOML string (used by embedded configs in built binaries).
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let config: ForgeConfig =
@@ -482,16 +495,27 @@ impl ForgeConfig {
 
         // FORGE_BUDGET override
         if let Ok(budget) = std::env::var("FORGE_BUDGET") {
-            if let Ok(val) = budget.parse::<f32>() {
-                let budget_config = config.llm.budget.get_or_insert(BudgetConfig {
-                    max_cost_usd: None,
-                    max_total_tokens: None,
-                    alert_at_pct: None,
+            let val = budget
+                .parse::<f32>()
+                .map_err(|_| ConfigError::InvalidBudget {
+                    field: "FORGE_BUDGET (max_cost_usd)".to_string(),
+                    value: budget.clone(),
+                })?;
+            if !val.is_finite() || val < 0.0 {
+                return Err(ConfigError::InvalidBudget {
+                    field: "FORGE_BUDGET (max_cost_usd)".to_string(),
+                    value: budget,
                 });
-                budget_config.max_cost_usd = Some(val);
             }
+            let budget_config = config.llm.budget.get_or_insert(BudgetConfig {
+                max_cost_usd: None,
+                max_total_tokens: None,
+                alert_at_pct: None,
+            });
+            budget_config.max_cost_usd = Some(val);
         }
 
+        config.validate_budget()?;
         Ok(config)
     }
 
@@ -510,6 +534,22 @@ impl ForgeConfig {
             )));
         }
         self.check_fallback_cycles()?;
+        self.validate_budget()?;
+        Ok(())
+    }
+
+    fn validate_budget(&self) -> Result<(), ConfigError> {
+        let Some(budget) = self.llm.budget.as_ref() else {
+            return Ok(());
+        };
+        if let Some(value) = budget.max_cost_usd {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ConfigError::InvalidBudget {
+                    field: "[llm.budget].max_cost_usd".to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -608,6 +648,9 @@ pub enum ConfigError {
     UnknownProvider(String),
     #[error("circular fallback chain starting at '{0}'")]
     CircularFallback(String),
+    /// #602: a configured budget limit must be finite and non-negative.
+    #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
+    InvalidBudget { field: String, value: String },
     /// #485: `[server.static]` left core with static file serving.
     #[error("`[server.static]` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)")]
     StaticRemoved,

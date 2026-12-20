@@ -1186,6 +1186,47 @@ type = mock
 model = mock-model
 ```
 
+#### Run Budget
+
+`[llm.budget]` declares one shared budget for a run. `max_cost_usd` is
+enforced across agents, tasks, pools, skills, embeddings and warden restarts
+(including agents created by a wake); `max_total_tokens` is accepted but
+**not enforced**. `alert_at_pct` controls the warning printed when spend
+reaches that percentage of the limit.
+
+```toml
+[llm.budget]
+max_cost_usd = 0.50
+alert_at_pct = 80
+```
+
+Limits must be finite and non-negative; anything else is a configuration error
+at startup naming the field. `FORGE_BUDGET` overrides `max_cost_usd` after the
+config file is loaded (and is validated the same way). With no configured
+limit the tracker only accumulates usage for the summary, exactly as before.
+
+Enforcement is a **post-call stop**, not an exact ceiling:
+
+- Before a paid-capable LLM, skill or embedding call, an exhausted tracker
+  refuses dispatch with `budget exceeded: spent $X of $Y`.
+- After a response, its usage is recorded and traced first; if the record
+  crosses the limit, the call fails with the same error before its result is
+  bound, tool calls run or the handler continues.
+- The crossing call and calls already admitted concurrently are charged.
+- Exhaustion latches for the rest of the run. A limit of `0` refuses paid
+  calls from the start; a zero-cost call (a plain mock provider) is never
+  refused and never exhausts the budget.
+- The budget error is never converted into success: `try ... or` and provider
+  fallback re-raise it. The first trip emits one `budget_exceeded` trace event
+  with `spent` and `limit`.
+
+Without a warden the run ends with the runtime-error envelope and exit code
+`1`, preserving earlier output and the usage summary. With a warden the failure
+is classified once as `budget` (never also `crash`), and whatever `on budget`
+says — including `restart`, `downgrade` or no policy — the action taken is a
+terminal `Escalate`: the supervision group is stopped and the budget error is
+returned. A restart against an exhausted shared budget would loop.
+
 ### Environment Variable Overrides
 
 Environment variables override configuration file settings:
@@ -1195,12 +1236,14 @@ Environment variables override configuration file settings:
 | `FORGE_CONFIG=path` | Specify a custom configuration file path |
 | `FORGE_MOCK=1` | Enable mock provider (deterministic, for testing) |
 | `FORGE_PROVIDER=name` | Override the default provider at runtime |
+| `FORGE_BUDGET=usd` | Override `[llm.budget].max_cost_usd` (finite, non-negative) |
 
 **Example:**
 ```bash
 FORGE_PROVIDER=openai-local forge run script.forge
 FORGE_CONFIG=/etc/forge/prod.toml forge run script.forge
 FORGE_MOCK=1 forge test suite.forge
+FORGE_BUDGET=0.25 forge run script.forge
 ```
 
 ### CLI Commands
@@ -2181,6 +2224,11 @@ warden <name>
 | `contradiction` | Agent output contradicted a verified claim or prior state |
 | `budget` | Agent exceeded its token or cost budget |
 | `timeout` | Agent did not respond within the allowed time |
+
+Budget exhaustion is always terminal: regardless of the declared `on budget`
+response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the
+warden traces one `Escalate` action for the failing agent, stops the group, and
+returns the typed budget error. See **Run Budget** under configuration.
 
 ### Responses
 
