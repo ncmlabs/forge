@@ -104,3 +104,5 @@ plan is insufficient and that scope must be decided separately.
 Review showed that stopping every running agent when the retry cap trips needs a single owner for agent tasks, which the runtime does not have. #579 delivers the terminal cap with best-effort stopping; complete cancellation is #613 (approved by the language owner).
 
 Review of #601 showed the same shape: resume under `forge run` holds, while catching a storage error on every wake, correlation and signal-race path is a wider change. #601 delivers resume with checks at system start and at handler checkpoints; the remaining paths are #615 (approved by the language owner).
+
+For #602 the shared budget covers LLM calls FORGE makes itself. Sessions (limited by their own per-session budget) and provider health-check pings are outside it and are #617 (approved by the language owner).
