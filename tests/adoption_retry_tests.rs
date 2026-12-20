@@ -10,7 +10,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent::AgentSignal;
 use forge::runtime::executor::RuntimeError;
 use forge::runtime::system::SystemRuntime;
-use forge::runtime::warded::SharedWardenSnapshots;
+use forge::runtime::warded::{SharedWardenSnapshots, WardedRuntime};
 use forge::runtime::warden::{FailureSignal, Warden};
 use forge::tracer::Tracer;
 
@@ -490,4 +490,81 @@ system breaker
         "expected RetryLimitExceeded, got {result:?}"
     );
     drop(guard);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_snapshot_keeps_the_tripped_state_after_the_window_expires() {
+    let src = r#"event Stay
+  n: Number
+
+agent worker
+  subscribe Stay
+  on Stay(n: Number)
+    say "worker"
+  on start
+    say "ready"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 1 per 1s then escalate
+"#;
+    let program = parse_program(src);
+    let decl = warden_decl(&program, "boss");
+    let tracer = Tracer::with_capture();
+    let snapshots: SharedWardenSnapshots = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let mut runtime = WardedRuntime::new(decl, &program, mock_providers(), Some(tracer.clone()))
+        .with_shared_snapshots(snapshots.clone());
+    let registry = runtime.instance_registry().clone();
+    let signal_tx = runtime.signal_sender();
+    runtime.spawn_all().await.unwrap();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tracer
+                .captured_log()
+                .iter()
+                .any(|(name, value)| name == "AgentStarted" && value["agent"] == "worker")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker agent did not start");
+
+    // Holding the registry lock makes stop_agents wait STOP_JOIN_LIMIT (2s),
+    // which is longer than the 1s rolling window, so the snapshot is published
+    // after the window has expired.
+    let guard = registry.read().await;
+    signal_tx
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), warden)
+        .await
+        .expect("warden did not return the retry-limit error")
+        .unwrap();
+    assert!(
+        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
+        "expected RetryLimitExceeded, got {result:?}"
+    );
+    drop(guard);
+
+    let snaps = snapshots.read().await;
+    assert_eq!(snaps.len(), 1);
+    assert!(
+        snaps[0].circuit_breaker_tripped,
+        "the final snapshot forgot the tripped state: {:?}",
+        *snaps
+    );
 }

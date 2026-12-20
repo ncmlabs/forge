@@ -87,6 +87,8 @@ pub struct WardedRuntime {
     /// waits until the system has subscribed everyone. `None` — a warden used
     /// on its own — never waits.
     start_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Latched once the retry cap trips so later snapshots keep the terminal state.
+    terminal_circuit_breaker: bool,
 }
 
 impl WardedRuntime {
@@ -161,6 +163,7 @@ impl WardedRuntime {
             run_record: None,
             shared_snapshots: None,
             start_gate: None,
+            terminal_circuit_breaker: false,
         }
     }
 
@@ -232,6 +235,7 @@ impl WardedRuntime {
             run_record: None,
             shared_snapshots: None,
             start_gate: None,
+            terminal_circuit_breaker: false,
         }
     }
 
@@ -303,7 +307,8 @@ impl WardedRuntime {
             managed_agents: self.agents.keys().cloned().collect(),
             degraded_agents: self.degraded_agents.iter().cloned().collect(),
             retry_counts,
-            circuit_breaker_tripped: self.warden.circuit_breaker_tripped(now_ms),
+            circuit_breaker_tripped: self.terminal_circuit_breaker
+                || self.warden.circuit_breaker_tripped(now_ms),
         }
     }
 
@@ -613,6 +618,7 @@ impl WardedRuntime {
             "[warden] CIRCUIT BREAKER: warden '{}' tripped — terminal escalation for agent '{}'",
             self.warden.decl.name.node, agent_name,
         );
+        self.terminal_circuit_breaker = true;
         let names: Vec<String> = self.agents.keys().cloned().collect();
         if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
             .await
