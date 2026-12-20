@@ -1,0 +1,663 @@
+// Regression tests for #601: `forge run` resumes stored agent state.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use forge::ast::Program;
+use forge::config::ForgeConfig;
+use forge::llm::registry::ProviderRegistry;
+use forge::runtime::confidence::ConfidentValue;
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
+use forge::runtime::storage::ForgeStorage;
+use forge::tracer::Tracer;
+
+fn parse_program(src: &str) -> Program {
+    forge::parser::parse(src).expect("test source must parse")
+}
+
+fn mock_providers() -> Arc<ProviderRegistry> {
+    Arc::new(
+        ProviderRegistry::from_config(ForgeConfig::default_mock_config())
+            .expect("mock provider registry"),
+    )
+}
+
+async fn run_with_storage(
+    src: &str,
+    storage_path: &Path,
+    tracer: Option<Tracer>,
+) -> (Result<ConfidentValue, RuntimeError>, Vec<String>) {
+    let storage = Arc::new(ForgeStorage::open(storage_path).expect("open storage"));
+    let executor = TaskExecutor::new(parse_program(src), mock_providers(), tracer)
+        .with_stdout_echo(false)
+        .with_storage(storage);
+    let result = executor.run().await;
+    let outputs = executor.outputs();
+    (result, outputs)
+}
+
+async fn run_without_storage(
+    src: &str,
+    tracer: Option<Tracer>,
+) -> (Result<ConfidentValue, RuntimeError>, Vec<String>) {
+    let executor =
+        TaskExecutor::new(parse_program(src), mock_providers(), tracer).with_stdout_echo(false);
+    let result = executor.run().await;
+    let outputs = executor.outputs();
+    (result, outputs)
+}
+
+fn restored_events(tracer: &Tracer) -> Vec<serde_json::Value> {
+    tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "agent_state_restored")
+        .map(|(_, payload)| payload)
+        .collect()
+}
+
+const UNSUPERVISED_SYSTEM: &str = r#"event Init
+  n: Number
+
+states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+    count: Number
+  subscribe Init
+  on start
+    say "worker_start note={memory.note} count={memory.count} lifecycle={lifecycle}"
+    if lifecycle == ready
+      retire
+
+  on Init(n: Number)
+    requires lifecycle == waiting on fail: give "already"
+    memory.note = "saved"
+    memory.count = memory.count + 1
+    transition to ready
+    retire
+
+agent driver
+  on start
+    emit Init(n: 1)
+
+system resume_system
+  use
+    w: worker
+    d: driver
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupervised_system_resumes_memory_and_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let t1 = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(UNSUPERVISED_SYSTEM, &store_path, Some(t1.clone())).await;
+    result.expect("run 1 should succeed");
+    assert!(
+        outputs
+            .iter()
+            .any(|line| line == "worker_start note= count=0 lifecycle=waiting"),
+        "run 1 must start fresh, got {outputs:?}"
+    );
+    assert!(
+        restored_events(&t1).is_empty(),
+        "run 1 restored nothing and must not trace a restore"
+    );
+
+    let t2 = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(UNSUPERVISED_SYSTEM, &store_path, Some(t2.clone())).await;
+    result.expect("run 2 should succeed");
+    assert!(
+        outputs
+            .iter()
+            .any(|line| line == "worker_start note=saved count=1 lifecycle=ready"),
+        "run 2 must see restored memory and lifecycle, got {outputs:?}"
+    );
+    let restores = restored_events(&t2);
+    assert_eq!(restores.len(), 1, "one restore event per restored agent");
+    assert_eq!(restores[0]["agent"], "worker");
+    assert_eq!(restores[0]["lifecycle_state"], "ready");
+    assert_eq!(
+        restores[0]["memory_keys_restored"],
+        serde_json::json!(["count", "note"])
+    );
+}
+
+const WARDEN_SYSTEM: &str = r#"event Init
+  n: Number
+
+states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+    count: Number
+  subscribe Init
+  on start
+    say "worker_start note={memory.note} count={memory.count} lifecycle={lifecycle}"
+    if lifecycle == ready
+      retire
+
+  on Init(n: Number)
+    requires lifecycle == waiting on fail: give "already"
+    memory.note = "saved"
+    memory.count = memory.count + 1
+    transition to ready
+    retire
+
+agent driver
+  on start
+    emit Init(n: 1)
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system warded_resume
+  use
+    w: worker
+    d: driver
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warden_supervised_agent_resumes_memory_and_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let (result, _) = run_with_storage(WARDEN_SYSTEM, &store_path, None).await;
+    result.expect("run 1 should succeed");
+
+    let tracer = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(WARDEN_SYSTEM, &store_path, Some(tracer.clone())).await;
+    result.expect("run 2 should succeed");
+    assert!(
+        outputs
+            .iter()
+            .any(|line| line == "worker_start note=saved count=1 lifecycle=ready"),
+        "run 2 must see restored memory and lifecycle, got {outputs:?}"
+    );
+    assert_eq!(restored_events(&tracer).len(), 1);
+}
+
+const WARDEN_RESTART_SYSTEM: &str = r#"event Kick
+  n: Number
+
+event Die
+  n: Number
+
+states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+    count: Number
+  subscribe Kick
+  subscribe Die
+  on start
+    say "worker_start note={memory.note} count={memory.count} lifecycle={lifecycle}"
+    if lifecycle == ready
+      retire
+
+  on Kick(n: Number)
+    requires lifecycle == waiting on fail: give "already"
+    memory.note = "saved"
+    memory.count = memory.count + 1
+    transition to ready
+    emit Die(n: 1)
+
+  on Die(n: Number)
+    requires n < 0 on fail: crash
+    say "survived"
+
+agent driver
+  on start
+    emit Kick(n: 1)
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system restart_resume
+  use
+    w: worker
+    d: driver
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_restarted_by_warden_after_crash_restores_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let tracer1 = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(WARDEN_RESTART_SYSTEM, &store_path, Some(tracer1.clone())).await;
+    result.expect("run 1 should recover from the crash");
+    assert!(
+        outputs
+            .iter()
+            .any(|line| line == "worker_start note=saved count=1 lifecycle=ready"),
+        "the restarted agent must restore the state written before the crash, got {outputs:?}"
+    );
+    let started = tracer1
+        .captured_log()
+        .iter()
+        .filter(|(name, value)| name == "AgentStarted" && value["agent"].as_str() == Some("worker"))
+        .count();
+    assert!(
+        started >= 2,
+        "expected an initial start and a warden restart"
+    );
+
+    let tracer2 = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(WARDEN_RESTART_SYSTEM, &store_path, Some(tracer2.clone())).await;
+    result.expect("run 2 should succeed");
+    assert!(
+        outputs
+            .iter()
+            .any(|line| line == "worker_start note=saved count=1 lifecycle=ready"),
+        "a fresh executor must restore the state, got {outputs:?}"
+    );
+    assert_eq!(restored_events(&tracer2).len(), 1);
+}
+
+const SPAWNED_FROM_MAIN: &str = r#"states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+    count: Number
+  on start
+    requires lifecycle == waiting on fail: silent
+    memory.note = "saved"
+    memory.count = memory.count + 1
+    transition to ready
+
+fn main
+  spawn worker as "w"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_from_fn_main_resumes_memory_and_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let (result, _) = run_with_storage(SPAWNED_FROM_MAIN, &store_path, None).await;
+    result.expect("run 1 should succeed");
+
+    {
+        let storage = ForgeStorage::open(&store_path).unwrap();
+        assert_eq!(
+            storage.get("agent:worker:lifecycle").unwrap().as_deref(),
+            Some("ready")
+        );
+        let memory = storage
+            .get("agent:worker:memory")
+            .unwrap()
+            .expect("memory must be written");
+        assert!(memory.contains("saved"), "memory={memory}");
+    }
+
+    let tracer = Tracer::with_capture();
+    let (result, _) = run_with_storage(SPAWNED_FROM_MAIN, &store_path, Some(tracer.clone())).await;
+    result.expect("run 2 should succeed");
+    let restores = restored_events(&tracer);
+    assert_eq!(restores.len(), 1);
+    assert_eq!(restores[0]["agent"], "worker");
+    assert_eq!(restores[0]["lifecycle_state"], "ready");
+    assert_eq!(
+        restores[0]["memory_keys_restored"],
+        serde_json::json!(["count", "note"])
+    );
+}
+
+const TERMINAL_RUN1: &str = r#"states Phase
+  waiting -> closed
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    count: Number
+  on start
+    requires lifecycle == waiting on fail: silent
+    memory.count = memory.count + 1
+    transition to closed
+
+system resume_terminal
+  use
+    w: worker
+"#;
+
+const TERMINAL_RUN2: &str = r#"states Phase
+  waiting -> closed
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    count: Number
+  on start
+    say "restored lifecycle={lifecycle} count={memory.count}"
+
+system resume_terminal
+  use
+    w: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_lifecycle_state_survives_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let (result, _) = run_with_storage(TERMINAL_RUN1, &store_path, None).await;
+    result.expect("run 1 should succeed");
+
+    let (result, outputs) = run_with_storage(TERMINAL_RUN2, &store_path, None).await;
+    result.expect("run 2 should succeed");
+    assert!(
+        outputs
+            .iter()
+            .any(|line| line == "restored lifecycle=closed count=1"),
+        "terminal lifecycle state must survive restore, got {outputs:?}"
+    );
+}
+
+const TRANSITION_THEN_RETIRE: &str = r#"states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    count: Number
+  on start
+    requires lifecycle == waiting on fail: silent
+    memory.count = memory.count + 1
+    transition to ready
+    retire
+
+system retire_system
+  use
+    w: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transition_then_retire_in_one_handler_persists_new_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let (result, _) = run_with_storage(TRANSITION_THEN_RETIRE, &store_path, None).await;
+    result.expect("run should succeed");
+
+    let storage = ForgeStorage::open(&store_path).unwrap();
+    assert_eq!(
+        storage.get("agent:worker:lifecycle").unwrap().as_deref(),
+        Some("ready")
+    );
+    let memory = storage
+        .get("agent:worker:memory")
+        .unwrap()
+        .expect("memory must be persisted on retire");
+    assert!(memory.contains("\"count\""), "memory={memory}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_storage_runs_fresh_both_times() {
+    let (result1, outputs1) = run_without_storage(UNSUPERVISED_SYSTEM, None).await;
+    result1.expect("run 1 should succeed");
+    let (result2, outputs2) = run_without_storage(UNSUPERVISED_SYSTEM, None).await;
+    result2.expect("run 2 should succeed");
+    for outputs in [&outputs1, &outputs2] {
+        assert!(
+            outputs
+                .iter()
+                .any(|line| line == "worker_start note= count=0 lifecycle=waiting"),
+            "no storage means fresh state every run, got {outputs:?}"
+        );
+    }
+}
+
+const TWO_ALIASES: &str = r#"agent worker
+  memory persistent
+    count: Number
+  on start
+    say "worker"
+
+system duplicate_aliases
+  use
+    a: worker
+    b: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_aliases_rejected_before_write_with_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let (result, _) = run_with_storage(TWO_ALIASES, &store_path, None).await;
+    let err = result.expect_err("a second live instance of worker must be rejected");
+    assert_eq!(
+        err.to_string(),
+        "agent 'worker': a second live instance cannot share stored state"
+    );
+    assert!(matches!(
+        err,
+        RuntimeError::DuplicateAgentState { ref agent } if agent == "worker"
+    ));
+
+    let storage = ForgeStorage::open(&store_path).unwrap();
+    assert_eq!(
+        storage.list("agent:worker").unwrap(),
+        Vec::<String>::new(),
+        "identity rejection must happen before any write"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_aliases_run_as_before_without_storage() {
+    let (result, outputs) = run_without_storage(TWO_ALIASES, None).await;
+    result.expect("without storage duplicate aliases remain allowed");
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|line| line.as_str() == "worker")
+            .count(),
+        2
+    );
+}
+
+const SPAWN_LIVE: &str = r#"event Kick
+  n: Number
+
+agent worker
+  memory persistent
+    count: Number
+  subscribe Kick
+  on Kick(n: Number)
+    say "worker kick"
+    retire
+
+agent parent
+  on start
+    spawn worker as "child"
+    emit Kick(n: 1)
+
+system spawn_live
+  use
+    w: worker
+    p: parent
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_of_live_declaration_rejected_with_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let (result, _) = run_with_storage(SPAWN_LIVE, &store_path, None).await;
+    let err = result.expect_err("spawning an already-live declaration must be rejected");
+    assert_eq!(
+        err.to_string(),
+        "agent 'worker': a second live instance cannot share stored state"
+    );
+    let storage = ForgeStorage::open(&store_path).unwrap();
+    assert_eq!(storage.list("agent:worker").unwrap(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_of_live_declaration_allowed_without_storage() {
+    let (result, outputs) = run_without_storage(SPAWN_LIVE, None).await;
+    result.expect("without storage spawning another instance remains allowed");
+    assert!(
+        outputs.iter().any(|line| line == "worker kick"),
+        "spawned child must run as before, got {outputs:?}"
+    );
+}
+
+const CORRUPT_MEMORY_SYSTEM: &str = r#"agent worker
+  memory persistent
+    note: Text
+  on start
+    say "note={memory.note}"
+
+system corrupt_store
+  use
+    w: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_stored_memory_surfaces_error_naming_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    {
+        let storage = ForgeStorage::open(&store_path).unwrap();
+        storage
+            .store("agent:worker:memory", "{ definitely not memory json")
+            .unwrap();
+    }
+    let tracer = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(CORRUPT_MEMORY_SYSTEM, &store_path, Some(tracer.clone())).await;
+    let err = result.expect_err("corrupt stored memory must not silently start fresh");
+    assert!(
+        matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:memory"),
+        "expected storage error naming the key, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("agent:worker:memory"),
+        "error must name the key: {err}"
+    );
+    assert!(
+        outputs.is_empty(),
+        "handler must not run after a restore failure, got {outputs:?}"
+    );
+    let storage_errors: Vec<_> = tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "storage_error")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        storage_errors.len(),
+        1,
+        "one trace event for the surfaced error"
+    );
+    assert_eq!(storage_errors[0]["key"], "agent:worker:memory");
+    assert_eq!(storage_errors[0]["agent"], "worker");
+}
+
+#[test]
+fn cli_run_resumes_with_storage_and_stays_fresh_without() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let fixture = format!("{root}/tests/fixtures/adoption/resume.forge");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let hello = format!("{root}/examples/basics/hello.forge");
+    let tmp = tempfile::tempdir().unwrap();
+    let storage_root = tmp.path().join("storage");
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let run = |args: &[&str], with_storage: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        cmd.current_dir(&cwd);
+        cmd.env("FORGE_CONFIG", &mock_config);
+        cmd.env("HOME", &home);
+        cmd.env("FORGE_MOCK", "1");
+        cmd.env_remove("FORGE_PROVIDER");
+        cmd.env_remove("FORGE_OUTPUT");
+        cmd.env_remove("FORGE_TRACE");
+        if with_storage {
+            cmd.env("FORGE_STORAGE_ROOT", &storage_root);
+        } else {
+            cmd.env_remove("FORGE_STORAGE_ROOT");
+        }
+        cmd.args(args).output().expect("run forge binary")
+    };
+
+    let first = run(&["run", &fixture], true);
+    assert!(
+        first.status.success(),
+        "storage run 1 failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    assert!(first_out.contains("count=0 note="), "stdout={first_out}");
+
+    let second = run(&["run", &fixture], true);
+    assert!(
+        second.status.success(),
+        "storage run 2 failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        second_out.contains("count=1 note=kept"),
+        "second run must resume stored value, stdout={second_out}"
+    );
+
+    let warning = "warning: agent 'keeper' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root";
+    let fresh1 = run(&["run", &fixture], false);
+    assert!(
+        fresh1.status.success(),
+        "fresh run 1 failed: {}",
+        String::from_utf8_lossy(&fresh1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fresh1.stdout).contains("count=0 note="));
+    assert_eq!(
+        String::from_utf8_lossy(&fresh1.stderr)
+            .matches(warning)
+            .count(),
+        1,
+        "persistent-memory warning must appear once per run: {}",
+        String::from_utf8_lossy(&fresh1.stderr)
+    );
+    let fresh2 = run(&["run", &fixture], false);
+    assert!(fresh2.status.success());
+    assert!(String::from_utf8_lossy(&fresh2.stdout).contains("count=0 note="));
+    assert!(
+        !cwd.join(".forge-data").exists(),
+        "no legacy storage directory may be created"
+    );
+
+    let plain = run(&["run", &hello], false);
+    assert!(plain.status.success());
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains(warning));
+    assert!(!cwd.join(".forge-data").exists());
+}

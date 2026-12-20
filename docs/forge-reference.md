@@ -1287,6 +1287,41 @@ executed` (`--json` reports the `check` error envelope with `data.blocked`).
 Warnings never block — human mode prints them, JSON mode lists them in the
 envelope's `warnings`, and the run executes and exits with its own code.
 
+##### Resuming stored agent state (#601)
+
+`forge run` opens agent-state storage only when storage is opted into: a
+non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root` in
+`forge.config.toml`. It uses the same root and `store.redb` as `forge send` and
+`forge serve`, and it never falls back to the legacy `./.forge-data` default or
+creates a directory when neither is configured. Without storage, runs stay
+fresh and deterministic; a program containing a `memory persistent` agent
+prints one warning per run:
+
+```text
+warning: agent '<name>' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root
+```
+
+With storage enabled, agent memory and lifecycle state are restored by
+declaration name and written after each handler completes and when the agent
+retires, so a later run (whether `forge run`, `forge trace`, or a compiled
+executable) resumes the stored state. Restored values are traced with one
+`agent_state_restored` event. Not restored: the instruction position inside a
+handler, inbox contents, timers, and schedule lease state. A storage error
+while restoring or persisting is a runtime error naming the key (and traced as
+`storage_error`); it is not swallowed into a silent fresh start.
+
+State is keyed by declaration name. With storage enabled, starting a second
+live instance of the same declaration while the first is live is rejected
+before any write when the declaration declares memory/states or already has
+stored state:
+
+```text
+agent '<decl>': a second live instance cannot share stored state
+```
+
+This covers two aliases of one declaration in a `system` and a `spawn` of a
+declaration that is already live. Without storage, identity is unchanged.
+
 ##### Dry run: `forge run --dry-run <file>`
 
 `--dry-run` parses the program, runs the same static checks as `forge check`,

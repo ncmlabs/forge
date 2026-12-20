@@ -287,6 +287,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge run` now resumes stored agent state when storage is opted into
+  (#601): a non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root`
+  opens the shared store and restores agent memory and lifecycle state by
+  declaration name; memory and lifecycle are checkpointed at handler
+  completion and on retirement, so a later run continues where the previous
+  one stopped. Without storage, runs stay fresh and a `memory persistent`
+  agent prints one warning per run. Restore and persist failures surface as a
+  runtime error naming the key (with `agent_state_restored` and
+  `storage_error` trace events) instead of silently starting fresh. A second
+  live instance of the same declaration while the first is live is rejected
+  before any write. Not restored: instruction position, inbox contents and
+  timers.
 - `max_retries ... then escalate` now terminates instead of probing the
   circuit forever (#579): the failure that reaches the rolling-window threshold
   traces one terminal `Escalate` and returns `RuntimeError::RetryLimitExceeded`

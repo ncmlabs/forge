@@ -1,8 +1,9 @@
 // FORGE key-value storage — issue #48
 // redb-backed persistent store for agent memory and data.store/data.get.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,10 @@ fn schedule_key(agent: &str, schedule: &str) -> String {
 /// ACID key-value store backed by redb.
 pub struct ForgeStorage {
     db: Database,
+    /// Declarations with a live instance in this storage handle's run (#601).
+    /// State is keyed by declaration name, so two simultaneous instances of the
+    /// same declaration must not share it.
+    live_declarations: Mutex<HashSet<String>>,
 }
 
 /// Shared handle to a ForgeStorage instance.
@@ -189,6 +194,34 @@ impl ForgeStorage {
         let root = Self::resolve_root(config, knowledge_store_path);
         std::fs::create_dir_all(&root).map_err(StorageError::Io)?;
         Self::open(&root.join(filename))
+    }
+
+    /// True when a run may opt into storage: a non-empty `FORGE_STORAGE_ROOT`
+    /// or a configured, non-empty `[storage] root`. Never falls back to the
+    /// legacy `./.forge-data` default.
+    pub fn run_storage_configured(config: Option<&StorageConfig>) -> bool {
+        if std::env::var("FORGE_STORAGE_ROOT")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        config
+            .and_then(|c| c.root.as_deref())
+            .map(|r| !r.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Open `<root>/<filename>` only when the run opted into storage.
+    /// Returns `Ok(None)` without creating a directory otherwise (#601).
+    pub fn open_opt_in_from_config(
+        config: Option<&StorageConfig>,
+        filename: &str,
+    ) -> Result<Option<Self>, StorageError> {
+        if !Self::run_storage_configured(config) {
+            return Ok(None);
+        }
+        Self::open_from_config(config, None, filename).map(Some)
     }
 
     /// Open the canonical wake-secret store used by both `forge wake` and
@@ -264,7 +297,26 @@ impl ForgeStorage {
         txn.commit()
             .map_err(|e| StorageError::Commit(Box::new(e)))?;
 
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            live_declarations: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Reserve the single live instance identity for a declaration (#601).
+    /// Returns `false` when another live instance already holds it.
+    pub(crate) fn claim_live_declaration(&self, declaration: &str) -> bool {
+        let mut live = self.live_declarations.lock().unwrap();
+        if live.contains(declaration) {
+            return false;
+        }
+        live.insert(declaration.to_string());
+        true
+    }
+
+    /// Release a declaration's live identity when its instance is dropped.
+    pub(crate) fn release_live_declaration(&self, declaration: &str) {
+        self.live_declarations.lock().unwrap().remove(declaration);
     }
 
     /// Store a key-value pair. Overwrites any existing value.

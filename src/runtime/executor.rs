@@ -3,12 +3,12 @@
 // calls LLM providers. See issue #9.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::CompletionRequest;
-use crate::runtime::agent::{AgentContext, EmittedEvent};
+use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::SharedCommandManager;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::instance_registry::{InstanceInfo, InstanceStatus};
@@ -61,6 +61,12 @@ pub enum RuntimeError {
         retries: u64,
         window: String,
     },
+
+    #[error("storage error for key '{key}': {message}")]
+    Storage { key: String, message: String },
+
+    #[error("agent '{agent}': a second live instance cannot share stored state")]
+    DuplicateAgentState { agent: String },
 
     // Control flow — not a real error, used to propagate `give` values
     #[error("give signal (internal)")]
@@ -190,6 +196,11 @@ pub struct TaskExecutor {
     command_manager: Option<SharedCommandManager>,
     /// Session manager for long-running external agent sessions (issue #190).
     session_manager: Option<SharedSessionManager>,
+    /// Lazily built default session manager (#601): constructing it eagerly
+    /// created `.forge-data/sessions` even when a run never used sessions.
+    lazy_session_manager: Arc<OnceLock<SharedSessionManager>>,
+    /// Warden signal to attach when the lazy session manager is created.
+    session_warden_signal: Option<tokio::sync::mpsc::Sender<AgentSignal>>,
     /// Working directory override for sandbox isolation (issue #194).
     working_dir: Option<std::path::PathBuf>,
     /// Correlation driver for inbound event routing (issue #334).
@@ -232,6 +243,8 @@ impl Clone for TaskExecutor {
             vector_index: self.vector_index.clone(),
             command_manager: self.command_manager.clone(),
             session_manager: self.session_manager.clone(),
+            lazy_session_manager: self.lazy_session_manager.clone(),
+            session_warden_signal: self.session_warden_signal.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
             agent_lifecycle: self.agent_lifecycle.clone(),
@@ -298,9 +311,9 @@ impl TaskExecutor {
             embedding_provider: None,
             vector_index: None,
             command_manager: None,
-            session_manager: Some(
-                crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone()),
-            ),
+            session_manager: None,
+            lazy_session_manager: Arc::new(OnceLock::new()),
+            session_warden_signal: None,
             working_dir: None,
             correlation_driver: None,
             agent_lifecycle: None,
@@ -523,6 +536,9 @@ impl TaskExecutor {
         if let Some(ref mgr) = self.session_manager {
             mgr.set_event_bus(bus.clone());
         }
+        if let Some(mgr) = self.lazy_session_manager.get() {
+            mgr.set_event_bus(bus.clone());
+        }
         self.event_bus = Some(bus);
         self
     }
@@ -561,6 +577,40 @@ impl TaskExecutor {
     /// Get a reference to the session manager.
     pub fn session_manager(&self) -> Option<&SharedSessionManager> {
         self.session_manager.as_ref()
+    }
+
+    /// Attach a warden signal (used by agents) to sessions, lazily if the
+    /// default session manager has not been built yet.
+    pub fn set_session_warden_signal(&mut self, tx: tokio::sync::mpsc::Sender<AgentSignal>) {
+        if let Some(ref mgr) = self.session_manager {
+            mgr.set_warden_signal(tx.clone());
+        }
+        if let Some(mgr) = self.lazy_session_manager.get() {
+            mgr.set_warden_signal(tx.clone());
+        }
+        self.session_warden_signal = Some(tx);
+    }
+
+    /// Return the configured session manager or build the default one on first
+    /// use (#601). Merely running a program never creates `.forge-data`.
+    fn session_manager_or_default(&self) -> SharedSessionManager {
+        if let Some(mgr) = self.session_manager.as_ref() {
+            return mgr.clone();
+        }
+        self.lazy_session_manager
+            .get_or_init(|| {
+                let mgr = crate::runtime::session_manager::new_shared_default_session_manager(
+                    self.tracer.clone(),
+                );
+                if let Some(ref bus) = self.event_bus {
+                    mgr.set_event_bus(bus.clone());
+                }
+                if let Some(ref tx) = self.session_warden_signal {
+                    mgr.set_warden_signal(tx.clone());
+                }
+                mgr
+            })
+            .clone()
     }
 
     /// Configure persistent memory storage (issue #57).
@@ -772,11 +822,7 @@ impl TaskExecutor {
         session: &SessionExpr,
         env: &mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let Some(manager) = self.session_manager.as_ref() else {
-            return Err(RuntimeError::Unsupported(
-                "session requires a session manager".to_string(),
-            ));
-        };
+        let manager = self.session_manager_or_default();
 
         let name = format!("{}", self.eval_expr(&session.name, env).await?.value);
         let agent = match &session.agent {
@@ -1090,6 +1136,20 @@ impl TaskExecutor {
     }
 
     pub async fn run(&self) -> Result<ConfidentValue, RuntimeError> {
+        if self.storage.is_none() {
+            let mut warned = std::collections::HashSet::new();
+            for item in &self.program.items {
+                if let TopLevel::Agent(agent) = &item.node {
+                    if agent.memory_persistent && warned.insert(agent.name.node.clone()) {
+                        eprintln!(
+                            "warning: agent '{}' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root",
+                            agent.name.node
+                        );
+                    }
+                }
+            }
+        }
+
         // Try fn main first
         let main_decl = self.program.items.iter().find_map(|item| match &item.node {
             TopLevel::FnMain(m) => Some(m),
@@ -1116,7 +1176,7 @@ impl TaskExecutor {
             let system_config = self.config.as_ref().and_then(|c| c.system.as_ref());
             // System agents write into this run's record (#550): same `say`
             // buffer, stdout echo and cost tracker as `fn main` and children.
-            let system_runtime = crate::runtime::system::SystemRuntime::new(
+            let mut system_runtime = crate::runtime::system::SystemRuntime::new(
                 system_decl,
                 &self.program,
                 self.providers.clone(),
@@ -1128,6 +1188,9 @@ impl TaskExecutor {
                 self.stdout_echo,
                 self.cost_tracker.clone(),
             );
+            if let Some(ref storage) = self.storage {
+                system_runtime = system_runtime.with_shared_storage(storage.clone());
+            }
             system_runtime.start().await?;
             return Ok(ConfidentValue::deterministic(Value::Unit));
         }
@@ -1168,6 +1231,9 @@ impl TaskExecutor {
                 // agents use the same instance as endpoint recall (#309).
                 if let Some(ref ks) = self.knowledge_store {
                     runtime = runtime.with_shared_knowledge_store(ks.clone());
+                }
+                if let Some(ref storage) = self.storage {
+                    runtime = runtime.with_shared_storage(storage.clone());
                 }
                 Ok(Some(runtime))
             }
@@ -1482,8 +1548,20 @@ impl TaskExecutor {
                                 (&self.storage, &self.agent_name)
                             {
                                 let key = format!("agent:{}:memory", name);
-                                if let Ok(json) = ctx.memory.to_json() {
-                                    let _ = storage.store(&key, &json);
+                                let json =
+                                    ctx.memory.to_json().map_err(|e| RuntimeError::Storage {
+                                        key: key.clone(),
+                                        message: e.to_string(),
+                                    })?;
+                                if let Err(e) = storage.store(&key, &json) {
+                                    let err = RuntimeError::Storage {
+                                        key: key.clone(),
+                                        message: e.to_string(),
+                                    };
+                                    if let Some(t) = self.tracer.as_ref() {
+                                        t.storage_error(name, &key, &err.to_string());
+                                    }
+                                    return Err(err);
                                 }
                             }
                         }
@@ -1630,6 +1708,33 @@ impl TaskExecutor {
                         }
                     }
 
+                    // Identity (#601): state is keyed by declaration name, so a
+                    // second live instance of a declaration that declares
+                    // memory/states (or already has stored state) is rejected
+                    // before it can restore or write anything.
+                    let live_claim = if let Some(ref storage) = self.storage {
+                        if crate::runtime::agent::declaration_has_shared_state(
+                            storage,
+                            &agent_decl,
+                        )? {
+                            Some(
+                                crate::runtime::agent::LiveStateClaim::acquire(
+                                    storage.clone(),
+                                    &agent_decl.name.node,
+                                )
+                                .ok_or_else(|| {
+                                    RuntimeError::DuplicateAgentState {
+                                        agent: agent_decl.name.node.clone(),
+                                    }
+                                })?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     // 2. Evaluate alias (for registry name)
                     let instance_name = if let Some(ref alias_expr) = spawn.alias {
                         let val = self.eval_expr(alias_expr, env).await?;
@@ -1728,6 +1833,12 @@ impl TaskExecutor {
                         self.instance_registry.clone(),
                         inherited_ks,
                     );
+                    if let Some(claim) = live_claim {
+                        child_process = child_process.with_live_claim(claim);
+                    }
+                    if let Some(err) = child_process.take_startup_error() {
+                        return Err(err);
+                    }
 
                     // 5. Transfer knowledge from parent to child
                     if let Some(ref cat) = knowledge_category {
@@ -3251,11 +3362,7 @@ impl TaskExecutor {
                     for arg in args {
                         arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
                     }
-                    let manager = self.session_manager.as_ref().ok_or_else(|| {
-                        RuntimeError::Unsupported(
-                            "session.* requires a session manager".to_string(),
-                        )
-                    })?;
+                    let manager = self.session_manager_or_default();
                     let id = arg_vals
                         .first()
                         .map(|v| format!("{}", v.value))

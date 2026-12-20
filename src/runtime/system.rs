@@ -15,7 +15,10 @@ use serde::Serialize;
 use crate::ast::*;
 use crate::config::SystemConfig;
 use crate::llm::registry::ProviderRegistry;
-use crate::runtime::agent::{AgentProcess, AgentSignal};
+use crate::runtime::agent::{
+    declaration_has_shared_state, validate_stored_agent_state, AgentProcess, AgentSignal,
+    LiveStateClaim,
+};
 use crate::runtime::agent_lifecycle::AgentLifecycle;
 use crate::runtime::clock::{Clock, SharedClock, SystemClock};
 use crate::runtime::event_bus::{EventBus, SharedEventBus};
@@ -530,6 +533,21 @@ impl SystemRuntime {
             }
         }
 
+        let live_claim = if let Some(ref storage) = self.storage {
+            if declaration_has_shared_state(storage, &blueprint.decl)? {
+                Some(
+                    LiveStateClaim::acquire(storage.clone(), &blueprint.decl.name.node)
+                        .ok_or_else(|| RuntimeError::DuplicateAgentState {
+                            agent: blueprint.decl.name.node.clone(),
+                        })?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut process = AgentProcess::new(
             blueprint.decl.clone(),
             blueprint.states.as_ref(),
@@ -540,6 +558,12 @@ impl SystemRuntime {
             Some(self.instance_registry.clone()),
             blueprint.shared_knowledge_store.clone(),
         );
+        if let Some(claim) = live_claim {
+            process = process.with_live_claim(claim);
+        }
+        if let Some(err) = process.take_startup_error() {
+            return Err(err);
+        }
 
         // Write into the starting run's record (#550) — same buffer, echo and
         // cost tracker as `fn main` and spawned children.
@@ -591,6 +615,7 @@ impl SystemRuntime {
     }
 
     async fn start_runtime(mut self, lifecycle: Arc<AgentLifecycle>) -> Result<(), RuntimeError> {
+        self.validate_storage_state()?;
         eprintln!("system '{}': starting", self.name);
 
         // Set up event routing from wiring chains
@@ -666,12 +691,20 @@ impl SystemRuntime {
                         .unregister(&agent.instance_id);
                     match agent.handle.await {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            eprintln!(
-                                "system '{}': unsupervised agent '{}' failed: {}",
-                                self.name, alias, e
-                            );
-                        }
+                        Ok(Err(e)) => match e {
+                            e @ (RuntimeError::Storage { .. }
+                            | RuntimeError::DuplicateAgentState { .. }) => {
+                                self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                                    .await;
+                                return Err(e);
+                            }
+                            other => {
+                                eprintln!(
+                                    "system '{}': unsupervised agent '{}' failed: {}",
+                                    self.name, alias, other
+                                );
+                            }
+                        },
                         Err(e) => {
                             eprintln!(
                                 "system '{}': unsupervised agent '{}' panicked: {}",
@@ -736,6 +769,46 @@ impl SystemRuntime {
             .await;
 
         eprintln!("system '{}': all agents exited", self.name);
+        Ok(())
+    }
+
+    /// Reject invalid stored state and duplicate declarations before any agent
+    /// spawns or writes (#601).
+    fn validate_storage_state(&self) -> Result<(), RuntimeError> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(());
+        };
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for (alias, target) in &self.bindings {
+            if seen.insert(target.as_str(), alias.as_str()).is_some() {
+                if let Some(bp) = self.blueprints.get(alias) {
+                    match declaration_has_shared_state(storage, &bp.decl) {
+                        Ok(true) => {
+                            return Err(RuntimeError::DuplicateAgentState {
+                                agent: bp.decl.name.node.clone(),
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            if let (Some(t), RuntimeError::Storage { key, .. }) =
+                                (&self.tracer, &err)
+                            {
+                                t.storage_error(&bp.decl.name.node, key, &err.to_string());
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+        for bp in self.blueprints.values() {
+            if let Err(err) = validate_stored_agent_state(storage, &bp.decl, bp.states.as_ref()) {
+                if let (Some(t), RuntimeError::Storage { key, .. }) = (&self.tracer, &err) {
+                    t.storage_error(&bp.decl.name.node, key, &err.to_string());
+                }
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
