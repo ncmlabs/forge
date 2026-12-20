@@ -216,6 +216,28 @@ impl ProviderRegistry {
         }
     }
 
+    /// Every provider name a call with `hint` can reach, in call order: the
+    /// chosen default/phase/capability chain plus each entry's per-provider
+    /// fallback chain. Deduplicated so fallback cycles cannot loop. Empty when
+    /// no provider satisfies the hint (the call itself reports that error).
+    pub fn reachable_providers(&self, hint: Option<&CapabilityHint>) -> Vec<String> {
+        let Ok(chain) = self.choose_chain(hint) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for start in chain {
+            let mut current = Some(start);
+            while let Some(name) = current {
+                if out.contains(&name) {
+                    break;
+                }
+                out.push(name.clone());
+                current = self.fallbacks.get(&name).cloned();
+            }
+        }
+        out
+    }
+
     /// Walk the chain in order; for each entry, delegate to the per-provider
     /// `fallbacks` linked-list. The chain composes with per-provider fallback:
     /// each chain step is "try this provider with its own fallback", and we

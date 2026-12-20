@@ -72,7 +72,7 @@ impl SkillExecutor {
         if !tracker.is_exhausted() {
             return Ok(());
         }
-        if !crate::llm::cost_tracker::providers_may_charge(&self.providers) {
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, None) {
             return Ok(());
         }
         if let Some(ref tracer) = self.tracer {

@@ -1161,14 +1161,17 @@ impl TaskExecutor {
     /// Refuse a paid-capable LLM call before dispatch once the run budget is
     /// exhausted (#602). Zero-cost mock providers are never refused by a zero
     /// limit: their calls cannot spend anything.
-    fn ensure_llm_budget(&self) -> Result<(), RuntimeError> {
+    fn ensure_llm_budget(
+        &self,
+        hint: Option<&crate::llm::CapabilityHint>,
+    ) -> Result<(), RuntimeError> {
         let Some(ref tracker) = self.cost_tracker else {
             return Ok(());
         };
         if !tracker.is_exhausted() {
             return Ok(());
         }
-        if !crate::llm::cost_tracker::providers_may_charge(&self.providers) {
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
             return Ok(());
         }
         if let Some(ref tracer) = self.tracer {
@@ -2812,7 +2815,6 @@ impl TaskExecutor {
                                             .unwrap_or_else(|| format!("_{}", arg_map.len()));
                                         arg_map.insert(key, val);
                                     }
-                                    self.ensure_llm_budget()?;
                                     // #375: a failing skill must not crash the handler. Demote
                                     // SkillError to a zero-confidence ConfidentValue so that
                                     // `when sure / else` dispatch routes failure through
@@ -3510,7 +3512,6 @@ impl TaskExecutor {
 
                 // ── LLM expressions ───────────────────────────────────────────
                 Expr::Reason(reason) => {
-                    self.ensure_llm_budget()?;
                     let prompt = self.eval_expr(&reason.prompt, env).await?;
                     let prompt_text = format!("{}", prompt.value);
                     let phase = reason.phase.as_ref().map(|s| s.node.clone());
@@ -3534,6 +3535,7 @@ impl TaskExecutor {
                         phase: phase.clone(),
                         ..Default::default()
                     };
+                    self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
                         .resolve_and_complete(request, Some(&hint))
@@ -3568,7 +3570,6 @@ impl TaskExecutor {
                 }
 
                 Expr::Classify(classify) => {
-                    self.ensure_llm_budget()?;
                     let input = self.eval_expr(&classify.input, env).await?;
                     let labels: Vec<String> =
                         classify.labels.iter().map(|l| l.node.clone()).collect();
@@ -3593,6 +3594,7 @@ impl TaskExecutor {
                         phase: phase.clone(),
                         ..Default::default()
                     };
+                    self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
                         .resolve_and_complete(request, Some(&hint))

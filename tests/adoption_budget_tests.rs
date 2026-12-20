@@ -236,6 +236,63 @@ fn zero_cost_calls_never_exhaust() {
     assert_eq!(zero_budget.summary().total_cost_usd, 0.0);
 }
 
+#[tokio::test]
+async fn zero_limit_only_refuses_providers_the_call_resolves_to() {
+    // The default provider is free; a priced provider exists in the registry
+    // but this call never resolves to it, so a zero limit must not block it.
+    let mut registry = ProviderRegistry::new("free");
+    registry.register(
+        "free",
+        Arc::new(MockProvider::new("free").with_default("free response")),
+    );
+    let priced_calls = Arc::new(AtomicUsize::new(0));
+    registry.register(
+        "priced",
+        Arc::new(CountingProvider::new("priced", priced_calls.clone())),
+    );
+    registry.set_phase_chain("plan", vec!["free".to_string()]);
+    let registry = Arc::new(registry);
+    let tracker = CostTracker::new(Some(0.0), 100);
+
+    let free_program = parse_program(
+        r#"
+use
+  llm.reason
+
+fn main
+  say reason "free default call"
+"#,
+    );
+    let executor = TaskExecutor::new(free_program, registry.clone(), None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+    executor
+        .run()
+        .await
+        .expect("a free call must run under a zero limit");
+    assert_eq!(executor.outputs(), vec!["free response".to_string()]);
+
+    let phase_program = parse_program(
+        r#"
+use
+  llm.reason
+
+fn main
+  say reason "free phase call" for plan
+"#,
+    );
+    let executor = TaskExecutor::new(phase_program, registry, None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+    executor
+        .run()
+        .await
+        .expect("a free phase-chain call must run under a zero limit");
+    assert_eq!(executor.outputs(), vec!["free response".to_string()]);
+    assert_eq!(priced_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(tracker.summary().total_cost_usd, 0.0);
+}
+
 #[test]
 fn negative_and_nan_limits_are_rejected_at_config_load() {
     for value in ["-0.5", "nan", "inf"] {

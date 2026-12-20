@@ -150,12 +150,16 @@ impl CostTracker {
     }
 }
 
-/// True when at least one configured provider can charge for a call. Used to
-/// honour "zero-cost calls are never refused": a zero budget with only
-/// cost-free mock providers still lets the run proceed unchanged.
-pub fn providers_may_charge(providers: &crate::llm::registry::ProviderRegistry) -> bool {
-    providers.provider_names().into_iter().any(|name| {
-        providers.get(name).is_some_and(|provider| {
+/// True when at least one provider reachable by *this call* (default, phase
+/// or capability chain plus its per-provider fallback chain) can charge. An
+/// unrelated priced provider elsewhere in the registry must not block a free
+/// call.
+pub fn providers_may_charge(
+    providers: &crate::llm::registry::ProviderRegistry,
+    hint: Option<&crate::llm::CapabilityHint>,
+) -> bool {
+    providers.reachable_providers(hint).into_iter().any(|name| {
+        providers.get(&name).is_some_and(|provider| {
             let caps = provider.capabilities();
             caps.cost_per_1k_input_tokens > 0.0 || caps.cost_per_1k_output_tokens > 0.0
         })
