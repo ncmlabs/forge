@@ -1,17 +1,45 @@
-// FORGE command gate checker — issue #484
+// FORGE command gate checker — issue #484 / #577
 // A `command`/`exec` result is an unchecked claim about the outside world:
-// until the body dispatches it, no oracle may decide in its place (#431).
-// Dataflow tracking follows origins through one expression evaluator.
+// until the program dispatches it, no oracle may decide in its place.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{
-    CallArg, Expr, FindKind, LearnSource, Pattern, Program, Span, Spanned, SpawnOption, Stmt,
-    TaskBody, TemplatePart, TopLevel,
-};
+use crate::ast::{Expr, FindKind, Program, Spanned, TemplatePart};
 use crate::diagnostic::Diagnostic;
 
-type OriginKey = (usize, usize);
+type Site = (usize, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum TokenKind {
+    Current,
+    Historical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Token {
+    kind: TokenKind,
+    site: Site,
+}
+
+impl Token {
+    fn current(site: Site) -> Self {
+        Self {
+            kind: TokenKind::Current,
+            site,
+        }
+    }
+
+    fn historical(site: Site) -> Self {
+        Self {
+            kind: TokenKind::Historical,
+            site,
+        }
+    }
+
+    fn is_current(self) -> bool {
+        self.kind == TokenKind::Current
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OriginKind {
@@ -21,790 +49,64 @@ enum OriginKind {
     Exec,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct OriginInfo {
     kind: OriginKind,
-    first_binding: Option<(String, usize)>,
-    created_line: usize,
+    line: usize,
+    column: usize,
+    /// First variable any value containing this token was bound to.
+    bound_name: Option<String>,
+    /// Variable that directly bound the foreground command/exec expression.
+    direct_name: Option<String>,
 }
 
+/// Abstract value: pending tokens and the token of a direct syntactic binding
+/// are independent (R1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ValueInfo {
-    origins: HashSet<OriginKey>,
-    direct: Option<OriginKey>,
+struct AbstractValue {
+    pending: HashSet<Token>,
+    direct: Option<Token>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct BindingInfo {
-    origins: HashSet<OriginKey>,
-    direct: Option<OriginKey>,
+impl AbstractValue {
+    fn from_token(token: Token) -> Self {
+        Self {
+            pending: [token].into_iter().collect(),
+            direct: Some(token),
+        }
+    }
+
+    fn with_parts(pending: HashSet<Token>, direct: Option<Token>) -> Self {
+        Self { pending, direct }
+    }
+
+    fn ordinary_assignment(&self) -> Self {
+        Self {
+            pending: self.pending.clone(),
+            direct: None,
+        }
+    }
 }
 
+/// One flat map of visible names (R3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
-    bindings: HashMap<String, BindingInfo>,
+    bindings: HashMap<String, AbstractValue>,
 }
 
-struct Checker<'a> {
-    file: &'a str,
-    source: Option<&'a str>,
-    origins: HashMap<OriginKey, OriginInfo>,
-    diagnostics: Vec<Diagnostic>,
-    reported: HashSet<(usize, usize, OriginKey)>,
-    record_gates: bool,
-    gate_reads: HashSet<OriginKey>,
-}
-
-// ── Public API ──────────────────────────────────────────────────
-
-pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
-    let source = std::fs::read_to_string(file).ok();
-    check_with_source(program, file, source.as_deref())
-}
-
-fn check_with_source(program: &Program, file: &str, source: Option<&str>) -> Vec<Diagnostic> {
-    let mut checker = Checker {
-        file,
-        source,
-        origins: HashMap::new(),
-        diagnostics: Vec::new(),
-        reported: HashSet::new(),
-        record_gates: false,
-        gate_reads: HashSet::new(),
-    };
-
-    for item in &program.items {
-        match &item.node {
-            TopLevel::Task(d) => {
-                match &d.body.node {
-                    TaskBody::Do(stmts) => checker.check_body(stmts),
-                    TaskBody::Is(expr) => {
-                        let state = State::default();
-                        let _ = checker.eval(expr, &state);
-                    }
-                }
-                if let Some(stmts) = &d.if_fails {
-                    checker.check_body(stmts);
-                }
-            }
-            TopLevel::Pure(d) => checker.check_body(&d.body),
-            TopLevel::Flow(d) => {
-                for stage in &d.stages {
-                    checker.check_body(&stage.node.body);
-                }
-            }
-            TopLevel::Agent(d) => {
-                for handler in &d.handlers {
-                    checker.check_body(&handler.node.body);
-                }
-                if let Some(stuck) = &d.stuck_policy {
-                    checker.check_body(&stuck.node.body);
-                }
-            }
-            TopLevel::Endpoint(d) => checker.check_body(&d.body),
-            TopLevel::FnMain(d) => checker.check_body(&d.body),
-            TopLevel::Use(_)
-            | TopLevel::Pool(_)
-            | TopLevel::Warden(_)
-            | TopLevel::Contract(_)
-            | TopLevel::System(_)
-            | TopLevel::Event(_)
-            | TopLevel::States(_)
-            | TopLevel::TypeDef(_)
-            | TopLevel::Import(_) => {}
-        }
-    }
-
-    checker.diagnostics
-}
-
-// ── Statement checking ──────────────────────────────────────────
-
-impl<'a> Checker<'a> {
-    fn check_body(&mut self, stmts: &[Spanned<Stmt>]) {
-        let mut state = State::default();
-        for stmt in stmts {
-            self.check_stmt(stmt, &mut state);
-        }
-    }
-
-    fn check_stmt(&mut self, stmt: &Spanned<Stmt>, state: &mut State) {
-        match &stmt.node {
-            Stmt::Bind(name, expr) => {
-                let value = self.eval(expr, state);
-                let direct = self.direct_binding_origin(expr, &value);
-                self.assign_binding(state, &name.node, name.span, &value, direct);
-            }
-            Stmt::Give(expr, metas) => {
-                let value = self.eval(expr, state);
-                self.emit_sink_value(&value, expr.span);
-                for meta in metas {
-                    let meta_value = self.eval(&meta.node.value, state);
-                    self.emit_sink_value(&meta_value, meta.node.value.span);
-                }
-            }
-            Stmt::Say(expr) => {
-                let _ = self.eval(expr, state);
-            }
-            Stmt::When(when) => {
-                let mut baseline = state.clone();
-                for clause in &when.clauses {
-                    let subject = &clause.node.predicate.node.subject.node;
-                    clear_confidence_dispatch(subject, &mut baseline);
-                }
-                let mut branches = Vec::new();
-                for clause in &when.clauses {
-                    let mut branch = baseline.clone();
-                    self.check_stmt(&clause.node.body, &mut branch);
-                    branches.push(branch);
-                }
-                if let Some(else_clause) = &when.else_body {
-                    let mut branch = baseline.clone();
-                    self.check_stmt(&else_clause.node.body, &mut branch);
-                    branches.push(branch);
-                } else {
-                    branches.push(baseline);
-                }
-                *state = join_states(branches);
-            }
-            Stmt::Escalate(_) => {}
-            Stmt::MemoryUpdate(_field, index, value) => {
-                if let Some(index_expr) = index {
-                    let index_value = self.eval(index_expr, state);
-                    self.emit_sink_value(&index_value, index_expr.span);
-                }
-                let value_value = self.eval(value, state);
-                self.emit_sink_value(&value_value, value.span);
-            }
-            Stmt::ExprStmt(expr) => {
-                let _ = self.eval(expr, state);
-            }
-            Stmt::Emit(_name, args) => {
-                self.eval_args(args, state, None);
-            }
-            Stmt::TransitionTo(_) => {}
-            Stmt::StartTimer { name: _, context } => {
-                if let Some(expr) = context {
-                    let _ = self.eval(expr, state);
-                }
-            }
-            Stmt::CancelTimer { name: _, context } => {
-                if let Some(expr) = context {
-                    let _ = self.eval(expr, state);
-                }
-            }
-            Stmt::ResetTimer(_) => {}
-            Stmt::Forward(a, b) => {
-                let _ = self.eval(a, state);
-                let _ = self.eval(b, state);
-            }
-            Stmt::Learn(source, category) => {
-                match &source.node {
-                    LearnSource::Direct(expr) | LearnSource::FromDocument(expr) => {
-                        let _ = self.eval(expr, state);
-                    }
-                    LearnSource::FromInteraction(args) => {
-                        self.eval_args(args, state, None);
-                    }
-                }
-                if let Some(expr) = category {
-                    let _ = self.eval(expr, state);
-                }
-            }
-            Stmt::Match(m) => {
-                let (subject_value, reads) = self.eval_collecting_gates(&m.subject, state);
-                let pattern_origins: HashSet<OriginKey> =
-                    subject_value.origins.difference(&reads).copied().collect();
-                let mut baseline = state.clone();
-                for key in &reads {
-                    clear_origin(&mut baseline, *key);
-                }
-                let pattern_value = ValueInfo {
-                    origins: pattern_origins,
-                    direct: None,
-                };
-                let mut branches = Vec::new();
-                for arm in &m.arms {
-                    let mut branch = baseline.clone();
-                    self.bind_pattern(&arm.node.pattern, &pattern_value, &mut branch);
-                    self.check_stmt(&arm.node.body, &mut branch);
-                    branches.push(branch);
-                }
-                *state = if branches.is_empty() {
-                    baseline
-                } else {
-                    join_states(branches)
-                };
-            }
-            Stmt::IfElse(ie) => {
-                let mut reads = HashSet::new();
-                let (_condition, condition_reads) =
-                    self.eval_collecting_gates(&ie.condition, state);
-                reads.extend(condition_reads);
-                for (cond, _) in &ie.else_ifs {
-                    let (_cond_value, cond_reads) = self.eval_collecting_gates(cond, state);
-                    reads.extend(cond_reads);
-                }
-                let mut baseline = state.clone();
-                for key in reads {
-                    clear_origin(&mut baseline, key);
-                }
-                let mut branches = Vec::new();
-                {
-                    let mut branch = baseline.clone();
-                    for s in &ie.then_body {
-                        self.check_stmt(s, &mut branch);
-                    }
-                    branches.push(branch);
-                }
-                for (_cond, body) in &ie.else_ifs {
-                    let mut branch = baseline.clone();
-                    for s in body {
-                        self.check_stmt(s, &mut branch);
-                    }
-                    branches.push(branch);
-                }
-                if let Some(body) = &ie.else_body {
-                    let mut branch = baseline.clone();
-                    for s in body {
-                        self.check_stmt(s, &mut branch);
-                    }
-                    branches.push(branch);
-                } else {
-                    branches.push(baseline);
-                }
-                *state = join_states(branches);
-            }
-            Stmt::For(f) => {
-                let pre_loop = state.clone();
-                let iterable_value = self.eval(&f.iterable, &pre_loop);
-                self.record_first_bindings(
-                    &f.binding.node,
-                    f.binding.span,
-                    &iterable_value.origins,
-                );
-                let loop_binding = BindingInfo {
-                    origins: iterable_value.origins,
-                    direct: None,
-                };
-                let mut state_in = pre_loop.clone();
-                loop {
-                    let saved_diag_len = self.diagnostics.len();
-                    let saved_reported = self.reported.clone();
-                    let mut body_out = state_in.clone();
-                    body_out
-                        .bindings
-                        .insert(f.binding.node.clone(), loop_binding.clone());
-                    for s in &f.body {
-                        self.check_stmt(s, &mut body_out);
-                    }
-                    body_out.bindings.remove(&f.binding.node);
-                    let next_in = join_two_states(&pre_loop, &body_out);
-                    if next_in == state_in {
-                        *state = next_in;
-                        break;
-                    }
-                    self.diagnostics.truncate(saved_diag_len);
-                    self.reported = saved_reported;
-                    state_in = next_in;
-                }
-            }
-            Stmt::Spawn(spawn) => {
-                let spawn_node = spawn.as_ref();
-                if let Some(alias) = &spawn_node.alias {
-                    let value = self.eval(alias, state);
-                    self.emit_sink_value(&value, alias.span);
-                }
-                for option in &spawn_node.options {
-                    match &option.node {
-                        SpawnOption::KnowledgeFilter(expr) | SpawnOption::ConfidenceCap(expr) => {
-                            let value = self.eval(expr, state);
-                            self.emit_sink_value(&value, expr.span);
-                        }
-                        SpawnOption::MemoryInit(_, expr) => {
-                            let value = self.eval(expr, state);
-                            self.emit_sink_value(&value, expr.span);
-                        }
-                        SpawnOption::Isolate(config) => {
-                            let value = self.eval(config.branch.as_ref(), state);
-                            self.emit_sink_value(&value, config.branch.span);
-                        }
-                    }
-                }
-                if let Some(binding) = &spawn_node.binding {
-                    self.assign_binding(
-                        state,
-                        &binding.node,
-                        binding.span,
-                        &ValueInfo::default(),
-                        None,
-                    );
-                }
-            }
-            Stmt::Retire(retire) => {
-                if let Some(target) = &retire.as_ref().target {
-                    let _ = self.eval(target, state);
-                }
-                if let Some(export) = &retire.as_ref().knowledge_export {
-                    let _ = self.eval(export, state);
-                }
-            }
-        }
+impl State {
+    fn from_bindings(bindings: HashMap<String, AbstractValue>) -> Self {
+        Self { bindings }
     }
 }
 
-// ── Expression evaluator ────────────────────────────────────────
+// ── Public API (temporary stub while the domain lands) ─────────
 
-impl<'a> Checker<'a> {
-    fn eval(&mut self, expr: &Spanned<Expr>, state: &State) -> ValueInfo {
-        match &expr.node {
-            Expr::NumberLit(_) | Expr::BoolLit(_) => ValueInfo::default(),
-            Expr::Ident(name) => match state.bindings.get(name) {
-                Some(binding) => ValueInfo {
-                    origins: binding.origins.clone(),
-                    direct: binding.direct,
-                },
-                None => ValueInfo::default(),
-            },
-            Expr::Template(parts) => {
-                let mut origins = HashSet::new();
-                for part in parts {
-                    match &part.node {
-                        TemplatePart::Text(_) => {}
-                        TemplatePart::Interp(child) | TemplatePart::RawInterp(child) => {
-                            let value = self.eval(child, state);
-                            origins.extend(value.origins);
-                        }
-                    }
-                }
-                ValueInfo {
-                    origins,
-                    direct: None,
-                }
-            }
-            Expr::Call(c) => {
-                for arg in &c.args {
-                    let value = self.eval(&arg.node.value, state);
-                    self.emit_sink_value(&value, expr.span);
-                }
-                ValueInfo::default()
-            }
-            Expr::Constructor(c) => {
-                let mut origins = HashSet::new();
-                for arg in &c.args {
-                    let value = self.eval(&arg.node.value, state);
-                    origins.extend(value.origins);
-                }
-                ValueInfo {
-                    origins,
-                    direct: None,
-                }
-            }
-            Expr::Reason(r) => {
-                let prompt = self.eval(&r.prompt, state);
-                self.emit_sink_value(&prompt, expr.span);
-                ValueInfo::default()
-            }
-            Expr::Classify(c) => {
-                let input = self.eval(&c.input, state);
-                self.emit_sink_value(&input, expr.span);
-                ValueInfo::default()
-            }
-            Expr::Search(query) => {
-                let _ = self.eval(query, state);
-                ValueInfo::default()
-            }
-            Expr::Recall(query) => {
-                let _ = self.eval(query, state);
-                ValueInfo::default()
-            }
-            Expr::Exec(cmd) => {
-                let _ = self.eval(cmd, state);
-                let key = self.ensure_origin(expr, OriginKind::Exec);
-                value_for_origin(key)
-            }
-            Expr::Command(c) => {
-                let background = c.background.as_ref().is_some_and(|b| b.node);
-                let _ = self.eval(&c.cmd, state);
-                if let Some(wd) = &c.working_dir {
-                    let _ = self.eval(wd, state);
-                }
-                if let Some(env) = &c.env {
-                    for entry in env {
-                        let value = self.eval(&entry.node.value, state);
-                        self.emit_sink_value(&value, entry.node.value.span);
-                    }
-                }
-                if background {
-                    ValueInfo::default()
-                } else {
-                    let key = self.ensure_origin(expr, OriginKind::CommandRecord);
-                    value_for_origin(key)
-                }
-            }
-            Expr::CommandMethod(_name, args) | Expr::SessionMethod(_name, args) => {
-                self.eval_args(args, state, Some(expr.span));
-                ValueInfo::default()
-            }
-            Expr::Session(session) => {
-                let _ = self.eval(&session.name, state);
-                if let Some(agent) = &session.agent {
-                    let _ = self.eval(agent, state);
-                }
-                if let Some(prompt) = &session.prompt {
-                    let _ = self.eval(prompt, state);
-                }
-                if let Some(tools) = &session.tools {
-                    let _ = self.eval(tools, state);
-                }
-                if let Some(budget) = &session.budget {
-                    let _ = self.eval(budget, state);
-                }
-                if let Some(hook) = &session.on_progress {
-                    self.eval_args(&hook.node.args, state, None);
-                }
-                if let Some(hook) = &session.on_complete {
-                    self.eval_args(&hook.node.args, state, None);
-                }
-                if let Some(isolate) = &session.isolate {
-                    let _ = self.eval(isolate.branch.as_ref(), state);
-                }
-                ValueInfo::default()
-            }
-            Expr::Find(find) => {
-                match &find.as_ref().kind {
-                    FindKind::ByAlias(expr) => {
-                        let _ = self.eval(expr, state);
-                    }
-                    FindKind::AllByTemplate(_) | FindKind::AllByTemplateFiltered(_, _) => {}
-                }
-                ValueInfo::default()
-            }
-            Expr::TryOr(left, right) => {
-                let left_value = self.eval(left, state);
-                let right_value = self.eval(right, state);
-                let mut origins = left_value.origins;
-                origins.extend(right_value.origins);
-                ValueInfo {
-                    origins,
-                    direct: None,
-                }
-            }
-            Expr::Compose(items) => {
-                let mut stage_state = state.clone();
-                let mut last = ValueInfo::default();
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        stage_state.bindings.insert(
-                            "_pipe".to_string(),
-                            BindingInfo {
-                                origins: last.origins.clone(),
-                                direct: last.direct,
-                            },
-                        );
-                    }
-                    last = self.eval(item, &stage_state);
-                }
-                last
-            }
-            Expr::FanOut(items) => {
-                let mut origins = HashSet::new();
-                for item in items {
-                    let value = self.eval(item, state);
-                    origins.extend(value.origins);
-                }
-                ValueInfo {
-                    origins,
-                    direct: None,
-                }
-            }
-            Expr::FieldAccess(inner, field) => {
-                let inner_value = self.eval(inner, state);
-                if self.record_gates
-                    && (field.node == "success" || field.node == "exit_code")
-                    && inner_value.origins.len() == 1
-                {
-                    if let Some(direct) = inner_value.direct {
-                        if inner_value.origins.contains(&direct) {
-                            if let Some(info) = self.origins.get(&direct) {
-                                if info.kind == OriginKind::CommandRecord {
-                                    self.gate_reads.insert(direct);
-                                }
-                            }
-                        }
-                    }
-                }
-                ValueInfo {
-                    origins: inner_value.origins,
-                    direct: None,
-                }
-            }
-            Expr::GlobAccess(inner) => {
-                let inner_value = self.eval(inner, state);
-                ValueInfo {
-                    origins: inner_value.origins,
-                    direct: None,
-                }
-            }
-            Expr::TypeAccess(_, _) => ValueInfo::default(),
-            Expr::Paren(inner) => self.eval(inner, state),
-            Expr::ArrayLit(items) => {
-                let mut origins = HashSet::new();
-                for item in items {
-                    let value = self.eval(item, state);
-                    origins.extend(value.origins);
-                }
-                ValueInfo {
-                    origins,
-                    direct: None,
-                }
-            }
-            Expr::Index(container, index) => {
-                let container_value = self.eval(container, state);
-                let index_value = self.eval(index, state);
-                let mut origins = container_value.origins;
-                origins.extend(index_value.origins);
-                ValueInfo {
-                    origins,
-                    direct: None,
-                }
-            }
-            Expr::MethodCall(recv, _method, args) => {
-                let receiver = self.eval(recv, state);
-                self.eval_args(args, state, Some(expr.span));
-                ValueInfo {
-                    origins: receiver.origins,
-                    direct: None,
-                }
-            }
-            Expr::BinOp(left, _, right) => {
-                let left_value = self.eval(left, state);
-                let right_value = self.eval(right, state);
-                let mut origins = left_value.origins;
-                origins.extend(right_value.origins);
-                ValueInfo {
-                    origins,
-                    direct: None,
-                }
-            }
-            Expr::UnaryOp(_, inner) => {
-                let value = self.eval(inner, state);
-                ValueInfo {
-                    origins: value.origins,
-                    direct: None,
-                }
-            }
-        }
-    }
-
-    fn eval_args(&mut self, args: &[Spanned<CallArg>], state: &State, sink_span: Option<Span>) {
-        for arg in args {
-            let value = self.eval(&arg.node.value, state);
-            if let Some(span) = sink_span {
-                self.emit_sink_value(&value, span);
-            } else {
-                self.emit_sink_value(&value, arg.node.value.span);
-            }
-        }
-    }
-
-    fn eval_collecting_gates(
-        &mut self,
-        expr: &Spanned<Expr>,
-        state: &State,
-    ) -> (ValueInfo, HashSet<OriginKey>) {
-        self.record_gates = true;
-        self.gate_reads.clear();
-        let value = self.eval(expr, state);
-        let reads = std::mem::take(&mut self.gate_reads);
-        self.record_gates = false;
-        (value, reads)
-    }
-
-    fn direct_binding_origin(&self, expr: &Spanned<Expr>, value: &ValueInfo) -> Option<OriginKey> {
-        if value.origins.len() != 1 {
-            return None;
-        }
-        let direct = value.direct?;
-        if !value.origins.contains(&direct) {
-            return None;
-        }
-        match &expr.node {
-            Expr::Command(c) if !c.background.as_ref().is_some_and(|b| b.node) => Some(direct),
-            Expr::Exec(_) => Some(direct),
-            Expr::Paren(inner) => self.direct_binding_origin(inner, value),
-            _ => None,
-        }
-    }
-
-    fn assign_binding(
-        &mut self,
-        state: &mut State,
-        name: &str,
-        name_span: Span,
-        value: &ValueInfo,
-        direct: Option<OriginKey>,
-    ) {
-        self.record_first_bindings(name, name_span, &value.origins);
-        state.bindings.insert(
-            name.to_string(),
-            BindingInfo {
-                origins: value.origins.clone(),
-                direct,
-            },
-        );
-    }
-
-    fn record_first_bindings(&mut self, name: &str, name_span: Span, origins: &HashSet<OriginKey>) {
-        let line = self.line_at(name_span.start);
-        for key in origins {
-            if let Some(info) = self.origins.get_mut(key) {
-                if info.first_binding.is_none() {
-                    info.first_binding = Some((name.to_string(), line));
-                }
-            }
-        }
-    }
-
-    fn bind_pattern(&mut self, pattern: &Spanned<Pattern>, value: &ValueInfo, state: &mut State) {
-        match &pattern.node {
-            Pattern::Wildcard => {}
-            Pattern::Binding(name) => {
-                self.assign_binding(state, name, pattern.span, value, None);
-            }
-            Pattern::Constructor(_, subpatterns) => {
-                for subpattern in subpatterns {
-                    self.bind_pattern(subpattern, value, state);
-                }
-            }
-        }
-    }
-
-    fn ensure_origin(&mut self, expr: &Spanned<Expr>, kind: OriginKind) -> OriginKey {
-        let key = (expr.span.start, expr.span.end);
-        let line = self.line_at(expr.span.start);
-        self.origins.entry(key).or_insert_with(|| OriginInfo {
-            kind,
-            first_binding: None,
-            created_line: line,
-        });
-        key
-    }
-
-    fn line_at(&self, offset: usize) -> usize {
-        match self.source {
-            Some(source) => {
-                let end = offset.min(source.len());
-                source.as_bytes()[..end]
-                    .iter()
-                    .filter(|&&byte| byte == b'\n')
-                    .count()
-                    + 1
-            }
-            None => 1,
-        }
-    }
-
-    fn emit_sink_value(&mut self, value: &ValueInfo, span: Span) {
-        let mut keys: Vec<OriginKey> = value.origins.iter().copied().collect();
-        keys.sort_unstable();
-        for key in keys {
-            self.emit_origin_error(key, span);
-        }
-    }
-
-    fn emit_origin_error(&mut self, origin: OriginKey, span: Span) {
-        let dedup = (span.start, span.end, origin);
-        if !self.reported.insert(dedup) {
-            return;
-        }
-        let info = self.origins.get(&origin);
-        let kind = info
-            .map(|origin| origin.kind)
-            .unwrap_or(OriginKind::CommandRecord);
-        let (name, line) = match info {
-            Some(origin) => match &origin.first_binding {
-                Some((name, line)) => (Some(name.clone()), *line),
-                None => (None, origin.created_line),
-            },
-            None => (None, 1),
-        };
-        let subject = match &name {
-            Some(name) => format!("command result '{name}' (line {line})"),
-            None => format!("command result (line {line})"),
-        };
-        let checking = match (kind, &name) {
-            (OriginKind::CommandRecord, Some(name)) => format!("checking '{name}.success'"),
-            (OriginKind::CommandRecord, None) => "checking its success field".to_string(),
-            (OriginKind::Exec, Some(name)) => {
-                format!("checking confidence with 'when {name}.sure'")
-            }
-            (OriginKind::Exec, None) => {
-                "checking confidence with 'when <binding>.sure'".to_string()
-            }
-        };
-        let help = match (kind, &name) {
-            (OriginKind::CommandRecord, Some(name)) => format!(
-                "branch on {name}.success (or {name}.exit_code) first; inside the failure branch an oracle may explain the failure, not decide it"
-            ),
-            (OriginKind::CommandRecord, None) => "bind the command result, then branch on its .success field first; inside the failure branch an oracle may explain the failure, not decide it".to_string(),
-            (OriginKind::Exec, Some(name)) => format!(
-                "use 'when {name}.sure -> ...' first (confidence dispatch); an exec result is gated by confidence, not an exit-status field, and inside the failure branch an oracle may explain the failure, not decide it"
-            ),
-            (OriginKind::Exec, None) => "bind the exec result, then use 'when <binding>.sure -> ...' first (confidence dispatch); an exec result is gated by confidence, not an exit-status field".to_string(),
-        };
-        self.diagnostics.push(
-            Diagnostic::error(
-                "E150",
-                self.file,
-                format!("{subject} used before {checking}"),
-                span.start..span.end,
-                "this decision may overrule a failed command",
-            )
-            .with_help(help),
-        );
-    }
+pub fn check(_program: &Program, _file: &str) -> Vec<Diagnostic> {
+    Vec::new()
 }
 
-fn value_for_origin(key: OriginKey) -> ValueInfo {
-    ValueInfo {
-        origins: [key].into_iter().collect(),
-        direct: Some(key),
-    }
-}
-
-fn clear_origin(state: &mut State, key: OriginKey) {
-    for binding in state.bindings.values_mut() {
-        binding.origins.remove(&key);
-        if binding
-            .direct
-            .is_some_and(|direct| !binding.origins.contains(&direct))
-        {
-            binding.direct = None;
-        }
-    }
-}
-
-fn clear_confidence_dispatch(subject: &str, state: &mut State) {
-    let origin = state.bindings.get(subject).and_then(|binding| {
-        if binding.origins.len() != 1 {
-            return None;
-        }
-        let key = *binding.origins.iter().next()?;
-        (binding.direct == Some(key)).then_some(key)
-    });
-    if let Some(key) = origin {
-        clear_origin(state, key);
-    }
-}
-
-fn join_states(states: Vec<State>) -> State {
-    let mut iter = states.into_iter();
-    let Some(first) = iter.next() else {
-        return State::default();
-    };
-    iter.fold(first, |a, b| join_two_states(&a, &b))
-}
+// ── Abstract domain operations (R1, R2, R7, R8 gate removal) ────
 
 fn join_two_states(a: &State, b: &State) -> State {
     let mut names: HashSet<&String> = HashSet::new();
@@ -812,39 +114,72 @@ fn join_two_states(a: &State, b: &State) -> State {
     names.extend(b.bindings.keys());
     let mut bindings = HashMap::new();
     for name in names {
-        let info = match (a.bindings.get(name), b.bindings.get(name)) {
+        let (mut pending, direct) = match (a.bindings.get(name), b.bindings.get(name)) {
             (Some(x), Some(y)) => {
-                let mut origins = x.origins.clone();
-                origins.extend(y.origins.iter().copied());
+                let mut pending = x.pending.clone();
+                pending.extend(y.pending.iter().copied());
                 let direct = match (x.direct, y.direct) {
-                    (Some(dx), Some(dy)) if dx == dy && origins.len() == 1 => Some(dx),
-                    (Some(dx), None)
-                        if origins.len() == 1 && origins.contains(&dx) && y.origins.is_empty() =>
-                    {
-                        Some(dx)
-                    }
-                    (None, Some(dy))
-                        if origins.len() == 1 && origins.contains(&dy) && x.origins.is_empty() =>
-                    {
-                        Some(dy)
-                    }
+                    (Some(dx), Some(dy)) if dx == dy => Some(dx),
                     _ => None,
                 };
-                BindingInfo { origins, direct }
+                (pending, direct)
             }
-            (Some(x), None) => BindingInfo {
-                origins: x.origins.clone(),
-                direct: None,
-            },
-            (None, Some(y)) => BindingInfo {
-                origins: y.origins.clone(),
-                direct: None,
-            },
+            (Some(x), None) | (None, Some(x)) => (x.pending.clone(), None),
             (None, None) => unreachable!("name came from one of the joined states"),
         };
-        bindings.insert(name.clone(), info);
+        bindings.insert(name.clone(), AbstractValue { pending, direct });
     }
     State { bindings }
+}
+
+fn join_states(states: Vec<State>) -> State {
+    let mut iter = states.into_iter();
+    let Some(first) = iter.next() else {
+        return State::default();
+    };
+    iter.fold(first, |acc, next| join_two_states(&acc, &next))
+}
+
+/// R5: remove a gated token from every pending set. `direct` is independent
+/// and is deliberately left untouched.
+fn remove_token(state: &mut State, token: Token) {
+    if token.kind == TokenKind::Historical {
+        return;
+    }
+    for value in state.bindings.values_mut() {
+        value.pending.remove(&token);
+    }
+}
+
+fn site_inside(site: Site, span: Site) -> bool {
+    site.0 >= span.0 && site.1 <= span.1
+}
+
+/// R8: on a loop back-edge, every token created at a site inside the loop
+/// body becomes Historical in every pending set, and a matching `direct` is
+/// cleared.
+fn promote_loop_back_edge(state: &State, body_span: Option<Site>) -> State {
+    let Some(span) = body_span else {
+        return state.clone();
+    };
+    let mut out = state.clone();
+    for value in out.bindings.values_mut() {
+        let mut promoted = HashSet::with_capacity(value.pending.len());
+        for token in &value.pending {
+            if token.kind == TokenKind::Current && site_inside(token.site, span) {
+                promoted.insert(Token::historical(token.site));
+            } else {
+                promoted.insert(*token);
+            }
+        }
+        if let Some(direct) = value.direct {
+            if direct.kind == TokenKind::Current && site_inside(direct.site, span) {
+                value.direct = None;
+            }
+        }
+        value.pending = promoted;
+    }
+    out
 }
 
 // ── Shared helpers for uncertain_checker ────────────────────────
@@ -2899,5 +2234,166 @@ task t
             "n=80 loop checker took {:?}",
             started.elapsed()
         );
+    }
+
+    // ── Abstract domain unit tests (R1, R2, R7, R8) ─────────────
+
+    fn t_current(site: Site) -> Token {
+        Token::current(site)
+    }
+
+    fn t_historical(site: Site) -> Token {
+        Token::historical(site)
+    }
+
+    fn value(pending: &[Token], direct: Option<Token>) -> AbstractValue {
+        AbstractValue::with_parts(pending.iter().copied().collect(), direct)
+    }
+
+    fn state(entries: &[(&str, AbstractValue)]) -> State {
+        State::from_bindings(
+            entries
+                .iter()
+                .map(|(name, val)| (name.to_string(), val.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn domain_current_and_historical_tokens_are_distinct() {
+        assert_ne!(t_current((1, 4)), t_historical((1, 4)));
+    }
+
+    #[test]
+    fn domain_join_is_commutative() {
+        let t1 = t_current((1, 4));
+        let t2 = t_current((5, 8));
+        let a = state(&[("x", value(&[t1], Some(t1))), ("only_a", value(&[t1], None))]);
+        let b = state(&[("x", value(&[t1, t2], Some(t1))), ("only_b", value(&[t2], None))]);
+        assert_eq!(
+            join_states(vec![a.clone(), b.clone()]),
+            join_states(vec![b, a])
+        );
+    }
+
+    #[test]
+    fn domain_join_is_associative() {
+        let t1 = t_current((1, 4));
+        let t2 = t_current((5, 8));
+        let t3 = t_current((9, 12));
+        let a = state(&[("x", value(&[t1], Some(t1))), ("a", value(&[t1], None))]);
+        let b = state(&[("x", value(&[t1, t2], Some(t1))), ("b", value(&[t2], None))]);
+        let c = state(&[("x", value(&[t3], Some(t3))), ("y", value(&[t3], None))]);
+        let left = join_states(vec![a.clone(), join_states(vec![b.clone(), c.clone()])]);
+        let right = join_states(vec![join_states(vec![a, b]), c]);
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn domain_join_is_idempotent() {
+        let t1 = t_current((1, 4));
+        let t2 = t_current((5, 8));
+        let a = state(&[
+            ("x", value(&[t1, t2], Some(t1))),
+            ("y", value(&[t2], None)),
+        ]);
+        assert_eq!(join_states(vec![a.clone(), a.clone()]), a);
+    }
+
+    #[test]
+    fn domain_join_direct_survives_only_when_every_path_has_the_same_direct() {
+        let t1 = t_current((1, 4));
+        let t2 = t_current((5, 8));
+        let a = state(&[("x", value(&[t1, t2], Some(t1)))]);
+        let b = state(&[("x", value(&[t1], Some(t1)))]);
+        let joined = join_states(vec![a.clone(), b]);
+        assert_eq!(
+            joined.bindings["x"],
+            value(&[t1, t2], Some(t1))
+        );
+
+        let different = state(&[("x", value(&[t2], Some(t2)))]);
+        let joined = join_states(vec![a.clone(), different]);
+        assert_eq!(joined.bindings["x"].direct, None);
+        assert_eq!(
+            joined.bindings["x"].pending,
+            [t1, t2].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn domain_join_literal_or_none_direct_clears_direct_but_unions_pending() {
+        let t1 = t_current((1, 4));
+        let with_direct = state(&[("x", value(&[t1], Some(t1)))]);
+        let literal = state(&[("x", value(&[], None))]);
+        let joined = join_states(vec![with_direct.clone(), literal]);
+        assert_eq!(joined.bindings["x"].direct, None);
+        assert_eq!(joined.bindings["x"].pending, [t1].into_iter().collect());
+    }
+
+    #[test]
+    fn domain_join_missing_name_keeps_pending_and_clears_direct() {
+        let t1 = t_current((1, 4));
+        let present = state(&[("x", value(&[t1], Some(t1)))]);
+        let missing = state(&[("y", value(&[], None))]);
+        let joined = join_states(vec![present, missing]);
+        assert_eq!(joined.bindings["x"].direct, None);
+        assert_eq!(joined.bindings["x"].pending, [t1].into_iter().collect());
+    }
+
+    #[test]
+    fn domain_promotion_turns_current_into_historical_everywhere() {
+        let inside = t_current((10, 20));
+        let outside = t_current((30, 40));
+        let historical = t_historical((50, 60));
+        let before = state(&[
+            ("a", value(&[inside, outside, historical], Some(inside))),
+            ("b", value(&[inside], None)),
+        ]);
+        let after = promote_loop_back_edge(&before, Some((5, 25)));
+        assert_eq!(
+            after.bindings["a"].pending,
+            [t_historical((10, 20)), outside, historical]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(after.bindings["a"].direct, None);
+        assert_eq!(
+            after.bindings["b"].pending,
+            [t_historical((10, 20))].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn domain_promotion_keeps_direct_outside_body_and_historical_untouched() {
+        let inside_hist = t_historical((10, 20));
+        let outside = t_current((30, 40));
+        let before = state(&[
+            ("a", value(&[outside], Some(outside))),
+            ("b", value(&[inside_hist], None)),
+        ]);
+        let after = promote_loop_back_edge(&before, Some((5, 25)));
+        assert_eq!(after.bindings["a"].direct, Some(outside));
+        assert_eq!(after.bindings["b"].pending, [inside_hist].into_iter().collect());
+        assert_eq!(after.bindings["b"].direct, None);
+    }
+
+    #[test]
+    fn domain_gate_removes_current_token_but_never_historical() {
+        let current = t_current((1, 4));
+        let historical = t_historical((1, 4));
+        let unrelated = t_current((5, 8));
+        let mut st = state(&[
+            ("a", value(&[current, historical, unrelated], Some(current))),
+            ("b", value(&[current], None)),
+        ]);
+        remove_token(&mut st, historical);
+        assert!(st.bindings["a"].pending.contains(&historical));
+        remove_token(&mut st, current);
+        assert!(!st.bindings["a"].pending.contains(&current));
+        assert!(!st.bindings["b"].pending.contains(&current));
+        assert!(st.bindings["a"].pending.contains(&historical));
+        assert!(st.bindings["a"].pending.contains(&unrelated));
+        assert_eq!(st.bindings["a"].direct, Some(current));
     }
 }
