@@ -414,7 +414,13 @@ async fn transition_then_retire_in_one_handler_persists_new_state() {
         .get("agent:worker:memory")
         .unwrap()
         .expect("memory must be persisted on retire");
-    assert!(memory.contains("\"count\""), "memory={memory}");
+    let memory_json: serde_json::Value =
+        serde_json::from_str(&memory).expect("memory must be valid JSON");
+    assert_eq!(
+        memory_json["count"]["value"]["Number"].as_f64(),
+        Some(1.0),
+        "stored memory must hold the new count value: {memory_json}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -577,6 +583,51 @@ async fn corrupt_stored_memory_surfaces_error_naming_key() {
     );
     assert_eq!(storage_errors[0]["key"], "agent:worker:memory");
     assert_eq!(storage_errors[0]["agent"], "worker");
+}
+
+const CORRUPT_LIFECYCLE_SYSTEM: &str = r#"states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+  on start
+    say "note={memory.note}"
+
+system corrupt_lifecycle
+  use
+    w: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_stored_lifecycle_surfaces_error_naming_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    {
+        let storage = ForgeStorage::open(&store_path).unwrap();
+        storage
+            .store("agent:worker:lifecycle", "not-a-declared-state")
+            .unwrap();
+    }
+    let tracer = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(CORRUPT_LIFECYCLE_SYSTEM, &store_path, Some(tracer.clone())).await;
+    let err = result.expect_err("corrupt stored lifecycle must not silently start fresh");
+    assert!(
+        matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:lifecycle"),
+        "expected storage error naming the key, got {err:?}"
+    );
+    assert!(err.to_string().contains("agent:worker:lifecycle"));
+    assert!(outputs.is_empty());
+    let storage_errors: Vec<_> = tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "storage_error")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(storage_errors.len(), 1);
+    assert_eq!(storage_errors[0]["key"], "agent:worker:lifecycle");
 }
 
 #[test]
@@ -842,5 +893,165 @@ fn cli_pool_run_without_storage_leaves_empty_directory_empty() {
         std::fs::read_dir(&work).unwrap().count(),
         0,
         "a no-storage pool run must not create files or .forge-data"
+    );
+}
+
+#[test]
+fn cli_config_storage_root_opts_in() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let fixture = format!("{root}/tests/fixtures/adoption/resume.forge");
+    let tmp = tempfile::tempdir().unwrap();
+    let configured_root = tmp.path().join("configured-root");
+    let config_path = tmp.path().join("forge.config.toml");
+    let root_toml = configured_root.display().to_string().replace('\\', "/");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n\n[storage]\nroot = \"{root_toml}\"\n"
+        ),
+    )
+    .unwrap();
+    let work = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let run = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        cmd.current_dir(&work)
+            .env("FORGE_CONFIG", &config_path)
+            .env("HOME", &home)
+            .env("FORGE_MOCK", "1")
+            .env_remove("FORGE_STORAGE_ROOT")
+            .env_remove("FORGE_OUTPUT")
+            .env_remove("FORGE_TRACE")
+            .args(["run", &fixture]);
+        cmd.output().expect("run forge binary")
+    };
+
+    let first = run();
+    assert!(
+        first.status.success(),
+        "first config-root run failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stdout).contains("count=0 note="));
+    assert!(
+        !String::from_utf8_lossy(&first.stderr).contains("no storage is configured"),
+        "configured [storage] root must not warn: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let second = run();
+    assert!(
+        second.status.success(),
+        "second config-root run failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("count=1 note=kept"),
+        "stdout={}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    assert!(configured_root.join("store.redb").exists());
+    assert!(!work.join(".forge-data").exists());
+}
+
+#[test]
+fn cli_two_storage_roots_are_isolated() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let fixture = format!("{root}/tests/fixtures/adoption/resume.forge");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let tmp = tempfile::tempdir().unwrap();
+    let root_a = tmp.path().join("root-a");
+    let root_b = tmp.path().join("root-b");
+    let work = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let run = |storage_root: &std::path::Path| -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        cmd.current_dir(&work)
+            .env("FORGE_CONFIG", &mock_config)
+            .env("HOME", &home)
+            .env("FORGE_MOCK", "1")
+            .env("FORGE_STORAGE_ROOT", storage_root)
+            .env_remove("FORGE_OUTPUT")
+            .env_remove("FORGE_TRACE")
+            .args(["run", &fixture]);
+        let output = cmd.output().expect("run forge binary");
+        assert!(
+            output.status.success(),
+            "run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    assert!(run(&root_a).contains("count=0 note="));
+    assert!(
+        run(&root_b).contains("count=0 note="),
+        "root B must not see root A's stored state"
+    );
+    assert!(run(&root_a).contains("count=1 note=kept"));
+    assert!(run(&root_b).contains("count=1 note=kept"));
+}
+
+#[test]
+fn cli_manifest_run_resumes_stored_state() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let fixture = format!("{root}/tests/fixtures/adoption/resume.forge");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let storage_root = tmp.path().join("storage");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::copy(&fixture, project.join("main.forge")).unwrap();
+    std::fs::write(
+        project.join("forge.project.toml"),
+        "[project]\nname = \"resume-manifest\"\nversion = \"0.1.0\"\ndescription = \"resume manifest fixture\"\n\n[build]\nentry = \"main.forge\"\n",
+    )
+    .unwrap();
+
+    let run = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        cmd.current_dir(&project)
+            .env("FORGE_CONFIG", &mock_config)
+            .env("HOME", &home)
+            .env("FORGE_MOCK", "1")
+            .env("FORGE_STORAGE_ROOT", &storage_root)
+            .env_remove("FORGE_OUTPUT")
+            .env_remove("FORGE_TRACE")
+            .args(["run", "--manifest", "forge.project.toml"]);
+        cmd.output().expect("run forge binary")
+    };
+
+    let first = run();
+    assert!(
+        first.status.success(),
+        "manifest run 1 failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stdout).contains("count=0 note="));
+
+    let second = run();
+    assert!(
+        second.status.success(),
+        "manifest run 2 failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("count=1 note=kept"),
+        "stdout={}",
+        String::from_utf8_lossy(&second.stdout)
     );
 }
