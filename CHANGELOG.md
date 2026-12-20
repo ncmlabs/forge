@@ -314,6 +314,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `exec` confidence help, and never suggest `.success` on a non-direct alias.
   Parenthesised `command` / `exec`, endpoints and `if stuck` bodies are checked
   too; `say` of an unchecked value stays allowed.
+- `max_retries ... then escalate` now terminates instead of probing the
+  circuit forever (#579): the failure that reaches the rolling-window threshold
+  traces one terminal `Escalate` and returns `RuntimeError::RetryLimitExceeded`
+  from the warded runtime and from the system run. `forge run` exits 1 with the
+  runtime-error envelope preserving earlier output and the usage summary; under
+  `serve` the agent system terminates with its tripped supervision snapshot
+  kept and the server stays up. When the cap trips the system stops its wardens
+  and agents on a best-effort basis; agents created by a wake or spawned from a
+  handler may still be running until the process exits. Complete cancellation
+  is tracked in #613. A wake for an agent of the terminated system is rejected.
+  Automatic half-open probe recovery is removed; the `after N: escalate` ladder
+  is unchanged.
+- A terminal lifecycle state now survives restore (#578): destination-only states
+  are part of the state graph with no outgoing edges, so `set_current` accepts
+  them while unknown states stay rejected and every transition out of a terminal
+  state remains illegal.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one

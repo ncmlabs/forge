@@ -155,6 +155,9 @@ pub enum AgentSignal {
     Crash {
         agent_name: String,
     },
+    /// System shutdown: stop every managed agent and leave the supervision
+    /// loop without treating it as a failure.
+    Shutdown,
 }
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────

@@ -52,6 +52,16 @@ pub enum RuntimeError {
     #[error("pool error: {0}")]
     PoolError(String),
 
+    #[error(
+        "warden '{warden}': agent '{agent}' failed {retries} times within {window}; escalated"
+    )]
+    RetryLimitExceeded {
+        warden: String,
+        agent: String,
+        retries: u64,
+        window: String,
+    },
+
     // Control flow — not a real error, used to propagate `give` values
     #[error("give signal (internal)")]
     GiveSignal(ConfidentValue, Option<u16>, Option<String>),

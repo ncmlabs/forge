@@ -22,6 +22,7 @@
 //   once the handle is returned. Keeps single-responsibility.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
@@ -61,6 +62,8 @@ pub enum AgentLifecycleError {
     MaxAgents(usize),
     #[error("spawn failed: {0}")]
     Spawn(String),
+    #[error("agent system has terminated; wake for '{0}' rejected")]
+    Terminated(String),
 }
 
 /// Reusable spawner for in-process FORGE agents. Cloneable (shares state via `Arc`).
@@ -73,6 +76,8 @@ pub struct AgentLifecycle {
     max_agents: Option<usize>,
     /// Tokio handles for agents we spawned. Kept so callers can join on shutdown.
     spawned: Arc<Mutex<HashMap<String, SpawnedAgent>>>,
+    /// Set once the owning system has stopped; a later wake must not spawn.
+    terminated: Arc<AtomicBool>,
 }
 
 struct SpawnedAgent {
@@ -97,7 +102,18 @@ impl AgentLifecycle {
             storage,
             max_agents,
             spawned: Arc::new(Mutex::new(HashMap::new())),
+            terminated: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Mark the owning system as terminated so later wakes are rejected.
+    pub fn terminate(&self) {
+        self.terminated.store(true, Ordering::SeqCst);
+    }
+
+    /// True once the owning system has terminated.
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::SeqCst)
     }
 
     /// If a live instance of the agent bound to `alias` exists in the
@@ -112,6 +128,10 @@ impl AgentLifecycle {
         &self,
         alias: &str,
     ) -> Result<AgentHandle, AgentLifecycleError> {
+        if self.is_terminated() {
+            return Err(AgentLifecycleError::Terminated(alias.to_string()));
+        }
+
         // Blueprints are keyed by system-binding alias (e.g. "specialist"), but
         // correlation rows are written keyed by the agent declaration name
         // (e.g. "slack_specialist"). Fall back to a decl-name scan so either

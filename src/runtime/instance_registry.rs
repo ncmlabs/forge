@@ -151,6 +151,16 @@ impl InstanceRegistry {
         self.detached.len()
     }
 
+    /// Abort every tracked detached spawn and return the handles so the
+    /// caller can await their termination when the system stops on an error.
+    pub fn abort_detached(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        let detached = std::mem::take(&mut self.detached);
+        for handle in &detached {
+            handle.abort();
+        }
+        detached
+    }
+
     /// Register a new agent instance with an optional alias. Returns the generated instance ID.
     pub fn register(&mut self, agent_name: &str, alias: Option<&str>) -> Uuid {
         self.register_inner(agent_name, alias, None)
