@@ -515,17 +515,23 @@ fn main
 "#,
     );
     let tracker = CostTracker::new(Some(0.001), 100);
+    // Pre-exhaust the shared tracker: neither provider may be called.
+    tracker.record_usage(0, 0, 0.002).unwrap_err();
     let executor = TaskExecutor::new(program, Arc::new(registry), None)
         .with_cost_tracker(tracker.clone())
         .with_stdout_echo(false);
 
     let err = executor.run().await.expect_err("budget must stop the run");
     assert!(matches!(err, RuntimeError::BudgetExceeded { .. }));
-    assert_eq!(calls_primary.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        calls_primary.load(Ordering::SeqCst),
+        0,
+        "primary must not be called when the tracker is already exhausted"
+    );
     assert_eq!(
         calls_fallback.load(Ordering::SeqCst),
         0,
-        "fallback must not be called after exhaustion"
+        "fallback must not be called when the tracker is already exhausted"
     );
 }
 
@@ -1352,5 +1358,79 @@ cost_per_1k_output = 1.0
         stderr.matches("[forge] budget warning:").count(),
         1,
         "alert warning must print once per tracker: {stderr}"
+    );
+}
+
+#[test]
+fn cli_invalid_forge_budget_forms_are_rejected_at_startup() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = root.join("tests/fixtures/engineering_team/gaps/budget.config.toml");
+    for value in ["-1", "nan", "inf", "", "not-a-number"] {
+        let output = run_fixture(&config, &[("FORGE_BUDGET", value)]);
+        assert!(
+            !output.status.success(),
+            "FORGE_BUDGET={value:?} must fail at startup"
+        );
+        let doc = json_stdout(&output);
+        assert_eq!(doc["status"], "error", "FORGE_BUDGET={value:?}: {doc}");
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("FORGE_BUDGET") || message.contains("max_cost_usd"),
+            "FORGE_BUDGET={value:?} error must name the field: {message}"
+        );
+    }
+}
+
+#[test]
+fn cli_send_under_an_exhausted_budget_returns_the_budget_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("send.forge");
+    std::fs::write(
+        &program,
+        r#"use
+  llm.reason
+
+agent worker
+  on ping
+    result = reason "should not dispatch"
+    say result
+"#,
+    )
+    .expect("write program");
+    let config = priced_config_for(dir.path(), "1.0");
+
+    let mut cmd = Command::new(forge_bin());
+    cmd.args(["send", "--json", program.to_str().unwrap(), "ping"])
+        .current_dir(dir.path())
+        .env("FORGE_CONFIG", &config)
+        .env("HOME", dir.path())
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT")
+        .env("FORGE_BUDGET", "0");
+    let output = cmd.output().expect("run forge send");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = json_stdout(&output);
+    assert_eq!(doc["status"], "error");
+    assert_eq!(doc["command"], "send");
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("budget exceeded: spent $")),
+        "unexpected envelope: {doc}"
+    );
+    assert_eq!(
+        doc["data"]["output"].as_array().map(|a| a.len()),
+        Some(0),
+        "the handler must not continue after the budget refusal: {doc}"
     );
 }
