@@ -100,6 +100,57 @@ struct PricedEmbeddingProvider {
     cost_usd: f32,
 }
 
+struct BudgetTextFailingProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl LLMProvider for BudgetTextFailingProvider {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        // Cost-free capabilities: with no configured budget this provider error
+        // must be demoted exactly as on the base revision.
+        static CAPS: std::sync::OnceLock<ProviderCapabilities> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| ProviderCapabilities {
+            cost_per_1k_input_tokens: 0.0,
+            cost_per_1k_output_tokens: 0.0,
+            ..Default::default()
+        })
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(ProviderError::Unavailable {
+            provider: "mock".to_string(),
+            reason: "budget exceeded: no credits left".to_string(),
+        })
+    }
+}
+
+fn demo_skill_registry() -> Arc<Mutex<SkillRegistry>> {
+    let mut skills = SkillRegistry::new();
+    skills.register(LoadedSkill {
+        manifest: SkillManifest {
+            name: "demo".to_string(),
+            description: "demo skill".to_string(),
+            capabilities: vec![],
+            legacy_signature: Some(CapabilitySignature {
+                inputs: vec![ForgeType::Text],
+                output: ForgeType::Text,
+            }),
+            default_confidence: 0.9,
+            timeout_secs: 30,
+            allowed_tools: vec![],
+        },
+        instructions: "Do the demo task.".to_string(),
+        path: PathBuf::from("demo/SKILL.md"),
+    });
+    Arc::new(Mutex::new(skills))
+}
+
 #[async_trait]
 impl EmbeddingProvider for PricedEmbeddingProvider {
     fn name(&self) -> &str {
@@ -524,25 +575,8 @@ async fn skill_llm_call_that_crosses_returns_budget_exceeded() {
     );
     let tracker = CostTracker::new(Some(0.001), 100);
 
-    let mut skills = SkillRegistry::new();
-    skills.register(LoadedSkill {
-        manifest: SkillManifest {
-            name: "demo".to_string(),
-            description: "demo skill".to_string(),
-            capabilities: vec![],
-            legacy_signature: Some(CapabilitySignature {
-                inputs: vec![ForgeType::Text],
-                output: ForgeType::Text,
-            }),
-            default_confidence: 0.9,
-            timeout_secs: 30,
-            allowed_tools: vec![],
-        },
-        instructions: "Do the demo task.".to_string(),
-        path: PathBuf::from("demo/SKILL.md"),
-    });
     let skill_executor = Arc::new(
-        SkillExecutor::new(Arc::new(registry), Arc::new(Mutex::new(skills)))
+        SkillExecutor::new(Arc::new(registry), demo_skill_registry())
             .with_cost_tracker(tracker.clone()),
     );
     let program = parse_program(
@@ -572,6 +606,52 @@ fn main
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(executor.outputs().is_empty());
     assert!(tracker.is_exhausted());
+}
+
+#[tokio::test]
+async fn skill_provider_error_mentioning_budget_is_demoted_without_a_budget() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(BudgetTextFailingProvider {
+            calls: calls.clone(),
+        }),
+    );
+    let skill_executor = Arc::new(SkillExecutor::new(
+        Arc::new(registry),
+        demo_skill_registry(),
+    ));
+    let program = parse_program(
+        r#"
+use
+  skill.demo.run
+
+task run_skill
+  do
+    result = skill.demo.run("hello")
+    when result.sure -> say "sure"
+    else -> say "demoted"
+
+fn main
+  run_skill()
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let executor = TaskExecutor::new(program, providers, None)
+        .with_skill_executor(skill_executor)
+        .with_stdout_echo(false);
+
+    executor
+        .run()
+        .await
+        .expect("a provider error mentioning budget without a configured budget must be demoted");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        executor.outputs(),
+        vec!["demoted".to_string()],
+        "the skill error is demoted exactly as before"
+    );
 }
 
 #[tokio::test]

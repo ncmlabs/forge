@@ -2823,12 +2823,17 @@ impl TaskExecutor {
                                         .await;
                                     return match result {
                                         Ok(val) => Ok(val),
-                                        Err(e) if e.to_string().contains("budget exceeded") => {
+                                        Err(crate::runtime::skill::SkillError::Budget(e)) => {
                                             let Some(ref tracker) = self.cost_tracker else {
-                                                return Err(RuntimeError::BudgetExceeded {
-                                                    spent: 0.0,
-                                                    budget: 0.0,
-                                                });
+                                                return match e {
+                                                    crate::llm::cost_tracker::BudgetError::Exceeded {
+                                                        spent,
+                                                        budget,
+                                                    } => Err(RuntimeError::BudgetExceeded {
+                                                        spent,
+                                                        budget,
+                                                    }),
+                                                };
                                             };
                                             Err(Self::budget_runtime_error(tracker))
                                         }

@@ -78,10 +78,7 @@ impl SkillExecutor {
         if let Some(ref tracer) = self.tracer {
             tracker.attach_tracer((**tracer).clone());
         }
-        match tracker.check_exhausted() {
-            Err(e) => Err(SkillError::ProviderError(e.to_string())),
-            Ok(()) => Ok(()),
-        }
+        tracker.check_exhausted().map_err(SkillError::Budget)
     }
 
     /// Record one skill LLM call's tokens and cost in the run's tracker (#479).
@@ -98,7 +95,7 @@ impl SkillExecutor {
             }
             tracker
                 .record_usage(tokens_in, tokens_out, cost_usd)
-                .map_err(|e| SkillError::ProviderError(e.to_string()))?;
+                .map_err(SkillError::Budget)?;
         }
         Ok(())
     }
