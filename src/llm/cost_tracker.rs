@@ -220,7 +220,7 @@ impl std::fmt::Display for CostSummary {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BudgetError {
     #[error(
         "budget exceeded: spent ${} of ${}",

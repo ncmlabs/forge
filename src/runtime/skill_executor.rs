@@ -103,6 +103,24 @@ impl SkillExecutor {
         Ok(())
     }
 
+    fn admission(&self) -> Option<&CostTracker> {
+        let tracker = self.cost_tracker.as_deref()?;
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, None) {
+            return None;
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer((**tracer).clone());
+        }
+        Some(tracker)
+    }
+
+    fn map_provider_error(e: crate::llm::ProviderError) -> SkillError {
+        match e {
+            crate::llm::ProviderError::Budget(budget) => SkillError::Budget(budget),
+            other => SkillError::ProviderError(other.to_string()),
+        }
+    }
+
     /// Execute a skill by name with the given arguments.
     pub async fn execute(
         &self,
@@ -287,9 +305,9 @@ impl SkillExecutor {
         let request = CompletionRequest::simple(user).with_system(system.to_string());
         let response = self
             .providers
-            .resolve_and_complete(request, None)
+            .resolve_and_complete_admitted(request, None, self.admission())
             .await
-            .map_err(|e| SkillError::ProviderError(e.to_string()))?;
+            .map_err(Self::map_provider_error)?;
 
         let confidence = response.estimate_confidence().min(*default_confidence);
         let usage = self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
@@ -335,9 +353,9 @@ impl SkillExecutor {
                 .with_tools(tools.to_vec());
             let response = self
                 .providers
-                .resolve_and_complete(request, None)
+                .resolve_and_complete_admitted(request, None, self.admission())
                 .await
-                .map_err(|e| SkillError::ProviderError(e.to_string()))?;
+                .map_err(Self::map_provider_error)?;
 
             let usage =
                 self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);

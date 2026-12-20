@@ -1,4 +1,5 @@
 use crate::config::ForgeConfig;
+use crate::llm::cost_tracker::CostTracker;
 use crate::llm::providers::build_provider;
 use crate::llm::{
     BoxedProvider, CapabilityHint, CompletionRequest, CompletionResponse, LLMProvider,
@@ -162,8 +163,21 @@ impl ProviderRegistry {
         request: CompletionRequest,
         hint: Option<&CapabilityHint>,
     ) -> Result<CompletionResponse, ProviderError> {
+        self.resolve_and_complete_admitted(request, hint, None)
+            .await
+    }
+
+    /// Like [`resolve_and_complete`], with an admission hook checked
+    /// immediately before every provider attempt in the chain and fallback
+    /// walk. An exhausted tracker stops the chain before the next dispatch.
+    pub async fn resolve_and_complete_admitted(
+        &self,
+        request: CompletionRequest,
+        hint: Option<&CapabilityHint>,
+        admission: Option<&CostTracker>,
+    ) -> Result<CompletionResponse, ProviderError> {
         let chain = self.choose_chain(hint)?;
-        self.try_chain(&chain, request).await
+        self.try_chain(&chain, request, admission).await
     }
 
     /// Resolve the ordered provider chain for a hint:
@@ -248,11 +262,16 @@ impl ProviderRegistry {
         &self,
         chain: &[String],
         request: CompletionRequest,
+        admission: Option<&CostTracker>,
     ) -> Result<CompletionResponse, ProviderError> {
         let mut last_err: Option<ProviderError> = None;
         for (idx, name) in chain.iter().enumerate() {
-            match self.try_with_fallback(name, request.clone()).await {
+            match self
+                .try_with_fallback(name, request.clone(), admission)
+                .await
+            {
                 Ok(resp) => return Ok(resp),
+                Err(e @ ProviderError::Budget(_)) => return Err(e),
                 Err(e) => {
                     if idx + 1 < chain.len() {
                         eprintln!(
@@ -322,10 +341,14 @@ impl ProviderRegistry {
         &self,
         start_name: &str,
         request: CompletionRequest,
+        admission: Option<&CostTracker>,
     ) -> Result<CompletionResponse, ProviderError> {
         let mut current_name = start_name.to_string();
 
         loop {
+            if let Some(tracker) = admission {
+                tracker.check_exhausted()?;
+            }
             let provider =
                 self.providers
                     .get(&current_name)

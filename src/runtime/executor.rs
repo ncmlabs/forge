@@ -1151,11 +1151,39 @@ impl TaskExecutor {
     /// Run the program starting from `fn main`, or from a `system` declaration
     /// if no `fn main` is present.
     fn budget_runtime_error(tracker: &crate::llm::cost_tracker::CostTracker) -> RuntimeError {
-        match tracker.budget_error() {
+        Self::runtime_budget_error_from(tracker.budget_error())
+    }
+
+    fn runtime_budget_error_from(error: crate::llm::cost_tracker::BudgetError) -> RuntimeError {
+        match error {
             crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget } => {
                 RuntimeError::BudgetExceeded { spent, budget }
             }
         }
+    }
+
+    fn provider_error_to_runtime(error: crate::llm::ProviderError) -> RuntimeError {
+        match error {
+            crate::llm::ProviderError::Budget(e) => Self::runtime_budget_error_from(e),
+            other => RuntimeError::LLMError(other.to_string()),
+        }
+    }
+
+    /// Admission hook for provider attempts: only pass the tracker when this
+    /// call can charge, so a free call under a zero limit still runs. The
+    /// registry checks it before every attempt in the chain/fallback walk.
+    fn llm_admission(
+        &self,
+        hint: Option<&crate::llm::CapabilityHint>,
+    ) -> Option<&crate::llm::cost_tracker::CostTracker> {
+        let tracker = self.cost_tracker.as_ref()?;
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
+            return None;
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Some(tracker)
     }
 
     /// Refuse a paid-capable LLM call before dispatch once the run budget is
@@ -3538,9 +3566,13 @@ impl TaskExecutor {
                     self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
-                        .resolve_and_complete(request, Some(&hint))
+                        .resolve_and_complete_admitted(
+                            request,
+                            Some(&hint),
+                            self.llm_admission(Some(&hint)),
+                        )
                         .await
-                        .map_err(|e| RuntimeError::LLMError(e.to_string()))?;
+                        .map_err(Self::provider_error_to_runtime)?;
                     let confidence = response.estimate_confidence();
                     let usage = self.track_usage(
                         response.tokens_in,
@@ -3597,9 +3629,13 @@ impl TaskExecutor {
                     self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
-                        .resolve_and_complete(request, Some(&hint))
+                        .resolve_and_complete_admitted(
+                            request,
+                            Some(&hint),
+                            self.llm_admission(Some(&hint)),
+                        )
                         .await
-                        .map_err(|e| RuntimeError::LLMError(e.to_string()))?;
+                        .map_err(Self::provider_error_to_runtime)?;
                     let confidence = response.estimate_confidence();
                     let usage = self.track_usage(
                         response.tokens_in,

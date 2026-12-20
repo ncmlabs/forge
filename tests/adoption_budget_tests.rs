@@ -104,6 +104,34 @@ struct BudgetTextFailingProvider {
     calls: Arc<AtomicUsize>,
 }
 
+struct ExhaustThenFailProvider {
+    calls: Arc<AtomicUsize>,
+    tracker: CostTracker,
+    caps: ProviderCapabilities,
+}
+
+#[async_trait]
+impl LLMProvider for ExhaustThenFailProvider {
+    fn name(&self) -> &str {
+        "primary"
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        // Exhaust the shared tracker through a clone while this attempt is in
+        // flight, then fail so the registry must decide about the fallback.
+        let _ = self.tracker.record_usage(0, 0, 2.0);
+        Err(ProviderError::Unavailable {
+            provider: "primary".to_string(),
+            reason: "primary failed after budget exhaustion".to_string(),
+        })
+    }
+}
+
 #[async_trait]
 impl LLMProvider for BudgetTextFailingProvider {
     fn name(&self) -> &str {
@@ -533,6 +561,67 @@ fn main
         0,
         "fallback must not be called when the tracker is already exhausted"
     );
+}
+
+#[tokio::test]
+async fn fallback_is_not_dispatched_when_budget_exhausts_in_flight() {
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new("primary");
+    registry.register(
+        "primary",
+        Arc::new(ExhaustThenFailProvider {
+            calls: primary_calls.clone(),
+            tracker: tracker.clone(),
+            caps: ProviderCapabilities {
+                cost_per_1k_input_tokens: 1.0,
+                cost_per_1k_output_tokens: 1.0,
+                ..Default::default()
+            },
+        }),
+    );
+    registry.register(
+        "fallback",
+        Arc::new(CountingProvider::new("fallback", fallback_calls.clone())),
+    );
+    registry.set_phase_chain("plan", vec!["primary".to_string(), "fallback".to_string()]);
+
+    let program = parse_program(
+        r#"
+use
+  llm.reason
+
+fn main
+  say reason "budget probe" for plan
+"#,
+    );
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, Arc::new(registry), Some(tracer.clone()))
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the chain must stop with the budget error");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fallback_calls.load(Ordering::SeqCst),
+        0,
+        "fallback must not be dispatched after the tracker exhausts in flight"
+    );
+    assert!(tracker.is_exhausted());
+    let budget_events = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "budget_exceeded")
+        .count();
+    assert_eq!(budget_events, 1);
 }
 
 // ── System without a warden propagates the budget error (decision 15) ───────

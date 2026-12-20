@@ -194,6 +194,10 @@ pub enum ProviderError {
     /// Fixture record/replay failure (#478). The message is already user-facing.
     #[error("{0}")]
     Fixture(String),
+
+    /// The shared run budget stopped a provider attempt before dispatch (#602).
+    #[error("{0}")]
+    Budget(#[from] crate::llm::cost_tracker::BudgetError),
 }
 
 // ── Tool-use types (issue #40 — skill bridge) ───────────────────────────────
