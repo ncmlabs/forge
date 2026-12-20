@@ -1,14 +1,19 @@
 // Regression tests for #601: `forge run` resumes stored agent state.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use forge::ast::Program;
+use forge::ast::{Program, TopLevel};
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
+use forge::runtime::agent_lifecycle::{AgentLifecycle, AgentLifecycleError};
 use forge::runtime::confidence::ConfidentValue;
+use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
+use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::storage::ForgeStorage;
+use forge::runtime::warded::AgentBlueprint;
 use forge::tracer::Tracer;
 
 fn parse_program(src: &str) -> Program {
@@ -1127,5 +1132,71 @@ fn cli_manifest_run_resumes_stored_state() {
         String::from_utf8_lossy(&second.stdout).contains("count=1 note=kept"),
         "stdout={}",
         String::from_utf8_lossy(&second.stdout)
+    );
+}
+
+#[tokio::test]
+async fn wake_rejects_corrupt_stored_memory_without_registering() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
+    storage
+        .store("agent:worker:memory", "{ not memory json")
+        .unwrap();
+
+    let src = r#"agent worker
+  memory persistent
+    note: Text
+  on Wake
+    say "woke"
+"#;
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+    let mut blueprints = HashMap::new();
+    blueprints.insert(
+        "worker".to_string(),
+        AgentBlueprint {
+            decl,
+            states: None,
+            program: program.clone(),
+            registry: mock_providers(),
+            tracer: None,
+            skill_executor: None,
+            shared_knowledge_store: None,
+        },
+    );
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
+    let lifecycle = AgentLifecycle::new(
+        Arc::new(blueprints),
+        registry.clone(),
+        bus,
+        Some(storage),
+        None,
+    );
+
+    let err = lifecycle
+        .rehydrate_or_spawn("worker")
+        .await
+        .expect_err("corrupt stored memory must fail the wake");
+    assert!(
+        matches!(
+            err,
+            AgentLifecycleError::Storage(RuntimeError::Storage { ref key, .. })
+                if key == "agent:worker:memory"
+        ),
+        "expected storage error naming the key, got {err:?}"
+    );
+    assert!(err.to_string().contains("agent:worker:memory"));
+    assert!(
+        registry.read().await.find_by_name("worker").is_empty(),
+        "a failed wake must not register an instance"
     );
 }
