@@ -39,6 +39,11 @@ of a handler, any UI.
 | 14 | #602 scope | Per agent / per run | One **shared run budget** on the existing `CostTracker`, across agents, tasks, pools, skills, embeddings and restarts; exhaustion latches. `try/or`, pool strategies and provider fallback must not turn it into success. Only `max_cost_usd` is enforced; `max_total_tokens` stays unenforced and is documented so | Smallest correct unit (III) | Per-agent budgets later |
 | 15 | #602 result | — | No warden: runtime-error envelope, **exit 1**. With a warden: classified once as `budget` (not also `crash`); an exhausted global budget **escalates and terminates** even if the policy says `downgrade` or `restart`, and the trace names the action really taken | A restart against an exhausted budget would loop | This precedence is a design decision for the owner |
 | 16 | #602 limits | — | Finite, non-negative limits only; zero disables paid dispatch; zero-cost mock runs unchanged. Tested with the priced mock in `gaps/budget.config.toml` | No network needed | — |
+| 17 | Wake-created agents (`src/runtime/agent_lifecycle.rs:157`) | Leave / cover | A wake after terminal shutdown is **rejected**, and a wake-created agent shares the run's cost tracker | Otherwise a terminated system can spawn an agent outside the budget through a wake | Deterministic HTTP endpoints stay available |
+| 18 | Detached children (`src/runtime/executor.rs:1818`, `instance_registry.rs:142`) | Await warden handles only / propagate | A detached child's terminal error (budget, retry limit) is **propagated to the run** and remaining descendants are cancelled; the registry keeps the result instead of `()` | Today `let _ = child_process.run().await` discards it, so the run can still exit 0 | — |
+| 19 | Storage identity (`src/runtime/agent.rs:339`) | Stable per-instance keys / restrict | State is keyed by declaration name, as under `forge send` today. With storage enabled, **a second live instance of the same declaration with stored state is rejected before any write**, with an error naming the declaration | Two aliases or spawned children would otherwise resume and overwrite each other's state | Per-instance keys need a separate decision on storage identity |
+| 20 | Small charges (`src/llm/cost_tracker.rs:41`) | Keep integer microdollars / keep fractions | The tracker **accumulates sub-microdollar charges** instead of truncating each call | Repeated tiny charges would otherwise never exhaust a budget | — |
+| 21 | Pool `fastest` losers (`src/runtime/pool.rs:158`) | Abort and document / drain and account | When a budget is configured, losing calls are **not aborted: they finish in the background and their usage is recorded**; the winner returns as before. Without a budget, behaviour is unchanged | An aborted call is still charged by a provider and would never reach the tracker, so repeated races could spend without limit | Costs the losers' full output when a budget is set. Design decision for the owner |
 
 ## Slices
 
@@ -46,9 +51,9 @@ of a handler, any UI.
 |---|---|---|---|---|---|
 | A | #577 | Decisions 2–4 | `src/checker/command_gate_checker.rs`, alignment in `src/checker/uncertain_checker.rs`, their unit tests, `tests/command_acceptance_tests.rs` | — | high |
 | B | #578 | Decision 12 | `src/runtime/state_machine.rs`, `tests/state_machine_tests.rs` | — | low |
-| C | #579 | Decisions 5–8 | `src/runtime/{warden,warded,system,executor,agent}.rs` for the retry-limit outcome and its cleanup; warden tests; new `tests/adoption_retry_tests.rs` | — | high |
-| D | #601 | Decisions 9–11 | `src/{main,build}.rs`, `src/runtime/{executor,system,agent,storage}.rs` for storage forwarding and checkpoints; new `tests/adoption_resume_tests.rs` | B, C | high |
-| E | #602 | Decisions 13–16 | `src/config.rs`, `src/llm/cost_tracker.rs`, provider fallback, `src/runtime/{executor,skill_executor,pool,agent,warded,system}.rs`, `src/{main,build}.rs`; new `tests/adoption_budget_tests.rs` | C, D | high |
+| C | #579 | Decisions 5–8, 17 | `src/runtime/{warden,warded,system,executor,agent,agent_lifecycle}.rs` for the retry-limit outcome, its cleanup and the rejected wake; warden tests; new `tests/adoption_retry_tests.rs` | — | high |
+| D | #601 | Decisions 9–11, 19 | `src/{main,build}.rs`, `src/runtime/{executor,system,agent,storage}.rs` for storage forwarding and checkpoints; new `tests/adoption_resume_tests.rs` | B, C | high |
+| E | #602 | Decisions 13–18, 20, 21 | `src/config.rs`, `src/llm/cost_tracker.rs`, provider fallback, `src/runtime/{executor,skill_executor,pool,agent,agent_lifecycle,instance_registry,warded,system}.rs`, `src/{main,build}.rs`; new `tests/adoption_budget_tests.rs` | C, D | high |
 | F | new | Proof and derived surfaces: every closed gap's fixture asserts the fixed behaviour (equal or stronger), closed gaps move to supported rows, retry-cap runs in both passes, the example harness honours mock pricing and an expected runtime error | `tests/fixtures/engineering_team/**`, `scripts/proof-engineering-team.sh`, `examples/validation.toml`, `tests/example_validation_tests.rs`, `docs/forge-reference.md`, `docs/proofs/574-engineering-team.md`, skill/card text, `CHANGELOG.md`, `roadmap.md` | A–E | low |
 
 Order: A, B and C in parallel; then D; then E; then F. A shared file changes owner only after the
@@ -62,14 +67,18 @@ stated in the slice PR.
   checked equivalents pass. Covered: alias before the gate, reassignment, template confidence,
   several origins, branch joins. `gate-branch` still passes.
 - **Retry.** Exit 1 with no watchdog; exactly one terminal escalation; no probe; no restart after
-  the threshold; another waiting agent does not keep the run alive; `serve` keeps answering.
+  the threshold; another waiting agent does not keep the run alive; `serve` keeps answering and a
+  wake after the trip is rejected.
 - **Resume.** Separate processes sharing a fresh root keep memory and a terminal lifecycle state; a
   repeated closeout is rejected; `run` and `send` interoperate; manifest runs, a supervised
-  restart, retirement, root isolation and a failing store are covered.
+  restart, retirement, root isolation, a failing store and two instances of one declaration
+  (rejected) are covered.
 - **Budget.** The priced mock crosses the limit, the crossing call is recorded, no later sequential
   call is dispatched, exit 1. Covered: no warden, a recoverable warden policy, pool concurrency,
-  skills, embeddings, `try/or`, environment precedence, zero and invalid limits; trace and summary
-  totals still reconcile.
+  skills, embeddings, `try/or`, environment precedence, zero and invalid limits; a detached child
+  that crosses the budget beside an idle sibling; repeated sub-microdollar charges that exhaust
+  the budget; a delayed priced provider losing a `fastest` race; a wake after exhaustion. Trace
+  and summary totals still reconcile.
 - **Whole.** `cargo test`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `bash scripts/check-forge-examples.sh`, `bash scripts/proof-engineering-team.sh` (no fewer checks
   than today's 96). One real-model run each for retry exhaustion, resume and budget exhaustion,
