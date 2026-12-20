@@ -1313,11 +1313,14 @@ retires, so a later run (whether `forge run`, `forge trace`, or a compiled
 executable) resumes the stored state. Restored values are traced with one
 `agent_state_restored` event. Pool agents are stateless for storage: pool
 workers neither restore nor persist agent state. Not restored: the instruction
-position inside a handler, inbox contents, timers, and schedule lease state. A storage error
-while restoring or persisting is a runtime error naming the key (and traced as
-`storage_error`) in `forge run` and `serve`; it is not swallowed into a silent
-fresh start. `forge send` keeps its existing behaviour on a corrupt stored
-value: it ignores it and starts fresh.
+position inside a handler, inbox contents, timers, and schedule lease state. A
+storage error while restoring or persisting is a runtime error naming the key
+(and traced as `storage_error`) in `forge run` and `serve`; it is not swallowed
+into a silent fresh start. For detached children spawned from a handler and
+not awaited, storage errors are traced as `storage_error` but do not yet fail
+the run; that is handled with the run-budget work (#602). `forge send` keeps
+its existing behaviour on a corrupt stored value: it ignores it and starts
+fresh.
 
 State is keyed by declaration name. With storage enabled, starting a second
 live instance of the same declaration while the first is live is rejected
