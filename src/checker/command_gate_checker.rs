@@ -4,7 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Expr, FindKind, Program, Spanned, TemplatePart};
+use crate::ast::{
+    BinOp, CallArg, Expr, FailPolicy, FindKind, ForLoop, IfElseBlock, LearnSource, MatchBlock,
+    Param, Pattern, Program, Span, Spanned, SpawnOption, SpawnStmt, Stmt, TaskBody, TemplatePart,
+    TopLevel, UnaryOp, WhenBlock,
+};
 use crate::diagnostic::Diagnostic;
 
 type Site = (usize, usize);
@@ -76,6 +80,7 @@ impl AbstractValue {
         }
     }
 
+    #[cfg(test)]
     fn with_parts(pending: HashSet<Token>, direct: Option<Token>) -> Self {
         Self { pending, direct }
     }
@@ -95,15 +100,1013 @@ struct State {
 }
 
 impl State {
+    #[cfg(test)]
     fn from_bindings(bindings: HashMap<String, AbstractValue>) -> Self {
         Self { bindings }
     }
 }
 
-// ── Public API (temporary stub while the domain lands) ─────────
+// ── Public API ──────────────────────────────────────────────────
 
-pub fn check(_program: &Program, _file: &str) -> Vec<Diagnostic> {
-    Vec::new()
+pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
+    let source = std::fs::read_to_string(file).ok();
+    check_with_source(program, file, source.as_deref())
+}
+
+fn check_with_source(program: &Program, file: &str, source: Option<&str>) -> Vec<Diagnostic> {
+    let mut checker = Checker {
+        file,
+        source,
+        origins: HashMap::new(),
+        diagnostics: Vec::new(),
+        reported: HashSet::new(),
+        suppress_diagnostics: false,
+        active_flow_stage: None,
+    };
+
+    for item in &program.items {
+        match &item.node {
+            TopLevel::Task(d) => {
+                let params = param_names(&d.needs);
+                match &d.body.node {
+                    TaskBody::Do(stmts) => {
+                        checker.check_root_body(stmts, &params);
+                    }
+                    TaskBody::Is(expr) => {
+                        let mut state = initial_state(&params);
+                        let value = checker.eval_expr(expr, &mut state);
+                        checker.emit_sink_value(&value, expr.span);
+                    }
+                }
+                if let Some(stmts) = &d.if_fails {
+                    checker.check_root_body(stmts, &params);
+                }
+            }
+            TopLevel::Pure(d) => checker.check_root_body(&d.body, &param_names(&d.needs)),
+            TopLevel::Flow(d) => {
+                let params = param_names(&d.needs);
+                for stage in &d.stages {
+                    let stage_span = stage.span;
+                    let state = initial_state(&params);
+                    let old_flow = checker.active_flow_stage;
+                    checker.active_flow_stage = Some(stage_span);
+                    let normal = checker.check_stmts(&stage.node.body, state);
+                    checker.active_flow_stage = old_flow;
+                    if let Some(state) = normal {
+                        checker.emit_stage_exports(&state, stage_span);
+                    }
+                }
+            }
+            TopLevel::Agent(d) => {
+                for handler in &d.handlers {
+                    let params = param_names(&handler.node.params);
+                    let mut state = initial_state(&params);
+                    for req in &handler.node.requires {
+                        let _ = checker.eval_expr(&req.node.condition, &mut state);
+                        if let Some(policy) = &req.node.on_fail {
+                            if let FailPolicy::Give(expr) = &policy.node {
+                                let value = checker.eval_expr(expr, &mut state);
+                                checker.emit_sink_value(&value, expr.span);
+                            }
+                        }
+                    }
+                    let _ = checker.check_stmts(&handler.node.body, state);
+                }
+                if let Some(stuck) = &d.stuck_policy {
+                    checker.check_root_body(&stuck.node.body, &[]);
+                }
+            }
+            TopLevel::Endpoint(d) => checker.check_root_body(&d.body, &param_names(&d.params)),
+            TopLevel::FnMain(d) => checker.check_root_body(&d.body, &[]),
+            TopLevel::Use(_)
+            | TopLevel::Pool(_)
+            | TopLevel::Warden(_)
+            | TopLevel::Contract(_)
+            | TopLevel::System(_)
+            | TopLevel::Event(_)
+            | TopLevel::States(_)
+            | TopLevel::TypeDef(_)
+            | TopLevel::Import(_) => {}
+        }
+    }
+
+    checker.diagnostics
+}
+
+fn param_names(params: &[Spanned<Param>]) -> Vec<String> {
+    params.iter().map(|p| p.node.name.clone()).collect()
+}
+
+fn initial_state(params: &[String]) -> State {
+    let mut bindings = HashMap::new();
+    for name in params {
+        bindings.insert(name.clone(), AbstractValue::default());
+    }
+    State { bindings }
+}
+
+// ── Checker state ───────────────────────────────────────────────
+
+struct Checker<'a> {
+    file: &'a str,
+    source: Option<&'a str>,
+    origins: HashMap<Site, OriginInfo>,
+    diagnostics: Vec<Diagnostic>,
+    reported: HashSet<(usize, usize, Token)>,
+    suppress_diagnostics: bool,
+    active_flow_stage: Option<Span>,
+}
+
+impl<'a> Checker<'a> {
+    fn check_root_body(&mut self, stmts: &[Spanned<Stmt>], params: &[String]) {
+        let state = initial_state(params);
+        let _ = self.check_stmts(stmts, state);
+    }
+
+    // ── Statement transfer ──────────────────────────────────────
+
+    fn check_stmts(&mut self, stmts: &[Spanned<Stmt>], mut state: State) -> Option<State> {
+        for stmt in stmts {
+            state = self.check_stmt(stmt, state)?;
+        }
+        Some(state)
+    }
+
+    fn check_stmt(&mut self, stmt: &Spanned<Stmt>, state: State) -> Option<State> {
+        match &stmt.node {
+            Stmt::Bind(name, expr) => {
+                let mut state = state;
+                let value = self.eval_expr(expr, &mut state);
+                let direct = if is_direct_command_binding(expr) {
+                    value.direct.filter(|token| token.is_current())
+                } else {
+                    None
+                };
+                let is_direct = direct.is_some();
+                self.assign_binding(&mut state, &name.node, &value, direct, is_direct);
+                Some(state)
+            }
+            Stmt::Give(expr, metas) => {
+                let mut state = state;
+                let value = self.eval_expr(expr, &mut state);
+                self.emit_sink_value(&value, expr.span);
+                for meta in metas {
+                    let meta_value = self.eval_expr(&meta.node.value, &mut state);
+                    self.emit_sink_value(&meta_value, meta.node.value.span);
+                }
+                if let Some(stage_span) = self.active_flow_stage {
+                    self.emit_stage_exports(&state, stage_span);
+                }
+                None
+            }
+            Stmt::Say(expr) => {
+                let mut state = state;
+                let _ = self.eval_expr(expr, &mut state);
+                Some(state)
+            }
+            Stmt::When(when) => self.check_when(when.as_ref(), state),
+            Stmt::Escalate(_) => Some(state),
+            Stmt::MemoryUpdate(_field, index, value) => {
+                let mut state = state;
+                if let Some(index_expr) = index {
+                    let index_value = self.eval_expr(index_expr, &mut state);
+                    self.emit_sink_value(&index_value, index_expr.span);
+                }
+                let value_value = self.eval_expr(value, &mut state);
+                self.emit_sink_value(&value_value, value.span);
+                Some(state)
+            }
+            Stmt::ExprStmt(expr) => {
+                let mut state = state;
+                let _ = self.eval_expr(expr, &mut state);
+                Some(state)
+            }
+            Stmt::Emit(_name, args) => {
+                let mut state = state;
+                self.eval_args(args, &mut state, None);
+                Some(state)
+            }
+            Stmt::TransitionTo(_) => Some(state),
+            Stmt::StartTimer { name: _, context } => {
+                let mut state = state;
+                if let Some(expr) = context {
+                    let _ = self.eval_expr(expr, &mut state);
+                }
+                Some(state)
+            }
+            Stmt::CancelTimer { name: _, context } => {
+                let mut state = state;
+                if let Some(expr) = context {
+                    let _ = self.eval_expr(expr, &mut state);
+                }
+                Some(state)
+            }
+            Stmt::ResetTimer(_) => Some(state),
+            Stmt::Forward(a, b) => {
+                let mut state = state;
+                let _ = self.eval_expr(a, &mut state);
+                let _ = self.eval_expr(b, &mut state);
+                Some(state)
+            }
+            Stmt::Learn(source, category) => {
+                let mut state = state;
+                match &source.node {
+                    LearnSource::Direct(expr) | LearnSource::FromDocument(expr) => {
+                        let _ = self.eval_expr(expr, &mut state);
+                    }
+                    LearnSource::FromInteraction(args) => {
+                        for arg in args {
+                            let _ = self.eval_expr(&arg.node.value, &mut state);
+                        }
+                    }
+                }
+                if let Some(expr) = category {
+                    let _ = self.eval_expr(expr, &mut state);
+                }
+                Some(state)
+            }
+            Stmt::Match(m) => self.check_match(m.as_ref(), state),
+            Stmt::IfElse(ie) => self.check_if(ie.as_ref(), state),
+            Stmt::For(f) => self.check_for(f.as_ref(), state),
+            Stmt::Spawn(spawn) => self.check_spawn(spawn.as_ref(), state),
+            Stmt::Retire(retire) => {
+                let mut state = state;
+                if let Some(target) = &retire.as_ref().target {
+                    let _ = self.eval_expr(target, &mut state);
+                }
+                if let Some(export) = &retire.as_ref().knowledge_export {
+                    let _ = self.eval_expr(export, &mut state);
+                }
+                Some(state)
+            }
+        }
+    }
+
+    fn check_when(&mut self, when: &WhenBlock, mut false_state: State) -> Option<State> {
+        let mut continuations = Vec::new();
+        for clause in &when.clauses {
+            let subject = &clause.node.predicate.node.subject.node;
+            if let Some(token) = self.confidence_gate_token(subject, &false_state) {
+                remove_token(&mut false_state, token);
+            }
+            let branch_state = false_state.clone();
+            if let Some(cont) = self.check_stmt(&clause.node.body, branch_state) {
+                continuations.push(cont);
+            }
+        }
+        if let Some(else_clause) = &when.else_body {
+            if let Some(cont) = self.check_stmt(&else_clause.node.body, false_state) {
+                continuations.push(cont);
+            }
+        } else {
+            continuations.push(false_state);
+        }
+        if continuations.is_empty() {
+            None
+        } else {
+            Some(join_states(continuations))
+        }
+    }
+
+    fn check_if(&mut self, ie: &IfElseBlock, mut false_state: State) -> Option<State> {
+        let mut continuations = Vec::new();
+
+        let token = self.gate_token_for_if_condition(&ie.condition, &false_state);
+        let _ = self.eval_expr(&ie.condition, &mut false_state);
+        if let Some(token) = token {
+            remove_token(&mut false_state, token);
+        }
+        let branch_state = false_state.clone();
+        if let Some(cont) = self.check_stmts(&ie.then_body, branch_state) {
+            continuations.push(cont);
+        }
+
+        for (cond, body) in &ie.else_ifs {
+            let token = self.gate_token_for_if_condition(cond, &false_state);
+            let _ = self.eval_expr(cond, &mut false_state);
+            if let Some(token) = token {
+                remove_token(&mut false_state, token);
+            }
+            let branch_state = false_state.clone();
+            if let Some(cont) = self.check_stmts(body, branch_state) {
+                continuations.push(cont);
+            }
+        }
+
+        if let Some(else_body) = &ie.else_body {
+            if let Some(cont) = self.check_stmts(else_body, false_state) {
+                continuations.push(cont);
+            }
+        } else {
+            continuations.push(false_state);
+        }
+
+        if continuations.is_empty() {
+            None
+        } else {
+            Some(join_states(continuations))
+        }
+    }
+
+    fn check_match(&mut self, m: &MatchBlock, mut state: State) -> Option<State> {
+        let gate_token = self.match_gate_token(&m.subject, &state);
+        let subject_value = self.eval_expr(&m.subject, &mut state);
+        if let Some(token) = gate_token {
+            remove_token(&mut state, token);
+        }
+        let mut pattern_value = subject_value;
+        if let Some(token) = gate_token {
+            pattern_value.pending.remove(&token);
+        }
+
+        let mut continuations = Vec::new();
+        let mut covered = false;
+        for arm in &m.arms {
+            if matches!(
+                &arm.node.pattern.node,
+                Pattern::Wildcard | Pattern::Binding(_)
+            ) {
+                covered = true;
+            }
+            let mut branch_state = state.clone();
+            self.bind_pattern(&arm.node.pattern, &pattern_value, &mut branch_state);
+            if let Some(cont) = self.check_stmt(&arm.node.body, branch_state) {
+                continuations.push(cont);
+            }
+        }
+        if !covered {
+            continuations.push(state);
+        }
+        if continuations.is_empty() {
+            None
+        } else {
+            Some(join_states(continuations))
+        }
+    }
+
+    fn check_for(&mut self, f: &ForLoop, mut state: State) -> Option<State> {
+        let iterable_value = self.eval_expr(&f.iterable, &mut state);
+        let pre_loop = state;
+        let loop_value = iterable_value.ordinary_assignment();
+        let body_span = body_source_span(&f.body);
+
+        let old_suppress = self.suppress_diagnostics;
+        self.suppress_diagnostics = true;
+        let mut head = pre_loop.clone();
+        loop {
+            let mut iteration_state = head.clone();
+            self.assign_ordinary_binding(&mut iteration_state, &f.binding.node, &loop_value);
+            let body_out = self.check_stmts(&f.body, iteration_state);
+            let back_edge = body_out.map(|s| promote_loop_back_edge(&s, body_span));
+            let next_head = match &back_edge {
+                Some(back_edge) => join_two_states(&pre_loop, back_edge),
+                None => pre_loop.clone(),
+            };
+            if next_head == head {
+                break;
+            }
+            head = next_head;
+        }
+        self.suppress_diagnostics = old_suppress;
+
+        let mut iteration_state = head.clone();
+        self.assign_ordinary_binding(&mut iteration_state, &f.binding.node, &loop_value);
+        let body_out = self.check_stmts(&f.body, iteration_state);
+        let back_edge = body_out.map(|s| promote_loop_back_edge(&s, body_span));
+        let after_loop = match back_edge {
+            Some(back_edge) => join_states(vec![pre_loop, back_edge]),
+            None => pre_loop,
+        };
+        Some(after_loop)
+    }
+
+    fn check_spawn(&mut self, spawn: &SpawnStmt, mut state: State) -> Option<State> {
+        if let Some(alias) = &spawn.alias {
+            let value = self.eval_expr(alias, &mut state);
+            self.emit_sink_value(&value, alias.span);
+        }
+        for option in &spawn.options {
+            match &option.node {
+                SpawnOption::KnowledgeFilter(expr)
+                | SpawnOption::ConfidenceCap(expr)
+                | SpawnOption::MemoryInit(_, expr) => {
+                    let value = self.eval_expr(expr, &mut state);
+                    self.emit_sink_value(&value, expr.span);
+                }
+                SpawnOption::Isolate(config) => {
+                    let value = self.eval_expr(config.branch.as_ref(), &mut state);
+                    self.emit_sink_value(&value, config.branch.span);
+                }
+            }
+        }
+        if let Some(binding) = &spawn.binding {
+            self.assign_binding(
+                &mut state,
+                &binding.node,
+                &AbstractValue::default(),
+                None,
+                false,
+            );
+        }
+        Some(state)
+    }
+
+    // ── Binding and pattern helpers (R2, R3) ────────────────────
+
+    fn assign_binding(
+        &mut self,
+        state: &mut State,
+        name: &str,
+        value: &AbstractValue,
+        direct: Option<Token>,
+        is_direct: bool,
+    ) {
+        let assigned = AbstractValue {
+            pending: value.pending.clone(),
+            direct,
+        };
+        let mut tokens: Vec<Token> = assigned.pending.iter().copied().collect();
+        if let Some(token) = assigned.direct {
+            if !assigned.pending.contains(&token) {
+                tokens.push(token);
+            }
+        }
+        for token in tokens {
+            if let Some(info) = self.origins.get_mut(&token.site) {
+                if info.bound_name.is_none() {
+                    info.bound_name = Some(name.to_string());
+                }
+                if is_direct && token.is_current() && info.direct_name.is_none() {
+                    info.direct_name = Some(name.to_string());
+                }
+            }
+        }
+        state.bindings.insert(name.to_string(), assigned);
+    }
+
+    fn assign_ordinary_binding(&mut self, state: &mut State, name: &str, value: &AbstractValue) {
+        self.assign_binding(state, name, value, None, false);
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        value: &AbstractValue,
+        state: &mut State,
+    ) {
+        match &pattern.node {
+            Pattern::Wildcard => {}
+            Pattern::Binding(name) => {
+                self.assign_ordinary_binding(state, name, value);
+            }
+            Pattern::Constructor(_, subpatterns) => {
+                for subpattern in subpatterns {
+                    self.bind_pattern(subpattern, value, state);
+                }
+            }
+        }
+    }
+
+    // ── Expression evaluator (R9, R10) ──────────────────────────
+
+    fn eval_expr(&mut self, expr: &Spanned<Expr>, state: &mut State) -> AbstractValue {
+        match &expr.node {
+            Expr::NumberLit(_) | Expr::BoolLit(_) | Expr::TypeAccess(_, _) => {
+                AbstractValue::default()
+            }
+            Expr::Ident(name) => state.bindings.get(name).cloned().unwrap_or_default(),
+            Expr::Template(parts) => {
+                let mut pending = HashSet::new();
+                for part in parts {
+                    match &part.node {
+                        TemplatePart::Text(_) => {}
+                        TemplatePart::Interp(child) | TemplatePart::RawInterp(child) => {
+                            let value = self.eval_expr(child, state);
+                            pending.extend(value.pending);
+                        }
+                    }
+                }
+                AbstractValue {
+                    pending,
+                    direct: None,
+                }
+            }
+            Expr::Call(call) => {
+                for arg in &call.args {
+                    let value = self.eval_expr(&arg.node.value, state);
+                    self.emit_sink_value(&value, expr.span);
+                }
+                AbstractValue::default()
+            }
+            Expr::Constructor(constructor) => {
+                let mut pending = HashSet::new();
+                for arg in &constructor.args {
+                    let value = self.eval_expr(&arg.node.value, state);
+                    pending.extend(value.pending);
+                }
+                AbstractValue {
+                    pending,
+                    direct: None,
+                }
+            }
+            Expr::Reason(reason) => {
+                let prompt = self.eval_expr(reason.prompt.as_ref(), state);
+                self.emit_sink_value(&prompt, expr.span);
+                AbstractValue::default()
+            }
+            Expr::Classify(classify) => {
+                let input = self.eval_expr(classify.input.as_ref(), state);
+                self.emit_sink_value(&input, expr.span);
+                AbstractValue::default()
+            }
+            Expr::Search(query) => {
+                let _ = self.eval_expr(query.as_ref(), state);
+                AbstractValue::default()
+            }
+            Expr::Recall(query) => {
+                let _ = self.eval_expr(query.as_ref(), state);
+                AbstractValue::default()
+            }
+            Expr::Exec(cmd) => {
+                let _ = self.eval_expr(cmd.as_ref(), state);
+                let token = self.ensure_origin(expr, OriginKind::Exec);
+                AbstractValue::from_token(token)
+            }
+            Expr::Command(command) => {
+                let background = command.background.as_ref().is_some_and(|b| b.node);
+                let _ = self.eval_expr(command.cmd.as_ref(), state);
+                if let Some(working_dir) = &command.working_dir {
+                    let _ = self.eval_expr(working_dir.as_ref(), state);
+                }
+                if let Some(env) = &command.env {
+                    for entry in env {
+                        let _ = self.eval_expr(&entry.node.value, state);
+                    }
+                }
+                if background {
+                    AbstractValue::default()
+                } else {
+                    let token = self.ensure_origin(expr, OriginKind::CommandRecord);
+                    AbstractValue::from_token(token)
+                }
+            }
+            Expr::CommandMethod(_name, args) | Expr::SessionMethod(_name, args) => {
+                self.eval_args(args, state, Some(expr.span));
+                AbstractValue::default()
+            }
+            Expr::Session(session) => {
+                let _ = self.eval_expr(session.name.as_ref(), state);
+                if let Some(agent) = &session.agent {
+                    let _ = self.eval_expr(agent.as_ref(), state);
+                }
+                if let Some(prompt) = &session.prompt {
+                    let _ = self.eval_expr(prompt.as_ref(), state);
+                }
+                if let Some(tools) = &session.tools {
+                    let _ = self.eval_expr(tools.as_ref(), state);
+                }
+                if let Some(budget) = &session.budget {
+                    let _ = self.eval_expr(budget.as_ref(), state);
+                }
+                if let Some(hook) = &session.on_progress {
+                    self.eval_args(&hook.node.args, state, None);
+                }
+                if let Some(hook) = &session.on_complete {
+                    self.eval_args(&hook.node.args, state, None);
+                }
+                if let Some(isolate) = &session.isolate {
+                    let _ = self.eval_expr(isolate.branch.as_ref(), state);
+                }
+                AbstractValue::default()
+            }
+            Expr::Find(find) => {
+                match &find.as_ref().kind {
+                    FindKind::ByAlias(expr) => {
+                        let _ = self.eval_expr(expr, state);
+                    }
+                    FindKind::AllByTemplate(_) | FindKind::AllByTemplateFiltered(_, _) => {}
+                }
+                AbstractValue::default()
+            }
+            Expr::TryOr(left, right) => {
+                let before = state.clone();
+                let left_value = self.eval_expr(left.as_ref(), state);
+                let after_left = state.clone();
+                let mut right_state = join_two_states(&before, &after_left);
+                let right_value = self.eval_expr(right.as_ref(), &mut right_state);
+                let mut pending = left_value.pending;
+                pending.extend(right_value.pending);
+                *state = join_two_states(&after_left, &right_state);
+                AbstractValue {
+                    pending,
+                    direct: None,
+                }
+            }
+            Expr::Compose(items) => {
+                if items.is_empty() {
+                    return AbstractValue::default();
+                }
+                let mut last = self.eval_expr(&items[0], state);
+                for item in &items[1..] {
+                    let pipe_value = last.ordinary_assignment();
+                    self.assign_ordinary_binding(state, "_pipe", &pipe_value);
+                    last = self.eval_expr(item, state);
+                }
+                last
+            }
+            Expr::FanOut(items) => {
+                let mut pending = HashSet::new();
+                for item in items {
+                    let value = self.eval_expr(item, state);
+                    pending.extend(value.pending);
+                }
+                AbstractValue {
+                    pending,
+                    direct: None,
+                }
+            }
+            Expr::FieldAccess(inner, _) | Expr::GlobAccess(inner) => {
+                let value = self.eval_expr(inner.as_ref(), state);
+                AbstractValue {
+                    pending: value.pending,
+                    direct: None,
+                }
+            }
+            Expr::Paren(inner) => self.eval_expr(inner.as_ref(), state),
+            Expr::ArrayLit(items) => {
+                let mut pending = HashSet::new();
+                for item in items {
+                    let value = self.eval_expr(item, state);
+                    pending.extend(value.pending);
+                }
+                AbstractValue {
+                    pending,
+                    direct: None,
+                }
+            }
+            Expr::Index(container, index) => {
+                let container_value = self.eval_expr(container.as_ref(), state);
+                let index_value = self.eval_expr(index.as_ref(), state);
+                let mut pending = container_value.pending;
+                pending.extend(index_value.pending);
+                AbstractValue {
+                    pending,
+                    direct: None,
+                }
+            }
+            Expr::MethodCall(recv, _method, args) => {
+                let receiver = self.eval_expr(recv.as_ref(), state);
+                self.eval_args(args, state, Some(expr.span));
+                AbstractValue {
+                    pending: receiver.pending,
+                    direct: None,
+                }
+            }
+            Expr::BinOp(left, _op, right) => {
+                let left_value = self.eval_expr(left.as_ref(), state);
+                let right_value = self.eval_expr(right.as_ref(), state);
+                let mut pending = left_value.pending;
+                pending.extend(right_value.pending);
+                AbstractValue {
+                    pending,
+                    direct: None,
+                }
+            }
+            Expr::UnaryOp(_op, inner) => {
+                let value = self.eval_expr(inner.as_ref(), state);
+                AbstractValue {
+                    pending: value.pending,
+                    direct: None,
+                }
+            }
+        }
+    }
+
+    fn eval_args(&mut self, args: &[Spanned<CallArg>], state: &mut State, sink_span: Option<Span>) {
+        for arg in args {
+            let value = self.eval_expr(&arg.node.value, state);
+            if let Some(span) = sink_span {
+                self.emit_sink_value(&value, span);
+            } else {
+                self.emit_sink_value(&value, arg.node.value.span);
+            }
+        }
+    }
+
+    // ── Gate recognition (R4, R5) ───────────────────────────────
+
+    fn command_token_from_name(&self, name: &str, state: &State) -> Option<Token> {
+        let value = state.bindings.get(name)?;
+        let token = value.direct?;
+        if !token.is_current() {
+            return None;
+        }
+        let info = self.origins.get(&token.site)?;
+        (info.kind == OriginKind::CommandRecord).then_some(token)
+    }
+
+    fn confidence_gate_token(&self, name: &str, state: &State) -> Option<Token> {
+        let value = state.bindings.get(name)?;
+        let token = value.direct?;
+        if !token.is_current() {
+            return None;
+        }
+        let info = self.origins.get(&token.site)?;
+        matches!(info.kind, OriginKind::CommandRecord | OriginKind::Exec).then_some(token)
+    }
+
+    fn gate_field_atom(&self, expr: &Spanned<Expr>, state: &State) -> Option<(GateField, Token)> {
+        let expr = strip_parens(expr);
+        match &expr.node {
+            Expr::FieldAccess(base, field) => {
+                let field = match field.node.as_str() {
+                    "success" => GateField::Success,
+                    "exit_code" => GateField::ExitCode,
+                    _ => return None,
+                };
+                let base = strip_parens(base);
+                let Expr::Ident(name) = &base.node else {
+                    return None;
+                };
+                let token = self.command_token_from_name(name, state)?;
+                Some((field, token))
+            }
+            Expr::Compose(items) if items.len() == 2 => {
+                let left = strip_parens(&items[0]);
+                let Expr::Ident(name) = &left.node else {
+                    return None;
+                };
+                let token = self.command_token_from_name(name, state)?;
+                let right = strip_parens(&items[1]);
+                let Expr::FieldAccess(pipe, field) = &right.node else {
+                    return None;
+                };
+                let pipe = strip_parens(pipe);
+                let Expr::Ident(pipe_name) = &pipe.node else {
+                    return None;
+                };
+                if pipe_name != "_pipe" {
+                    return None;
+                }
+                let field = match field.node.as_str() {
+                    "success" => GateField::Success,
+                    "exit_code" => GateField::ExitCode,
+                    _ => return None,
+                };
+                Some((field, token))
+            }
+            _ => None,
+        }
+    }
+
+    fn comparison_gate_token(
+        &self,
+        field_expr: &Spanned<Expr>,
+        op: BinOp,
+        literal_expr: &Spanned<Expr>,
+        state: &State,
+    ) -> Option<Token> {
+        let (field, token) = self.gate_field_atom(field_expr, state)?;
+        comparison_literal_allowed(field, op, literal_expr).then_some(token)
+    }
+
+    fn pipe_field_access_kind(&self, expr: &Spanned<Expr>) -> Option<GateField> {
+        let expr = strip_parens(expr);
+        let Expr::FieldAccess(pipe, field) = &expr.node else {
+            return None;
+        };
+        let pipe = strip_parens(pipe);
+        let Expr::Ident(pipe_name) = &pipe.node else {
+            return None;
+        };
+        if pipe_name != "_pipe" {
+            return None;
+        }
+        match field.node.as_str() {
+            "success" => Some(GateField::Success),
+            "exit_code" => Some(GateField::ExitCode),
+            _ => None,
+        }
+    }
+
+    fn pipe_rhs_condition_is_gate(&self, expr: &Spanned<Expr>) -> bool {
+        let expr = strip_parens(expr);
+        match &expr.node {
+            Expr::UnaryOp(op, inner) if op.node == UnaryOp::Not => {
+                self.pipe_rhs_condition_is_gate(inner.as_ref())
+            }
+            Expr::BinOp(left, op, right) if matches!(op.node, BinOp::Eq | BinOp::Ne) => {
+                if let Some(field) = self.pipe_field_access_kind(left) {
+                    comparison_literal_allowed(field, op.node, right)
+                } else if let Some(field) = self.pipe_field_access_kind(right) {
+                    comparison_literal_allowed(field, op.node, left)
+                } else {
+                    false
+                }
+            }
+            _ => self.pipe_field_access_kind(expr) == Some(GateField::Success),
+        }
+    }
+
+    fn pipe_condition_gate_token(&self, expr: &Spanned<Expr>, state: &State) -> Option<Token> {
+        let Expr::Compose(items) = &expr.node else {
+            return None;
+        };
+        if items.len() != 2 {
+            return None;
+        }
+        let left = strip_parens(&items[0]);
+        let Expr::Ident(name) = &left.node else {
+            return None;
+        };
+        let token = self.command_token_from_name(name, state)?;
+        let right = strip_parens(&items[1]);
+        self.pipe_rhs_condition_is_gate(right).then_some(token)
+    }
+
+    fn gate_token_for_if_condition(&self, expr: &Spanned<Expr>, state: &State) -> Option<Token> {
+        let expr = strip_parens(expr);
+        if let Some(token) = self.pipe_condition_gate_token(expr, state) {
+            return Some(token);
+        }
+        match &expr.node {
+            Expr::UnaryOp(op, inner) if op.node == UnaryOp::Not => {
+                self.gate_token_for_if_condition(inner.as_ref(), state)
+            }
+            Expr::BinOp(left, op, right) if matches!(op.node, BinOp::Eq | BinOp::Ne) => self
+                .comparison_gate_token(left.as_ref(), op.node, right.as_ref(), state)
+                .or_else(|| {
+                    self.comparison_gate_token(right.as_ref(), op.node, left.as_ref(), state)
+                }),
+            _ => match self.gate_field_atom(expr, state) {
+                Some((GateField::Success, token)) => Some(token),
+                _ => None,
+            },
+        }
+    }
+
+    fn match_gate_token(&self, subject: &Spanned<Expr>, state: &State) -> Option<Token> {
+        self.gate_field_atom(subject, state).map(|(_, token)| token)
+    }
+
+    // ── Diagnostic emission (R12) ───────────────────────────────
+
+    fn ensure_origin(&mut self, expr: &Spanned<Expr>, kind: OriginKind) -> Token {
+        let site: Site = (expr.span.start, expr.span.end);
+        let (line, column) = self.line_col_at(expr.span.start);
+        self.origins.entry(site).or_insert_with(|| OriginInfo {
+            kind,
+            line,
+            column,
+            bound_name: None,
+            direct_name: None,
+        });
+        Token::current(site)
+    }
+
+    fn line_col_at(&self, offset: usize) -> (usize, usize) {
+        match self.source {
+            Some(source) => {
+                let end = offset.min(source.len());
+                let prefix = source.get(..end).unwrap_or("");
+                let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                (line, column)
+            }
+            None => (1, 1),
+        }
+    }
+
+    fn emit_stage_exports(&mut self, state: &State, stage_span: Span) {
+        let mut names: Vec<&String> = state.bindings.keys().collect();
+        names.sort();
+        for name in names {
+            self.emit_sink_value(&state.bindings[name], stage_span);
+        }
+    }
+
+    fn emit_sink_value(&mut self, value: &AbstractValue, span: Span) {
+        if self.suppress_diagnostics {
+            return;
+        }
+        let mut tokens: Vec<Token> = value.pending.iter().copied().collect();
+        tokens.sort_unstable();
+        for token in tokens {
+            self.emit_token_error(token, span);
+        }
+    }
+
+    fn emit_token_error(&mut self, token: Token, span: Span) {
+        if self.suppress_diagnostics {
+            return;
+        }
+        if !self.reported.insert((span.start, span.end, token)) {
+            return;
+        }
+        let info = self.origins.get(&token.site);
+        let kind = info.map(|i| i.kind).unwrap_or(OriginKind::CommandRecord);
+        let (line, column) = info.map(|i| (i.line, i.column)).unwrap_or((1, 1));
+        let bound_name = info.and_then(|i| i.bound_name.clone());
+        let direct_name = info.and_then(|i| i.direct_name.clone());
+        let historical = token.kind == TokenKind::Historical;
+
+        let subject = match &bound_name {
+            Some(name) => format!("command result '{name}' (line {line}, column {column})"),
+            None => format!("command result (line {line}, column {column})"),
+        };
+        let subject = if historical {
+            format!("{subject} from an earlier loop iteration")
+        } else {
+            subject
+        };
+        let current_direct = if historical {
+            None
+        } else {
+            direct_name.clone()
+        };
+        let checking = match (kind, &current_direct) {
+            (OriginKind::CommandRecord, Some(name)) => format!("checking '{name}.success'"),
+            (OriginKind::CommandRecord, None) => "checking its success field".to_string(),
+            (OriginKind::Exec, Some(name)) => {
+                format!("checking confidence with 'when {name}.sure'")
+            }
+            (OriginKind::Exec, None) => "checking confidence dispatch".to_string(),
+        };
+        let help = if historical {
+            "check each result in the iteration that produces it".to_string()
+        } else {
+            match (kind, &direct_name) {
+                (OriginKind::CommandRecord, Some(name)) => {
+                    format!("check {name}.success right after the command runs")
+                }
+                (OriginKind::CommandRecord, None) => {
+                    "check the command result's success field right after the command runs"
+                        .to_string()
+                }
+                (OriginKind::Exec, Some(name)) => {
+                    format!("dispatch with 'when {name}.sure -> ...' right after the exec runs")
+                }
+                (OriginKind::Exec, None) => {
+                    "dispatch with 'when <binding>.sure -> ...' right after the exec runs"
+                        .to_string()
+                }
+            }
+        };
+
+        self.diagnostics.push(
+            Diagnostic::error(
+                "E150",
+                self.file,
+                format!("{subject} used before {checking}"),
+                span.start..span.end,
+                "this decision may overrule a failed command",
+            )
+            .with_help(help),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateField {
+    Success,
+    ExitCode,
+}
+
+fn strip_parens(mut expr: &Spanned<Expr>) -> &Spanned<Expr> {
+    loop {
+        match &expr.node {
+            Expr::Paren(inner) => expr = inner,
+            _ => return expr,
+        }
+    }
+}
+
+fn comparison_literal_allowed(field: GateField, op: BinOp, literal_expr: &Spanned<Expr>) -> bool {
+    let literal = strip_parens(literal_expr);
+    matches!(
+        (&literal.node, field, op),
+        (Expr::BoolLit(_), GateField::Success, BinOp::Eq)
+            | (
+                Expr::NumberLit(_),
+                GateField::ExitCode,
+                BinOp::Eq | BinOp::Ne
+            )
+    )
+}
+
+fn is_direct_command_binding(expr: &Spanned<Expr>) -> bool {
+    match &expr.node {
+        Expr::Command(command) => !command.background.as_ref().is_some_and(|b| b.node),
+        Expr::Exec(_) => true,
+        Expr::Paren(inner) => is_direct_command_binding(inner),
+        _ => false,
+    }
+}
+
+fn body_source_span(body: &[Spanned<Stmt>]) -> Option<Site> {
+    let first = body.first()?;
+    let end = body.iter().map(|stmt| stmt.span.end).max()?;
+    Some((first.span.start, end))
 }
 
 // ── Abstract domain operations (R1, R2, R7, R8 gate removal) ────
@@ -114,7 +1117,7 @@ fn join_two_states(a: &State, b: &State) -> State {
     names.extend(b.bindings.keys());
     let mut bindings = HashMap::new();
     for name in names {
-        let (mut pending, direct) = match (a.bindings.get(name), b.bindings.get(name)) {
+        let (pending, direct) = match (a.bindings.get(name), b.bindings.get(name)) {
             (Some(x), Some(y)) => {
                 let mut pending = x.pending.clone();
                 pending.extend(y.pending.iter().copied());
@@ -1771,6 +2774,51 @@ task t
     }
 
     #[test]
+    fn r4_pipe_no_paren_comparison_wrappers_are_gates() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    y = command "false"
+    if y >> _pipe.success == true
+      give y.stdout
+    else
+      give "ok"
+"#,
+        );
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    y = command "false"
+    if y >> _pipe.exit_code != 0
+      give y.stdout
+    else
+      give "ok"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_pipe_compose_boolean_combination_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    y = command "false"
+    flag = true
+    if y >> _pipe.success and flag
+      give y.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
     fn r4_pipe_requires_direct_name_subject() {
         assert_flagged(
             r#"
@@ -1966,9 +3014,15 @@ task t
     give saved
 "#;
         let diagnostics = gate_diagnostics(src);
-        assert_eq!(diagnostics.len(), 1, "expected one E150, got: {diagnostics:?}");
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "expected one E150, got: {diagnostics:?}"
+        );
         assert!(
-            diagnostics[0].message.contains("from an earlier loop iteration"),
+            diagnostics[0]
+                .message
+                .contains("from an earlier loop iteration"),
             "historical message missing phrase: {}",
             diagnostics[0].message
         );
@@ -2011,7 +3065,7 @@ task t
       a = b
       b = x.stdout
       say v
-    give a
+    give "done"
 "#,
         );
     }
@@ -2130,7 +3184,11 @@ agent a
       with confidence_cap: x.stdout
 "#,
         );
-        assert_eq!(msgs.len(), 2, "expected alias and option E150s, got: {msgs:?}");
+        assert_eq!(
+            msgs.len(),
+            2,
+            "expected alias and option E150s, got: {msgs:?}"
+        );
     }
 
     #[test]
@@ -2179,7 +3237,11 @@ task t
     give out
 "#,
         );
-        assert_eq!(diagnostics.len(), 1, "expected one E150, got: {diagnostics:?}");
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "expected one E150, got: {diagnostics:?}"
+        );
         let diagnostic = &diagnostics[0];
         assert!(
             !diagnostic.message.contains("out.success"),
@@ -2205,7 +3267,11 @@ task t
     give r.stdout
 "#,
         );
-        assert_eq!(diagnostics.len(), 1, "expected one E150, got: {diagnostics:?}");
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "expected one E150, got: {diagnostics:?}"
+        );
         let help = diagnostics[0].help.as_deref().unwrap_or("");
         assert!(
             help.contains("x.success") && help.contains("right after the command runs"),
@@ -2268,8 +3334,14 @@ task t
     fn domain_join_is_commutative() {
         let t1 = t_current((1, 4));
         let t2 = t_current((5, 8));
-        let a = state(&[("x", value(&[t1], Some(t1))), ("only_a", value(&[t1], None))]);
-        let b = state(&[("x", value(&[t1, t2], Some(t1))), ("only_b", value(&[t2], None))]);
+        let a = state(&[
+            ("x", value(&[t1], Some(t1))),
+            ("only_a", value(&[t1], None)),
+        ]);
+        let b = state(&[
+            ("x", value(&[t1, t2], Some(t1))),
+            ("only_b", value(&[t2], None)),
+        ]);
         assert_eq!(
             join_states(vec![a.clone(), b.clone()]),
             join_states(vec![b, a])
@@ -2293,10 +3365,7 @@ task t
     fn domain_join_is_idempotent() {
         let t1 = t_current((1, 4));
         let t2 = t_current((5, 8));
-        let a = state(&[
-            ("x", value(&[t1, t2], Some(t1))),
-            ("y", value(&[t2], None)),
-        ]);
+        let a = state(&[("x", value(&[t1, t2], Some(t1))), ("y", value(&[t2], None))]);
         assert_eq!(join_states(vec![a.clone(), a.clone()]), a);
     }
 
@@ -2307,18 +3376,12 @@ task t
         let a = state(&[("x", value(&[t1, t2], Some(t1)))]);
         let b = state(&[("x", value(&[t1], Some(t1)))]);
         let joined = join_states(vec![a.clone(), b]);
-        assert_eq!(
-            joined.bindings["x"],
-            value(&[t1, t2], Some(t1))
-        );
+        assert_eq!(joined.bindings["x"], value(&[t1, t2], Some(t1)));
 
         let different = state(&[("x", value(&[t2], Some(t2)))]);
         let joined = join_states(vec![a.clone(), different]);
         assert_eq!(joined.bindings["x"].direct, None);
-        assert_eq!(
-            joined.bindings["x"].pending,
-            [t1, t2].into_iter().collect()
-        );
+        assert_eq!(joined.bindings["x"].pending, [t1, t2].into_iter().collect());
     }
 
     #[test]
@@ -2374,7 +3437,10 @@ task t
         ]);
         let after = promote_loop_back_edge(&before, Some((5, 25)));
         assert_eq!(after.bindings["a"].direct, Some(outside));
-        assert_eq!(after.bindings["b"].pending, [inside_hist].into_iter().collect());
+        assert_eq!(
+            after.bindings["b"].pending,
+            [inside_hist].into_iter().collect()
+        );
         assert_eq!(after.bindings["b"].direct, None);
     }
 
