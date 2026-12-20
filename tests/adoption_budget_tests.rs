@@ -294,6 +294,62 @@ fn main
 }
 
 #[test]
+fn budget_messages_keep_tiny_amounts_distinguishable() {
+    let tracker = CostTracker::new(Some(0.00001), 100);
+    let err = tracker.record_usage(0, 0, 0.00002).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("budget exceeded: spent $"), "{msg}");
+    assert!(
+        !msg.contains("$0.0000 of $0.0000"),
+        "tiny spent and budget must stay distinguishable: {msg}"
+    );
+    assert!(msg.contains("e-"), "expected scientific notation: {msg}");
+
+    let rt = RuntimeError::BudgetExceeded {
+        spent: 0.00002,
+        budget: 0.00001,
+    };
+    let rt_msg = rt.to_string();
+    assert!(rt_msg.contains("e-"), "{rt_msg}");
+    assert!(
+        !rt_msg.contains("$0.0000 of $0.0000"),
+        "runtime error must keep tiny amounts distinguishable: {rt_msg}"
+    );
+}
+
+#[test]
+fn budget_error_and_trace_report_the_current_total_when_built() {
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let tracer = Tracer::with_capture();
+    tracker.attach_tracer(tracer.clone());
+    tracker.record_usage(0, 0, 0.002).unwrap_err();
+    tracker.record_usage(0, 0, 0.003).unwrap_err();
+
+    let spent = match tracker.check_exhausted().unwrap_err() {
+        BudgetError::Exceeded { spent, .. } => spent,
+    };
+    assert!((spent - 0.005).abs() < 1e-4, "spent={spent}");
+    assert!((tracker.summary().total_cost_usd - spent).abs() < 1e-6);
+
+    let events: Vec<_> = tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "budget_exceeded")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(
+        (events[0].1["spent"].as_f64().unwrap() as f32 - spent).abs() < 1e-6,
+        "trace spent must match the error and summary: {:?}",
+        events[0].1
+    );
+    assert!(
+        (events[0].1["limit"].as_f64().unwrap() as f32 - 0.001).abs() < 1e-6,
+        "{:?}",
+        events[0].1
+    );
+}
+
+#[test]
 fn negative_and_nan_limits_are_rejected_at_config_load() {
     for value in ["-0.5", "nan", "inf"] {
         let toml = format!(
@@ -944,7 +1000,7 @@ fn cli_forge_budget_zero_with_priced_config_dispatches_nothing() {
     assert!(
         doc["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("budget exceeded: spent $0.0000 of $0.0000")),
+            .is_some_and(|m| m.contains("budget exceeded: spent $")),
         "unexpected error envelope: {doc}"
     );
 }
@@ -1209,5 +1265,70 @@ fn main
     assert_eq!(
         String::from_utf8_lossy(&replayed.stdout),
         String::from_utf8_lossy(&recorded.stdout)
+    );
+}
+
+#[test]
+fn cli_budget_alert_warning_prints_once_per_tracker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("warn.forge");
+    std::fs::write(
+        &program,
+        r#"use
+  llm.reason
+
+fn main
+  say reason "one"
+  say reason "two"
+  say reason "three"
+"#,
+    )
+    .expect("write program");
+    let config = dir.path().join("warn.config.toml");
+    std::fs::write(
+        &config,
+        r#"[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = 1.0
+alert_at_pct = 0
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[providers.mock.capabilities]
+cost_per_1k_input = 1.0
+cost_per_1k_output = 1.0
+"#,
+    )
+    .expect("write config");
+
+    let mut cmd = Command::new(forge_bin());
+    cmd.arg("run")
+        .arg("--json")
+        .arg(&program)
+        .current_dir(dir.path())
+        .env("FORGE_CONFIG", &config)
+        .env("HOME", dir.path())
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT");
+    let output = cmd.output().expect("run forge");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("[forge] budget warning:").count(),
+        1,
+        "alert warning must print once per tracker: {stderr}"
     );
 }

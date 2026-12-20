@@ -62,7 +62,11 @@ pub enum RuntimeError {
         window: String,
     },
 
-    #[error("budget exceeded: spent ${spent:.4} of ${budget:.4}")]
+    #[error(
+        "budget exceeded: spent ${} of ${}",
+        crate::llm::cost_tracker::format_usd(*spent),
+        crate::llm::cost_tracker::format_usd(*budget)
+    )]
     BudgetExceeded { spent: f32, budget: f32 },
 
     #[error("storage error for key '{key}': {message}")]
@@ -1147,14 +1151,10 @@ impl TaskExecutor {
     /// Run the program starting from `fn main`, or from a `system` declaration
     /// if no `fn main` is present.
     fn budget_runtime_error(tracker: &crate::llm::cost_tracker::CostTracker) -> RuntimeError {
-        match tracker.check_exhausted() {
-            Err(crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget }) => {
+        match tracker.budget_error() {
+            crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget } => {
                 RuntimeError::BudgetExceeded { spent, budget }
             }
-            Ok(()) => RuntimeError::BudgetExceeded {
-                spent: tracker.summary().total_cost_usd,
-                budget: tracker.summary().budget_usd.unwrap_or(0.0),
-            },
         }
     }
 
@@ -1211,8 +1211,8 @@ impl TaskExecutor {
             }
             match tracker.record_usage(tokens_in, tokens_out, cost_usd) {
                 Ok(()) => {}
-                Err(crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget }) => {
-                    return Err(RuntimeError::BudgetExceeded { spent, budget });
+                Err(_) => {
+                    return Err(Self::budget_runtime_error(tracker));
                 }
             }
         }

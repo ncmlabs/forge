@@ -93,9 +93,12 @@ impl SkillExecutor {
             if let Some(ref tracer) = self.tracer {
                 tracker.attach_tracer((**tracer).clone());
             }
-            tracker
+            if tracker
                 .record_usage(tokens_in, tokens_out, cost_usd)
-                .map_err(SkillError::Budget)?;
+                .is_err()
+            {
+                return Err(SkillError::Budget(tracker.budget_error()));
+            }
         }
         Ok(())
     }

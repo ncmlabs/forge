@@ -16,6 +16,8 @@ pub struct CostTracker {
     exhausted: Arc<AtomicBool>,
     /// The `budget_exceeded` trace is emitted once per tracker.
     reported: Arc<AtomicBool>,
+    /// The `alert_at_pct` warning is printed once per tracker (latch).
+    warned: Arc<AtomicBool>,
     /// Attached by the executor/skill executor so the latch can be traced (#602).
     tracer: Arc<OnceLock<crate::tracer::Tracer>>,
 }
@@ -30,6 +32,7 @@ impl CostTracker {
             alert_at_pct,
             exhausted: Arc::new(AtomicBool::new(false)),
             reported: Arc::new(AtomicBool::new(false)),
+            warned: Arc::new(AtomicBool::new(false)),
             tracer: Arc::new(OnceLock::new()),
         }
     }
@@ -86,10 +89,18 @@ impl CostTracker {
         if !self.is_exhausted() {
             return Ok(());
         }
+        Err(self.budget_error())
+    }
+
+    /// Build the current budget error from the tracker's total and emit the
+    /// one-time `budget_exceeded` trace event at the same total. Callers use
+    /// this after a latch so the error and trace include every admitted call
+    /// charged since the latch.
+    pub fn budget_error(&self) -> BudgetError {
         let budget = self.budget_usd.unwrap_or(0.0);
         let spent = self.total_cost_f64() as f32;
         self.report_trip(spent, budget);
-        Err(BudgetError::Exceeded { spent, budget })
+        BudgetError::Exceeded { spent, budget }
     }
 
     pub fn record(&self, resp: &CompletionResponse) -> Result<(), BudgetError> {
@@ -121,7 +132,6 @@ impl CostTracker {
             let budget_f64 = budget as f64;
             if budget_f64 <= 0.0 || new_total >= budget_f64 {
                 self.exhausted.store(true, Ordering::SeqCst);
-                self.report_trip(new_total_usd, budget);
                 return Err(BudgetError::Exceeded {
                     spent: new_total_usd,
                     budget,
@@ -129,10 +139,12 @@ impl CostTracker {
             }
 
             let pct = (new_total / budget_f64 * 100.0) as u32;
-            if pct >= self.alert_at_pct {
+            if pct >= self.alert_at_pct && !self.warned.swap(true, Ordering::SeqCst) {
                 eprintln!(
-                    "[forge] budget warning: ${:.4} spent of ${:.4} ({:.0}%)",
-                    new_total_usd, budget, pct
+                    "[forge] budget warning: ${} spent of ${} ({:.0}%)",
+                    format_usd(new_total_usd),
+                    format_usd(budget),
+                    pct
                 );
             }
         }
@@ -147,6 +159,17 @@ impl CostTracker {
             total_cost_usd: self.total_cost_f64() as f32,
             budget_usd: self.budget_usd,
         }
+    }
+}
+
+/// Format a USD amount for budget errors/warnings: four decimals, switching
+/// to scientific notation below $0.0001 so tiny `spent`/`budget` values stay
+/// distinguishable instead of both rendering as `$0.0000`.
+pub fn format_usd(value: f32) -> String {
+    if value.abs() < 0.0001 {
+        format!("{value:.4e}")
+    } else {
+        format!("{value:.4}")
     }
 }
 
@@ -191,7 +214,11 @@ impl std::fmt::Display for CostSummary {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BudgetError {
-    #[error("budget exceeded: spent ${spent:.4} of ${budget:.4}")]
+    #[error(
+        "budget exceeded: spent ${} of ${}",
+        format_usd(*spent),
+        format_usd(*budget)
+    )]
     Exceeded { spent: f32, budget: f32 },
 }
 
