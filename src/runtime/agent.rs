@@ -998,6 +998,10 @@ impl AgentProcess {
                 match self.executor.exec_stmts(&policy.node.body, &mut env).await {
                     Ok(_) => {}
                     Err(RuntimeError::GiveSignal(val, ..)) => return Ok(Some(val)),
+                    Err(RuntimeError::RetireSignal) => {
+                        self.persist_state()?;
+                        return Err(RuntimeError::RetireSignal);
+                    }
                     Err(e) => return Err(e),
                 }
             }

@@ -1394,3 +1394,62 @@ warden boss
         "storage error must not trigger another restart"
     );
 }
+
+#[tokio::test]
+async fn stuck_policy_transition_then_retire_stores_new_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
+    let src = r#"states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+  on ping
+    give "same"
+
+  if stuck for 3 turns
+    transition to ready
+    retire
+"#;
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+    let states = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::States(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("states decl");
+    let agent = AgentProcess::new(
+        decl,
+        Some(&states),
+        mock_providers(),
+        None,
+        program,
+        Some(storage.clone()),
+        None,
+        None,
+    );
+    agent.dispatch("ping", HashMap::new()).await.unwrap();
+    agent.dispatch("ping", HashMap::new()).await.unwrap();
+    let result = agent.dispatch("ping", HashMap::new()).await;
+    assert!(
+        matches!(result, Err(RuntimeError::RetireSignal)),
+        "stuck policy retire must return RetireSignal, got {result:?}"
+    );
+    assert_eq!(
+        storage.get("agent:worker:lifecycle").unwrap().as_deref(),
+        Some("ready")
+    );
+}
