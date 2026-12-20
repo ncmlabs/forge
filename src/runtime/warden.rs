@@ -37,9 +37,6 @@ pub struct RetryTracker {
     counts: HashMap<(String, FailureType), u64>,
     /// Group-level failure log: (timestamp_ms, agent_name)
     group_failures: Vec<(u64, String)>,
-    /// Latched once the rolling-window cap has tripped, so later snapshots
-    /// keep reporting the terminal state even after the window expires.
-    tripped: bool,
 }
 
 impl RetryTracker {
@@ -86,17 +83,6 @@ impl RetryTracker {
     pub fn reset_all(&mut self) {
         self.counts.clear();
         self.group_failures.clear();
-        self.tripped = false;
-    }
-
-    /// Record that the rolling-window cap has tripped.
-    pub fn mark_tripped(&mut self) {
-        self.tripped = true;
-    }
-
-    /// True once the cap has tripped, regardless of the window's later expiry.
-    pub fn is_tripped(&self) -> bool {
-        self.tripped
     }
 }
 
@@ -205,21 +191,14 @@ impl Warden {
             None => return None,
         };
 
-        let mut retry_count =
+        let retry_count =
             self.retry_tracker
                 .record(&signal.agent_name, signal.failure_type, timestamp_ms);
 
         // `max_retries ... then escalate` is terminal: the failure that trips
         // the rolling-window breaker is traced as one Escalate instead of the
-        // policy response, and the runtime stops the supervision group. The
-        // trace reports the group count in the window that tripped the cap.
+        // policy response, and the runtime stops the supervision group.
         let response = if self.circuit_breaker_tripped(timestamp_ms) {
-            self.retry_tracker.mark_tripped();
-            if let Some(ref mr) = self.decl.max_retries {
-                retry_count = self
-                    .retry_tracker
-                    .group_count_in_window(timestamp_ms, duration_to_ms(&mr.node.window.node));
-            }
             WardResponse::Escalate
         } else {
             effective_response(policy, retry_count)
@@ -251,9 +230,6 @@ impl Warden {
 
     /// Check if the group-level circuit breaker has tripped.
     pub fn circuit_breaker_tripped(&self, now_ms: u64) -> bool {
-        if self.retry_tracker.is_tripped() {
-            return true;
-        }
         if let Some(ref mr) = self.decl.max_retries {
             let window_ms = duration_to_ms(&mr.node.window.node);
             let count = self.retry_tracker.group_count_in_window(now_ms, window_ms);

@@ -1780,35 +1780,27 @@ impl TaskExecutor {
                         child_process = child_process.with_worktree_branch(branch.clone());
                     }
 
-                    // 8. Register in instance registry, then wire the event bus
-                    // with the instance id so stop cleanup can unsubscribe this
-                    // exact instance. Keep the registry guard until the bus
-                    // subscription exists (lock order: registry, then bus).
+                    // 8. Wire event bus
+                    if let Some(ref bus) = self.event_bus {
+                        child_process = child_process.with_event_bus(bus.clone()).await;
+                    }
+
+                    // 9. Register in instance registry
                     let alias = if instance_name != *template_name {
                         Some(instance_name.as_str())
                     } else {
                         None
                     };
-                    let mut registry_guard = match self.instance_registry {
-                        Some(ref ir) => Some(ir.write().await),
-                        None => None,
-                    };
-                    let instance_id = registry_guard.as_mut().map(|registry| {
-                        registry.register_with_worktree(
+                    let instance_id = if let Some(ref ir) = self.instance_registry {
+                        let id = ir.write().await.register_with_worktree(
                             template_name,
                             alias,
                             isolate_branch.clone(),
-                        )
-                    });
-                    if let Some(id) = instance_id {
-                        child_process = child_process.with_instance_id(id);
-                    }
-
-                    // 9. Wire event bus
-                    if let Some(ref bus) = self.event_bus {
-                        child_process = child_process.with_event_bus(bus.clone()).await;
-                    }
-                    drop(registry_guard);
+                        );
+                        Some(id)
+                    } else {
+                        None
+                    };
 
                     // 9. Spawn child process.
                     //
@@ -1842,8 +1834,8 @@ impl TaskExecutor {
                         // so descendants are covered too. Without a registry
                         // there is nothing to wait on: keep today's
                         // fire-and-forget behaviour.
-                        if let (Some(ref ir), Some(id)) = (&self.instance_registry, instance_id) {
-                            ir.write().await.track_detached(id, handle);
+                        if let Some(ref ir) = self.instance_registry {
+                            ir.write().await.track_detached(handle);
                         }
                     } else {
                         // Run inline so fn main waits for the child to retire.

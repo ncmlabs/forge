@@ -1748,9 +1748,7 @@ async fn observed_instance_always_has_its_subscription() {
             None,
         );
 
-        // Keep the runtime alive while observing: the task returns it after
-        // `spawn_all`, so it is not dropped until after the observation below.
-        let spawn = tokio::spawn(async move { runtime.spawn_all().await.map(|()| runtime) });
+        let spawn = tokio::spawn(async move { runtime.spawn_all().await });
         loop {
             if !instances.read().await.find_by_name("worker").is_empty() {
                 let subs = subscription_count(&bus, "ping", "worker").await;
@@ -1763,7 +1761,6 @@ async fn observed_instance_always_has_its_subscription() {
             }
             tokio::task::yield_now().await;
         }
-        let runtime = spawn.await.unwrap().unwrap();
-        drop(runtime);
+        spawn.await.unwrap().unwrap();
     }
 }
