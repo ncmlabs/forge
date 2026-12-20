@@ -316,4 +316,24 @@ task t
         );
         assert_eq!(msgs.len(), 1, "reason still needs when/match: {msgs:?}");
     }
+
+    #[test]
+    fn alias_of_command_then_reason_needs_uncertainty_dispatch() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = command "x"
+    b = a
+    a = reason "why"
+    when b.sure -> give a
+    else -> give "no"
+"#,
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("E020") || m.contains("uncertain")),
+            "expected E020, got: {msgs:?}"
+        );
+    }
 }

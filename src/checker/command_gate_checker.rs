@@ -1600,7 +1600,9 @@ task t
 
     #[test]
     fn loop_carried_alias_is_flagged_once() {
-        assert_flagged(
+        // R6/R8: the body terminates in every `when` arm, so no back-edge
+        // exists and the second iteration is unreachable.
+        assert_clean(
             r#"
 task t
   gives Text
@@ -1779,7 +1781,7 @@ agent a
         assert_eq!(msgs.len(), 1, "expected one E150, got: {msgs:?}");
         assert_eq!(
             msgs[0],
-            "command result 'x' (line 4) used before checking 'x.success'"
+            "command result 'x' (line 4, column 9) used before checking 'x.success'"
         );
     }
 
@@ -1789,7 +1791,7 @@ agent a
         let msgs = gate_errors(src);
         assert_eq!(msgs.len(), 1, "expected one E150, got: {msgs:?}");
         assert!(
-            msgs[0].starts_with("command result (line 4) used before checking"),
+            msgs[0].starts_with("command result (line 4, column 11) used before checking"),
             "unexpected message: {}",
             msgs[0]
         );
@@ -1813,7 +1815,7 @@ agent a
         let diagnostic = &diagnostics[0];
         assert_eq!(
             diagnostic.message,
-            "command result 'x' (line 4) used before checking confidence with 'when x.sure'"
+            "command result 'x' (line 4, column 9) used before checking confidence with 'when x.sure'"
         );
         assert!(
             !diagnostic.message.contains(".success"),
@@ -1843,7 +1845,8 @@ task summarize_dir
 
     #[test]
     fn loop_chain_needing_three_iterations_is_flagged() {
-        assert_flagged(
+        // R6/R8: every `when` arm returns, so the loop body has no back-edge.
+        assert_clean(
             r#"
 task t
   gives Text
@@ -2156,6 +2159,745 @@ task t
       say "ok"
     give r2.stdout
 "#,
+        );
+    }
+
+    // ── Version 3 frozen rule tests (R1–R12) ─────────────────────
+
+    #[test]
+    fn r3_new_loop_variable_is_kept_but_unused_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    for v in [x.stdout]
+      say v
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r3_loop_variable_survives_after_loop() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    for v in [x.stdout]
+      say v
+    give v
+"#,
+        );
+    }
+
+    #[test]
+    fn r3_match_pattern_name_survives_after_arm() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    match x.stdout
+      out -> say out
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn r3_pipe_assignment_persists_after_compose() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    d = x.stdout >> "clean"
+    give _pipe
+"#,
+        );
+    }
+
+    #[test]
+    fn r3_pipe_overwrites_existing_pipe_binding() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    _pipe = "clean"
+    d = x.stdout >> "clean"
+    give _pipe
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_success_boolean_comparison_is_a_gate() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if x.success == true
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_reversed_success_boolean_comparison_is_a_gate() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if false == x.success
+      give "no"
+    else
+      give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_not_success_and_parenthesised_are_gates() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if not (x.success)
+      give "failed"
+    else
+      give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_exit_code_number_comparison_and_reversed_not_equal_are_gates() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if x.exit_code == 0
+      give x.stdout
+    else
+      if 0 != x.exit_code
+        give "failed"
+      else
+        give "ok"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_boolean_combination_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    flag = true
+    if x.success and flag
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_or_combination_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if x.success or false
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_try_or_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if try x.success or true
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_wrong_literal_type_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if x.success == 1
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_wrong_field_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if x.stdout
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_bare_exit_code_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if x.exit_code
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_pipe_comparison_wrappers_are_gates() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    y = command "false"
+    if 0 != (y >> _pipe.exit_code)
+      give y.stdout
+    else
+      give "ok"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_pipe_boolean_combination_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    y = command "false"
+    flag = true
+    if (y >> _pipe.success) and flag
+      give y.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_pipe_requires_direct_name_subject() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    y = command "false"
+    alias = y
+    if alias >> _pipe.success
+      give y.stdout
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r4_when_sure_threshold_still_dispatches() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = exec "false"
+    when x.sure(above: 0.9) -> give x
+    else -> give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r5_else_if_gate_does_not_reach_earlier_branch() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    flag = true
+    if flag
+      give x.stdout
+    else if x.success
+      give "ok"
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r5_second_else_if_gate_does_not_reach_first_branch() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    y = command "true"
+    if x.success
+      give y.stdout
+    else if y.success
+      give "ok"
+    else
+      give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r5_else_if_gate_applies_its_branch_and_after() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    flag = false
+    if flag
+      give "early"
+    else if x.success
+      give x.stdout
+    else
+      give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r5_when_clause_gate_does_not_reach_earlier_clause() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    y = command "true"
+    when x.sure -> give y.stdout
+    when y.sure -> give "ok"
+    else -> give "no"
+"#,
+        );
+    }
+
+    #[test]
+    fn r5_when_clause_gates_false_path_and_later_clauses() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    when x.sure -> give "ok"
+    when x.unsure -> give x.stdout
+    else -> give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r5_match_gate_applies_before_arms_and_no_match_path() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    match x.exit_code
+      Zero -> say "zero"
+    give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r5_match_constructor_arm_has_no_match_path() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    match x.stdout
+      Report(out) -> say out
+    give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r6_returning_if_paths_do_not_enter_later_join() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    flag = true
+    if flag
+      give "ok"
+    else
+      give "no"
+    give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r6_if_without_else_keeps_fallthrough_path() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    flag = true
+    if flag
+      give "ok"
+    give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r8_historical_origin_is_reported() {
+        let src = r#"
+task t
+  gives Text
+  do
+    saved = "clean"
+    for i in [1, 2]
+      x = command "false"
+      saved = x.stdout
+    give saved
+"#;
+        let diagnostics = gate_diagnostics(src);
+        assert_eq!(diagnostics.len(), 1, "expected one E150, got: {diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("from an earlier loop iteration"),
+            "historical message missing phrase: {}",
+            diagnostics[0].message
+        );
+        assert!(diagnostics[0].message.contains("used before checking"));
+        let help = diagnostics[0].help.as_deref().unwrap_or("");
+        assert!(
+            help.contains("check each result in the iteration that produces it"),
+            "historical help mismatch: {help}"
+        );
+    }
+
+    #[test]
+    fn r8_historical_direct_binding_is_not_a_gate() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    for i in [1, 2]
+      x = command "false"
+    if x.success
+      say "ok"
+    give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn r8_loop_chain_with_nonterminating_body_eventually_flags() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    a = "clean"
+    b = "clean"
+    for i in [1, 2, 3]
+      v = reason "judge {a}"
+      a = b
+      b = x.stdout
+      say v
+    give a
+"#,
+        );
+    }
+
+    #[test]
+    fn r9_try_or_evaluates_fallback_from_joined_expression_state() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    out = try (x.stdout >> "clean") or _pipe
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn r9_opaque_classify_result_is_empty_but_input_is_sunk() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    y = classify "{x.stdout}" into ["a", "b"]
+    give y
+"#,
+        );
+    }
+
+    #[test]
+    fn r9_opaque_call_result_is_empty_but_argument_is_sunk() {
+        assert_flagged(
+            r#"
+task relay
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task t
+  gives Text
+  do
+    x = command "false"
+    y = relay(x.stdout)
+    give y
+"#,
+        );
+    }
+
+    #[test]
+    fn r9_session_prompt_text_is_not_sunk() {
+        assert_clean(
+            r#"
+agent a
+  on start
+    x = command "false"
+    result = session "helper" agent "mock" prompt "{x.stdout}"
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_is_task_body_is_a_sink() {
+        assert_flagged(
+            r#"
+task t
+  is command "false"
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_reason_nested_in_say_prompt_is_sunk() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    say reason "judge {x.stdout}"
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_flow_stage_exports_pending_bindings() {
+        assert_flagged(
+            r#"
+flow f
+  gives Text
+  stage s
+    x = command "false"
+    out = x.stdout
+    give "ok"
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_spawn_alias_and_option_values_are_sinks() {
+        let msgs = gate_errors(
+            r#"
+agent specialist
+  on start
+    say "ok"
+
+agent a
+  on start
+    x = command "false"
+    child = spawn specialist as "{x.stdout}"
+      with confidence_cap: x.stdout
+"#,
+        );
+        assert_eq!(msgs.len(), 2, "expected alias and option E150s, got: {msgs:?}");
+    }
+
+    #[test]
+    fn r11_requires_condition_nested_sinks_are_checked_without_gate_credit() {
+        assert_flagged(
+            r#"
+agent a
+  on start
+    requires reason "judge {(command "false").stdout}" == "ok" on fail: silent
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r11_requires_on_fail_give_is_a_sink() {
+        assert_flagged(
+            r#"
+agent a
+  on start
+    requires true on fail: give (command "false").stdout
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r11_handler_parameters_start_empty() {
+        assert_clean(
+            r#"
+agent a
+  on start(x: Text)
+    give x
+"#,
+        );
+    }
+
+    #[test]
+    fn r12_non_direct_name_never_gets_success_suggestion() {
+        let diagnostics = gate_diagnostics(
+            r#"
+task t
+  gives Text
+  do
+    out = (command "false").stdout
+    give out
+"#,
+        );
+        assert_eq!(diagnostics.len(), 1, "expected one E150, got: {diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert!(
+            !diagnostic.message.contains("out.success"),
+            "message suggested .success on non-direct alias: {}",
+            diagnostic.message
+        );
+        let help = diagnostic.help.as_deref().unwrap_or("");
+        assert!(
+            !help.contains("out.success") && !help.contains(".success"),
+            "help suggested .success on non-direct alias: {help}"
+        );
+    }
+
+    #[test]
+    fn r12_command_help_names_direct_binding() {
+        let diagnostics = gate_diagnostics(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    r = x
+    give r.stdout
+"#,
+        );
+        assert_eq!(diagnostics.len(), 1, "expected one E150, got: {diagnostics:?}");
+        let help = diagnostics[0].help.as_deref().unwrap_or("");
+        assert!(
+            help.contains("x.success") && help.contains("right after the command runs"),
+            "unexpected command help: {help}"
+        );
+    }
+
+    #[test]
+    fn r8_n80_loop_chain_performance() {
+        let n = 80;
+        let mut src = String::from(
+            "task t\n  gives Text\n  do\n    x = command \"false\"\n    a0 = \"clean\"\n",
+        );
+        for i in 1..=n {
+            src.push_str(&format!("    a{i} = \"clean\"\n"));
+        }
+        src.push_str("    for i in [1]\n      a0 = x.stdout\n");
+        for i in (1..=n).rev() {
+            src.push_str(&format!("      a{i} = a{}\n", i - 1));
+        }
+        src.push_str(&format!("    give a{n}\n"));
+        let started = std::time::Instant::now();
+        assert_flagged(&src);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "n=80 loop checker took {:?}",
+            started.elapsed()
         );
     }
 }
