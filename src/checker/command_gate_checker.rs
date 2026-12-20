@@ -122,6 +122,7 @@ fn check_with_source(program: &Program, file: &str, source: Option<&str>) -> Vec
         reported: HashSet::new(),
         suppress_diagnostics: false,
         active_flow_stage: None,
+        try_snapshots: Vec::new(),
     };
 
     for item in &program.items {
@@ -216,6 +217,7 @@ struct Checker<'a> {
     reported: HashSet<(usize, usize, Token)>,
     suppress_diagnostics: bool,
     active_flow_stage: Option<Span>,
+    try_snapshots: Vec<Vec<State>>,
 }
 
 impl<'a> Checker<'a> {
@@ -543,6 +545,9 @@ impl<'a> Checker<'a> {
             }
         }
         state.bindings.insert(name.to_string(), assigned);
+        if let Some(snapshots) = self.try_snapshots.last_mut() {
+            snapshots.push(state.clone());
+        }
     }
 
     fn assign_ordinary_binding(&mut self, state: &mut State, name: &str, value: &AbstractValue) {
@@ -691,9 +696,15 @@ impl<'a> Checker<'a> {
             }
             Expr::TryOr(left, right) => {
                 let before = state.clone();
+                self.try_snapshots.push(Vec::new());
                 let left_value = self.eval_expr(left.as_ref(), state);
+                let snapshots = self.try_snapshots.pop().unwrap_or_default();
                 let after_left = state.clone();
-                let mut right_state = join_two_states(&before, &after_left);
+                let mut fallback_inputs = Vec::with_capacity(snapshots.len() + 2);
+                fallback_inputs.push(before);
+                fallback_inputs.extend(snapshots);
+                fallback_inputs.push(after_left.clone());
+                let mut right_state = join_states(fallback_inputs);
                 let right_value = self.eval_expr(right.as_ref(), &mut right_state);
                 let mut pending = left_value.pending;
                 pending.extend(right_value.pending);
@@ -3080,6 +3091,37 @@ task t
   do
     x = command "false"
     out = try (x.stdout >> "clean") or _pipe
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn r9_try_or_fallback_sees_intermediate_binding_states() {
+        assert_flagged(
+            r#"
+#! boundary: server
+use
+  file.read
+
+task t
+  gives Text
+  do
+    _pipe = "clean"
+    out = try ((command "false").stdout >> file.read("/no/such/file") >> "ignored") or _pipe
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn r9_try_or_with_clean_branches_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    out = try "a" or "b"
     give out
 "#,
         );
