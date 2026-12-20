@@ -388,20 +388,20 @@ expect = ["unguarded transition"]
 [[cases]]
 name = "engineering team gap: gate alias (#577)"
 paths = ["tests/fixtures/engineering_team/gaps/gate-alias.forge"]
-check = "ok"
-run = "mock"
+check = "error"
+expect = ["used before checking"]
 
 [[cases]]
 name = "engineering team gap: gate parameter (#577)"
 paths = ["tests/fixtures/engineering_team/gaps/gate-parameter.forge"]
-check = "ok"
-run = "mock"
+check = "error"
+expect = ["used before checking"]
 
 [[cases]]
 name = "engineering team gap: gate template (#577)"
 paths = ["tests/fixtures/engineering_team/gaps/gate-template.forge"]
-check = "ok"
-run = "mock"
+check = "error"
+expect = ["used before checking"]
 
 [[cases]]
 name = "engineering team: checked result, dishonest branch (#582)"
