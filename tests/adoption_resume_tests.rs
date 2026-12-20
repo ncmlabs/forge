@@ -661,3 +661,99 @@ fn cli_run_resumes_with_storage_and_stays_fresh_without() {
     assert!(!String::from_utf8_lossy(&plain.stderr).contains(warning));
     assert!(!cwd.join(".forge-data").exists());
 }
+
+#[test]
+fn cli_run_resumes_seeded_default_sessions_directory() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let hello = format!("{root}/examples/basics/hello.forge");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let sessions = work.join(".forge-data").join("sessions");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let state_path = sessions.join("seeded-session.json");
+    let seeded = serde_json::json!({
+        "id": "seeded-session",
+        "config": {
+            "name": "seeded",
+            "agent": "fake-agent",
+            "prompt": null,
+            "tools": [],
+            "timeout_secs": null,
+            "budget_usd": null,
+            "gives": null,
+            "cancel_timeout_secs": 5,
+            "working_dir": null
+        },
+        "status": "Running",
+        "external_session_id": null,
+        "process_id": null,
+        "started_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "cost_usd": 0.0,
+        "budget_exceeded": false,
+        "latest_progress": null,
+        "progress_events": [],
+        "output": null,
+        "error": null
+    });
+    std::fs::write(&state_path, serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+    let before = std::fs::read_to_string(&state_path).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.current_dir(&work)
+        .env("FORGE_CONFIG", &mock_config)
+        .env("HOME", &home)
+        .env("FORGE_MOCK", "1")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_TRACE")
+        .args(["run", &hello]);
+    let output = cmd.output().expect("run forge binary");
+    assert!(
+        output.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let after = std::fs::read_to_string(&state_path).unwrap();
+    assert_ne!(
+        after, before,
+        "startup resume must rewrite the seeded session"
+    );
+    let after_json: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(after_json["status"], "Failed");
+    assert!(
+        after_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("unknown session driver")),
+        "resume failure must be recorded: {after_json}"
+    );
+
+    let empty = tmp.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.current_dir(&empty)
+        .env("FORGE_CONFIG", &mock_config)
+        .env("HOME", &home)
+        .env("FORGE_MOCK", "1")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_TRACE")
+        .args(["run", &hello]);
+    let output = cmd.output().expect("run forge binary");
+    assert!(
+        output.status.success(),
+        "empty-dir run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_dir(&empty).unwrap().count(),
+        0,
+        "an empty directory must stay empty when no storage or sessions exist"
+    );
+}

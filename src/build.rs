@@ -511,6 +511,7 @@ async fn main() -> anyhow::Result<()> {{
         forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
     )
     .map_err(|e| anyhow::anyhow!("failed to open storage: {{}}", e))?;
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(None).await;
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
@@ -519,6 +520,9 @@ async fn main() -> anyhow::Result<()> {{
     ).with_command_manager(cmd_mgr);
     if let Some(storage) = storage {{
         executor = executor.with_storage(Arc::new(storage));
+    }}
+    if let Some(session_mgr) = session_mgr {{
+        executor = executor.with_session_manager(session_mgr);
     }}
     match executor.run().await {{
         Ok(_) => Ok(()),

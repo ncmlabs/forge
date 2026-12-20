@@ -2255,6 +2255,8 @@ async fn run_program(
     }
 
     let run_storage = open_forge_run_storage(&config_clone)?;
+    let session_mgr =
+        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor =
         forge::runtime::executor::TaskExecutor::new(program, Arc::clone(&providers), Some(tracer))
@@ -2264,6 +2266,9 @@ async fn run_program(
             .with_cost_tracker(cost_tracker.clone());
     if let Some(storage) = run_storage {
         executor = executor.with_storage(storage);
+    }
+    if let Some(session_mgr) = session_mgr {
+        executor = executor.with_session_manager(session_mgr);
     }
     if let Some(se) = skill_exec {
         executor = executor.with_skill_executor(se);
@@ -2428,6 +2433,8 @@ async fn run_manifest(
         forge::compose::merge_programs(&source_files).map_err(|errs| compose_failure(&errs))?;
 
     let run_storage = open_forge_run_storage(&config_clone)?;
+    let session_mgr =
+        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
@@ -2440,6 +2447,9 @@ async fn run_manifest(
     .with_cost_tracker(cost_tracker.clone());
     if let Some(storage) = run_storage {
         executor = executor.with_storage(storage);
+    }
+    if let Some(session_mgr) = session_mgr {
+        executor = executor.with_session_manager(session_mgr);
     }
     if let Some(se) = skill_exec {
         executor = executor.with_skill_executor(se);

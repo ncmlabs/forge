@@ -160,6 +160,22 @@ pub struct RunRecord {
     pub cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
 }
 
+/// Create and resume the default session manager only when its directory
+/// already exists on disk (#601). Returns `None` without creating anything
+/// when the directory is absent.
+pub async fn resume_default_sessions_if_present(
+    tracer: Option<Tracer>,
+) -> Option<SharedSessionManager> {
+    let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
+    if !sessions_dir.exists() {
+        return None;
+    }
+    let manager = crate::runtime::session_manager::new_shared_default_session_manager(tracer);
+    let _ = manager.resume_all().await;
+    Some(manager)
+}
+
 pub struct TaskExecutor {
     program: Program,
     providers: Arc<ProviderRegistry>,
@@ -199,6 +215,8 @@ pub struct TaskExecutor {
     /// Lazily built default session manager (#601): constructing it eagerly
     /// created `.forge-data/sessions` even when a run never used sessions.
     lazy_session_manager: Arc<OnceLock<SharedSessionManager>>,
+    /// Whether the lazy default manager has resumed persisted sessions once.
+    lazy_session_resumed: Arc<tokio::sync::OnceCell<()>>,
     /// Warden signal to attach when the lazy session manager is created.
     session_warden_signal: Option<tokio::sync::mpsc::Sender<AgentSignal>>,
     /// Working directory override for sandbox isolation (issue #194).
@@ -244,6 +262,7 @@ impl Clone for TaskExecutor {
             command_manager: self.command_manager.clone(),
             session_manager: self.session_manager.clone(),
             lazy_session_manager: self.lazy_session_manager.clone(),
+            lazy_session_resumed: self.lazy_session_resumed.clone(),
             session_warden_signal: self.session_warden_signal.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
@@ -313,6 +332,7 @@ impl TaskExecutor {
             command_manager: None,
             session_manager: None,
             lazy_session_manager: Arc::new(OnceLock::new()),
+            lazy_session_resumed: Arc::new(tokio::sync::OnceCell::new()),
             session_warden_signal: None,
             working_dir: None,
             correlation_driver: None,
@@ -592,12 +612,14 @@ impl TaskExecutor {
     }
 
     /// Return the configured session manager or build the default one on first
-    /// use (#601). Merely running a program never creates `.forge-data`.
-    fn session_manager_or_default(&self) -> SharedSessionManager {
+    /// use (#601) and resume its persisted sessions once. Merely running a
+    /// program never creates `.forge-data`.
+    async fn session_manager_or_default(&self) -> SharedSessionManager {
         if let Some(mgr) = self.session_manager.as_ref() {
             return mgr.clone();
         }
-        self.lazy_session_manager
+        let mgr = self
+            .lazy_session_manager
             .get_or_init(|| {
                 let mgr = crate::runtime::session_manager::new_shared_default_session_manager(
                     self.tracer.clone(),
@@ -610,7 +632,14 @@ impl TaskExecutor {
                 }
                 mgr
             })
-            .clone()
+            .clone();
+        let mgr_for_resume = mgr.clone();
+        self.lazy_session_resumed
+            .get_or_init(|| async move {
+                let _ = mgr_for_resume.resume_all().await;
+            })
+            .await;
+        mgr
     }
 
     /// Configure persistent memory storage (issue #57).
@@ -822,7 +851,7 @@ impl TaskExecutor {
         session: &SessionExpr,
         env: &mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let manager = self.session_manager_or_default();
+        let manager = self.session_manager_or_default().await;
 
         let name = format!("{}", self.eval_expr(&session.name, env).await?.value);
         let agent = match &session.agent {
@@ -3362,7 +3391,7 @@ impl TaskExecutor {
                     for arg in args {
                         arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
                     }
-                    let manager = self.session_manager_or_default();
+                    let manager = self.session_manager_or_default().await;
                     let id = arg_vals
                         .first()
                         .map(|v| format!("{}", v.value))
