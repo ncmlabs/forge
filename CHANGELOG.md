@@ -287,6 +287,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A terminal lifecycle state now survives restore (#578): destination-only states
+  are part of the state graph with no outgoing edges, so `set_current` accepts
+  them while unknown states stay rejected and every transition out of a terminal
+  state remains illegal.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one
