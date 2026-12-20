@@ -80,7 +80,6 @@ impl RetryTracker {
     }
 
     /// Clear all retry state (counts and group failures).
-    /// Used by half-open circuit breaker recovery to get a clean slate.
     pub fn reset_all(&mut self) {
         self.counts.clear();
         self.group_failures.clear();
@@ -196,7 +195,14 @@ impl Warden {
             self.retry_tracker
                 .record(&signal.agent_name, signal.failure_type, timestamp_ms);
 
-        let response = effective_response(policy, retry_count);
+        // `max_retries ... then escalate` is terminal: the failure that trips
+        // the rolling-window breaker is traced as one Escalate instead of the
+        // policy response, and the runtime stops the supervision group.
+        let response = if self.circuit_breaker_tripped(timestamp_ms) {
+            WardResponse::Escalate
+        } else {
+            effective_response(policy, retry_count)
+        };
 
         let action = WardAction {
             warden_name: self.decl.name.node.clone(),
