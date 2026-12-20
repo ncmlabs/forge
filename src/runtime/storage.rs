@@ -710,9 +710,8 @@ impl ForgeStorage {
     }
 
     /// Atomically persist an agent's memory blob alongside any correlation
-    /// upserts derived from that memory. Both writes land in a single redb
-    /// write transaction — there is no window where memory and correlation
-    /// state can diverge.
+    /// upserts derived from that memory and an optional lifecycle value. All
+    /// writes land in a single redb write transaction.
     ///
     /// `rows` contains `(agent, field, value, target_alias)` tuples for every
     /// declared correlation whose value is present in this memory snapshot.
@@ -721,6 +720,7 @@ impl ForgeStorage {
         mem_key: &str,
         mem_json: &str,
         rows: &[(String, String, String, String)],
+        lifecycle: Option<(&str, &str)>,
     ) -> Result<(), StorageError> {
         let txn = self
             .db
@@ -732,6 +732,10 @@ impl ForgeStorage {
                 .map_err(|e| StorageError::Table(Box::new(e)))?;
             kv.insert(mem_key, mem_json)
                 .map_err(|e| StorageError::Write(Box::new(e)))?;
+            if let Some((key, value)) = lifecycle {
+                kv.insert(key, value)
+                    .map_err(|e| StorageError::Write(Box::new(e)))?;
+            }
         }
         if !rows.is_empty() {
             let mut corr = txn
@@ -1349,6 +1353,7 @@ mod tests {
                 "agent:slack_specialist:memory",
                 r#"{"thread_ts":"T1"}"#,
                 &rows,
+                None,
             )
             .unwrap();
 
@@ -1365,11 +1370,20 @@ mod tests {
 
         // Empty-rows path writes memory with no correlation side-effects.
         storage
-            .store_memory_with_correlations("agent:other:memory", r#"{"foo":"bar"}"#, &[])
+            .store_memory_with_correlations(
+                "agent:other:memory",
+                r#"{"foo":"bar"}"#,
+                &[],
+                Some(("agent:other:lifecycle", "ready")),
+            )
             .unwrap();
         assert_eq!(
             storage.get("agent:other:memory").unwrap(),
             Some(r#"{"foo":"bar"}"#.to_string())
+        );
+        assert_eq!(
+            storage.get("agent:other:lifecycle").unwrap().as_deref(),
+            Some("ready")
         );
         assert!(storage
             .lookup_correlation("other", "thread_ts", "T1")

@@ -707,25 +707,26 @@ impl AgentProcess {
                 }
             }
         }
-        if correlation_rows.is_empty() {
-            store
-                .store(&key, &json)
-                .map_err(|e| self.storage_failure(&key, e))?;
-        } else {
-            store
-                .store_memory_with_correlations(&key, &json, &correlation_rows)
-                .map_err(|e| self.storage_failure(&key, e))?;
+        let lifecycle = ctx.state_machine.as_ref().map(|sm| {
+            (
+                format!("agent:{}:lifecycle", self.decl.name.node),
+                sm.current.clone(),
+            )
+        });
+        store
+            .store_memory_with_correlations(
+                &key,
+                &json,
+                &correlation_rows,
+                lifecycle.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .map_err(|e| self.storage_failure(&key, e))?;
+        if !correlation_rows.is_empty() {
             if let Some(t) = self.executor.tracer() {
                 for (agent, field, value, target) in &correlation_rows {
                     t.correlation_registered(agent, field, value, target);
                 }
             }
-        }
-        if let Some(ref sm) = ctx.state_machine {
-            let lc_key = format!("agent:{}:lifecycle", self.decl.name.node);
-            store
-                .store(&lc_key, &sm.current)
-                .map_err(|e| self.storage_failure(&lc_key, e))?;
         }
         Ok(())
     }
