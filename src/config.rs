@@ -267,6 +267,23 @@ pub struct CapabilityOverride {
 }
 
 impl ForgeConfig {
+    /// Startup configuration resolution for compiled binaries: use a
+    /// discoverable disk config, otherwise the embedded TOML, then apply the
+    /// environment overrides exactly once to that chosen config. Validation
+    /// errors propagate instead of silently falling back to mock.
+    pub fn resolve_for_binary(embedded: Option<&str>) -> Result<Self, ConfigError> {
+        if let Some(path) = Self::resolve_path() {
+            let config = Self::load(&path)?;
+            return Self::apply_env_overrides(config);
+        }
+        if let Some(toml_str) = embedded {
+            let config = Self::from_toml_str(toml_str)?;
+            return Self::apply_env_overrides(config);
+        }
+        eprintln!("warning: no configuration found; falling back to mock provider config");
+        Self::apply_env_overrides(Self::default_mock_config())
+    }
+
     /// Build the run's shared cost tracker from the validated `[llm.budget]`
     /// section (after `FORGE_BUDGET` overrides). No configured limit keeps the
     /// tracker unlimited, matching the pre-#602 behaviour.

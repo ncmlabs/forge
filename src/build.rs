@@ -458,28 +458,9 @@ fn config_resolution_code(embed_config: Option<&str>) -> String {
     let mut code = embedded_block;
     code.push_str(
         r#"
-fn resolve_config() -> forge::config::ForgeConfig {
-    // Standard load checks FORGE_CONFIG env, ./forge.config.toml, ~/.forge/config.toml
-    let config = forge::config::ForgeConfig::load_or_default();
-
-    // If standard load found a real config, use it
-    if std::env::var("FORGE_CONFIG").is_ok()
-        || std::path::Path::new("forge.config.toml").exists()
-        || dirs::home_dir()
-            .map(|h| h.join(".forge/config.toml").exists())
-            .unwrap_or(false)
-    {
-        return config;
-    }
-
-    // Fall back to embedded config
-    if let Some(toml_str) = EMBEDDED_CONFIG {
-        if let Ok(cfg) = forge::config::ForgeConfig::from_toml_str(toml_str) {
-            return cfg;
-        }
-    }
-
-    config
+fn resolve_config() -> anyhow::Result<forge::config::ForgeConfig> {
+    forge::config::ForgeConfig::resolve_for_binary(EMBEDDED_CONFIG)
+        .map_err(|e| anyhow::anyhow!("{}", e))
 }
 "#,
     );
@@ -505,7 +486,7 @@ const SOURCES: &[(&str, &str)] = &[
 async fn main() -> anyhow::Result<()> {{
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
-    let config = resolve_config();
+    let config = resolve_config()?;
     let cost_tracker = config.cost_tracker();
     let storage = forge::runtime::storage::ForgeStorage::open_opt_in_from_config(
         config.storage.as_ref(),
@@ -886,7 +867,7 @@ async fn main() -> anyhow::Result<()> {{
     {server_url_code}
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
-    let config = resolve_config();
+    let config = resolve_config()?;
     let storage_config = config.storage.clone();
     let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
@@ -1070,7 +1051,7 @@ async fn main() -> anyhow::Result<()> {{
 
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
-    let mut config = resolve_config();
+    let mut config = resolve_config()?;
 
     // Print which config was loaded
     if let Some(ref path) = cli.config {{

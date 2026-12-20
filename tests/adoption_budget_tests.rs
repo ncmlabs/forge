@@ -37,6 +37,8 @@ use forge::types::{CapabilitySignature, ForgeType};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as AsyncCommand;
 
+static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 // ── Helpers: priced, counting mock providers ─────────────────────────────────
 
 struct CountingProvider {
@@ -1146,6 +1148,81 @@ cost_per_1k_output = 1.0
     )
     .expect("write priced config");
     path
+}
+
+#[test]
+fn binary_config_selection_honors_embedded_budget_and_disk_errors() {
+    let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let saved: Vec<(&str, Option<String>)> = [
+        "FORGE_CONFIG",
+        "FORGE_APP_CONFIG",
+        "FORGE_BUDGET",
+        "FORGE_MOCK",
+        "FORGE_PROVIDER",
+        "HOME",
+    ]
+    .into_iter()
+    .map(|key| (key, std::env::var(key).ok()))
+    .collect();
+    for (key, _) in &saved {
+        std::env::remove_var(key);
+    }
+    std::env::set_var("HOME", dir.path());
+
+    let embedded = r#"[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = 1.0
+alert_at_pct = 80
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[providers.mock.capabilities]
+cost_per_1k_input = 1.0
+cost_per_1k_output = 1.0
+"#;
+    std::env::set_var("FORGE_BUDGET", "0");
+    let embedded_config =
+        ForgeConfig::resolve_for_binary(Some(embedded)).expect("embedded config resolves");
+    assert_eq!(
+        embedded_config.llm.budget.as_ref().unwrap().max_cost_usd,
+        Some(0.0),
+        "FORGE_BUDGET must apply to the embedded config"
+    );
+    std::env::remove_var("FORGE_BUDGET");
+
+    let disk = dir.path().join("bad-budget.config.toml");
+    std::fs::write(
+        &disk,
+        r#"[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = -1.0
+
+[providers.mock]
+type = "mock"
+"#,
+    )
+    .expect("write disk config");
+    std::env::set_var("FORGE_CONFIG", &disk);
+    let err = ForgeConfig::resolve_for_binary(Some(embedded))
+        .expect_err("negative disk limit must fail, not fall back to embedded/mock");
+    assert!(
+        err.to_string().contains("max_cost_usd"),
+        "error must name the field: {err}"
+    );
+
+    for (key, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
 }
 
 fn budget_env_clean(cmd: &mut AsyncCommand, config: &Path, dir: &Path) {
