@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
@@ -38,6 +38,11 @@ pub struct WardenSnapshot {
 
 /// Shared handle for HTTP handlers to read warden snapshots.
 pub type SharedWardenSnapshots = Arc<RwLock<Vec<WardenSnapshot>>>;
+
+/// Instance ids owned by a warded runtime and the abort handles for their
+/// tasks. The system retains a clone so it can reconcile agents left behind
+/// when a warden exits or is aborted.
+pub type TrackedInstances = Arc<std::sync::Mutex<HashMap<Uuid, Option<AbortHandle>>>>;
 
 // ── AgentBlueprint ──────────────────────────────────────────────────────────
 
@@ -87,12 +92,8 @@ pub struct WardedRuntime {
     /// waits until the system has subscribed everyone. `None` — a warden used
     /// on its own — never waits.
     start_gate: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Instance ids currently owned by this runtime, shared so the system can
-    /// clean up after aborting a runtime that missed its shutdown join limit.
-    instance_ids: Arc<std::sync::Mutex<HashSet<Uuid>>>,
-    /// True once `run()` has started supervising; a runtime dropped after
-    /// `spawn_all()` alone keeps its agents' bus entries for existing callers.
-    running: bool,
+    /// One ownership record for every agent instance this runtime spawned.
+    tracked_instances: TrackedInstances,
 }
 
 impl WardedRuntime {
@@ -167,8 +168,7 @@ impl WardedRuntime {
             run_record: None,
             shared_snapshots: None,
             start_gate: None,
-            instance_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            running: false,
+            tracked_instances: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -240,8 +240,7 @@ impl WardedRuntime {
             run_record: None,
             shared_snapshots: None,
             start_gate: None,
-            instance_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            running: false,
+            tracked_instances: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -260,9 +259,9 @@ impl WardedRuntime {
         self.signal_tx.clone()
     }
 
-    /// Shared set of instance ids this runtime currently owns.
-    pub fn tracked_instance_ids(&self) -> Arc<std::sync::Mutex<HashSet<Uuid>>> {
-        self.instance_ids.clone()
+    /// Shared ownership map of instance ids to their task abort handles.
+    pub fn tracked_instances(&self) -> TrackedInstances {
+        self.tracked_instances.clone()
     }
 
     /// Return the list of managed agent names (from blueprints).
@@ -402,6 +401,10 @@ impl WardedRuntime {
         // so no observer sees a live instance before it is on the bus (#575).
         let mut registry = self.instance_registry.write().await;
         let instance_id = registry.register_with_context(name, None, context_ref);
+        self.tracked_instances
+            .lock()
+            .unwrap()
+            .insert(instance_id, None);
         process = process
             .with_instance_id(instance_id)
             .with_event_bus(self.event_bus.clone())
@@ -409,6 +412,13 @@ impl WardedRuntime {
         drop(registry);
 
         let handle = tokio::spawn(async move { process.run().await });
+        {
+            let abort = handle.abort_handle();
+            let mut tracked = self.tracked_instances.lock().unwrap();
+            if let Some(slot) = tracked.get_mut(&instance_id) {
+                *slot = Some(abort);
+            }
+        }
 
         self.agents.insert(
             name.to_string(),
@@ -418,7 +428,6 @@ impl WardedRuntime {
                 instance_id,
             },
         );
-        self.instance_ids.lock().unwrap().insert(instance_id);
 
         Ok(())
     }
@@ -438,7 +447,6 @@ impl WardedRuntime {
         let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
         for name in names {
             if let Some(agent) = self.agents.remove(name) {
-                self.instance_ids.lock().unwrap().remove(&agent.instance_id);
                 self.instance_registry
                     .write()
                     .await
@@ -447,6 +455,10 @@ impl WardedRuntime {
                     .write()
                     .await
                     .unsubscribe_instance(&agent.instance_id);
+                self.tracked_instances
+                    .lock()
+                    .unwrap()
+                    .remove(&agent.instance_id);
                 agent.handle.abort();
                 stopped.push((name.clone(), agent.handle));
             }
@@ -480,19 +492,18 @@ impl WardedRuntime {
     /// instance registry and drop its bus subscriptions, before the failure
     /// policy runs (#576).
     async fn forget_finished_instance(&mut self, instance_id: &Uuid) {
-        self.instance_ids.lock().unwrap().remove(instance_id);
         self.instance_registry.write().await.unregister(instance_id);
         self.event_bus
             .write()
             .await
             .unsubscribe_instance(instance_id);
+        self.tracked_instances.lock().unwrap().remove(instance_id);
     }
 
     /// The main monitoring loop.
     /// Watches for agent crashes (JoinHandle completion) and stuck signals.
     /// Returns when all agents have exited normally or escalation is triggered.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
-        self.running = true;
         loop {
             // If no agents left, we're done
             if self.agents.is_empty() {
@@ -745,26 +756,34 @@ impl WardedRuntime {
     }
 }
 
-impl Drop for WardedRuntime {
-    fn drop(&mut self) {
-        let ids: Vec<Uuid> = self.agents.values().map(|a| a.instance_id).collect();
-        for agent in self.agents.values() {
-            agent.handle.abort();
+/// Abort every still-tracked agent task and remove its instance from the
+/// registry and event bus. Used when a warden exits or is aborted on the
+/// system's terminal error path. The mutex guard is dropped before awaiting;
+/// locks are taken in registry-then-bus order.
+pub async fn reconcile_tracked_instances(
+    tracked: &TrackedInstances,
+    instance_registry: &SharedInstanceRegistry,
+    event_bus: &SharedEventBus,
+) {
+    let entries: Vec<(Uuid, Option<AbortHandle>)> = {
+        let mut map = tracked.lock().unwrap();
+        map.drain().collect()
+    };
+    for (_, abort) in &entries {
+        if let Some(abort) = abort {
+            abort.abort();
         }
-        // Aborting a task drops this runtime synchronously; clean its agents
-        // up best-effort so an aborted warden does not leave them registered
-        // or subscribed. The owning system also retries by tracked id.
-        if self.running {
-            if let Ok(mut registry) = self.instance_registry.try_write() {
-                for id in &ids {
-                    registry.unregister(id);
-                }
-            }
-            if let Ok(mut bus) = self.event_bus.try_write() {
-                for id in &ids {
-                    bus.unsubscribe_instance(id);
-                }
-            }
+    }
+    {
+        let mut registry = instance_registry.write().await;
+        for (id, _) in &entries {
+            registry.unregister(id);
+        }
+    }
+    {
+        let mut bus = event_bus.write().await;
+        for (id, _) in &entries {
+            bus.unsubscribe_instance(id);
         }
     }
 }

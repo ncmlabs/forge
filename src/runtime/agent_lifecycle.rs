@@ -122,20 +122,18 @@ impl AgentLifecycle {
     /// registry entry and bus subscriptions before aborting, then join the
     /// whole group under one bounded wait. Mirrors `WardedRuntime::stop_agents`.
     pub async fn stop_spawned(&self) {
-        let entries: Vec<SpawnedAgent> = {
-            let mut spawned = self.spawned.lock().await;
-            spawned.drain().map(|(_, agent)| agent).collect()
-        };
+        let mut spawned = self.spawned.lock().await;
+        let entries: Vec<SpawnedAgent> = spawned.drain().map(|(_, agent)| agent).collect();
         let mut handles = Vec::new();
         for agent in entries {
-            self.instance_registry
-                .write()
-                .await
-                .unregister(&agent.instance_id);
-            self.event_bus
-                .write()
-                .await
-                .unsubscribe_instance(&agent.instance_id);
+            {
+                let mut registry = self.instance_registry.write().await;
+                registry.unregister(&agent.instance_id);
+            }
+            {
+                let mut bus = self.event_bus.write().await;
+                bus.unsubscribe_instance(&agent.instance_id);
+            }
             agent.handle.abort();
             handles.push(agent.handle);
         }
@@ -222,6 +220,14 @@ impl AgentLifecycle {
             process = process.with_skill_executor(se.clone());
         }
 
+        // One mutex serializes the terminated check, registration, bus
+        // subscription and insertion with `stop_spawned`; lock order is
+        // spawned, then registry, then bus.
+        let mut spawned = self.spawned.lock().await;
+        if self.is_terminated() {
+            return Err(AgentLifecycleError::Terminated(alias.to_string()));
+        }
+
         let context_ref = process.context().clone();
         let mut registry = self.instance_registry.write().await;
         let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
@@ -233,19 +239,6 @@ impl AgentLifecycle {
         process = process.with_event_bus(self.event_bus.clone()).await;
         drop(registry);
 
-        let mut spawned = self.spawned.lock().await;
-        if self.is_terminated() {
-            drop(spawned);
-            self.instance_registry
-                .write()
-                .await
-                .unregister(&instance_id);
-            self.event_bus
-                .write()
-                .await
-                .unsubscribe_instance(&instance_id);
-            return Err(AgentLifecycleError::Terminated(alias.to_string()));
-        }
         let handle = tokio::spawn(async move { process.run().await });
         spawned.insert(
             alias.to_string(),

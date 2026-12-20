@@ -3,8 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -15,11 +14,14 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::agent::AgentSignal;
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::executor::RuntimeError;
 use forge::runtime::system::SystemRuntime;
-use forge::runtime::warded::{SharedWardenSnapshots, WardedRuntime};
+use forge::runtime::warded::{
+    reconcile_tracked_instances, SharedWardenSnapshots, TrackedInstances, WardedRuntime,
+};
 use forge::runtime::warden::{FailureSignal, Warden};
 use forge::tracer::Tracer;
 
@@ -188,6 +190,81 @@ fn pending_provider_registry(
         }),
     );
     Arc::new(registry)
+}
+
+struct BlockingSyncProvider {
+    inner: MockProvider,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    dropped: std::sync::mpsc::Sender<()>,
+}
+
+#[async_trait]
+impl LLMProvider for BlockingSyncProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let _drop = DropSignal(self.dropped.clone());
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let (lock, cv) = &*self.gate;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        Ok(CompletionResponse {
+            content: "released".to_string(),
+            tool_calls: Vec::new(),
+            tokens_in: 1,
+            tokens_out: 1,
+            latency_ms: 1,
+            model_used: "blocking".to_string(),
+            provider_name: "blocking".to_string(),
+            cost_usd: 0.0,
+        })
+    }
+}
+
+fn blocking_sync_provider_registry(
+    entered_tx: tokio::sync::oneshot::Sender<()>,
+    dropped_tx: std::sync::mpsc::Sender<()>,
+) -> (Arc<ProviderRegistry>, Arc<(Mutex<bool>, Condvar)>) {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut registry = ProviderRegistry::new("blocking");
+    registry.register(
+        "blocking",
+        Arc::new(BlockingSyncProvider {
+            inner: MockProvider::new("blocking"),
+            entered: Mutex::new(Some(entered_tx)),
+            gate: gate.clone(),
+            dropped: dropped_tx,
+        }),
+    );
+    (Arc::new(registry), gate)
+}
+
+fn release_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, cv) = &**gate;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+struct GateRelease(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        release_gate(&self.0);
+    }
 }
 
 fn ward_action_count(tracer: &Tracer, response: &str) -> usize {
@@ -639,6 +716,7 @@ warden boss
     );
     let instances = runtime.instance_registry().clone();
     let bus = runtime.event_bus().clone();
+    let tracked: TrackedInstances = runtime.tracked_instances();
     runtime.spawn_all().await.unwrap();
     let warden = tokio::spawn(async move { runtime.run().await });
 
@@ -650,6 +728,7 @@ warden boss
 
     warden.abort();
     let _ = warden.await;
+    reconcile_tracked_instances(&tracked, &instances, &bus).await;
 
     dropped_rx
         .recv_timeout(Duration::from_secs(2))
@@ -718,4 +797,447 @@ warden boss
         "the terminal Escalate must trace the group count 2: {:?}",
         tracer.captured_log()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_completion_still_allows_a_later_wake() {
+    let src = r#"agent alpha
+  on start
+    say "done"
+
+system normal
+  use
+    a: alpha
+"#;
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let mut runtime = SystemRuntime::new(
+        &decl,
+        &program,
+        mock_providers(),
+        Some(Tracer::with_capture()),
+        None,
+    )
+    .expect("system runtime builds");
+    let lifecycle = runtime.ensure_lifecycle();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("normal system completion timed out");
+    assert!(result.is_ok(), "normal system failed: {result:?}");
+
+    let handle = lifecycle
+        .rehydrate_or_spawn("a")
+        .await
+        .expect("a normally completed system must still accept a wake");
+    assert_eq!(handle.alias, "a");
+}
+
+fn pending_warden_runtime(
+    entered_tx: tokio::sync::oneshot::Sender<()>,
+    dropped_tx: std::sync::mpsc::Sender<()>,
+) -> WardedRuntime {
+    let src = r#"use
+  llm.reason
+
+agent worker
+  subscribe Stay
+  on start
+    result = reason "block forever"
+    say result
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+"#;
+    let program = parse_program(src);
+    let decl = warden_decl(&program, "boss");
+    WardedRuntime::new(
+        decl,
+        &program,
+        pending_provider_registry(entered_tx, dropped_tx),
+        Some(Tracer::with_capture()),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborting_a_warden_before_its_first_poll_stops_its_agent_and_cleans_up() {
+    let (entered_tx, _entered_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let mut runtime = pending_warden_runtime(entered_tx, dropped_tx);
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let tracked: TrackedInstances = runtime.tracked_instances();
+    runtime.spawn_all().await.unwrap();
+
+    let task = tokio::spawn(async move { runtime.run().await });
+    task.abort();
+    let _ = task.await;
+
+    reconcile_tracked_instances(&tracked, &instances, &bus).await;
+    dropped_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the agent task survived an aborted warden before its first poll");
+    wait_for("the registry cleanup after abort-before-poll", || {
+        let instances = &instances;
+        async move { instances.read().await.find_by_name("worker").is_empty() }
+    })
+    .await;
+    assert_eq!(
+        subscription_count(&bus, "Stay", "worker").await,
+        0,
+        "the aborted warden left its agent subscribed to the bus"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborting_a_warden_after_its_poll_stops_its_agent_and_cleans_up() {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let mut runtime = pending_warden_runtime(entered_tx, dropped_tx);
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let tracked: TrackedInstances = runtime.tracked_instances();
+    runtime.spawn_all().await.unwrap();
+
+    let task = tokio::spawn(async move { runtime.run().await });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the agent never entered its pending handler")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    task.abort();
+    let _ = task.await;
+
+    reconcile_tracked_instances(&tracked, &instances, &bus).await;
+    dropped_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the agent task survived an aborted warden after its first poll");
+    wait_for("the registry cleanup after abort-after-poll", || {
+        let instances = &instances;
+        async move { instances.read().await.find_by_name("worker").is_empty() }
+    })
+    .await;
+    assert_eq!(
+        subscription_count(&bus, "Stay", "worker").await,
+        0,
+        "the aborted warden left its agent subscribed to the bus"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_warden_signal_queue_is_still_stopped_within_the_limit() {
+    let src = r#"event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+agent stuck
+  subscribe Stay
+  on start
+    result = reason "block sync"
+    say result
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 10s then escalate
+
+warden watcher
+  manages [stuck]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system breaker
+  use
+    work: worker
+    stuck: stuck
+"#;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, _dropped_rx) = std::sync::mpsc::channel();
+    let (providers, gate) = blocking_sync_provider_registry(entered_tx, dropped_tx);
+    let _release = GateRelease(gate.clone());
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(&decl, &program, providers, Some(tracer.clone()), None)
+        .expect("system runtime builds");
+    let senders = runtime.collect_signal_senders();
+    let stuck_tx = senders
+        .read()
+        .await
+        .get("stuck")
+        .cloned()
+        .expect("the stuck agent must have a warden signal sender");
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the stuck agent never entered its synchronous provider")
+        .unwrap();
+
+    stuck_tx
+        .send(AgentSignal::Crash {
+            agent_name: "stuck".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for("the watcher to start stopping the blocked agent", || {
+        let instances = &instances;
+        async move { instances.read().await.find_by_name("stuck").is_empty() }
+    })
+    .await;
+    let mut hit_full = false;
+    for _ in 0..128 {
+        if stuck_tx
+            .try_send(AgentSignal::Crash {
+                agent_name: "stuck".to_string(),
+            })
+            .is_err()
+        {
+            hit_full = true;
+            break;
+        }
+    }
+    assert!(hit_full, "the watcher signal queue never filled");
+
+    publish_with_n(&bus, "Trigger", 1.0).await;
+    wait_for("the worker restart", || {
+        let tracer = &tracer;
+        async move {
+            tracer
+                .captured_log()
+                .iter()
+                .filter(|(name, v)| name == "AgentStarted" && v["agent"] == "worker")
+                .count()
+                >= 2
+        }
+    })
+    .await;
+    publish_with_n(&bus, "Trigger", 1.0).await;
+
+    let start = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(4), system)
+        .await
+        .expect("a full warden signal queue blocked system shutdown")
+        .unwrap();
+    assert!(
+        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
+        "expected RetryLimitExceeded, got {result:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "shutdown exceeded the join limit: {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_child_alive_at_the_trip_is_unregistered() {
+    let src = r#"event Probe
+  n: Number
+
+event Stay
+  n: Number
+
+agent worker
+  subscribe Probe
+  on start
+    spawn child as "kid"
+    emit Probe(n: 1)
+  on Probe(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+agent child
+  subscribe Stay
+  on Stay(n: Number)
+    say "child"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 10s then escalate
+
+system breaker
+  use
+    work: worker
+"#;
+    let tracer = Tracer::with_capture();
+    let runtime = build_system(src, Some(tracer.clone()));
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("the system did not terminate at the retry cap");
+    assert!(
+        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
+        "expected RetryLimitExceeded, got {result:?}"
+    );
+    assert!(
+        instances.read().await.find_all().is_empty(),
+        "a detached child is still in the registry after the error: {:?}",
+        instances.read().await.find_all()
+    );
+    assert_eq!(
+        subscription_count(&bus, "Stay", "child").await,
+        0,
+        "a detached child is still subscribed to the bus after the error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_racing_terminate_and_stop_spawned_leaves_no_registered_instance() {
+    let src = r#"event Stay
+  n: Number
+
+agent alpha
+  subscribe Stay
+  on Stay(n: Number)
+    say "alpha"
+
+system wake
+  use
+    a: alpha
+"#;
+    let mut runtime = build_system(src, Some(Tracer::with_capture()));
+    let lifecycle = runtime.ensure_lifecycle();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+
+    let bus_guard = bus.write().await;
+    let wake = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.rehydrate_or_spawn("a").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    lifecycle.terminate();
+    let stop = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.stop_spawned().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !stop.is_finished(),
+        "stop_spawned returned while a wake was still registering an instance"
+    );
+    drop(bus_guard);
+    tokio::time::timeout(Duration::from_secs(5), stop)
+        .await
+        .expect("stop_spawned timed out")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), wake).await;
+    assert!(
+        registry.read().await.find_all().is_empty(),
+        "the racing wake left an instance registered: {:?}",
+        registry.read().await.find_all()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_snapshot_keeps_the_tripped_state_after_a_slow_stop() {
+    let src = r#"use
+  llm.reason
+
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+agent sibling
+  subscribe Stay
+  on start
+    result = reason "block sync"
+    say result
+
+warden boss
+  manages [worker, sibling]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 1s then escalate
+"#;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, _dropped_rx) = std::sync::mpsc::channel();
+    let (providers, gate) = blocking_sync_provider_registry(entered_tx, dropped_tx);
+    let _release = GateRelease(gate.clone());
+    let program = parse_program(src);
+    let decl = warden_decl(&program, "boss");
+    let tracer = Tracer::with_capture();
+    let snapshots: SharedWardenSnapshots = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let mut runtime = WardedRuntime::new(decl, &program, providers, Some(tracer.clone()))
+        .with_shared_snapshots(snapshots.clone());
+    let bus = runtime.event_bus().clone();
+    runtime.spawn_all().await.unwrap();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the sibling never entered its blocking provider")
+        .unwrap();
+    publish_with_n(&bus, "Trigger", 1.0).await;
+    wait_for("the worker restart", || {
+        let tracer = &tracer;
+        async move {
+            tracer
+                .captured_log()
+                .iter()
+                .filter(|(name, v)| name == "AgentStarted" && v["agent"] == "worker")
+                .count()
+                >= 2
+        }
+    })
+    .await;
+    publish_with_n(&bus, "Trigger", 1.0).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), warden)
+        .await
+        .expect("the warden did not terminate at the retry cap")
+        .unwrap();
+    assert!(
+        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
+        "expected RetryLimitExceeded, got {result:?}"
+    );
+    let snaps = snapshots.read().await;
+    assert_eq!(snaps.len(), 1);
+    assert!(
+        snaps[0].circuit_breaker_tripped,
+        "the terminal snapshot forgot the tripped state: {:?}",
+        *snaps
+    );
+    drop(snaps);
 }

@@ -113,7 +113,7 @@ pub struct InstanceRegistry {
     /// Handles for agents spawned at runtime from inside an agent handler
     /// (fire-and-forget, issue #546). A system run must not end while any of
     /// these is still running, so the spawn site records the handle here.
-    detached: Vec<tokio::task::JoinHandle<()>>,
+    detached: Vec<(Uuid, tokio::task::JoinHandle<()>)>,
 }
 
 /// Thread-safe shared reference to the instance registry.
@@ -139,23 +139,24 @@ impl InstanceRegistry {
     /// Finished handles are pruned first: only `System::start`'s wait loop calls
     /// `detached_running`, so without this a long-lived server (`forge serve`,
     /// one child per request) would grow the list for its whole life.
-    pub fn track_detached(&mut self, handle: tokio::task::JoinHandle<()>) {
-        self.detached.retain(|h| !h.is_finished());
-        self.detached.push(handle);
+    pub fn track_detached(&mut self, instance_id: Uuid, handle: tokio::task::JoinHandle<()>) {
+        self.detached.retain(|(_, h)| !h.is_finished());
+        self.detached.push((instance_id, handle));
     }
 
     /// How many tracked detached spawns are still running. Finished handles
     /// are dropped so the list does not grow for the life of the run.
     pub fn detached_running(&mut self) -> usize {
-        self.detached.retain(|h| !h.is_finished());
+        self.detached.retain(|(_, h)| !h.is_finished());
         self.detached.len()
     }
 
-    /// Abort every tracked detached spawn and return the handles so the
-    /// caller can await their termination when the system stops on an error.
-    pub fn abort_detached(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
+    /// Abort every tracked detached spawn and return its instance id and
+    /// handle so the caller can unregister, unsubscribe and await it when the
+    /// system stops on an error.
+    pub fn abort_detached(&mut self) -> Vec<(Uuid, tokio::task::JoinHandle<()>)> {
         let detached = std::mem::take(&mut self.detached);
-        for handle in &detached {
+        for (_, handle) in &detached {
             handle.abort();
         }
         detached
@@ -424,11 +425,11 @@ mod tests {
             while !finished.is_finished() {
                 tokio::task::yield_now().await;
             }
-            reg.track_detached(finished);
+            reg.track_detached(Uuid::new_v4(), finished);
         }
 
         let running = tokio::spawn(std::future::pending::<()>());
-        reg.track_detached(running);
+        reg.track_detached(Uuid::new_v4(), running);
 
         assert_eq!(reg.detached.len(), 1);
         assert_eq!(reg.detached_running(), 1);
