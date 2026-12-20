@@ -579,12 +579,14 @@ impl SystemRuntime {
     }
 
     /// Start the system: spawn all agents, set up routing, and monitor until completion.
-    /// When the system stops — cleanly or on a terminal runtime error — later
-    /// wakes through the shared lifecycle are rejected.
+    /// Only the terminal runtime-error path rejects later wakes through the
+    /// shared lifecycle; normal completion leaves it open.
     pub async fn start(mut self) -> Result<(), RuntimeError> {
         let lifecycle = self.ensure_lifecycle();
         let result = self.start_runtime(lifecycle.clone()).await;
-        lifecycle.terminate();
+        if result.is_err() {
+            lifecycle.terminate();
+        }
         result
     }
 

@@ -373,3 +373,40 @@ async fn cli_run_json_retry_limit_exits_one_with_output_and_summary() {
     assert!(summary.contains_key("cost_usd"));
     assert_eq!(summary["warden_events"].as_u64(), Some(2));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_completion_accepts_a_later_wake() {
+    let src = r#"agent alpha
+  on start
+    say "done"
+
+system normal
+  use
+    a: alpha
+"#;
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let mut runtime = SystemRuntime::new(
+        &decl,
+        &program,
+        mock_providers(),
+        Some(Tracer::with_capture()),
+        None,
+    )
+    .expect("system runtime builds");
+    let lifecycle = runtime.ensure_lifecycle();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("normal completion timed out");
+    assert!(result.is_ok(), "normal system run failed: {result:?}");
+    assert!(
+        !lifecycle.is_terminated(),
+        "normal completion must not terminate the lifecycle"
+    );
+    let handle = lifecycle
+        .rehydrate_or_spawn("a")
+        .await
+        .expect("normal completion must still accept a wake");
+    assert_eq!(handle.alias, "a");
+}
