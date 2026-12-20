@@ -10,11 +10,11 @@ use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::agent_lifecycle::{AgentLifecycle, AgentLifecycleError};
 use forge::runtime::confidence::ConfidentValue;
-use forge::runtime::event_bus::EventBus;
+use forge::runtime::event_bus::{EventBus, EventPayload};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::storage::ForgeStorage;
-use forge::runtime::warded::AgentBlueprint;
+use forge::runtime::warded::{AgentBlueprint, WardedRuntime};
 use forge::tracer::Tracer;
 
 fn parse_program(src: &str) -> Program {
@@ -26,6 +26,17 @@ fn mock_providers() -> Arc<ProviderRegistry> {
         ProviderRegistry::from_config(ForgeConfig::default_mock_config())
             .expect("mock provider registry"),
     )
+}
+
+fn warden_decl_for(program: &Program, name: &str) -> forge::ast::WardenDecl {
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Warden(w) if w.name.node == name => Some(w.clone()),
+            _ => None,
+        })
+        .expect("warden decl")
 }
 
 async fn run_with_storage(
@@ -1253,4 +1264,133 @@ agent worker
     let result = agent.dispatch("report", HashMap::new()).await.unwrap();
     let value = result.expect("handler must give a value");
     assert_eq!(format!("{}", value.value), "closed=closed note=");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warded_storage_error_bypasses_escalate_policy() {
+    let tracer = Tracer::with_capture();
+    let src = r#"states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+  on start
+    say "started"
+
+warden boss
+  manages [worker]
+  on crash: escalate, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+"#;
+    let program = parse_program(src);
+    let warden = warden_decl_for(&program, "boss");
+    let mut runtime = WardedRuntime::new(warden, &program, mock_providers(), Some(tracer.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+    // Deterministic injection: corrupt the stored lifecycle value read on
+    // agent construction; the agent task fails with a storage error.
+    storage
+        .store("agent:worker:lifecycle", "not-a-declared-state")
+        .unwrap();
+    runtime.set_storage(storage);
+    runtime.spawn_all().await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), runtime.run())
+        .await
+        .expect("warded run must finish");
+    let err = result.expect_err("storage error must not be absorbed by escalate");
+    assert!(
+        matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:lifecycle"),
+        "expected storage error naming the key, got {err:?}"
+    );
+    assert!(err.to_string().contains("agent:worker:lifecycle"));
+    assert!(
+        !tracer
+            .captured_log()
+            .iter()
+            .any(|(name, value)| name == "ward_action"
+                && value["response"].as_str() == Some("Escalate")),
+        "escalate policy must not run for a storage error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warded_storage_error_on_restart_is_not_restarted_again() {
+    let tracer = Tracer::with_capture();
+    let src = r#"states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+  subscribe Trigger
+  on Trigger
+    say missing_variable
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 3 per 10s then escalate
+"#;
+    let program = parse_program(src);
+    let warden = warden_decl_for(&program, "boss");
+    let mut runtime = WardedRuntime::new(warden, &program, mock_providers(), Some(tracer.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+    runtime.set_storage(storage.clone());
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let registry = runtime.instance_registry().clone();
+    for _ in 0..200 {
+        if !registry.read().await.find_by_name("worker").is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !registry.read().await.find_by_name("worker").is_empty(),
+        "worker must start before the crash"
+    );
+
+    // Deterministic injection: corrupt the stored lifecycle value that the
+    // warden's restart reads.
+    storage
+        .store("agent:worker:lifecycle", "not-a-declared-state")
+        .unwrap();
+    bus.read().await.publish(&EventPayload {
+        event_name: "Trigger".to_string(),
+        args: vec![],
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), runtime.run())
+        .await
+        .expect("warded run must finish");
+    let err = result.expect_err("storage error on restart must end the warded run");
+    assert!(
+        matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:lifecycle"),
+        "expected storage error naming the key, got {err:?}"
+    );
+    let restarts = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, value)| {
+            name == "ward_action" && value["response"].as_str() == Some("Restart")
+        })
+        .count();
+    assert_eq!(
+        restarts, 1,
+        "storage error must not trigger another restart"
+    );
 }

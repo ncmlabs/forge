@@ -556,6 +556,24 @@ impl WardedRuntime {
                         }
                         Ok(Err(runtime_err)) => {
                             self.forget_finished_instance(&instance_id).await;
+                            if matches!(
+                                &runtime_err,
+                                RuntimeError::Storage { .. }
+                                    | RuntimeError::DuplicateAgentState { .. }
+                            ) {
+                                let names: Vec<String> = self.agents.keys().cloned().collect();
+                                if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
+                                    .await
+                                    .is_err()
+                                {
+                                    eprintln!(
+                                        "[warden] {}: stop did not finish within {:?}; continuing to return the storage error",
+                                        self.warden.decl.name.node, STOP_JOIN_LIMIT,
+                                    );
+                                }
+                                self.update_shared_snapshot().await;
+                                return Err(runtime_err);
+                            }
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
