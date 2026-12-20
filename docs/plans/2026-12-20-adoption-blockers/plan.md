@@ -98,3 +98,7 @@ It can close all four reproducers and still overstate what an unattended run gua
 budget is a post-call stop, not a ceiling, and resume restores stored state, not timers or
 unfinished event handling. If adoption needs a strict ceiling or crash-exact continuation, this
 plan is insufficient and that scope must be decided separately.
+
+## Scope change, 2026-12-20
+
+Review showed that stopping every running agent when the retry cap trips needs a single owner for agent tasks, which the runtime does not have. #579 delivers the terminal cap with best-effort stopping; complete cancellation is #613 (approved by the language owner).
