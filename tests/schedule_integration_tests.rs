@@ -484,12 +484,12 @@ fn persist_memory(storage: &SharedStorage, agent_name: &str, review_count: f64, 
         "review_count": {
             "value": { "Number": review_count },
             "confidence": 1.0,
-            "provenance": [],
+            "source": "Deterministic",
         },
         "last_level": {
             "value": { "Text": last_level },
             "confidence": 1.0,
-            "provenance": [],
+            "source": "Deterministic",
         },
     });
     storage
