@@ -165,7 +165,8 @@ fn check_with_source(program: &Program, file: &str, source: Option<&str>) -> Vec
                         let _ = checker.eval_expr(&req.node.condition, &mut state);
                         if let Some(policy) = &req.node.on_fail {
                             if let FailPolicy::Give(expr) = &policy.node {
-                                let value = checker.eval_expr(expr, &mut state);
+                                let mut fail_state = state.clone();
+                                let value = checker.eval_expr(expr, &mut fail_state);
                                 checker.emit_sink_value(&value, expr.span);
                             }
                         }
@@ -3211,6 +3212,18 @@ agent a
   on start
     requires true on fail: give (command "false").stdout
     give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r11_on_fail_give_does_not_flow_into_success_path() {
+        assert_flagged(
+            r#"
+agent a
+  on start(_pipe: Text)
+    requires ((command "false").stdout >> true) on fail: give ("clean" >> "done")
+    give _pipe
 "#,
         );
     }
