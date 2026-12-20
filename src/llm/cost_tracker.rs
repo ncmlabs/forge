@@ -83,6 +83,19 @@ impl CostTracker {
         }
     }
 
+    /// Print the alert threshold warning at most once per tracker (and its
+    /// clones), latched the same way as exhaustion (#602).
+    fn warn_alert_once(&self, spent: f32, budget: f32, pct: u32) {
+        if !self.warned.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[forge] budget warning: ${} spent of ${} ({:.0}%)",
+                format_usd(spent),
+                format_usd(budget),
+                pct
+            );
+        }
+    }
+
     /// Return the latched budget error, if the tracker is exhausted, and emit
     /// the one-time `budget_exceeded` trace event.
     pub fn check_exhausted(&self) -> Result<(), BudgetError> {
@@ -139,13 +152,8 @@ impl CostTracker {
             }
 
             let pct = (new_total / budget_f64 * 100.0) as u32;
-            if pct >= self.alert_at_pct && !self.warned.swap(true, Ordering::SeqCst) {
-                eprintln!(
-                    "[forge] budget warning: ${} spent of ${} ({:.0}%)",
-                    format_usd(new_total_usd),
-                    format_usd(budget),
-                    pct
-                );
+            if pct >= self.alert_at_pct {
+                self.warn_alert_once(new_total_usd, budget, pct);
             }
         }
 
@@ -346,5 +354,20 @@ mod tests {
         let tracker = CostTracker::new(Some(0.0), 80);
         tracker.record_usage(1, 1, 0.0).unwrap();
         assert_eq!(tracker.summary().total_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn alert_warning_latch_is_shared_by_clones() {
+        let tracker = CostTracker::new(Some(10.0), 0);
+        let clone = tracker.clone();
+        tracker.record_usage(0, 0, 0.1).unwrap();
+        assert!(
+            tracker.warned.load(Ordering::SeqCst),
+            "first call crossing the alert threshold latches the warning"
+        );
+        // Further calls on any clone must not re-print it.
+        clone.record_usage(0, 0, 0.1).unwrap();
+        tracker.record_usage(0, 0, 0.1).unwrap();
+        assert!(clone.warned.load(Ordering::SeqCst));
     }
 }
