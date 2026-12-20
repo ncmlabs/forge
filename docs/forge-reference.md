@@ -2449,15 +2449,41 @@ The uncertain checker rejects any code path where a tainted value reaches `give`
 
 ### Deterministic Gate (E150)
 
-`command` / `exec` results carry a second, stricter taint: they are **unchecked** until the body dispatches them. An unchecked result may not reach `give` (including its `with key: value` metadata), an `emit` argument, a `memory` assignment or index, the prompt of a `reason` / `classify`, or an argument of a task or function call -- that is error **E150** (``command result 'x' (line 4) used before checking 'x.success'``). The message names the variable the origin was first bound to and its line, so an earlier result stays distinguishable from a later rebinding. The rule exists because a failed command must never be reinterpreted as success by an oracle verdict (#431).
+`command` / `exec` results carry a second, stricter taint: they are **unchecked** until the body dispatches them. An unchecked result may not reach `give` (including its `with key: value` metadata), the expression of an `is`-bodied task, an `on fail: give` expression, an `emit` argument (including a session hook's `emit`), a `memory` assignment value or index, a `reason` prompt, a `classify` input, an argument of a task/function/flow call (including `_pipe`), a `spawn` alias or expression-valued option, or leave a flow stage with pending bindings -- that is error **E150**. The rule exists because a failed command must never be reinterpreted as success by an oracle verdict (#431).
 
-What clears the gate depends on what the binding actually is at runtime:
+The checker tracks two independent pieces per value: `pending`, the set of unchecked result tokens, and `direct`, the token of a direct syntactic binding. Tokens are `Current(site)` for a result produced by this execution path and `Historical(site)` for a result carried around a loop back-edge; a site is the foreground `command` / `exec` expression's source span. Every foreground `command` / `exec` node creates a `Current(site)` token wherever it appears. Only `name = <command or exec expression>` (parentheses stripped) gives `name.direct = Current(site)`; every other binding -- aliases, fields, templates, loop variables, pattern names, `_pipe`, and the spawn result -- copies `pending` and sets `direct` to `None`.
 
-| Dispatch | `command` record | `exec` (`Text`) | `command ... background true` handle |
-|----------|------------------|-----------------|--------------------------------------|
-| `if x.success`, `if x.exit_code != 0`, or the same in an `else if` | clears -- the deterministic verdict; counts for both branches and for every statement after the `if` | **not a gate**: `exec` returns `Text`, so these fields do not exist (#507) | **not a gate**: a handle has no such fields; inspect it with `command.status` |
-| `match x.exit_code` | clears | not a gate (#507) | not a gate |
-| `when x.sure` / `.unsure` / `.unreliable` | clears -- `command` derives confidence from the exit status (0.9 on exit 0, 0.3 otherwise), so `.sure` (threshold 0.8) is exactly `success` | clears -- the only gate for `exec` | clears |
+Bindings use one flat map of visible names. A binding whose name already exists outside a loop iteration, match arm or pipe stage overwrites it and the overwrite survives, matching the runtime. A name that was new inside one of those scopes is removed by the runtime at scope exit, but the checker keeps its last abstract value; this is a sound over-approximation because reading the name before it is rebound is already a runtime error, and rebinding replaces the kept value. Paths on which a loop body or match arm did not run use the state from before the construct.
+
+Only these forms are gates, and only when the subject is a name whose value has `direct = Some(t)` with `t` a `Current` token:
+
+- `if x.success`, `if not x.success`, or either parenthesised;
+- `x.success == <bool literal>` (either operand order);
+- `x.exit_code == <number literal>` or `x.exit_code != <number literal>` (either operand order);
+- `match x.success` or `match x.exit_code`;
+- `when x.sure` / `.unsure` / `.unreliable` / `.conflicted` (including the threshold form) for a direct `command` or `exec` binding;
+- the pipe form `x >> _pipe.success` / `x >> _pipe.exit_code` with the same wrappers.
+
+`.success` / `.exit_code` gates require a foreground `command` record; `exec` returns `Text` and is gated only by confidence dispatch. A background `command ... background true` handle is exempt from E150. There is **no** gate from `and` / `or` boolean combinations, `try`/`or`, templates, calls, aliases, a value with `direct = None`, a `Historical` token, or a `requires` condition.
+
+| Gate form | Direct `command` | Direct `exec` |
+|---|---|---|
+| `if` / `else if` `.success` / `.exit_code` forms | clears | not a gate (#507) |
+| `match` `.success` / `.exit_code` | clears | not a gate (#507) |
+| `when` confidence dispatch | clears | clears |
+| pipe `x >> _pipe.success` / `.exit_code` | clears | not a gate |
+
+A gate evaluates its condition (checking nested sinks), then removes the gated token from `pending` in every value in the state, leaves `direct` untouched, and continues to all successors. In `if` / `else if` and `when`, clauses are evaluated in order on the false path of the previous clause, so a later clause's gate applies to its own branch and everything after it, never to an earlier branch. A `match` gate applies to the subject once before the arms, including the no-match path. A gate inside a branch applies only to that branch before the join.
+
+`give` ends the path, so a returned path does not enter later joins. An `if` or `when` without `else` has an implicit fall-through path. A `match` has a no-match path equal to the state after the subject unless an arm is a wildcard `_` or a bare binding pattern. Joining paths unions `pending`; `direct` is `Some(t)` only when every incoming path has exactly `Some(t)` (a literal, a missing name, or a different token gives `None`), while a name missing on one path keeps the other path's `pending`.
+
+A `for` loop evaluates its iterable once and assigns the loop variable the iterable's `pending` with `direct = None`. The loop head is the join of the state before the loop and the back-edge state. Before joining a back-edge, every `Current(site)` whose site lies inside the loop body becomes `Historical(site)` in every `pending`, and `direct` is cleared wherever it was that token; `Historical` tokens are never removed by any gate. The loop runs to a stable head, suppresses diagnostics during the fixed-point walks, and emits diagnostics only from the walk over the stable head; after the loop the state is the join of the zero-iteration state and the promoted back-edge state.
+
+A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` from the join of the state before and after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
+
+The roots checked are tasks (`do`, `is` and `if_fails`), pure functions, `fn main`, endpoints, flow stages, agent handlers and `if stuck` bodies. Parameters start with empty values. A flow stage's remaining non-empty bindings are sinks at the stage end because stages export their bindings. For a handler, each `requires` condition is evaluated in order for nested sinks with no gate credit, its `on fail: give <expr>` policy is a sink, and then the body is checked.
+
+The diagnostic names the origin by line and column and, when it has one, the bound variable: ``command result 'x' (line 4, column 9) used before checking 'x.success'``. A `Historical` token adds `from an earlier loop iteration`. Help for a direct `command` origin says ``check x.success right after the command runs``; for `exec` it names confidence dispatch with `when x.sure`; for a `Historical` token it says ``check each result in the iteration that produces it``. The checker never suggests `.success` on a name that is not the direct binding.
 
 ```forge
 task accept_tests
@@ -2470,23 +2496,7 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision.
-
-Unchecked-ness follows the command origin, not the variable name. Every foreground `command` / `exec` node creates an origin wherever it appears (inside parentheses, a field access, a `try`/`or`, a collection or a pipe stage), and value-building expressions -- field access, indexing, templates, constructors, arrays, binary/unary operations, parentheses and both sides of `try`/`or` -- carry the union of their children's origins. A `>>` pipe evaluates left to right, binds `_pipe` to the preceding stage's value for the next stage only, and returns only the last stage's value. Rebinding a name to clean data clears that name only; reusing a variable for a new command creates a new origin without clearing aliases of the old one. Branches join conservatively, the loop variable inherits its iterable's origins in the body state only, and a loop reaches a fixed point so an alias carried into a later iteration stays unchecked. A `match` pattern binding, including constructor sub-patterns, inherits the subject's origins. `spawn` option expressions (including `isolate worktree`) and its alias expression are sinks, and they are evaluated before the spawn result replaces the binding.
-
-A gate is a dispatch on a name bound **directly** to a foreground `command` or `exec` result whose binding carries exactly one origin: `if` / `else if` / `match` reading `.success` or `.exit_code` on a direct foreground `command` binding, or the existing confidence dispatch (`when x.sure` / `.unsure` / `.unreliable`) on a direct `command` or `exec` binding (for `exec`, confidence dispatch is the only gate because `Text` has no `.success` / `.exit_code`). That dispatch clears the origin and every alias derived from it, before or after the alias was created. A gate in an `if` condition counts for both branches and after the `if`; a rendered template never gates (`when report.sure` does not bless a command interpolated into `report`). Two strict cases clear nothing and leave uses as E150: a name that may hold several results (for example rebinding it to a command in one branch) and a gate through an alias of the whole result (`r2 = r; if r2.success` does not gate `r`). Gate each result where it is produced, for example:
-
-```forge
-result = command ["cargo", "test"]
-when result.sure -> give result.stdout
-```
-
-An unchecked `command` or `exec` result must be gated before it is piped into an oracle prompt: `exec "ls -la" >> reason "...{_pipe}"` is E150 until the result is gated, for example:
-
-```forge
-output = exec "ls -la"
-when output.sure -> give output >> reason "List the file count from: {_pipe}"
-```
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 
@@ -2494,6 +2504,7 @@ Limitations of the static rule:
 - Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `session` prompts are not.
 - `transition` statements take no value, so they are never flagged.
 - `command ... background true` handles are exempt from E150 (they are inspected through `command.status`); `when h.sure` on that status is now equivalent to a success check, because background confidence follows the process outcome (#507).
+- A name newly introduced inside a loop iteration, match arm or pipe stage is kept by the checker after that scope even though the runtime removes it; reading it there is only flagged if the runtime would already fail with an undefined variable.
 
 ### Correct Pattern: Taint Cleared via `when`
 
@@ -2686,7 +2697,7 @@ Background `status()` and `output()` confidence follow the process outcome, like
 
 ### Deterministic Gate (E150)
 
-A command result is **unchecked** until the body dispatches it. Using `result.stdout` / `result.stderr` in `give` (including its `with key: value` metadata), in an `emit` argument, in a `memory` assignment or index, in a `reason` / `classify` prompt, or as a task/function argument before the body gates the direct result is error **E150**: ``command result 'result' (line 4) used before checking 'result.success'``. Origins follow fields, templates, constructors, collections, pipe `_pipe`, loop bindings and match patterns; the rule makes the #431 failure mode impossible -- an oracle verdict cannot reinterpret a failed command as success.
+A command result is **unchecked** until the body dispatches it. Using `result.stdout` / `result.stderr` in `give` (including its `with key: value` metadata), in an `is` task body, in an `on fail: give`, in an `emit` argument, in a `memory` assignment or index, in a `reason` / `classify` prompt, or as a task/function/flow argument before the body gates the direct result is error **E150**: ``command result 'result' (line 4, column 9) used before checking 'result.success'``. Pending tokens follow fields, templates, constructors, collections, pipe `_pipe`, loop bindings and match patterns; `Historical` tokens produced in earlier loop iterations are never cleared by a gate and are reported as `from an earlier loop iteration`. The rule makes the #431 failure mode impossible -- an oracle verdict cannot reinterpret a failed command as success.
 
 ```forge
 task run_tests
@@ -2699,7 +2710,7 @@ task run_tests
       give "tests failed: {result.stderr}"
 ```
 
-`if result.success` counts for both branches and for every statement after the `if`, and it also satisfies the `uncertain` gate on the same variable, so `give result.stdout` needs no extra `when result.sure`. The same origin follows aliases of the result (`out = result.stdout`), so gating `result` clears `out` too, but an alias of the whole result is not itself a gate (`r2 = r; if r2.success` clears nothing), a name that may hold several results clears nothing, and a template containing the command output never gates. Passing an unchecked value as an argument to a task or function call is E150 at the call site; the same rule applies to `spawn` options and alias expressions, and `say` of an unchecked value stays allowed.
+`if result.success` counts for both branches and for every statement after the `if`, and it also satisfies the `uncertain` gate on the same variable, so `give result.stdout` needs no extra `when result.sure`. The same token follows aliases of the result (`out = result.stdout`), so gating `result` clears `out` too, but an alias of the whole result is not itself a gate (`r2 = r; if r2.success` clears nothing), a name that may hold several results has `direct = None`, a template containing the command output never gates, and `requires` conditions give no gate credit. Passing an unchecked value as an argument to a task, function or flow call is E150 at the call site; the same rule applies to `spawn` options and alias expressions, and `say` of an unchecked value stays allowed. At the end of a flow stage, every remaining binding with non-empty pending is a sink because stages export their bindings.
 
 An unchecked `command` or `exec` result must be gated before it is piped into an oracle prompt; `exec "ls -la" >> reason "...{_pipe}"` is E150 until the `exec` result is gated:
 
@@ -2708,12 +2719,14 @@ output = exec "ls -la"
 when output.sure -> give output >> reason "List the file count from: {_pipe}"
 ```
 
-The field gate is only valid on a foreground `command` record, because only that value has `.success` / `.exit_code`:
+The field gate is only valid on a foreground `command` record, because only that value has `.success` / `.exit_code`; `if x.success` / `if not x.success` / parenthesised forms, `x.success == <bool literal>`, `x.exit_code == <number literal>` / `!= <number literal>` in either operand order, `match x.success` / `match x.exit_code`, confidence dispatch for a direct `command` or `exec` binding, and the pipe wrappers `x >> _pipe.success` / `x >> _pipe.exit_code` are the only gates. Boolean combinations (`and` / `or`), `try`/`or`, templates, calls, aliases, non-direct values and `requires` conditions never gate.
 
 - `exec` returns `Text`, so `if x.exit_code != 0` on an `exec` binding is a runtime type error and is **not** a gate -- `when x.sure -> ...` is the supported dispatch for `exec`, and the checker reports the binding as unchecked (#507).
 - A `command ... background true` handle has no such fields either; inspect it with `command.status(handle)` (also #507).
+- Bindings use one flat map: loop variables, match pattern names and `_pipe` survive after their scope, and a new name kept by the checker is sound because the runtime would already reject reading it.
+- `give` ends a path, so it does not enter later joins; `if` / `when` without `else` fall through, and a `match` has a no-match path unless covered by `_` or a bare binding arm.
 
-See §17 for the full dispatch table and the limitations of the static rule.
+See §17 for the full domain, gate table, sink list and limitations of the static rule.
 
 ---
 

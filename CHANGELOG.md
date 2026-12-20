@@ -287,24 +287,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- The command gate (E150) now follows the command origin instead of the variable
-  name (#577): aliases of a result or its fields, templates, constructors and
-  collection literals keep the unchecked origin, so `out = check.stdout` cannot
-  launder a failed check into an oracle verdict, and passing an unchecked value
-  to a task or function call is rejected at the call site. Only a dispatch on a
-  name bound directly to a single foreground `command` / `exec` result clears
-  its origin and derived aliases; an alias of the whole result or a name that
-  may hold several results clears nothing, and a template never clears.
-  Rebinding clears only that name, reusing a variable for a new command starts
-  a new origin, branches join conservatively, and loop bodies reach a fixed
-  point; loop variables and `match` pattern bindings inherit origins, `_pipe`
-  stages in `>>` chains resolve stage values, and `spawn` options/aliases are
-  sinks evaluated before the spawn binding. Parenthesised `command` / `exec`
-  expressions, endpoint bodies and agent `if stuck` bodies are checked too.
-  The message names the first bound variable and its source line (or omits the
-  name when the origin is unbound); an `exec` origin points at confidence
-  dispatch with `when x.sure` instead of `.success`. `say` of an unchecked value
-  stays allowed.
+- The command gate (E150) now follows the command origin with a frozen
+  abstract domain (#577): each foreground `command` / `exec` creates a
+  `Current` token, only a direct syntactic binding gets `direct = Some(token)`,
+  and all other bindings keep the pending union with `direct = None`. Only the
+  plain gate forms clear a token: `if x.success` / `not x.success` and their
+  parenthesised forms, `x.success == <bool>`, `x.exit_code == / != <number>`
+  in either operand order, `match x.success` / `x.exit_code`, confidence
+  dispatch for direct `command` / `exec`, and the `x >> _pipe.success` /
+  `_pipe.exit_code` wrappers. Boolean combinations, `try`/`or`, templates,
+  calls, aliases, non-direct values, historical tokens and `requires`
+  conditions never gate. Gates clear pending tokens from every value and are
+  sequenced on the false path for `else if` / `when`; `give` ends a path,
+  branches join conservatively, and `match` has a no-match path unless covered.
+  Loops iterate to a stable head and promote loop-body `Current` tokens to
+  `Historical` on the back-edge (never cleared by gates and reported as
+  `from an earlier loop iteration`). The flat map matches the runtime for
+  overwritten existing names and soundly keeps newly scoped loop/match/`_pipe`
+  names. Expressions thread state through pipes (`_pipe` persists) and
+  `try`/`or`; opaque results still evaluate children for the full sink set
+  (`give`/metadata, `is` body, `on fail: give`, emits, memory value/index,
+  reason/classify, call arguments, spawn alias/options, flow-stage exports).
+  Handler `requires` conditions are evaluated for nested sinks with no gate
+  credit and parameters start empty. Diagnostics now include the origin's line
+  and column, name the bound variable when present, use specific historical and
+  `exec` confidence help, and never suggest `.success` on a non-direct alias.
+  Parenthesised `command` / `exec`, endpoints and `if stuck` bodies are checked
+  too; `say` of an unchecked value stays allowed.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one

@@ -332,7 +332,8 @@ task t
 "#,
         );
         assert!(
-            msgs.iter().any(|m| m.contains("E020") || m.contains("uncertain")),
+            msgs.iter()
+                .any(|m| m.contains("E020") || m.contains("uncertain")),
             "expected E020, got: {msgs:?}"
         );
     }
