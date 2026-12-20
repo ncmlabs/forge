@@ -7,6 +7,7 @@ use std::time::Duration;
 use forge::ast::{FailureType, Program, SystemDecl, TopLevel, WardResponse, WardenDecl};
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
+use forge::runtime::agent::AgentSignal;
 use forge::runtime::executor::RuntimeError;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::warded::SharedWardenSnapshots;
@@ -409,4 +410,84 @@ system normal
         .await
         .expect("normal completion must still accept a wake");
     assert_eq!(handle.alias, "a");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stop_is_bounded_when_the_registry_lock_is_held() {
+    let src = r#"event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 1 per 10s then escalate
+
+system breaker
+  use
+    work: worker
+"#;
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &decl,
+        &program,
+        mock_providers(),
+        Some(tracer.clone()),
+        None,
+    )
+    .expect("system runtime builds");
+    let senders = runtime.collect_signal_senders();
+    let worker_tx = senders
+        .read()
+        .await
+        .get("worker")
+        .cloned()
+        .expect("worker signal sender");
+    let registry = runtime.instance_registry().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tracer
+                .captured_log()
+                .iter()
+                .any(|(name, value)| name == "AgentStarted" && value["agent"] == "worker")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker agent did not start");
+
+    let guard = registry.read().await;
+    worker_tx
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    // STOP_JOIN_LIMIT (2s) + SHUTDOWN_JOIN_LIMIT (3s) + 1s.
+    let result = tokio::time::timeout(Duration::from_secs(6), system)
+        .await
+        .expect("terminal stop was not bounded while the registry lock was held")
+        .unwrap();
+    assert!(
+        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
+        "expected RetryLimitExceeded, got {result:?}"
+    );
+    drop(guard);
 }

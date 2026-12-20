@@ -695,8 +695,18 @@ impl SystemRuntime {
                 match handle.await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        self.stop_system_work(&mut warded_handles, &mut wake_handle)
-                            .await;
+                        if tokio::time::timeout(
+                            SHUTDOWN_JOIN_LIMIT,
+                            self.stop_system_work(&mut warded_handles, &mut wake_handle),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            eprintln!(
+                                "system '{}': stop did not finish within {:?}; continuing to return the error",
+                                self.name, SHUTDOWN_JOIN_LIMIT,
+                            );
+                        }
                         return Err(e);
                     }
                     Err(join_err) => {

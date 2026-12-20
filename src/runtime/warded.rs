@@ -614,7 +614,15 @@ impl WardedRuntime {
             self.warden.decl.name.node, agent_name,
         );
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        self.stop_agents(&names).await;
+        if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "[warden] {}: stop did not finish within {:?}; continuing to return the retry-limit error",
+                self.warden.decl.name.node, STOP_JOIN_LIMIT,
+            );
+        }
         for name in names {
             self.degraded_agents.insert(name);
         }
