@@ -148,13 +148,16 @@ fn check_with_source(program: &Program, file: &str, source: Option<&str>) -> Vec
                 let params = param_names(&d.needs);
                 for stage in &d.stages {
                     let stage_span = stage.span;
+                    let export_names = collect_stage_export_names(&stage.node.body);
                     let state = initial_state(&params);
-                    let old_flow = checker.active_flow_stage;
-                    checker.active_flow_stage = Some(stage_span);
+                    let old_flow = checker.active_flow_stage.replace(FlowStageExports {
+                        span: stage_span,
+                        names: export_names.clone(),
+                    });
                     let normal = checker.check_stmts(&stage.node.body, state);
                     checker.active_flow_stage = old_flow;
                     if let Some(state) = normal {
-                        checker.emit_stage_exports(&state, stage_span);
+                        checker.emit_stage_exports(&state, stage_span, &export_names);
                     }
                 }
             }
@@ -216,8 +219,14 @@ struct Checker<'a> {
     diagnostics: Vec<Diagnostic>,
     reported: HashSet<(usize, usize, Token)>,
     suppress_diagnostics: bool,
-    active_flow_stage: Option<Span>,
+    active_flow_stage: Option<FlowStageExports>,
     try_snapshots: Vec<Vec<State>>,
+}
+
+#[derive(Clone)]
+struct FlowStageExports {
+    span: Span,
+    names: HashSet<String>,
 }
 
 impl<'a> Checker<'a> {
@@ -257,8 +266,8 @@ impl<'a> Checker<'a> {
                     let meta_value = self.eval_expr(&meta.node.value, &mut state);
                     self.emit_sink_value(&meta_value, meta.node.value.span);
                 }
-                if let Some(stage_span) = self.active_flow_stage {
-                    self.emit_stage_exports(&state, stage_span);
+                if let Some(flow) = self.active_flow_stage.clone() {
+                    self.emit_stage_exports(&state, flow.span, &flow.names);
                 }
                 None
             }
@@ -989,11 +998,18 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn emit_stage_exports(&mut self, state: &State, stage_span: Span) {
-        let mut names: Vec<&String> = state.bindings.keys().collect();
+    fn emit_stage_exports(
+        &mut self,
+        state: &State,
+        stage_span: Span,
+        export_names: &HashSet<String>,
+    ) {
+        let mut names: Vec<&String> = export_names.iter().collect();
         names.sort();
         for name in names {
-            self.emit_sink_value(&state.bindings[name], stage_span);
+            if let Some(value) = state.bindings.get(name) {
+                self.emit_sink_value(value, stage_span);
+            }
         }
     }
 
@@ -1119,6 +1135,52 @@ fn body_source_span(body: &[Spanned<Stmt>]) -> Option<Site> {
     let first = body.first()?;
     let end = body.iter().map(|stmt| stmt.span.end).max()?;
     Some((first.span.start, end))
+}
+
+fn collect_stage_export_names(stmts: &[Spanned<Stmt>]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for stmt in stmts {
+        collect_stmt_export_names(stmt, &mut names);
+    }
+    names
+}
+
+fn collect_stmt_export_names(stmt: &Spanned<Stmt>, names: &mut HashSet<String>) {
+    match &stmt.node {
+        Stmt::Bind(name, _) => {
+            names.insert(name.node.clone());
+        }
+        Stmt::Spawn(spawn) => {
+            if let Some(binding) = &spawn.binding {
+                names.insert(binding.node.clone());
+            }
+        }
+        Stmt::IfElse(ie) => {
+            for child in &ie.then_body {
+                collect_stmt_export_names(child, names);
+            }
+            for (_, body) in &ie.else_ifs {
+                for child in body {
+                    collect_stmt_export_names(child, names);
+                }
+            }
+            if let Some(body) = &ie.else_body {
+                for child in body {
+                    collect_stmt_export_names(child, names);
+                }
+            }
+        }
+        Stmt::When(when) => {
+            for clause in &when.clauses {
+                collect_stmt_export_names(&clause.node.body, names);
+            }
+            if let Some(else_clause) = &when.else_body {
+                collect_stmt_export_names(&else_clause.node.body, names);
+            }
+        }
+        Stmt::For(_) | Stmt::Match(_) => {}
+        _ => {}
+    }
 }
 
 // ── Abstract domain operations (R1, R2, R7, R8 gate removal) ────
@@ -3208,6 +3270,63 @@ flow f
     x = command "false"
     out = x.stdout
     give "ok"
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_flow_stage_does_not_export_pipe_bindings() {
+        assert_clean(
+            r#"
+flow f
+  gives Text
+  stage s
+    clean = (command "false").stdout >> "clean"
+    give clean
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_flow_stage_does_not_export_loop_only_bindings() {
+        assert_clean(
+            r#"
+flow f
+  gives Text
+  stage s
+    for i in [1]
+      x = command "false"
+      say x.stdout
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_flow_stage_exports_top_level_binding_sink() {
+        assert_flagged(
+            r#"
+flow f
+  gives Text
+  stage s
+    raw = (command "false").stdout
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn r10_flow_stage_export_sees_loop_overwrite_of_top_level_name() {
+        assert_flagged(
+            r#"
+flow f
+  gives Text
+  stage s
+    out = "clean"
+    for i in [1]
+      x = command "false"
+      out = x.stdout
+    give "done"
 "#,
         );
     }
