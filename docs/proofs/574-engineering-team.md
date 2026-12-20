@@ -17,8 +17,8 @@ bash scripts/proof-engineering-team.sh
 
 The script needs no network and no provider credentials. It pins the mock-only
 `tests/fixtures/engineering_team/mock.config.toml` with `FORGE_CONFIG` for every
-`forge` invocation that does not name its own config (the budget probe pins
-`gaps/budget.config.toml`), unsets `FORGE_APP_CONFIG` (as well as ambient
+`forge` invocation that does not name its own config (the priced budget step
+pins `gaps/budget.config.toml`), unsets `FORGE_APP_CONFIG` (as well as ambient
 `FORGE_MOCK`, `FORGE_BUDGET`, `FORGE_PROVIDER`, `FORGE_TRACE`, `FORGE_OUTPUT` and
 `FORGE_STORAGE_ROOT`), and points `HOME` at an empty temporary directory.
 `src/config.rs` resolves `FORGE_CONFIG`, then `FORGE_APP_CONFIG`, then
@@ -39,18 +39,17 @@ It runs every check twice, each pass in fresh temporary directories that are
 removed on exit, and compares the two passes' observations. It prints one
 `ok <name>` or `FAIL <name>` line per check and exits non-zero with the failed
 check named on any mismatch. `ET_DIR=<dir>` points it at a copy of the fixture
-directory; the default is the checked-in path. The 45-second
-`recovery/retry-cap.steps.txt` check runs in the first pass only, and the second
-pass prints the corresponding skip line.
+directory; the default is the checked-in path. All five step scripts, including
+the now fast `recovery/retry-cap.steps.txt` check, run in both passes.
 
 Expected last line:
 
 ```text
-PROOF OK (96 checks, 2 passes)
+PROOF OK (99 checks, 2 passes)
 ```
 
-Observed run time: about 58 seconds on this checkout (about 45 seconds of that
-is the retry-cap timeout).
+Observed run time: about 16 seconds on this checkout (dominated by the two
+one-second lease timers of the task-board fixture, one per pass).
 
 ## 2. What was built
 
@@ -112,29 +111,39 @@ The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
 | Both packages must be verified before the objective is verified | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `verified=A:A2,B:B1`; objective advances only once both packages are recorded verified | — |
 | Duplicate closeout is rejected | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `completions=1`, `duplicate:1`; explicit completion count plus lifecycle comparison, because a failed `requires` cannot publish an event | — |
 | Cross-publisher ordering and audit bookkeeping | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `ProposedAck` and `ObjectiveVerified` acknowledgements order the exchange; `audit_matches_coordinator=true`; `attempts=A:2,B:1` | — |
-| Claimable task board with first-claim-wins and lease expiry | application logic | `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | Exit 0; `T1` granted to `w1`, rejected for `w2`, then done; `T2` granted to `w2` and its lease expires | — |
-| Gate bypass through alias, parameter and template | gap | `tests/fixtures/engineering_team/gaps/gate-alias.forge`, `tests/fixtures/engineering_team/gaps/gate-parameter.forge` and `tests/fixtures/engineering_team/gaps/gate-template.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run <file> --json` and `forge test <file> --expect <expected>` | `forge check` exits 0 for all three; each run prints `verified` despite the failed command | #577 |
-| Terminal lifecycle state is dropped on restore | gap | `tests/fixtures/engineering_team/recovery/resume.forge` | `forge check tests/fixtures/engineering_team/recovery/resume.forge` and `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` | Check exits 2 with only `W041`; transcript reports `lifecycle_before=waiting` after `CLOSED` and allows `OPENED\|objective=O2`; only the memory guard reports `ALREADY_COMPLETED\|completions=1` | #578 |
-| `max_retries ... then escalate` terminates | gap | `tests/fixtures/engineering_team/recovery/retry-cap.forge` | `bash tests/fixtures/engineering_team/recovery/retry-cap.steps.txt` | `exit=124` (killed by timeout); `restarts_before_the_trip=2`, `terminal_escalations=0`, `probe_cycles_started=3`, `probes_died_retrying=2` | #579 |
-| Configured budget is enforced | gap | `tests/fixtures/engineering_team/gaps/budget.forge` and `tests/fixtures/engineering_team/gaps/budget.config.toml` | `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Exit 0; `data.output` matches `budget.expected.txt`; `cost_usd=0.08399999886751175` against `limit_usd=0.001` (`over_limit=yes`); `warden_events=0`, `budget_actions=0` | #602 |
+| Claimable task board with first-claim-wins and lease expiry | application logic | `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | First `forge run` process: exit 0; `T1` granted to `w1`, rejected for `w2`, then done; `T2` granted to `w2` and its lease expires. Second process with the same storage root restores and reports `ownership=T1:w1:done` and `ownership=T2:w2:expired` without granting again; the lease timer itself is in-process only. | — |
+| Command gate follows a result through aliases, task parameters, templates and loop iterations | language-enforced | `tests/fixtures/engineering_team/gaps/gate-alias.forge`, `tests/fixtures/engineering_team/gaps/gate-parameter.forge` and `tests/fixtures/engineering_team/gaps/gate-template.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge check tests/fixtures/engineering_team/gaps/gate-alias.forge` (same on `gate-parameter.forge` and `gate-template.forge`) and `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run <file> --json` for each file | `forge check` exits 1 with `E150` (`used before checking 'check.success'`) for all three; `forge run --json` exits 1 with `data.blocked=true`, `data.output=[]` and an `E150` diagnostic. Strict rules: a result is checked on the name bound to it, in the iteration that produces it; `requires` gives no gate credit. `gaps/gate-branch.forge` still checks OK and runs to `verified`: it inspects `check.success` but returns `verified` on both branches, so the gate proves inspection, not honesty (application logic). | #577 |
+| Terminal lifecycle state survives restore | language-enforced | `tests/fixtures/engineering_team/recovery/resume.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge check tests/fixtures/engineering_team/recovery/resume.forge` and `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` | Check still exits 2 with only `W041` (destination-only terminal state warning); transcript after `CLOSED` reports `REPORT\|objective=O1\|verified=A2\|completions=1\|lifecycle_before=closed`, rejects `open "O2"` with `ALREADY_OPEN\|lifecycle_before=closed` and `closeout` with `NOT_OPEN\|lifecycle_before=closed` | #578 |
+| `max_retries ... then escalate` is terminal | language-enforced | `tests/fixtures/engineering_team/recovery/retry-cap.forge` | `bash tests/fixtures/engineering_team/recovery/retry-cap.steps.txt` | Exit 1 in under 5 s (the `timeout 10` wrapper does not fire); trace has one `Restart`, one terminal `Escalate`, zero probe cycles; the error envelope names the limit: `warden 'foreman': agent 'worker' failed 2 times within 10s; escalated`. Limit: stopping agents is best-effort (#613). | #579 |
+| Configured budget stops the run | language-enforced | `tests/fixtures/engineering_team/gaps/budget.forge` and `tests/fixtures/engineering_team/gaps/budget.config.toml` | `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Priced config: exit 1, runtime-error envelope `budget exceeded: spent $0.0140 of $0.0010`, `data.output=[]`, `llm_calls=1`, `warden_events=1`, exactly one `budget_exceeded` trace event and one Budget `Escalate` ward action. Plain mock config: exit 0, all six calls, output matches `budget.expected.txt`. Limit: post-call stop on calls FORGE makes itself; sessions and health checks are excluded (#617). | #602 |
 | Recall has a caller-chosen bound | gap | `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt` | Copy to a temporary `.forge` file and `forge check` | Exit 1 with `E001` parse error at `recall "{q}" limit 2` | #604 |
 | Corrected knowledge supersedes the old entry and scope is access control | gap | `tests/fixtures/engineering_team/knowledge/same-scope.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/same-scope.forge --json` | `supersede=none` (both the original and corrected text are returned); `scope=filter` (`project_id` is self-declared, not access control) | #604 |
 | Run usage matches the trace summary and replay spends nothing | CLI summary and accounting | `tests/fixtures/engineering_team/team.forge` | Team command above and `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge test tests/fixtures/engineering_team/team.forge --json` | Fresh run: 5 `llm_response` trace events sum to `tokens_in=25`, `tokens_out=15`, matching `data.summary` `llm_calls=5`, `tokens_in=25`, `tokens_out=15`; replay: `data.summary` reports `llm_calls=5`, `tokens_in=0`, `tokens_out=0`, `cost_usd=0` | — |
 | Cost, confidence and warden actions are attributable per role and attempt | gap | `tests/fixtures/engineering_team/team.forge` and `tests/fixtures/engineering_team/gaps/budget.forge` | Team command above and `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Summary exposes `cost_usd`, `duration_ms`, `llm_calls`, `tokens_in`, `tokens_out` and confidence min/p50; trace carries `prompt_len` only, no agent instance identity or per-agent cost; warden actions are trace-only | #605, #603 |
-| `forge run` keeps agent-state storage | gap | `tests/fixtures/engineering_team/recovery/resume.forge` and `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` and `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | `forge run` restores nothing and writes nothing (`RUN_RESTORED\|objective=\|verified=\|completions=0\|lifecycle_before=waiting` on both runs); the task board and its lease timer live only in-process | #601 |
+| `forge run` keeps and restores agent-state storage | language-enforced when storage is opted into | `tests/fixtures/engineering_team/recovery/resume.forge` and `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` and `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | With `FORGE_STORAGE_ROOT`, the first `forge run` restores stored send state (`RUN_RESTORED\|objective=O1\|verified=A2\|completions=1\|lifecycle_before=closed`), a second `forge run` restores what the first wrote (`RUN_RESTORED\|objective=X1\|verified=X2\|completions=2\|lifecycle_before=closed`), and the task board survives into a second `forge run` process (`ownership=T1:w1:done`, `ownership=T2:w2:expired`). Without a storage root both `forge run` processes start fresh (`RUN_RESTORED\|objective=\|verified=\|completions=0\|lifecycle_before=waiting`). Limit: restores memory and lifecycle only, checks at system start and handler checkpoints, one storage root per process (#615). | #601 |
 
 ## 4. What the language enforced and what the program had to do itself
 
 Enforced by the language or runtime:
 
-- `E150` rejects direct use of an unchecked command result in `reason`, `give`
-  or `emit`.
+- `E150` rejects an unchecked command result in `reason`, `give`, `emit`, a
+  memory update, a task call or a template, including through a copied variable
+  or a loop iteration; a gate must act on the name bound directly to the result,
+  in the iteration that produced it, and `requires` gives no gate credit.
 - `E044` rejects a transition without a lifecycle guard; `E045` rejects an
   undeclared edge when the guard is an exact comparison. A guard the checker
   cannot read is accepted with warning `W040` and checked at run time.
+- A terminal lifecycle state is accepted on restore, while unknown states stay
+  rejected; the checker still warns `W041` when a state has no outgoing edge.
 - One ordered inbox per agent, `retire` shutting an agent down, and a system
   exiting when all agents have retired; system output appears in `--json`.
-- A warden restarts a crashed agent and escalates on the next failure.
+- A warden restarts a crashed agent and escalates on the next failure; a
+  `max_retries ... then escalate` cap ends with one terminal `Escalate` and a
+  retry-limit error. A configured run budget stops paid calls with a budget
+  error and a terminal budget escalation.
+- Opt-in storage restores persistent agent memory and lifecycle state by
+  declaration name across `forge run` and `forge send` processes, including
+  terminal states.
 - `recall` is filtered by `project_id`: another scope does not receive the
   seeded marker.
 
@@ -154,50 +163,27 @@ Left to the program (an author can get any of these wrong):
 
 ## 5. Gaps, ordered by what blocks a real application first
 
-1. **Gate bypass through alias, parameter or template.** Reproducers:
-   `tests/fixtures/engineering_team/gaps/gate-alias.forge`,
-   `tests/fixtures/engineering_team/gaps/gate-parameter.forge`,
-   `tests/fixtures/engineering_team/gaps/gate-template.forge`. Issue: #577.
-   Smallest remedy: propagate unchecked-command taint through binds, call
-   arguments and templates in the command-gate checker. A checked result with a
-   dishonest branch (`tests/fixtures/engineering_team/gaps/gate-branch.forge`)
-   remains application logic.
-2. **Terminal lifecycle state dropped on restore.** Reproducer:
-   `tests/fixtures/engineering_team/recovery/resume.forge`. Issue: #578.
-   Smallest remedy: accept every declared state, including terminal ones, when
-   restoring a lifecycle. The checker already warns `W041` on exactly that kind
-   of state.
-3. **`max_retries ... then escalate` never ends.** Reproducer:
-   `tests/fixtures/engineering_team/recovery/retry-cap.forge`. Issue: #579.
-   Smallest remedy: emit one terminal `Escalate` warden action at the cap and
-   end the run instead of probing the half-open circuit forever.
-4. **`forge run` opens no agent-state storage.** Reproducers:
-   `tests/fixtures/engineering_team/recovery/resume.forge`,
-   `tests/fixtures/engineering_team/gaps/task-board.forge`. Issue: #601.
-   Smallest remedy: wire the existing storage into `forge run` for
-   `memory persistent` agents, lifecycle state and task-board state.
-5. **A configured budget is parsed and never enforced.** Reproducer:
-   `tests/fixtures/engineering_team/gaps/budget.forge` with
-   `tests/fixtures/engineering_team/gaps/budget.config.toml`. Issue: #602. Smallest remedy: connect `[llm.budget]` `max_cost_usd` to dispatch,
-   either refusing calls or publishing a budget failure the warden's
-   `on budget` can handle.
-6. **Warden actions are trace-only.** Reproducers:
+The five closed gaps (#577, #578, #579, #601 and #602) are no longer open;
+their capability rows and remaining limits are in §3 and §6. The open gaps
+that remain are:
+
+1. **Warden actions are trace-only.** Reproducers:
    `tests/fixtures/engineering_team/team.forge` and
    `tests/fixtures/engineering_team/recovery/ladder.forge`. Issue: #603.
    Smallest remedy: publish restart and escalation outcomes as events so a
    coordinator can observe them; today a package that can never pass ends
    without a record and has to be ended from outside.
-7. **Knowledge store discards write errors.** Reproducer: none checked in under
+2. **Knowledge store discards write errors.** Reproducer: none checked in under
    `tests/fixtures/engineering_team/`; see #589 and
    `src/runtime/knowledge_store.rs`. Issue: #589. Smallest remedy: return a
    visible error or warning/trace event from `learn` when the store cannot be
    written.
-8. **Cleanup is skipped on early exits, and aborted agents leave no shutdown
+3. **Cleanup is skipped on early exits, and aborted agents leave no shutdown
    trace.** Reproducer: none checked in under `tests/fixtures/engineering_team/`;
    see #590 and `src/runtime/agent.rs` / `src/runtime/warded.rs`. Issue: #590.
    Smallest remedy: route every agent exit through one cleanup path and trace
    one `AgentShutdown` with a reason for stopped or panicked agents.
-9. **Recall has no caller-chosen bound (the runtime applies a fixed
+4. **Recall has no caller-chosen bound (the runtime applies a fixed
    2,000-token budget), no references and no provenance; a correction leaves
    both versions.** A partial match returns text with reduced confidence; the
    fixture treats anything below `.sure` as a miss, which is application
@@ -206,11 +192,11 @@ Left to the program (an author can get any of these wrong):
    `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt`. Issue:
    #604. Smallest remedy: expose entry identity, revision/source and
    supersession, and add the caller-chosen limit to the grammar and runtime.
-10. **A `pure` function may `emit`.** Reproducer: none checked in under
+5. **A `pure` function may `emit`.** Reproducer: none checked in under
     `tests/fixtures/engineering_team/`; see #593 and
     `src/checker/pure_checker.rs`. Issue: #593. Smallest remedy: reject
     `Stmt::Emit` in `pure_checker`.
-11. **An agent whose turns return a value while its memory stays unchanged
+6. **An agent whose turns return a value while its memory stays unchanged
     is reported stuck, and `nudge` restarts it.** Turns that return nothing do
     not count. Reproducer: none checked in under
     `tests/fixtures/engineering_team/`; the workaround is noted in
@@ -218,21 +204,21 @@ Left to the program (an author can get any of these wrong):
     `src/runtime/agent.rs` and `src/runtime/warded.rs`. Issue: #594. Smallest
     remedy: do not treat unchanged memory alone as stuck, and make `nudge` not
     restart the agent.
-12. **Trace events do not carry agent instance identity or per-agent cost.**
+7. **Trace events do not carry agent instance identity or per-agent cost.**
     Evidence: the trace from `tests/fixtures/engineering_team/team.forge` and
     `tests/fixtures/engineering_team/team.forge.fixtures.json`; `prompt_len` is
     recorded, not prompt content, so "marker not in prompt" is shown from the
     recorded fixture previews. Issue: #605. Smallest remedy: bind agent
     instance and attempt identity, plus cost, to LLM trace events and the run
     summary.
-13. **Replay with `forge test` still needs a configured mock provider.**
+8. **Replay with `forge test` still needs a configured mock provider.**
     Reproducers: `tests/fixtures/engineering_team/verification.forge` and
     `tests/fixtures/engineering_team/team.forge`. Issue: #606. Smallest
     remedy: let a fixture whose calls name `provider: mock` select the mock
     provider on replay without an external config or environment variable; the
     proof pins `ET/mock.config.toml` in `FORGE_CONFIG`, so replay does not need
     `FORGE_MOCK=1`.
-14. **An inbox holds 64 events, and a dropped event is traced but not reported
+9. **An inbox holds 64 events, and a dropped event is traced but not reported
     to the warden.** Evidence: `src/runtime/event_bus.rs`. Issue: #607.
     Smallest remedy: surface `event_delivery_failed` to the warden or fail the
     run, and make the capacity configurable.
@@ -240,10 +226,19 @@ Left to the program (an author can get any of these wrong):
 ## 6. Limits of this proof
 
 - **Mock provider only.** Every run pins `ET/mock.config.toml` (mock-only) with
-  `FORGE_CONFIG`, except the budget probe which pins `budget.config.toml`, and
-  uses deterministic mock responses. Nothing here shows real-model engineering
-  quality, real token savings, latency, or provider isolation; there is no
-  network or credential dependency.
+  `FORGE_CONFIG`, except the first budget step which pins `budget.config.toml`
+  for the priced mock provider and then reruns the program with the plain mock
+  config. All responses are deterministic mock responses. Nothing here shows
+  real-model engineering quality, real token savings, latency, or provider
+  isolation; there is no network or credential dependency.
+- **Remaining limits of the closed gaps.**
+  - **Gate:** a result is checked on the name bound to it, in the iteration
+    that produces it; `requires` gives no gate credit.
+  - **Retry cap:** stops agents best-effort (#613).
+  - **Resume:** restores memory and lifecycle only, checks at system start and
+    handler checkpoints, one storage root per process (#615).
+  - **Budget:** a post-call stop on calls FORGE makes itself; sessions and
+    health checks are excluded (#617).
 - **One worked example.** Objective `O1`, packages `A`/`B`, revisions
   `A1`/`A2`/`B1`, and synthetic IDs cover one path through the design. The
   record's counts are specific to that path. A passing approval of a superseded
@@ -283,31 +278,37 @@ Left to the program (an author can get any of these wrong):
 
 ## 7. Recommendation
 
-- **Deterministic verification gate.** Usable now when the command result is
-  inspected directly with an honest failure branch (`E150` enforces that).
-  Usable with care only if the result is copied into a variable, passed through
-  a task parameter or interpolated into a template: wait for #577 before
-  relying on that path for a false-verification guard.
+- **Deterministic verification gate.** Usable now for direct checks, aliases,
+  task parameters, templates and loop results (`E150` enforces it); a result is
+  checked on the name bound to it, in the iteration that produces it, and
+  `requires` gives no gate credit. The gate proves that the result was
+  inspected, not that the failure branch is honest (`gaps/gate-branch.forge`
+  remains application logic).
 - **Lifecycle and verification bookkeeping.** Usable now with application-owned
   checks for stale revisions, both-package verification and duplicate closeout;
   the runtime enforces guards and edges but not those policies.
 - **Recovery and retries.** Usable now for the `on crash: restart ... after N:
-  escalate` ladder and normal shutdown. Wait for #579 before using
-  `max_retries ... then escalate`. For persistence across processes, wait for
-  #578; do not rely on `forge run` to retain memory, lifecycle or task-board
-  state.
+  escalate` ladder, normal shutdown and `max_retries ... then escalate`, which
+  ends with a retry-limit error; stopping agents is best-effort (#613).
+- **Persistence and resume.** Usable now with opt-in storage
+  (`FORGE_STORAGE_ROOT` or a configured `[storage] root`) for `forge run` and
+  `forge send`, including terminal lifecycle states and task-board state. It
+  restores memory and lifecycle only, checks at system start and handler
+  checkpoints, and allows one storage root per process (#615). Without storage,
+  every run stays fresh.
 - **Knowledge recall.** Usable now as a single-store, single-process filter for
   separate `project_id` scopes, with care: scope is self-declared, not access
   control, corrections return both versions, recall has no bound or provenance,
   and write errors are silent (#589). Keep private scopes isolated outside the
   store until those gaps are addressed.
 - **Cost, confidence and supervision.** Run summaries are usable for mock-run
-  totals and confidence. Treat per-agent/per-attempt attribution as
-  unavailable, budget enforcement as absent (#602), and warden
-  outcomes as trace-only: a coordinator can rely on recovery happening, but
-  not on observing or recording the escalation.
+  totals and confidence. A configured budget stops the run as a post-call stop
+  on calls FORGE makes itself; sessions and health checks are excluded (#617).
+  Per-agent/per-attempt attribution is unavailable, and warden outcomes are
+  trace-only: a coordinator can rely on recovery happening, but not on
+  observing or recording the escalation.
 - **Overall path for a small team.** Usable now for a proof-of-concept team
-  orchestration with deterministic checks and application-owned state; wait
-  for #577, #578, #579 and the storage/knowledge gaps before adopting those
-  paths for a real application that must not present a false verification or
-  lose durable state.
+  orchestration or a real application with deterministic gate strictness,
+  terminal retry caps, opt-in storage/resume and a shared run budget, within
+  the stated limits. The remaining adoption blockers are knowledge provenance
+  and bounds, observable warden outcomes and attribution (#603–#607).
