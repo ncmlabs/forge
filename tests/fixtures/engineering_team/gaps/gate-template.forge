@@ -1,6 +1,5 @@
-# Gate bypass through string interpolation (#577): the failed command's output
-# `CHECK-FAILED-577` reaches the reason prompt via a template, so the reviewer
-# says verified.
+# Command gate (#577): E150 rejects a failed command's output interpolated into
+# a template used in a reason prompt; the template no longer bypasses the gate.
 use
   llm.reason
 

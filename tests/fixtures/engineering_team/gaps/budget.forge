@@ -1,9 +1,7 @@
-# Budget probe (#584): budget.config.toml declares `[llm.budget]` and prices
-# the mock provider, but the parsed limit never reaches dispatch. Six mock calls
-# exceed it many times over and nothing happens: no error, no warden `on budget`
-# action, exit 0. The caller needed the limit wired into the call path — a
-# refusal, or a budget failure published so the warden's `on budget` can fire;
-# today it only reacts to a signal that nothing raises.
+# Budget probe (#602, #584): with budget.config.toml the priced mock provider's
+# first call crosses `[llm.budget].max_cost_usd`, so the run stops with a
+# runtime error and one budget escalation. With the plain mock config the six
+# calls are free and all run.
 
 use
   llm.reason

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# retry-cap (#579, #584) — `max_retries 2 per 10s then escalate` never ends.
+# retry-cap (#579, #584) — `max_retries 2 per 10s then escalate` ends at the cap.
 #
 # Run from the repository root, after `cargo build -q`:
 #   bash tests/fixtures/engineering_team/recovery/retry-cap.steps.txt
 #
-# The worker crashes on every turn. The warden restarts it twice, the group
-# circuit breaker trips at the cap, and the half-open loop then probes forever:
-# one cooldown (half the window, clamped to >= 5s) plus a fixed 10s probe wait
-# per cycle. The run therefore has no terminal state and `timeout` ends it with
-# exit code 124.
+# The worker crashes on every turn. The warden restarts it once, then the second
+# failure reaches the rolling-window cap: one terminal `Escalate` action, a
+# runtime-error envelope naming the retry limit, and exit code 1. The old
+# half-open probe loop is gone, so a `timeout 10` wrapper must not fire. The
+# elapsed time is asserted well under 10s but not printed, so the proof's
+# two-pass observation comparison stays deterministic.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,30 +31,46 @@ export HOME="$WORK/home"
 unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_STORAGE_ROOT FORGE_OUTPUT
 export FORGE_CONFIG="$CFG"
 TRACE="$WORK/trace.txt"
+OUT="$WORK/out.json"
 cd "$WORK"
 
-timeout 45 env FORGE_TRACE=1 "$FORGE" run "$P" >"$TRACE" 2>&1
+start_ms="$(date +%s%3N)"
+timeout 10 env FORGE_TRACE=1 "$FORGE" run "$P" --json >"$OUT" 2>"$TRACE"
 rc=$?
-echo "exit=$rc (124 = killed by timeout; the program never terminates)"
+end_ms="$(date +%s%3N)"
+elapsed_ms=$((end_ms - start_ms))
+echo "exit=$rc"
 
-restarts="$(grep -c '"response":"Restart"' "$TRACE" || true)"
-escalations="$(grep -c '"response":"Escalate"' "$TRACE" || true)"
-cycles="$(grep -c 'half-open recovery' "$TRACE" || true)"
-died="$(grep -c 'died during recovery, retrying' "$TRACE" || true)"
-echo "restarts_before_the_trip=$restarts"
+restarts="$(grep '"event":"ward_action"' "$TRACE" | grep -c '"response":"Restart"' || true)"
+escalations="$(grep '"event":"ward_action"' "$TRACE" | grep -c '"response":"Escalate"' || true)"
+probes="$(grep -c 'half-open recovery\|died during recovery' "$TRACE" || true)"
+echo "restarts=$restarts"
 echo "terminal_escalations=$escalations"
-echo "probe_cycles_started=$cycles"
-echo "probes_died_retrying=$died"
+echo "probe_cycles=$probes"
+
+python3 - "$OUT" <<'PY'
+import json, sys
+
+doc = json.load(open(sys.argv[1]))
+message = doc.get("error", {}).get("message", "")
+expected = "warden 'foreman': agent 'worker' failed 2 times within 10s; escalated"
+print(f"status={doc.get('status')}")
+print(f"error_matches_retry_limit={'yes' if message == expected else 'no'}")
+if doc.get("status") != "error" or message != expected:
+    print(f"unexpected error envelope: {doc.get('error')}")
+    sys.exit(1)
+PY
+envelope_rc=$?
 
 status=0
-[ "$rc" -eq 124 ] || status=1
-[ "$restarts" -eq 2 ] || status=1
-[ "$escalations" -eq 0 ] || status=1
-[ "$cycles" -ge 3 ] || status=1
-[ "$died" -ge 2 ] || status=1
+[ "$rc" -eq 1 ] || status=1
+[ "$restarts" -eq 1 ] || status=1
+[ "$escalations" -eq 1 ] || status=1
+[ "$probes" -eq 0 ] || status=1
+[ "$elapsed_ms" -lt 5000 ] || status=1
+[ "$envelope_rc" -eq 0 ] || status=1
 exit "$status"
 
-# Trace pattern to count: 'died during recovery, retrying', one line per probe
-# that was spawned and died, plus 'half-open recovery' for every cycle started.
-# Expected with the 45s cap: restarts_before_the_trip=2,
-# terminal_escalations=0, probe_cycles_started>=3, probes_died_retrying>=2.
+# Negative control: the old behaviour timed out (exit 124) with no terminal
+# Escalate, so every assertion above fails for it. The elapsed check fails a
+# run that does not end well under 10s even if it eventually exits 1.

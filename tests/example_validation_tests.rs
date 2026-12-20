@@ -10,7 +10,6 @@ use forge::checker;
 use forge::checker::boundary_checker;
 use forge::compose::{self, SourceFile};
 use forge::diagnostic::{Diagnostic, DiagnosticKind};
-use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
 use forge::manifest::ProjectManifest;
 use forge::resolver::{CapabilityRegistry, CheckContext};
@@ -32,6 +31,8 @@ struct ValidationCase {
     check: CheckMode,
     #[serde(default)]
     run: RunMode,
+    /// Expected runtime-error substring for a mock run case (e.g. budget).
+    run_error: Option<String>,
     #[serde(default)]
     merge: bool,
     #[serde(default)]
@@ -374,18 +375,36 @@ async fn run_mock_case(programs: &[forge::ast::Program], case: &ValidationCase) 
         }
         None => forge::config::ForgeConfig::default_mock_config(),
     };
+    let cost_tracker = config.cost_tracker();
     for program in programs {
-        let mut providers = ProviderRegistry::new("mock");
-        providers.register(
-            "mock",
-            Arc::new(MockProvider::new("mock").with_default("mock response")),
-        );
+        let providers = ProviderRegistry::from_config(config.clone()).unwrap_or_else(|e| {
+            panic!(
+                "case `{}` could not build providers from its config: {e}",
+                case.name
+            )
+        });
         let executor = TaskExecutor::new(program.clone(), Arc::new(providers), None)
             .with_config(config.clone())
+            .with_cost_tracker(cost_tracker.clone())
             .with_command_manager(Arc::new(Mutex::new(CommandManager::new())));
-        executor
-            .run()
-            .await
-            .unwrap_or_else(|e| panic!("case `{}` failed mock runtime: {e}", case.name));
+        let outcome = executor.run().await;
+        match (&case.run_error, outcome) {
+            (Some(expected), Err(e)) => {
+                let message = e.to_string();
+                assert!(
+                    message.contains(expected),
+                    "case `{}` expected runtime error containing `{}`, got `{}`",
+                    case.name,
+                    expected,
+                    message
+                );
+            }
+            (Some(expected), Ok(_)) => panic!(
+                "case `{}` expected runtime error containing `{}`, but the run succeeded",
+                case.name, expected
+            ),
+            (None, Err(e)) => panic!("case `{}` failed mock runtime: {e}", case.name),
+            (None, Ok(_)) => {}
+        }
     }
 }
