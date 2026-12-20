@@ -510,14 +510,16 @@ const SPAWN_LIVE: &str = r#"event Kick
 agent worker
   memory persistent
     count: Number
+    marker: Text
   subscribe Kick
   on Kick(n: Number)
-    say "worker kick"
+    say "worker kick marker={memory.marker}"
     retire
 
 agent parent
   on start
     spawn worker as "child"
+      with memory marker: "second"
     emit Kick(n: 1)
 
 system spawn_live
@@ -545,8 +547,16 @@ async fn spawn_of_live_declaration_allowed_without_storage() {
     let (result, outputs) = run_without_storage(SPAWN_LIVE, None).await;
     result.expect("without storage spawning another instance remains allowed");
     assert!(
-        outputs.iter().any(|line| line == "worker kick"),
-        "spawned child must run as before, got {outputs:?}"
+        outputs.iter().any(|line| line == "worker kick marker="),
+        "the bound instance must run without the child marker, got {outputs:?}"
+    );
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|line| line.as_str() == "worker kick marker=second")
+            .count(),
+        1,
+        "only the second (spawned) instance must print the marker, got {outputs:?}"
     );
 }
 
