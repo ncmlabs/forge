@@ -287,6 +287,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The command gate (E150) now follows the command origin instead of the variable
+  name (#577): aliases of a result or its fields, templates, constructors and
+  collection literals keep the unchecked origin, so `out = check.stdout` cannot
+  launder a failed check into an oracle verdict, and passing an unchecked value
+  to a task or function call is rejected at the call site. Dispatch on the
+  origin's `.success` / `.exit_code` or confidence dispatch on the intact result
+  (including a whole-result alias) clears the origin and all its aliases; a
+  template never clears, rebinding clears only that name, reusing a variable
+  for a new command starts a new origin, and branches join conservatively. `say`
+  of an unchecked value stays allowed.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one

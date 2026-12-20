@@ -2472,9 +2472,11 @@ task accept_tests
 
 `if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision.
 
+Unchecked-ness follows the command origin, not the variable name. A binding whose right-hand side reads an unchecked origin -- the result itself, any field of it, inside parentheses, a template/interpolated string, a constructor or a collection literal -- carries the same origin(s). Dispatch on the origin's `.success` / `.exit_code`, or confidence dispatch on the intact result, clears that origin and every alias derived from it, whether the alias was created before or after the gate. An alias of the whole result (`r2 = r`) may be used for that dispatch; a rendered template never clears (`when report.sure` does not bless a command interpolated into `report`). Rebinding a name to clean data clears that name only, and reusing the original variable for a new command creates a new origin without clearing aliases of the old one. Branches join conservatively: an origin cleared on one path only stays unchecked after the join, except that a gate in an `if` condition counts for both branches and after the `if`. An unchecked value passed as an argument to a task or function call is E150 at the call site; `say` of an unchecked value stays allowed.
+
 Limitations of the static rule:
 
-- The taint is not propagated through plain variables or constructors, so `report = TestReport(failures: tests.stdout)` followed by `classify report.failures` is not flagged.
+- Propagation is coarse: field-sensitive collection analysis, callee summaries and memory provenance are not tracked, so passing an unchecked value into a task flags the call site but the task's own body is not analysed against that caller's origin.
 - Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `session` prompts are not.
 - `transition` statements take no value, so they are never flagged.
 - `command ... background true` handles are exempt from E150 (they are inspected through `command.status`); `when h.sure` on that status is now equivalent to a success check, because background confidence follows the process outcome (#507).
@@ -2683,7 +2685,7 @@ task run_tests
       give "tests failed: {result.stderr}"
 ```
 
-`if result.success` counts for both branches and for every statement after the `if`, and it also satisfies the `uncertain` gate on the same variable, so `give result.stdout` needs no extra `when result.sure`.
+`if result.success` counts for both branches and for every statement after the `if`, and it also satisfies the `uncertain` gate on the same variable, so `give result.stdout` needs no extra `when result.sure`. The same origin follows aliases of the result (`out = result.stdout`, `r2 = result`); dispatching on `r2.success` (or `when r2.sure`, since `r2` is the intact whole result) clears `out` too, while a template containing the command output never clears. Passing an unchecked value as an argument to a task or function call is E150 at the call site; `say` of an unchecked value stays allowed.
 
 The field gate is only valid on a foreground `command` record, because only that value has `.success` / `.exit_code`:
 

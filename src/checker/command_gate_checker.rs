@@ -3,7 +3,7 @@
 // until the body dispatches it, no oracle may decide in its place (#431).
 // Dataflow tracking mirrors `uncertain_checker`, with a different taint.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Expr, Program, Spanned, Stmt, TaskBody, TemplatePart, TopLevel};
 use crate::diagnostic::Diagnostic;
@@ -40,138 +40,278 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
 
 // ── Unchecked tracking ──────────────────────────────────────────
 
+/// A command result is tracked by origin, not by the variable name that holds
+/// it: `out = check.stdout` keeps the origin created by `check = command ...`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OriginKind {
+    /// Foreground `command`: exposes `.success` / `.exit_code`.
+    CommandRecord,
+    /// `exec`: returns `Text`; only confidence dispatch clears it.
+    Exec,
+}
+
+#[derive(Clone, Debug)]
+struct Origin {
+    name: String,
+    kind: OriginKind,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BindingInfo {
+    /// Active unchecked origins that flow into this value.
+    origins: HashSet<usize>,
+    /// Set when the value is the whole command/exec result itself (or an alias
+    /// of one), so confidence dispatch on this name is a real gate.
+    intact: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct State {
+    bindings: HashMap<String, BindingInfo>,
+    /// Origins not yet cleared in this path.
+    active: HashSet<usize>,
+}
+
 fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let mut unchecked: HashSet<String> = HashSet::new();
-    // Names bound from a foreground `command` record: only these expose
-    // `.success` / `.exit_code`, so only these can be gated by reading them.
-    let mut records: HashSet<String> = HashSet::new();
+    let mut state = State::default();
+    let mut origins: Vec<Origin> = Vec::new();
 
     for stmt in stmts {
-        check_stmt(stmt, &mut unchecked, &mut records, file, diagnostics);
+        check_stmt(stmt, &mut state, &mut origins, file, diagnostics);
     }
 }
 
 fn check_stmt(
     stmt: &Spanned<Stmt>,
-    unchecked: &mut HashSet<String>,
-    records: &mut HashSet<String>,
+    state: &mut State,
+    origins: &mut Vec<Origin>,
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match &stmt.node {
         Stmt::Bind(name, expr) => {
-            match command_binding(expr) {
+            check_call_sites(expr, state, origins, file, diagnostics);
+            check_oracle_prompts(expr, state, origins, file, diagnostics);
+            let name_str = name.node.clone();
+            // Evaluate the right-hand side before replacing the previous
+            // binding of this name.
+            let binding = match command_binding(expr) {
                 Some(Binding::CommandRecord) => {
-                    unchecked.insert(name.node.clone());
-                    records.insert(name.node.clone());
-                }
-                Some(Binding::Exec) => {
-                    unchecked.insert(name.node.clone());
-                    records.remove(&name.node);
-                }
-                // Background handles are checked through `command.status`.
-                Some(Binding::BackgroundHandle) => {
-                    unchecked.remove(&name.node);
-                    records.remove(&name.node);
-                }
-                None => {
-                    // Reassignment to anything else clears the gate.
-                    unchecked.remove(&name.node);
-                    records.remove(&name.node);
-                    // An oracle verdict must not be built on a raw command
-                    // result: that is the #431 shape.
-                    if matches!(expr.node, Expr::Reason(_) | Expr::Classify(_)) {
-                        gate_expr(expr, unchecked, file, diagnostics);
+                    let id = new_origin(origins, &name_str, OriginKind::CommandRecord);
+                    state.active.insert(id);
+                    BindingInfo {
+                        origins: [id].into_iter().collect(),
+                        intact: Some(id),
                     }
                 }
-            }
+                Some(Binding::Exec) => {
+                    let id = new_origin(origins, &name_str, OriginKind::Exec);
+                    state.active.insert(id);
+                    BindingInfo {
+                        origins: [id].into_iter().collect(),
+                        intact: Some(id),
+                    }
+                }
+                // Background handles are checked through `command.status`.
+                Some(Binding::BackgroundHandle) => BindingInfo::default(),
+                None => {
+                    let mut set = HashSet::new();
+                    collect_value_origins(expr, state, origins.as_slice(), &mut set);
+                    BindingInfo {
+                        origins: set,
+                        intact: intact_alias_origin(expr, state),
+                    }
+                }
+            };
+            state.bindings.insert(name_str, binding);
         }
         Stmt::Give(expr, metas) => {
-            gate_expr(expr, unchecked, file, diagnostics);
+            check_call_sites(expr, state, origins, file, diagnostics);
+            check_oracle_prompts(expr, state, origins, file, diagnostics);
+            emit_sink_origins(expr, expr, state, origins, file, diagnostics);
             // `give "ok" with detail: x.stdout` promotes the metadata too.
             for meta in metas {
-                gate_expr(&meta.node.value, unchecked, file, diagnostics);
+                let value = &meta.node.value;
+                check_call_sites(value, state, origins, file, diagnostics);
+                check_oracle_prompts(value, state, origins, file, diagnostics);
+                emit_sink_origins(value, value, state, origins, file, diagnostics);
             }
         }
         Stmt::Emit(_name, args) => {
             for arg in args {
-                gate_expr(&arg.node.value, unchecked, file, diagnostics);
+                let value = &arg.node.value;
+                check_call_sites(value, state, origins, file, diagnostics);
+                check_oracle_prompts(value, state, origins, file, diagnostics);
+                emit_sink_origins(value, value, state, origins, file, diagnostics);
             }
         }
         Stmt::MemoryUpdate(_field, _index, value) => {
             // `memory.out = x.stdout` and `memory.out[i] = x.stdout` both store
             // the value for later decisions.
-            gate_expr(value, unchecked, file, diagnostics);
+            check_call_sites(value, state, origins, file, diagnostics);
+            check_oracle_prompts(value, state, origins, file, diagnostics);
+            emit_sink_origins(value, value, state, origins, file, diagnostics);
         }
         Stmt::When(when) => {
-            // `when x.sure` / `.unsure` / `.unreliable` on the command result
-            // itself is a deterministic exit-status check, not an oracle
-            // guess: `command` sets confidence 0.9 on exit 0 and 0.3
-            // otherwise, so `.sure` (threshold 0.8) is exactly `success` and
-            // the failure path lands in `.unsure` / `else`. For `exec`
-            // (returns Text, no `.success` field) the same dispatch is the
-            // only available gate. Either way the branch is on the command's
-            // own verdict, so it clears the gate.
+            // `when x.sure` / `.unsure` / `.unreliable` on the intact command
+            // result (or an alias of the whole result) is the confidence gate.
+            // A rendered template is not a result and never clears.
             for clause in &when.clauses {
-                unchecked.remove(&clause.node.predicate.node.subject.node);
+                let subject = &clause.node.predicate.node.subject.node;
+                clear_confidence_dispatch(subject, state);
             }
+            let baseline = state.clone();
+            let mut branches = Vec::new();
             for clause in &when.clauses {
-                check_stmt(&clause.node.body, unchecked, records, file, diagnostics);
+                let mut branch = baseline.clone();
+                check_stmt(&clause.node.body, &mut branch, origins, file, diagnostics);
+                branches.push(branch);
             }
             if let Some(else_clause) = &when.else_body {
+                let mut branch = baseline.clone();
                 check_stmt(
                     &else_clause.node.body,
-                    unchecked,
-                    records,
+                    &mut branch,
+                    origins,
                     file,
                     diagnostics,
                 );
+                branches.push(branch);
+            } else {
+                branches.push(baseline);
             }
+            *state = join_states(branches);
         }
         Stmt::Match(m) => {
             // A branch on `.success` / `.exit_code` is the deterministic gate.
+            check_call_sites(&m.subject, state, origins, file, diagnostics);
+            check_oracle_prompts(&m.subject, state, origins, file, diagnostics);
             let mut reads = HashSet::new();
-            collect_gate_reads(&m.subject, records, &mut reads);
-            for name in reads {
-                unchecked.remove(&name);
+            collect_gate_origins(&m.subject, state, origins, &mut reads);
+            for id in reads {
+                state.active.remove(&id);
             }
+            let baseline = state.clone();
+            let mut branches = Vec::new();
             for arm in &m.arms {
-                check_stmt(&arm.node.body, unchecked, records, file, diagnostics);
+                let mut branch = baseline.clone();
+                check_stmt(&arm.node.body, &mut branch, origins, file, diagnostics);
+                branches.push(branch);
             }
+            *state = if branches.is_empty() {
+                baseline
+            } else {
+                join_states(branches)
+            };
         }
         Stmt::IfElse(ie) => {
             // The gate counts for both branches and for every statement
             // after the `if`, so clear before walking any body.
+            check_call_sites(&ie.condition, state, origins, file, diagnostics);
+            check_oracle_prompts(&ie.condition, state, origins, file, diagnostics);
             let mut reads = HashSet::new();
-            collect_gate_reads(&ie.condition, records, &mut reads);
+            collect_gate_origins(&ie.condition, state, origins, &mut reads);
             for (cond, _) in &ie.else_ifs {
-                collect_gate_reads(cond, records, &mut reads);
+                check_call_sites(cond, state, origins, file, diagnostics);
+                check_oracle_prompts(cond, state, origins, file, diagnostics);
+                collect_gate_origins(cond, state, origins, &mut reads);
             }
-            for name in reads {
-                unchecked.remove(&name);
+            for id in reads {
+                state.active.remove(&id);
             }
-            for s in &ie.then_body {
-                check_stmt(s, unchecked, records, file, diagnostics);
+            let baseline = state.clone();
+            let mut branches = Vec::new();
+            {
+                let mut branch = baseline.clone();
+                for s in &ie.then_body {
+                    check_stmt(s, &mut branch, origins, file, diagnostics);
+                }
+                branches.push(branch);
             }
             for (_cond, body) in &ie.else_ifs {
+                let mut branch = baseline.clone();
                 for s in body {
-                    check_stmt(s, unchecked, records, file, diagnostics);
+                    check_stmt(s, &mut branch, origins, file, diagnostics);
                 }
+                branches.push(branch);
             }
             if let Some(body) = &ie.else_body {
+                let mut branch = baseline.clone();
                 for s in body {
-                    check_stmt(s, unchecked, records, file, diagnostics);
+                    check_stmt(s, &mut branch, origins, file, diagnostics);
                 }
+                branches.push(branch);
+            } else {
+                branches.push(baseline);
             }
+            *state = join_states(branches);
         }
         Stmt::For(f) => {
+            check_call_sites(&f.iterable, state, origins, file, diagnostics);
+            let baseline = state.clone();
+            let mut body = baseline.clone();
             for s in &f.body {
-                check_stmt(s, unchecked, records, file, diagnostics);
+                check_stmt(s, &mut body, origins, file, diagnostics);
             }
+            *state = join_states(vec![baseline, body]);
         }
-        // `say` is not a decision, and `transition` takes no value.
+        Stmt::Say(expr) | Stmt::ExprStmt(expr) => {
+            // `say` is not a decision: it may print an unchecked value, but
+            // arguments passed to a task/function call are still gated.
+            check_call_sites(expr, state, origins, file, diagnostics);
+            check_oracle_prompts(expr, state, origins, file, diagnostics);
+        }
+        // `transition` takes no value.
         _ => {}
     }
+}
+
+fn new_origin(origins: &mut Vec<Origin>, name: &str, kind: OriginKind) -> usize {
+    let id = origins.len();
+    origins.push(Origin {
+        name: name.to_string(),
+        kind,
+    });
+    id
+}
+
+/// Conservative join of branch states: an origin is cleared after the join
+/// only when every path cleared it; a name is unchecked if any path made it
+/// unchecked.
+fn join_states(states: Vec<State>) -> State {
+    let mut iter = states.into_iter();
+    let Some(first) = iter.next() else {
+        return State::default();
+    };
+    iter.fold(first, |a, b| join_two_states(&a, &b))
+}
+
+fn join_two_states(a: &State, b: &State) -> State {
+    let active = a.active.union(&b.active).copied().collect();
+    let mut names: HashSet<&String> = HashSet::new();
+    names.extend(a.bindings.keys());
+    names.extend(b.bindings.keys());
+    let mut bindings = HashMap::new();
+    for name in names {
+        let ab = a.bindings.get(name);
+        let bb = b.bindings.get(name);
+        let mut origins = HashSet::new();
+        if let Some(info) = ab {
+            origins.extend(info.origins.iter().copied());
+        }
+        if let Some(info) = bb {
+            origins.extend(info.origins.iter().copied());
+        }
+        let intact = match (
+            ab.and_then(|info| info.intact),
+            bb.and_then(|info| info.intact),
+        ) {
+            (Some(x), Some(y)) if x == y => Some(x),
+            _ => None,
+        };
+        bindings.insert(name.clone(), BindingInfo { origins, intact });
+    }
+    State { bindings, active }
 }
 
 /// How a `command`/`exec` expression binds: `None` for anything else.
@@ -216,35 +356,191 @@ fn base_name(expr: &Spanned<Expr>) -> Option<&str> {
     }
 }
 
-/// Report every unchecked command result referenced by `expr`.
-fn gate_expr(
+/// Collect the active unchecked origins whose values flow into `expr`.
+/// Calls and oracle results are opaque (no callee summaries, and an oracle
+/// verdict is a new value), but their arguments/prompts are checked separately.
+fn collect_value_origins(
     expr: &Spanned<Expr>,
-    unchecked: &HashSet<String>,
-    file: &str,
-    diagnostics: &mut Vec<Diagnostic>,
+    state: &State,
+    origins: &[Origin],
+    out: &mut HashSet<usize>,
 ) {
-    let mut names = Vec::new();
-    collect_unchecked_refs(expr, unchecked, &mut names);
-    for name in names {
-        emit_gate_error(&name, expr, file, diagnostics);
+    match &expr.node {
+        Expr::Ident(name) => {
+            if let Some(info) = state.bindings.get(name) {
+                for id in &info.origins {
+                    if state.active.contains(id) && *id < origins.len() {
+                        out.insert(*id);
+                    }
+                }
+            }
+        }
+        Expr::FieldAccess(inner, _)
+        | Expr::GlobAccess(inner)
+        | Expr::Paren(inner)
+        | Expr::UnaryOp(_, inner) => collect_value_origins(inner, state, origins, out),
+        Expr::Template(parts) => {
+            for part in parts {
+                if let TemplatePart::Interp(e) | TemplatePart::RawInterp(e) = &part.node {
+                    collect_value_origins(e, state, origins, out);
+                }
+            }
+        }
+        Expr::Constructor(c) => {
+            for arg in &c.args {
+                collect_value_origins(&arg.node.value, state, origins, out);
+            }
+        }
+        Expr::ArrayLit(items) | Expr::Compose(items) | Expr::FanOut(items) => {
+            for item in items {
+                collect_value_origins(item, state, origins, out);
+            }
+        }
+        Expr::Index(a, b) | Expr::BinOp(a, _, b) | Expr::TryOr(a, b) => {
+            collect_value_origins(a, state, origins, out);
+            collect_value_origins(b, state, origins, out);
+        }
+        Expr::MethodCall(recv, _, _) => collect_value_origins(recv, state, origins, out),
+        // Calls, oracle calls, commands, sessions and literals carry no
+        // command origin into their result.
+        _ => {}
     }
 }
 
-fn collect_unchecked_refs(
+/// The origin id when `expr` is the intact whole result or an alias of one.
+fn intact_alias_origin(expr: &Spanned<Expr>, state: &State) -> Option<usize> {
+    match &expr.node {
+        Expr::Ident(name) => state
+            .bindings
+            .get(name)
+            .and_then(|info| info.intact)
+            .filter(|id| state.active.contains(id)),
+        Expr::Paren(inner) => intact_alias_origin(inner, state),
+        _ => None,
+    }
+}
+
+fn clear_confidence_dispatch(subject: &str, state: &mut State) {
+    let intact = state.bindings.get(subject).and_then(|info| info.intact);
+    if let Some(id) = intact {
+        state.active.remove(&id);
+    }
+}
+
+/// Collect origins gated by a `.success` / `.exit_code` read on an intact
+/// foreground command record (or an alias of the whole result).
+fn collect_gate_origins(
     expr: &Spanned<Expr>,
-    unchecked: &HashSet<String>,
-    out: &mut Vec<String>,
+    state: &State,
+    origins: &[Origin],
+    out: &mut HashSet<usize>,
 ) {
-    match base_name(expr) {
-        Some(name) => {
-            if unchecked.contains(name) && !out.iter().any(|n| n == name) {
-                out.push(name.to_string());
+    if let Expr::FieldAccess(inner, field) = &expr.node {
+        if field.node == "success" || field.node == "exit_code" {
+            if let Some(id) = intact_command_record_origin(inner, state, origins) {
+                out.insert(id);
             }
         }
-        None => walk_children(expr, &mut |child| {
-            collect_unchecked_refs(child, unchecked, out)
-        }),
     }
+    walk_children(expr, &mut |child| {
+        collect_gate_origins(child, state, origins, out)
+    });
+}
+
+fn intact_command_record_origin(
+    expr: &Spanned<Expr>,
+    state: &State,
+    origins: &[Origin],
+) -> Option<usize> {
+    match &expr.node {
+        Expr::Ident(name) => {
+            let id = state.bindings.get(name)?.intact?;
+            if state.active.contains(&id)
+                && origins
+                    .get(id)
+                    .is_some_and(|origin| origin.kind == OriginKind::CommandRecord)
+            {
+                Some(id)
+            } else {
+                None
+            }
+        }
+        Expr::Paren(inner) => intact_command_record_origin(inner, state, origins),
+        _ => None,
+    }
+}
+
+fn collect_expr_origins(expr: &Spanned<Expr>, state: &State, origins: &[Origin]) -> Vec<usize> {
+    let mut set = HashSet::new();
+    collect_value_origins(expr, state, origins, &mut set);
+    let mut ids: Vec<usize> = set.into_iter().collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn emit_sink_origins(
+    value: &Spanned<Expr>,
+    span: &Spanned<Expr>,
+    state: &State,
+    origins: &[Origin],
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for id in collect_expr_origins(value, state, origins) {
+        emit_gate_error(&origins[id].name, span, file, diagnostics);
+    }
+}
+
+/// An unchecked value passed as an argument to a task or function call is
+/// E150 at the call site.
+fn check_call_sites(
+    expr: &Spanned<Expr>,
+    state: &State,
+    origins: &[Origin],
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match &expr.node {
+        Expr::Call(c) => {
+            for arg in &c.args {
+                emit_sink_origins(&arg.node.value, expr, state, origins, file, diagnostics);
+            }
+        }
+        Expr::MethodCall(_, _, args)
+        | Expr::CommandMethod(_, args)
+        | Expr::SessionMethod(_, args) => {
+            for arg in args {
+                emit_sink_origins(&arg.node.value, expr, state, origins, file, diagnostics);
+            }
+        }
+        _ => {}
+    }
+    walk_children(expr, &mut |child| {
+        check_call_sites(child, state, origins, file, diagnostics)
+    });
+}
+
+/// Oracle prompts are sinks: an unchecked value may not reach `reason` or
+/// `classify`.
+fn check_oracle_prompts(
+    expr: &Spanned<Expr>,
+    state: &State,
+    origins: &[Origin],
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match &expr.node {
+        Expr::Reason(r) => {
+            emit_sink_origins(&r.prompt, expr, state, origins, file, diagnostics);
+        }
+        Expr::Classify(c) => {
+            emit_sink_origins(&c.input, expr, state, origins, file, diagnostics);
+        }
+        _ => {}
+    }
+    walk_children(expr, &mut |child| {
+        check_oracle_prompts(child, state, origins, file, diagnostics)
+    });
 }
 
 /// Collect names of unchecked command records whose `.success` / `.exit_code`
@@ -633,6 +929,249 @@ task t
     match x.exit_code
       ok -> give x.stdout
       _ -> give "tests failed"
+"#,
+        );
+    }
+
+    #[test]
+    fn alias_of_field_then_oracle_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    out = x.stdout
+    v = reason "judge {out}"
+    when v.sure -> give v
+    else -> give "unknown"
+"#,
+        );
+    }
+
+    #[test]
+    fn alias_of_whole_result_then_oracle_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    r2 = x
+    give r2.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn alias_created_before_gate_used_after_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    out = x.stdout
+    if x.success
+      say "green"
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn gate_through_alias_of_whole_result_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    r2 = x
+    out = x.stdout
+    when r2.sure -> give out
+    else -> give "unknown"
+"#,
+        );
+    }
+
+    #[test]
+    fn template_bound_to_name_then_oracle_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    report = "result: {x.stdout}"
+    v = reason "judge {report}"
+    when v.sure -> give v
+    else -> give "unknown"
+"#,
+        );
+    }
+
+    #[test]
+    fn when_on_template_does_not_clear() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    report = "result: {x.stdout}"
+    when report.sure -> give report
+    else -> give "unknown"
+"#,
+        );
+    }
+
+    #[test]
+    fn unchecked_call_argument_is_flagged() {
+        assert_flagged(
+            r#"
+task relay
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    relayed = relay(x.stdout)
+    give relayed
+"#,
+        );
+    }
+
+    #[test]
+    fn checked_call_argument_is_clean() {
+        assert_clean(
+            r#"
+task relay
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    if x.success
+      say "ok"
+    relayed = relay(x.stdout)
+    give relayed
+"#,
+        );
+    }
+
+    #[test]
+    fn say_of_alias_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    out = x.stdout
+    say out
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn reassigning_alias_to_literal_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    out = x.stdout
+    out = "ok"
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn reusing_variable_for_second_command_keeps_first_alias_unchecked() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    out = x.stdout
+    x = command "cargo build"
+    if x.success
+      say "ok"
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn two_origins_one_checked_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    a = command "true"
+    b = command "false"
+    if a.success
+      say "ok"
+    give "{a.stdout} {b.stdout}"
+"#,
+        );
+    }
+
+    #[test]
+    fn origin_cleared_in_one_branch_only_is_flagged_after_join() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    flag = true
+    if flag
+      if x.success
+        say "ok"
+    give x.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn constructor_with_unchecked_field_then_give_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    report = Report(failures: x.stdout)
+    give report
+"#,
+        );
+    }
+
+    #[test]
+    fn list_with_unchecked_field_then_give_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    items = [x.stdout]
+    give items
 "#,
         );
     }

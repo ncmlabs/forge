@@ -2,7 +2,7 @@
 // Detects oracle results (reason/classify/search) used without
 // confidence dispatch (when/match). See issue #26.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Expr, Program, Spanned, Stmt, TaskBody, TopLevel};
 use crate::diagnostic::Diagnostic;
@@ -49,9 +49,19 @@ fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagno
     // `.success` / `.exit_code` field is a deterministic verdict, so branching
     // on it satisfies the confidence gate too (see the IfElse arm).
     let mut command_bound: HashSet<String> = HashSet::new();
+    // #577: whole-result aliases (`r2 = r`) resolve to the binding that ran
+    // the command, so dispatching on the alias clears the original taint.
+    let mut command_aliases: HashMap<String, String> = HashMap::new();
 
     for stmt in stmts {
-        check_stmt(stmt, &mut tainted, &mut command_bound, file, diagnostics);
+        check_stmt(
+            stmt,
+            &mut tainted,
+            &mut command_bound,
+            &mut command_aliases,
+            file,
+            diagnostics,
+        );
     }
 }
 
@@ -59,6 +69,7 @@ fn check_stmt(
     stmt: &Spanned<Stmt>,
     tainted: &mut HashSet<String>,
     command_bound: &mut HashSet<String>,
+    command_aliases: &mut HashMap<String, String>,
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -73,10 +84,27 @@ fn check_stmt(
                 } else {
                     command_bound.remove(&name.node);
                 }
+                if matches!(expr.node, Expr::Command(_) | Expr::Exec(_)) {
+                    command_aliases.insert(name.node.clone(), name.node.clone());
+                } else {
+                    command_aliases.remove(&name.node);
+                }
             } else {
                 // Reassignment to non-oracle clears taint
                 tainted.remove(&name.node);
                 command_bound.remove(&name.node);
+                if let Some(alias) = whole_result_alias(expr) {
+                    if let Some(root) = command_aliases.get(alias).cloned() {
+                        command_aliases.insert(name.node.clone(), root.clone());
+                        if command_bound.contains(&root) {
+                            command_bound.insert(name.node.clone());
+                        }
+                    } else {
+                        command_aliases.remove(&name.node);
+                    }
+                } else {
+                    command_aliases.remove(&name.node);
+                }
             }
         }
         Stmt::Give(expr, _metas) => {
@@ -96,31 +124,50 @@ fn check_stmt(
             // for the subject variable.
             for clause in &when.clauses {
                 let subject = &clause.node.predicate.node.subject.node;
-                tainted.remove(subject);
-                command_bound.remove(subject);
+                clear_dispatched(subject, tainted, command_bound, command_aliases);
             }
             // Recurse into when/else bodies (they inherit the cleared taint)
             for clause in &when.clauses {
-                check_stmt(&clause.node.body, tainted, command_bound, file, diagnostics);
+                check_stmt(
+                    &clause.node.body,
+                    tainted,
+                    command_bound,
+                    command_aliases,
+                    file,
+                    diagnostics,
+                );
             }
             if let Some(else_clause) = &when.else_body {
                 check_stmt(
                     &else_clause.node.body,
                     tainted,
                     command_bound,
+                    command_aliases,
                     file,
                     diagnostics,
                 );
             }
         }
         Stmt::Match(m) => {
-            // Match on a tainted subject dispatches the uncertainty
+            // Match on a tainted subject — or a `.success` / `.exit_code` read
+            // on an intact result alias — dispatches the uncertainty.
+            let mut reads = HashSet::new();
+            super::command_gate_checker::collect_gate_reads(&m.subject, command_bound, &mut reads);
             if let Expr::Ident(name) = &m.subject.node {
-                tainted.remove(name);
-                command_bound.remove(name);
+                reads.insert(name.clone());
+            }
+            for name in reads {
+                clear_dispatched(&name, tainted, command_bound, command_aliases);
             }
             for arm in &m.arms {
-                check_stmt(&arm.node.body, tainted, command_bound, file, diagnostics);
+                check_stmt(
+                    &arm.node.body,
+                    tainted,
+                    command_bound,
+                    command_aliases,
+                    file,
+                    diagnostics,
+                );
             }
         }
         Stmt::IfElse(ie) => {
@@ -137,30 +184,83 @@ fn check_stmt(
                 super::command_gate_checker::collect_gate_reads(cond, command_bound, &mut reads);
             }
             for name in reads {
-                tainted.remove(&name);
+                clear_dispatched(&name, tainted, command_bound, command_aliases);
             }
             for s in &ie.then_body {
-                check_stmt(s, tainted, command_bound, file, diagnostics);
+                check_stmt(
+                    s,
+                    tainted,
+                    command_bound,
+                    command_aliases,
+                    file,
+                    diagnostics,
+                );
             }
             for (_cond, body) in &ie.else_ifs {
                 for s in body {
-                    check_stmt(s, tainted, command_bound, file, diagnostics);
+                    check_stmt(
+                        s,
+                        tainted,
+                        command_bound,
+                        command_aliases,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
             if let Some(body) = &ie.else_body {
                 for s in body {
-                    check_stmt(s, tainted, command_bound, file, diagnostics);
+                    check_stmt(
+                        s,
+                        tainted,
+                        command_bound,
+                        command_aliases,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
         }
         Stmt::For(f) => {
             for s in &f.body {
-                check_stmt(s, tainted, command_bound, file, diagnostics);
+                check_stmt(
+                    s,
+                    tainted,
+                    command_bound,
+                    command_aliases,
+                    file,
+                    diagnostics,
+                );
             }
         }
         // Other statements don't interact with taint tracking
         _ => {}
     }
+}
+
+fn whole_result_alias(expr: &Spanned<Expr>) -> Option<&str> {
+    match &expr.node {
+        Expr::Ident(name) => Some(name),
+        Expr::Paren(inner) => whole_result_alias(inner),
+        _ => None,
+    }
+}
+
+fn clear_dispatched(
+    name: &str,
+    tainted: &mut HashSet<String>,
+    command_bound: &mut HashSet<String>,
+    command_aliases: &HashMap<String, String>,
+) {
+    let source = command_aliases
+        .get(name)
+        .map(String::as_str)
+        .unwrap_or(name)
+        .to_string();
+    tainted.remove(name);
+    tainted.remove(&source);
+    command_bound.remove(name);
+    command_bound.remove(&source);
 }
 
 // ── Oracle detection ────────────────────────────────────────────
@@ -315,5 +415,23 @@ task t
 "#,
         );
         assert_eq!(msgs.len(), 1, "reason still needs when/match: {msgs:?}");
+    }
+
+    #[test]
+    fn alias_of_whole_result_dispatches_command_uncertainty() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    result = command ["cargo", "test"]
+    alias = result
+    if alias.success
+      give result.stdout
+    else
+      give result.stderr
+"#,
+        );
+        assert!(msgs.is_empty(), "unexpected E020: {msgs:?}");
     }
 }
