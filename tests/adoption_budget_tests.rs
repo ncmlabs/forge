@@ -1096,3 +1096,61 @@ agent repl
         "REPL should report budget exhaustion: {stderr}"
     );
 }
+
+#[test]
+fn cli_replay_with_zero_budget_behaves_as_on_the_base() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("replay.forge");
+    std::fs::write(
+        &program,
+        r#"use
+  llm.reason
+
+fn main
+  answer = reason "replay budget prompt"
+  say answer
+"#,
+    )
+    .expect("write program");
+    let config = priced_config_for(dir.path(), "1.0");
+
+    let clean = |cmd: &mut Command, extra_env: &[(&str, &str)]| {
+        cmd.current_dir(dir.path())
+            .env("FORGE_CONFIG", &config)
+            .env("HOME", dir.path())
+            .env_remove("FORGE_MOCK")
+            .env_remove("FORGE_APP_CONFIG")
+            .env_remove("FORGE_BUDGET")
+            .env_remove("FORGE_PROVIDER")
+            .env_remove("FORGE_TRACE")
+            .env_remove("FORGE_STORAGE_ROOT")
+            .env_remove("FORGE_OUTPUT");
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+    };
+
+    let mut record_cmd = Command::new(forge_bin());
+    record_cmd.args(["run", program.to_str().unwrap(), "--record"]);
+    clean(&mut record_cmd, &[]);
+    let recorded = record_cmd.output().expect("record run");
+    assert!(
+        recorded.status.success(),
+        "record failed: {}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+
+    let mut replay_cmd = Command::new(forge_bin());
+    replay_cmd.args(["test", program.to_str().unwrap()]);
+    clean(&mut replay_cmd, &[("FORGE_BUDGET", "0")]);
+    let replayed = replay_cmd.output().expect("replay run");
+    assert!(
+        replayed.status.success(),
+        "replay under zero budget failed: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&replayed.stdout),
+        String::from_utf8_lossy(&recorded.stdout)
+    );
+}
