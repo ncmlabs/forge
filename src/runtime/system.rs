@@ -34,6 +34,7 @@ const SHUTDOWN_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 type WardedHandle = (
     mpsc::Sender<AgentSignal>,
     JoinHandle<Result<(), RuntimeError>>,
+    Arc<std::sync::Mutex<HashSet<Uuid>>>,
 );
 
 /// Shared map of agent name → signal sender for failure injection (issue #143).
@@ -556,14 +557,13 @@ impl SystemRuntime {
         }
 
         process = process.with_start_gate(start_gate.clone());
-        process = process.with_event_bus(self.event_bus.clone()).await;
-
         let context_ref = process.context().clone();
-        let instance_id = self.instance_registry.write().await.register_with_context(
-            &blueprint.decl.name.node,
-            Some(alias),
-            context_ref,
-        );
+        let mut registry = self.instance_registry.write().await;
+        let instance_id =
+            registry.register_with_context(&blueprint.decl.name.node, Some(alias), context_ref);
+        process = process.with_instance_id(instance_id);
+        process = process.with_event_bus(self.event_bus.clone()).await;
+        drop(registry);
 
         let handle = tokio::spawn(async move { process.run().await });
 
@@ -635,7 +635,7 @@ impl SystemRuntime {
             self.clock.clone(),
             self.tracer.clone(),
             self.budget_query.clone(),
-            lifecycle,
+            lifecycle.clone(),
         );
         let mut wake_handle = wake_handle;
 
@@ -643,8 +643,9 @@ impl SystemRuntime {
         let mut warded_handles: Vec<WardedHandle> = Vec::new();
         for mut warded in std::mem::take(&mut self.warded_runtimes) {
             let shutdown_tx = warded.signal_sender();
+            let instance_ids = warded.tracked_instance_ids();
             let handle = tokio::spawn(async move { warded.run().await });
-            warded_handles.push((shutdown_tx, handle));
+            warded_handles.push((shutdown_tx, handle, instance_ids));
         }
 
         // Monitor until all agents have exited
@@ -683,17 +684,17 @@ impl SystemRuntime {
             // Check warded runtimes: await finished handles so a terminal
             // retry-limit error is not dropped.
             let mut finished_warded = Vec::new();
-            for (i, (_, handle)) in warded_handles.iter().enumerate() {
+            for (i, (_, handle, _)) in warded_handles.iter().enumerate() {
                 if handle.is_finished() {
                     finished_warded.push(i);
                 }
             }
             for i in finished_warded.into_iter().rev() {
-                let (_, handle) = warded_handles.remove(i);
+                let (_, handle, _) = warded_handles.remove(i);
                 match handle.await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                        self.stop_system_work(&mut warded_handles, &mut wake_handle, &lifecycle)
                             .await;
                         return Err(e);
                     }
@@ -720,7 +721,7 @@ impl SystemRuntime {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        self.stop_system_work(&mut warded_handles, &mut wake_handle)
+        self.stop_system_work(&mut warded_handles, &mut wake_handle, &lifecycle)
             .await;
 
         eprintln!("system '{}': all agents exited", self.name);
@@ -734,17 +735,39 @@ impl SystemRuntime {
         &mut self,
         warded_handles: &mut Vec<WardedHandle>,
         wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
+        lifecycle: &Arc<AgentLifecycle>,
     ) {
-        for (tx, _) in warded_handles.iter() {
+        lifecycle.terminate();
+        let wake_join = wake_handle.take().map(|handle| {
+            handle.shutdown();
+            handle.join
+        });
+
+        for (tx, _, _) in warded_handles.iter() {
             let _ = tx.send(AgentSignal::Shutdown).await;
         }
-        for (_, handle) in warded_handles.drain(..) {
+        for (_, handle, instance_ids) in warded_handles.drain(..) {
             let abort = handle.abort_handle();
-            if tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle)
+            tokio::pin!(handle);
+            if tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle.as_mut())
                 .await
                 .is_err()
             {
                 abort.abort();
+                let _ = tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle).await;
+                let ids: Vec<Uuid> = instance_ids.lock().unwrap().iter().copied().collect();
+                {
+                    let mut registry = self.instance_registry.write().await;
+                    for id in &ids {
+                        registry.unregister(id);
+                    }
+                }
+                {
+                    let mut bus = self.event_bus.write().await;
+                    for id in &ids {
+                        bus.unsubscribe_instance(id);
+                    }
+                }
             }
         }
 
@@ -769,11 +792,12 @@ impl SystemRuntime {
             let _ = tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle).await;
         }
 
+        lifecycle.stop_spawned().await;
+
         // Drain the WakeService cleanly so its claim release lands on disk
         // before the monitor returns (test harnesses and replay rely on this).
-        if let Some(handle) = wake_handle.take() {
-            handle.shutdown();
-            match handle.join.await {
+        if let Some(join) = wake_join {
+            match join.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => eprintln!("system '{}': wake_service error: {e}", self.name),
                 Err(e) => eprintln!("system '{}': wake_service panicked: {e}", self.name),

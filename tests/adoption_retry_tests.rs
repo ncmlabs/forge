@@ -1,15 +1,25 @@
 // Regression tests for #579: `max_retries ... then escalate` ends the
 // supervision group with one terminal escalation instead of probing forever.
 
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use forge::ast::{FailureType, Program, SystemDecl, TopLevel, WardResponse, WardenDecl};
 use forge::config::ForgeConfig;
+use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+};
+use forge::runtime::confidence::{ConfidentValue, Value};
+use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::executor::RuntimeError;
 use forge::runtime::system::SystemRuntime;
-use forge::runtime::warded::SharedWardenSnapshots;
+use forge::runtime::warded::{SharedWardenSnapshots, WardedRuntime};
 use forge::runtime::warden::{FailureSignal, Warden};
 use forge::tracer::Tracer;
 
@@ -82,6 +92,102 @@ fn build_system(src: &str, tracer: Option<Tracer>) -> SystemRuntime {
     let decl = system_decl(&program);
     SystemRuntime::new(&decl, &program, mock_providers(), tracer, None)
         .expect("system runtime builds")
+}
+
+async fn publish_with_n(bus: &SharedEventBus, event_name: &str, n: f64) {
+    let mut fields = HashMap::new();
+    fields.insert(
+        "n".to_string(),
+        ConfidentValue::deterministic(Value::Number(n)),
+    );
+    let bus_guard = bus.read().await;
+    bus_guard.publish(&EventPayload {
+        event_name: event_name.to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields,
+    });
+}
+
+async fn subscription_count(bus: &SharedEventBus, event_name: &str, agent_id: &str) -> usize {
+    bus.read()
+        .await
+        .subscription_info()
+        .iter()
+        .filter(|s| s.event_name == event_name && s.agent_id == agent_id)
+        .count()
+}
+
+async fn wait_for<F, Fut>(what: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if cond().await {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+struct PendingProvider {
+    inner: MockProvider,
+    blocked: AtomicBool,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    dropped: std::sync::mpsc::Sender<()>,
+}
+
+struct DropSignal(std::sync::mpsc::Sender<()>);
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[async_trait]
+impl LLMProvider for PendingProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let _drop = DropSignal(self.dropped.clone());
+        if !self.blocked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+fn pending_provider_registry(
+    entered_tx: tokio::sync::oneshot::Sender<()>,
+    dropped_tx: std::sync::mpsc::Sender<()>,
+) -> Arc<ProviderRegistry> {
+    let mut registry = ProviderRegistry::new("pending");
+    registry.register(
+        "pending",
+        Arc::new(PendingProvider {
+            inner: MockProvider::new("pending"),
+            blocked: AtomicBool::new(false),
+            entered: Mutex::new(Some(entered_tx)),
+            dropped: dropped_tx,
+        }),
+    );
+    Arc::new(registry)
 }
 
 fn ward_action_count(tracer: &Tracer, response: &str) -> usize {
@@ -372,4 +478,244 @@ async fn cli_run_json_retry_limit_exits_one_with_output_and_summary() {
     assert!(summary.contains_key("llm_calls"));
     assert!(summary.contains_key("cost_usd"));
     assert_eq!(summary["warden_events"].as_u64(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_rehydrated_agent_is_stopped_when_the_system_terminates() {
+    let src = r#"use
+  llm.reason
+
+event Trigger
+  n: Number
+
+event Retire
+  n: Number
+
+event Work
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+agent target
+  subscribe Retire
+  subscribe Work
+  on Retire(n: Number)
+    retire
+  on Work(n: Number)
+    result = reason "block forever"
+    say result
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 10s then escalate
+
+system breaker
+  use
+    work: worker
+    target: target
+"#;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let tracer = Tracer::with_capture();
+    let mut runtime = SystemRuntime::new(
+        &decl,
+        &program,
+        pending_provider_registry(entered_tx, dropped_tx),
+        Some(tracer.clone()),
+        None,
+    )
+    .expect("system runtime builds");
+    let lifecycle = runtime.ensure_lifecycle();
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    wait_for("the initial target subscription", || {
+        let bus = &bus;
+        async move { subscription_count(bus, "Retire", "target").await == 1 }
+    })
+    .await;
+    publish_with_n(&bus, "Retire", 1.0).await;
+    wait_for("the initial target to retire", || {
+        let instances = &instances;
+        async move { instances.read().await.find_by_name("target").is_empty() }
+    })
+    .await;
+
+    lifecycle
+        .rehydrate_or_spawn("target")
+        .await
+        .expect("the wake rehydrates the retired target");
+    wait_for("the rehydrated target subscription", || {
+        let bus = &bus;
+        async move { subscription_count(bus, "Work", "target").await == 1 }
+    })
+    .await;
+    publish_with_n(&bus, "Work", 1.0).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the rehydrated target never entered its blocking handler")
+        .unwrap();
+
+    publish_with_n(&bus, "Trigger", 1.0).await;
+    wait_for("the warden restart", || {
+        let tracer = &tracer;
+        async move {
+            tracer
+                .captured_log()
+                .iter()
+                .filter(|(name, v)| name == "AgentStarted" && v["agent"] == "worker")
+                .count()
+                >= 2
+        }
+    })
+    .await;
+    publish_with_n(&bus, "Trigger", 1.0).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), system)
+        .await
+        .expect("the system did not terminate at the retry cap")
+        .unwrap();
+    assert!(
+        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
+        "expected RetryLimitExceeded, got {result:?}"
+    );
+    assert!(
+        instances.read().await.find_all().is_empty(),
+        "a wake-rehydrated agent is still in the registry: {:?}",
+        instances.read().await.find_all()
+    );
+    dropped_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the wake-rehydrated agent task is still running");
+    assert_eq!(
+        subscription_count(&bus, "Work", "target").await,
+        0,
+        "the wake-rehydrated agent is still subscribed to the bus"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborting_a_warden_task_stops_its_agents_and_clears_the_registry() {
+    let src = r#"use
+  llm.reason
+
+agent worker
+  subscribe Stay
+  on start
+    result = reason "block forever"
+    say result
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+"#;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let program = parse_program(src);
+    let decl = warden_decl(&program, "boss");
+    let mut runtime = WardedRuntime::new(
+        decl,
+        &program,
+        pending_provider_registry(entered_tx, dropped_tx),
+        Some(Tracer::with_capture()),
+    );
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    runtime.spawn_all().await.unwrap();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the agent never entered its pending handler")
+        .unwrap();
+    assert_eq!(instances.read().await.find_by_name("worker").len(), 1);
+
+    warden.abort();
+    let _ = warden.await;
+
+    dropped_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the aborted warden left its agent task running");
+    wait_for(
+        "the instance registry to forget the aborted warden's agent",
+        || {
+            let instances = &instances;
+            async move { instances.read().await.find_by_name("worker").is_empty() }
+        },
+    )
+    .await;
+    assert_eq!(
+        subscription_count(&bus, "Stay", "worker").await,
+        0,
+        "the aborted warden left its agent subscribed to the bus"
+    );
+}
+
+#[test]
+fn terminal_escalate_trace_reports_the_group_count() {
+    let src = r#"agent a
+  on start
+    say "a"
+
+agent b
+  on start
+    say "b"
+
+warden boss
+  manages [a, b]
+  on crash: restart, self
+  max_retries 2 per 10s then escalate
+"#;
+    let program = parse_program(src);
+    let decl = warden_decl(&program, "boss");
+    let tracer = Tracer::with_capture();
+    let mut warden = Warden::new(decl, Some(tracer.clone()));
+    let crash = |agent: &str| FailureSignal {
+        agent_name: agent.to_string(),
+        failure_type: FailureType::Crash,
+        detail: "crash".to_string(),
+    };
+
+    assert_eq!(
+        warden
+            .handle_failure(&crash("a"), &[], 1_000)
+            .unwrap()
+            .response,
+        WardResponse::Restart
+    );
+    let terminal = warden.handle_failure(&crash("b"), &[], 2_000).unwrap();
+    assert_eq!(terminal.response, WardResponse::Escalate);
+    let escalate_count = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| {
+            name == "ward_action"
+                && v["response"].as_str() == Some("Escalate")
+                && v["retry_count"].as_u64() == Some(2)
+        })
+        .count();
+    assert_eq!(
+        escalate_count,
+        1,
+        "the terminal Escalate must trace the group count 2: {:?}",
+        tracer.captured_log()
+    );
 }

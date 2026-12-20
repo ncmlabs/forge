@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value as JsonValue;
 use tokio::sync::Mutex;
@@ -36,6 +37,9 @@ use crate::runtime::executor::RuntimeError;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::warded::AgentBlueprint;
+
+/// Bound for joining rehydrated agent tasks stopped with the system.
+const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
 
 /// Result of a `rehydrate_or_spawn` call.
 #[derive(Debug, Clone)]
@@ -81,9 +85,7 @@ pub struct AgentLifecycle {
 }
 
 struct SpawnedAgent {
-    #[allow(dead_code)]
     handle: JoinHandle<Result<(), RuntimeError>>,
-    #[allow(dead_code)]
     instance_id: Uuid,
 }
 
@@ -114,6 +116,38 @@ impl AgentLifecycle {
     /// True once the owning system has terminated.
     pub fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
+    }
+
+    /// Stop every agent spawned through `rehydrate_or_spawn`: forget its
+    /// registry entry and bus subscriptions before aborting, then join the
+    /// whole group under one bounded wait. Mirrors `WardedRuntime::stop_agents`.
+    pub async fn stop_spawned(&self) {
+        let entries: Vec<SpawnedAgent> = {
+            let mut spawned = self.spawned.lock().await;
+            spawned.drain().map(|(_, agent)| agent).collect()
+        };
+        let mut handles = Vec::new();
+        for agent in entries {
+            self.instance_registry
+                .write()
+                .await
+                .unregister(&agent.instance_id);
+            self.event_bus
+                .write()
+                .await
+                .unsubscribe_instance(&agent.instance_id);
+            agent.handle.abort();
+            handles.push(agent.handle);
+        }
+        if handles.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(STOP_JOIN_LIMIT, async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
     }
 
     /// If a live instance of the agent bound to `alias` exists in the
@@ -188,21 +222,31 @@ impl AgentLifecycle {
             process = process.with_skill_executor(se.clone());
         }
 
+        let context_ref = process.context().clone();
+        let mut registry = self.instance_registry.write().await;
+        let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
+        process = process.with_instance_id(instance_id);
+
         // Subscribe to the bus BEFORE spawning the run loop. `with_event_bus`
         // holds the bus write lock while inserting subscribers, so once it
         // returns the agent is observable to any future `publish`.
         process = process.with_event_bus(self.event_bus.clone()).await;
-
-        let context_ref = process.context().clone();
-        let instance_id = self.instance_registry.write().await.register_with_context(
-            &agent_name,
-            Some(alias),
-            context_ref,
-        );
-
-        let handle = tokio::spawn(async move { process.run().await });
+        drop(registry);
 
         let mut spawned = self.spawned.lock().await;
+        if self.is_terminated() {
+            drop(spawned);
+            self.instance_registry
+                .write()
+                .await
+                .unregister(&instance_id);
+            self.event_bus
+                .write()
+                .await
+                .unsubscribe_instance(&instance_id);
+            return Err(AgentLifecycleError::Terminated(alias.to_string()));
+        }
+        let handle = tokio::spawn(async move { process.run().await });
         spawned.insert(
             alias.to_string(),
             SpawnedAgent {

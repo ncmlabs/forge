@@ -191,14 +191,20 @@ impl Warden {
             None => return None,
         };
 
-        let retry_count =
+        let mut retry_count =
             self.retry_tracker
                 .record(&signal.agent_name, signal.failure_type, timestamp_ms);
 
         // `max_retries ... then escalate` is terminal: the failure that trips
         // the rolling-window breaker is traced as one Escalate instead of the
-        // policy response, and the runtime stops the supervision group.
+        // policy response, and the runtime stops the supervision group. The
+        // trace reports the group count in the window that tripped the cap.
         let response = if self.circuit_breaker_tripped(timestamp_ms) {
+            if let Some(ref mr) = self.decl.max_retries {
+                retry_count = self
+                    .retry_tracker
+                    .group_count_in_window(timestamp_ms, duration_to_ms(&mr.node.window.node));
+            }
             WardResponse::Escalate
         } else {
             effective_response(policy, retry_count)
