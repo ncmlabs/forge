@@ -878,7 +878,7 @@ fn cli_run_with_session_using_agent_recovers_seeded_session_once() {
     let program_path = work.join("session_agent.forge");
     std::fs::write(
         &program_path,
-        "agent client\n  on start\n    status = session.status(\"seeded-session\")\n    say \"done\"\n\nsystem session_use\n  use\n    c: client\n",
+        "agent client\n  on start\n    status = session.status(\"seeded-session\")\n    say \"status={status}\"\n\nsystem session_use\n  use\n    c: client\n",
     )
     .unwrap();
 
@@ -896,6 +896,15 @@ fn cli_run_with_session_using_agent_recovers_seeded_session_once() {
         output.status.success(),
         "session-using run failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    // The agent's lazy manager only creates a manager; it does not call
+    // resume_all(), so it does not load the seeded session state that startup
+    // recovery handled. (Agent-executor session visibility is unchanged and
+    // tracked in #615.)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("status=unknown session: seeded-session"),
+        "expected the queried status to report the unloaded session, got stdout={stdout}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
