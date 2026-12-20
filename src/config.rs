@@ -552,6 +552,38 @@ impl ForgeConfig {
         }
         self.check_fallback_cycles()?;
         self.validate_budget()?;
+        self.validate_costs()?;
+        Ok(())
+    }
+
+    fn validate_costs(&self) -> Result<(), ConfigError> {
+        for (name, provider) in &self.providers {
+            if let Some(caps) = provider.capabilities.as_ref() {
+                for (field, value) in [
+                    ("cost_per_1k_input", caps.cost_per_1k_input),
+                    ("cost_per_1k_output", caps.cost_per_1k_output),
+                ] {
+                    if let Some(value) = value {
+                        if !value.is_finite() || value < 0.0 {
+                            return Err(ConfigError::InvalidCost {
+                                field: format!("[providers.{name}.capabilities].{field}"),
+                                value: value.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(embeddings) = self.embeddings.as_ref() {
+            if let Some(value) = embeddings.cost_per_1k_tokens {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(ConfigError::InvalidCost {
+                        field: "[embeddings].cost_per_1k_tokens".to_string(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -668,6 +700,9 @@ pub enum ConfigError {
     /// #602: a configured budget limit must be finite and non-negative.
     #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
     InvalidBudget { field: String, value: String },
+    /// #602: configured per-1k-token prices must be finite and non-negative.
+    #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
+    InvalidCost { field: String, value: String },
     /// #485: `[server.static]` left core with static file serving.
     #[error("`[server.static]` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)")]
     StaticRemoved,
@@ -693,6 +728,52 @@ mod tests {
         assert_eq!(config.llm.default, "mock");
         assert!(config.providers.contains_key("mock"));
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn config_rejects_non_finite_and_negative_costs() {
+        for value in ["nan", "inf", "-inf", "-1.0"] {
+            for field in ["cost_per_1k_input", "cost_per_1k_output"] {
+                let toml_str = format!(
+                    r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+
+[providers.mock.capabilities]
+{field} = {value}
+"#
+                );
+                let err = ForgeConfig::from_toml_str(&toml_str)
+                    .expect_err("invalid provider cost must be rejected");
+                assert!(
+                    err.to_string().contains(field),
+                    "error must name {field}: {err}"
+                );
+            }
+        }
+
+        for value in ["nan", "inf", "-1.0"] {
+            let toml_str = format!(
+                r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+
+[embeddings]
+provider = "mock"
+cost_per_1k_tokens = {value}
+"#
+            );
+            let err = ForgeConfig::from_toml_str(&toml_str)
+                .expect_err("invalid embedding cost must be rejected");
+            assert!(
+                err.to_string().contains("cost_per_1k_tokens"),
+                "error must name cost_per_1k_tokens: {err}"
+            );
+        }
     }
 
     #[test]

@@ -134,8 +134,21 @@ impl CostTracker {
             .fetch_add(tokens_out, Ordering::Relaxed);
 
         // A zero-cost call (plain mock) never exhausts or trips the latch.
-        if !cost_usd.is_finite() || cost_usd <= 0.0 {
+        if cost_usd == 0.0 {
             return Ok(());
+        }
+        // A non-finite or negative charge is a broken provider accounting
+        // result. With a budget configured, fail closed and latch exhaustion;
+        // without one, record zero cost and continue as before.
+        if !cost_usd.is_finite() || cost_usd < 0.0 {
+            let Some(budget) = self.budget_usd else {
+                return Ok(());
+            };
+            self.exhausted.store(true, Ordering::SeqCst);
+            return Err(BudgetError::Exceeded {
+                spent: self.total_cost_f64() as f32,
+                budget,
+            });
         }
 
         let new_total = self.add_cost(cost_usd as f64);
@@ -369,5 +382,31 @@ mod tests {
         clone.record_usage(0, 0, 0.1).unwrap();
         tracker.record_usage(0, 0, 0.1).unwrap();
         assert!(clone.warned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn non_finite_and_negative_charges_fail_closed_with_a_budget() {
+        for charge in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            let tracker = CostTracker::new(Some(1.0), 80);
+            let err = tracker
+                .record_usage(10, 5, charge)
+                .expect_err("broken charge must fail closed with a budget");
+            assert!(matches!(err, BudgetError::Exceeded { .. }));
+            assert!(tracker.is_exhausted());
+            assert_eq!(tracker.summary().total_cost_usd, 0.0);
+            assert!(tracker.summary().total_cost_usd.is_finite());
+        }
+    }
+
+    #[test]
+    fn non_finite_and_negative_charges_record_zero_without_a_budget() {
+        for charge in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            let tracker = CostTracker::new(None, 80);
+            tracker
+                .record_usage(10, 5, charge)
+                .expect("no budget keeps the previous zero-cost behavior");
+            assert!(!tracker.is_exhausted());
+            assert_eq!(tracker.summary().total_cost_usd, 0.0);
+        }
     }
 }
