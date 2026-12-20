@@ -464,7 +464,7 @@ impl Tracer {
     }
 
     /// The run budget latch tripped (#602). Emitted once when the tracker first
-    /// becomes exhausted, with the spend that crossed or met the limit.
+    /// becomes exhausted, with the spend that reached or crossed the limit.
     pub fn budget_exceeded(&self, spent: f32, limit: f32) {
         self.emit(
             "budget_exceeded",

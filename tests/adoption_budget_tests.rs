@@ -350,6 +350,28 @@ fn budget_error_and_trace_report_the_current_total_when_built() {
 }
 
 #[test]
+fn reaching_the_limit_exactly_fails() {
+    let tracker = CostTracker::new(Some(1.0), 100);
+    assert!(tracker.record_usage(0, 0, 0.5).is_ok());
+    let err = tracker
+        .record_usage(0, 0, 0.5)
+        .expect_err("spend reaching the limit exactly must fail");
+    match err {
+        BudgetError::Exceeded { spent, budget } => {
+            assert_eq!(spent, budget);
+        }
+    }
+    assert!(tracker.is_exhausted());
+
+    let direct = CostTracker::new(Some(0.001), 100);
+    assert!(matches!(
+        direct.record_usage(0, 0, 0.001),
+        Err(BudgetError::Exceeded { .. })
+    ));
+    assert!(direct.is_exhausted());
+}
+
+#[test]
 fn negative_and_nan_limits_are_rejected_at_config_load() {
     for value in ["-0.5", "nan", "inf"] {
         let toml = format!(

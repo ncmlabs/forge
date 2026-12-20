@@ -1210,9 +1210,11 @@ Enforcement is a **post-call stop**, not an exact ceiling:
 - Before a paid-capable LLM, skill or embedding call, an exhausted tracker
   refuses dispatch with `budget exceeded: spent $X of $Y`.
 - After a response, its usage is recorded and traced first; if the record
-  crosses the limit, the call fails with the same error before its result is
-  bound, tool calls run or the handler continues.
-- The crossing call and calls already admitted concurrently are charged.
+  reaches or crosses the limit (equality fails: `>=`), the call fails with the
+  same error before its result is bound, tool calls run or the handler
+  continues.
+- The call that reaches or crosses the limit and calls already admitted
+  concurrently are charged.
 - Exhaustion latches for the rest of the run. A limit of `0` refuses paid
   calls from the start; a zero-cost call (a plain mock provider) is never
   refused and never exhausts the budget.
