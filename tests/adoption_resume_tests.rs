@@ -7,6 +7,7 @@ use std::sync::Arc;
 use forge::ast::{Program, TopLevel};
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
+use forge::runtime::agent::AgentProcess;
 use forge::runtime::agent_lifecycle::{AgentLifecycle, AgentLifecycleError};
 use forge::runtime::confidence::ConfidentValue;
 use forge::runtime::event_bus::EventBus;
@@ -1199,4 +1200,57 @@ async fn wake_rejects_corrupt_stored_memory_without_registering() {
         registry.read().await.find_by_name("worker").is_empty(),
         "a failed wake must not register an instance"
     );
+}
+
+#[tokio::test]
+async fn send_style_dispatch_restores_lifecycle_despite_corrupt_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
+    storage
+        .store("agent:worker:memory", "{ not memory json")
+        .unwrap();
+    storage.store("agent:worker:lifecycle", "closed").unwrap();
+
+    let src = r#"states Phase
+  waiting -> closed
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+  on report
+    requires lifecycle == closed on fail: give "wrong"
+    give "closed={lifecycle} note={memory.note}"
+"#;
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+    let states = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::States(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("states decl");
+    let agent = AgentProcess::new(
+        decl,
+        Some(&states),
+        mock_providers(),
+        None,
+        program,
+        Some(storage),
+        None,
+        None,
+    );
+    let result = agent.dispatch("report", HashMap::new()).await.unwrap();
+    let value = result.expect("handler must give a value");
+    assert_eq!(format!("{}", value.value), "closed=closed note=");
 }

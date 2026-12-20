@@ -488,26 +488,26 @@ impl AgentProcess {
         let state_machine = states.map(|s| {
             let mut sm = StateMachine::new(s);
             if let Some(ref store) = storage {
-                if startup_error.is_none() {
-                    let key = format!("agent:{}:lifecycle", decl.name.node);
-                    match store.get(&key) {
-                        Ok(Some(saved_state)) => {
-                            if sm.graph.contains_key(&saved_state) {
-                                sm.set_current(&saved_state);
-                                lifecycle_restored = Some(saved_state);
-                            } else {
-                                let err = storage_error(
-                                    &key,
-                                    format!("unknown lifecycle state '{}'", saved_state),
-                                );
-                                if let Some(t) = tracer.as_ref() {
-                                    t.storage_error(&decl.name.node, &key, &err.to_string());
-                                }
-                                startup_error = Some(err);
+                let key = format!("agent:{}:lifecycle", decl.name.node);
+                match store.get(&key) {
+                    Ok(Some(saved_state)) => {
+                        if sm.graph.contains_key(&saved_state) {
+                            sm.set_current(&saved_state);
+                            lifecycle_restored = Some(saved_state);
+                        } else if startup_error.is_none() {
+                            let err = storage_error(
+                                &key,
+                                format!("unknown lifecycle state '{}'", saved_state),
+                            );
+                            if let Some(t) = tracer.as_ref() {
+                                t.storage_error(&decl.name.node, &key, &err.to_string());
                             }
+                            startup_error = Some(err);
                         }
-                        Ok(None) => {}
-                        Err(e) => {
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if startup_error.is_none() {
                             let err = storage_error(&key, e);
                             if let Some(t) = tracer.as_ref() {
                                 t.storage_error(&decl.name.node, &key, &err.to_string());
