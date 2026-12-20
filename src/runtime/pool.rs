@@ -37,6 +37,7 @@ pub struct PoolExecutor {
     output: Arc<std::sync::Mutex<Vec<String>>>,
     stdout_echo: bool,
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    storage: Option<crate::runtime::storage::SharedStorage>,
 }
 
 impl PoolExecutor {
@@ -80,6 +81,7 @@ impl PoolExecutor {
             output: Arc::new(std::sync::Mutex::new(Vec::new())),
             stdout_echo: true,
             cost_tracker: None,
+            storage: None,
         })
     }
 
@@ -107,6 +109,15 @@ impl PoolExecutor {
         if let Some(tracker) = tracker {
             self.cost_tracker = Some(tracker);
         }
+        self
+    }
+
+    /// Share the owning run's opt-in storage handle (#601).
+    pub fn with_storage_opt(
+        mut self,
+        storage: Option<crate::runtime::storage::SharedStorage>,
+    ) -> Self {
+        self.storage = storage;
         self
     }
 
@@ -192,20 +203,18 @@ impl PoolExecutor {
                     let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
                         crate::runtime::command_manager::CommandManager::new(),
                     ));
-                    let session_mgr =
-                        crate::runtime::session_manager::new_shared_default_session_manager(
-                            self.tracer.clone(),
-                        );
-                    let executor = TaskExecutor::new(
+                    let mut executor = TaskExecutor::new(
                         self.program.clone(),
                         self.providers.clone(),
                         self.tracer.clone(),
                     )
                     .with_command_manager(cmd_mgr)
-                    .with_session_manager(session_mgr)
                     .with_shared_output(self.output.clone())
                     .with_stdout_echo(self.stdout_echo)
                     .with_cost_tracker_opt(self.cost_tracker.clone());
+                    if let Some(ref storage) = self.storage {
+                        executor = executor.with_storage(storage.clone());
+                    }
                     let decl = task_decl.clone();
                     let args = args.to_vec();
                     join_set.spawn(async move { executor.call_task(&decl, args).await });
@@ -218,11 +227,12 @@ impl PoolExecutor {
                     let output = self.output.clone();
                     let stdout_echo = self.stdout_echo;
                     let cost_tracker = self.cost_tracker.clone();
+                    let storage = self.storage.clone();
                     let event = event.to_string();
                     let args = args.to_vec();
                     join_set.spawn(async move {
                         let process = AgentProcess::new(
-                            decl, None, providers, tracer, program, None, None, None,
+                            decl, None, providers, tracer, program, storage, None, None,
                         )
                         .with_shared_output(output)
                         .with_stdout_echo(stdout_echo)
@@ -430,19 +440,18 @@ impl PoolExecutor {
         let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
             crate::runtime::command_manager::CommandManager::new(),
         ));
-        let session_mgr = crate::runtime::session_manager::new_shared_default_session_manager(
-            self.tracer.clone(),
-        );
-        let executor = TaskExecutor::new(
+        let mut executor = TaskExecutor::new(
             self.program.clone(),
             self.providers.clone(),
             self.tracer.clone(),
         )
         .with_command_manager(cmd_mgr)
-        .with_session_manager(session_mgr)
         .with_shared_output(self.output.clone())
         .with_stdout_echo(self.stdout_echo)
         .with_cost_tracker_opt(self.cost_tracker.clone());
+        if let Some(ref storage) = self.storage {
+            executor = executor.with_storage(storage.clone());
+        }
 
         // Look up the fallback as a task
         let task = self

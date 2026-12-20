@@ -804,3 +804,43 @@ fn cli_run_reports_storage_root_in_use_by_another_process() {
     assert_eq!(doc["error"]["message"], expected);
     drop(holder);
 }
+
+#[test]
+fn cli_pool_run_without_storage_leaves_empty_directory_empty() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let fixture = format!("{root}/tests/fixtures/pool_say.forge");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.current_dir(&work)
+        .env("FORGE_CONFIG", &mock_config)
+        .env("HOME", &home)
+        .env("FORGE_MOCK", "1")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_TRACE")
+        .args(["run", &fixture]);
+    let output = cmd.output().expect("run forge binary");
+    assert!(
+        output.status.success(),
+        "pool run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("pool done"),
+        "stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        std::fs::read_dir(&work).unwrap().count(),
+        0,
+        "a no-storage pool run must not create files or .forge-data"
+    );
+}

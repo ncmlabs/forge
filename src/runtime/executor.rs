@@ -2794,7 +2794,8 @@ impl TaskExecutor {
                                 )?
                                 .with_shared_output(self.output.clone())
                                 .with_stdout_echo(self.stdout_echo)
-                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                                .with_cost_tracker_opt(self.cost_tracker.clone())
+                                .with_storage_opt(self.storage.clone());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -3027,7 +3028,8 @@ impl TaskExecutor {
                         )?
                         .with_shared_output(self.output.clone())
                         .with_stdout_echo(self.stdout_echo)
-                        .with_cost_tracker_opt(self.cost_tracker.clone());
+                        .with_cost_tracker_opt(self.cost_tracker.clone())
+                        .with_storage_opt(self.storage.clone());
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))
