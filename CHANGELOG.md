@@ -299,6 +299,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is tracked in #613. A wake for an agent of the terminated system is rejected.
   Automatic half-open probe recovery is removed; the `after N: escalate` ladder
   is unchanged.
+- A terminal lifecycle state now survives restore (#578): destination-only states
+  are part of the state graph with no outgoing edges, so `set_current` accepts
+  them while unknown states stay rejected and every transition out of a terminal
+  state remains illegal.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one
