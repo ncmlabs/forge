@@ -291,15 +291,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name (#577): aliases of a result or its fields, templates, constructors and
   collection literals keep the unchecked origin, so `out = check.stdout` cannot
   launder a failed check into an oracle verdict, and passing an unchecked value
-  to a task or function call is rejected at the call site. Dispatch on the
-  origin's `.success` / `.exit_code` or confidence dispatch on the intact result
-  (including a whole-result alias) clears the origin and all its aliases; a
-  template never clears, rebinding clears only that name, reusing a variable
-  for a new command starts a new origin, and branches join conservatively. `say`
-  of an unchecked value stays allowed. Parenthesised `command` / `exec` bindings,
-  loop variables (including aliases carried between iterations), `_pipe` stages
-  in `>>` chains, and `spawn` option values and alias expressions follow the
-  same origin rule.
+  to a task or function call is rejected at the call site. Only a dispatch on a
+  name bound directly to a single foreground `command` / `exec` result clears
+  its origin and derived aliases; an alias of the whole result or a name that
+  may hold several results clears nothing, and a template never clears.
+  Rebinding clears only that name, reusing a variable for a new command starts
+  a new origin, branches join conservatively, and loop bodies reach a fixed
+  point; loop variables and `match` pattern bindings inherit origins, `_pipe`
+  stages in `>>` chains resolve stage values, and `spawn` options/aliases are
+  sinks evaluated before the spawn binding. Parenthesised `command` / `exec`
+  expressions, endpoint bodies and agent `if stuck` bodies are checked too.
+  The message names the first bound variable and its source line, and `say` of
+  an unchecked value stays allowed.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one
