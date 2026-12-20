@@ -2701,13 +2701,14 @@ fn try_build_executor_multi(
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
     let providers = Arc::new(registry);
 
-    // Build/serve paths carry no run cost tracker (#479): there is no run
-    // summary to bill into.
+    // One tracker for the serving process (#602): shared by the HTTP executor
+    // and the system runtime's agents for the process lifetime.
+    let cost_tracker = config.cost_tracker();
     let (skill_exec, skill_sigs) = build_skill_executor(
         &config,
         &providers,
         tracer.as_ref(),
-        None,
+        Some(&cost_tracker),
         manifest,
         base_dir,
     );
@@ -2780,7 +2781,8 @@ fn try_build_executor_multi(
     )
     .with_config(config.clone())
     .with_command_manager(cmd_mgr)
-    .with_session_manager(session_mgr);
+    .with_session_manager(session_mgr)
+    .with_cost_tracker(cost_tracker);
     if let Some(ref se) = skill_exec {
         executor = executor.with_skill_executor(se.clone());
     }
@@ -2825,13 +2827,14 @@ fn try_build_executor(
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
     let providers = Arc::new(registry);
 
-    // Build/serve paths carry no run cost tracker (#479): there is no run
-    // summary to bill into.
+    // One tracker for the serving process (#602): shared by the HTTP executor
+    // and the system runtime's agents for the process lifetime.
+    let cost_tracker = config.cost_tracker();
     let (skill_exec, skill_sigs) = build_skill_executor(
         &config,
         &providers,
         tracer.as_ref(),
-        None,
+        Some(&cost_tracker),
         manifest,
         base_dir,
     );
@@ -2883,7 +2886,8 @@ fn try_build_executor(
         forge::runtime::executor::TaskExecutor::new(program, Arc::clone(&providers), tracer)
             .with_config(config.clone())
             .with_command_manager(cmd_mgr)
-            .with_session_manager(session_mgr);
+            .with_session_manager(session_mgr)
+            .with_cost_tracker(cost_tracker);
     if let Some(ref se) = skill_exec {
         executor = executor.with_skill_executor(se.clone());
     }
@@ -3305,6 +3309,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     } else {
         None
     };
+    let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
 
@@ -3317,7 +3322,8 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         storage,
         None,
         None,
-    );
+    )
+    .with_cost_tracker_opt(Some(cost_tracker));
 
     // Print banner
     let handler_names: Vec<&str> = agent_decl

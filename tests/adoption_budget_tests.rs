@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +34,8 @@ use forge::runtime::vector_index::VectorIndex;
 use forge::runtime::warded::AgentBlueprint;
 use forge::tracer::Tracer;
 use forge::types::{CapabilitySignature, ForgeType};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command as AsyncCommand;
 
 // ── Helpers: priced, counting mock providers ─────────────────────────────────
 
@@ -807,5 +809,210 @@ fn cli_forge_budget_zero_with_priced_config_dispatches_nothing() {
             .as_str()
             .is_some_and(|m| m.contains("budget exceeded: spent $0.0000 of $0.0000")),
         "unexpected error envelope: {doc}"
+    );
+}
+
+fn priced_config_for(dir: &Path, max_cost_usd: &str) -> PathBuf {
+    let path = dir.join("priced.config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = {max_cost_usd}
+alert_at_pct = 80
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[providers.mock.capabilities]
+cost_per_1k_input = 1.0
+cost_per_1k_output = 1.0
+"#
+        ),
+    )
+    .expect("write priced config");
+    path
+}
+
+fn budget_env_clean(cmd: &mut AsyncCommand, config: &Path, dir: &Path) {
+    cmd.current_dir(dir)
+        .env("FORGE_CONFIG", config)
+        .env("HOME", dir)
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT");
+}
+
+#[tokio::test]
+async fn cli_serve_budget_is_shared_for_the_process_lifetime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("serve.forge");
+    std::fs::write(
+        &program,
+        r#"#! boundary: server
+
+use
+  llm.reason
+
+endpoint ask() -> Text
+  answer = reason "priced serve call"
+  give answer
+
+endpoint ping() -> Text
+  give "pong"
+"#,
+    )
+    .expect("write program");
+    let config = priced_config_for(dir.path(), "0.001");
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        listener.local_addr().unwrap().port()
+    };
+
+    let mut cmd = AsyncCommand::new(forge_bin());
+    cmd.args(["serve", program.to_str().unwrap(), "--host", "127.0.0.1"])
+        .args(["--port", &port.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    budget_env_clean(&mut cmd, &config, dir.path());
+    let mut child = cmd.spawn().expect("spawn forge serve");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read server stdout")
+                .unwrap_or_default();
+            if line.starts_with("Listening on") {
+                break;
+            }
+            if line.is_empty() {
+                panic!("forge serve exited before listening");
+            }
+        }
+    })
+    .await
+    .expect("forge serve did not start listening");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("forge serve did not accept connections");
+
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    // The first priced request crosses the limit: the endpoint returns its
+    // normal runtime-error response.
+    let first = client
+        .get(format!("{base}/ask"))
+        .send()
+        .await
+        .expect("first request");
+    assert_eq!(first.status(), 500);
+    let first_body = first.text().await.unwrap();
+    assert!(
+        first_body.contains("budget exceeded:"),
+        "unexpected first response: {first_body}"
+    );
+
+    // The latched tracker refuses the next paid request before dispatch, so
+    // neither provider call nor spend changes.
+    let second = client
+        .get(format!("{base}/ask"))
+        .send()
+        .await
+        .expect("second request");
+    assert_eq!(second.status(), 500);
+    let second_body = second.text().await.unwrap();
+    assert_eq!(
+        second_body, first_body,
+        "a later paid request must not dispatch or add spend"
+    );
+
+    // Deterministic endpoints keep working after exhaustion.
+    let ping = client
+        .get(format!("{base}/ping"))
+        .send()
+        .await
+        .expect("ping request");
+    assert_eq!(ping.status(), 200);
+    assert_eq!(ping.text().await.unwrap(), "pong");
+
+    child.kill().await.ok();
+}
+
+#[tokio::test]
+async fn cli_agent_repl_with_zero_budget_dispatches_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("repl.forge");
+    std::fs::write(
+        &program,
+        r#"use
+  llm.reason
+
+agent repl
+  on start
+    result = reason "should not dispatch"
+    say result
+"#,
+    )
+    .expect("write program");
+    let config = priced_config_for(dir.path(), "1.0");
+
+    let mut cmd = AsyncCommand::new(forge_bin());
+    cmd.arg("agent")
+        .arg(&program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("FORGE_BUDGET", "0")
+        .kill_on_drop(true);
+    budget_env_clean(&mut cmd, &config, dir.path());
+    // budget_env_clean removes FORGE_BUDGET; force the zero override after it.
+    cmd.env("FORGE_BUDGET", "0");
+    let mut child = cmd.spawn().expect("spawn forge agent");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    stdin
+        .write_all(b"start\nquit\n")
+        .await
+        .expect("write REPL input");
+    drop(stdin);
+    let output = child.wait_with_output().await.expect("agent repl exits");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("mock response"),
+        "zero budget must not dispatch: {stdout}"
+    );
+    assert!(
+        stderr.contains("budget exceeded:"),
+        "REPL should report budget exhaustion: {stderr}"
     );
 }
