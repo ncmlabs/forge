@@ -1291,11 +1291,17 @@ envelope's `warnings`, and the run executes and exits with its own code.
 
 `forge run` opens agent-state storage only when storage is opted into: a
 non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root` in
-`forge.config.toml`. It uses the same root and `store.redb` as `forge send` and
-`forge serve`, and it never falls back to the legacy `./.forge-data` default or
-creates a directory when neither is configured. Without storage, runs stay
-fresh and deterministic; a program containing a `memory persistent` agent
-prints one warning per run:
+`forge.config.toml`. `forge run` and `forge send` use `<root>/store.redb`;
+`forge serve` keeps agent state in `<root>/server.redb`. One storage root
+cannot be open in two processes at once: a locked root fails `forge run` with
+`storage root '<path>' is in use by another forge process; use a different
+FORGE_STORAGE_ROOT or stop that process`. It never falls back to the legacy
+`./.forge-data` default and creates no directory when neither is configured —
+unless the program itself uses sessions, which store under the default
+sessions directory (`<cwd>/.forge-data/sessions`) as before. Without storage,
+runs stay fresh and deterministic; a program containing a `memory persistent`
+agent prints one warning per run on stderr (`--json` mode does not add it to
+the envelope's `warnings`):
 
 ```text
 warning: agent '<name>' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root
@@ -1308,7 +1314,9 @@ executable) resumes the stored state. Restored values are traced with one
 `agent_state_restored` event. Not restored: the instruction position inside a
 handler, inbox contents, timers, and schedule lease state. A storage error
 while restoring or persisting is a runtime error naming the key (and traced as
-`storage_error`); it is not swallowed into a silent fresh start.
+`storage_error`) in `forge run` and `serve`; it is not swallowed into a silent
+fresh start. `forge send` keeps its existing behaviour on a corrupt stored
+value: it ignores it and starts fresh.
 
 State is keyed by declaration name. With storage enabled, starting a second
 live instance of the same declaration while the first is live is rejected
