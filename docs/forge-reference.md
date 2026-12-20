@@ -1204,27 +1204,37 @@ Limits must be finite and non-negative; anything else is a configuration error
 at startup naming the field. `FORGE_BUDGET` overrides `max_cost_usd` after the
 config file is loaded (and is validated the same way). With no configured
 limit the tracker only accumulates usage for the summary, exactly as before.
+Configured provider and embedding `cost_per_1k_*` prices must also be finite
+and non-negative; a non-finite or negative charge reported with a budget
+configured fails closed and latches exhaustion.
 
 The budget applies to `forge run` (single file and manifest), `forge send`,
 `forge test`, `forge trace`, `forge serve`, `forge agent` and generated
 binaries. `forge test` replays stored responses at zero cost, so replay never
 charges the budget. `data.embed` / `data.search` are server-only capabilities
 and are only reachable under `forge serve`; their embedding calls share the
-serving process's tracker.
+serving process's tracker. Embedding providers report their price for
+admission, so a zero-price mock embedding call is not refused by a zero or
+exhausted budget. Generated binaries resolve the disk config first, else the
+embedded config, apply the environment overrides once to that choice, and fail
+at startup on an invalid config instead of silently falling back to mock.
 
 Enforcement is a **post-call stop**, not an exact ceiling:
 
 - Before a paid-capable LLM, skill or embedding call, an exhausted tracker
   refuses dispatch only when the provider(s) that call resolves to — its
   default, phase chain or capability choice plus fallback chain — can charge.
+  Admission is checked before every provider attempt, so exhaustion while a
+  primary call is in flight stops the chain before a fallback is dispatched.
   An unrelated priced provider in the registry does not block a free call.
   The refusal error is `budget exceeded: spent $X of $Y`.
-- After a response, its usage is recorded and traced first; if the record
-  reaches or crosses the limit (equality fails: `>=`), the call fails with the
-  same error before its result is bound, tool calls run or the handler
-  continues.
-- The call that reaches or crosses the limit and calls already admitted
-  concurrently are charged.
+- After a response, its `llm_response` trace is emitted first and its usage is
+  recorded; if the record reaches or crosses the limit (equality fails: `>=`),
+  the `budget_exceeded` trace follows, then the call fails with the same error
+  before its result is bound, tool calls run or the handler continues.
+- Budget admission and accounting are separate steps: admission refuses future
+  paid calls once exhausted, while accounting charges every call already
+  admitted when the limit is reached, including calls already in flight.
 - Exhaustion latches for the rest of the run. A limit of `0` refuses paid
   calls from the start; a zero-cost call (a plain mock provider) is never
   refused and never exhausts the budget.
@@ -1245,6 +1255,9 @@ needs a paid call fails with the budget error as its normal runtime-error
 response; requests that need no paid call keep working and the server stays
 up. The system's agents follow the same warden/unsupervised budget rules as a
 `forge run`. `forge agent` uses the same tracker for the REPL session.
+
+Sessions are limited by their own per-session budget and are not part of the
+shared limit; provider health checks are not counted. See #617.
 
 ### Environment Variable Overrides
 
