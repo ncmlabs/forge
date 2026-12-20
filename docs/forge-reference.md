@@ -1311,8 +1311,9 @@ With storage enabled, agent memory and lifecycle state are restored by
 declaration name and written after each handler completes and when the agent
 retires, so a later run (whether `forge run`, `forge trace`, or a compiled
 executable) resumes the stored state. Restored values are traced with one
-`agent_state_restored` event. Not restored: the instruction position inside a
-handler, inbox contents, timers, and schedule lease state. A storage error
+`agent_state_restored` event. Pool agents are stateless for storage: pool
+workers neither restore nor persist agent state. Not restored: the instruction
+position inside a handler, inbox contents, timers, and schedule lease state. A storage error
 while restoring or persisting is a runtime error naming the key (and traced as
 `storage_error`) in `forge run` and `serve`; it is not swallowed into a silent
 fresh start. `forge send` keeps its existing behaviour on a corrupt stored
