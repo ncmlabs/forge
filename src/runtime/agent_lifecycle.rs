@@ -64,6 +64,8 @@ pub enum AgentLifecycleError {
     Spawn(String),
     #[error("agent system has terminated; wake for '{0}' rejected")]
     Terminated(String),
+    #[error("{0}")]
+    Storage(RuntimeError),
 }
 
 /// Reusable spawner for in-process FORGE agents. Cloneable (shares state via `Arc`).
@@ -186,6 +188,9 @@ impl AgentLifecycle {
         );
         if let Some(ref se) = blueprint.skill_executor {
             process = process.with_skill_executor(se.clone());
+        }
+        if let Some(err) = process.take_startup_error() {
+            return Err(AgentLifecycleError::Storage(err));
         }
 
         // Subscribe to the bus BEFORE spawning the run loop. `with_event_bus`

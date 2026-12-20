@@ -1287,6 +1287,52 @@ executed` (`--json` reports the `check` error envelope with `data.blocked`).
 Warnings never block — human mode prints them, JSON mode lists them in the
 envelope's `warnings`, and the run executes and exits with its own code.
 
+##### Resuming stored agent state (#601)
+
+`forge run` opens agent-state storage only when storage is opted into: a
+non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root` in
+`forge.config.toml`. `forge run` and `forge send` use `<root>/store.redb`;
+`forge serve` keeps agent state in `<root>/server.redb`. One storage root
+cannot be open in two processes at once: a locked root fails `forge run` with
+`storage root '<path>' is in use by another forge process; use a different
+FORGE_STORAGE_ROOT or stop that process`. It never falls back to the legacy
+`./.forge-data` default and creates no directory when neither is configured —
+unless the program itself uses sessions, which store under the default
+sessions directory (`<cwd>/.forge-data/sessions`) as before. Without storage,
+runs stay fresh and deterministic; a program containing a `memory persistent`
+agent prints one warning per run on stderr (`--json` mode does not add it to
+the envelope's `warnings`):
+
+```text
+warning: agent '<name>' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root
+```
+
+With storage enabled, agent memory and lifecycle state are restored by
+declaration name and written after each handler completes and when the agent
+retires, so a later run (whether `forge run`, `forge trace`, or a compiled
+executable) resumes the stored state. Restored values are traced with one
+`agent_state_restored` event. Pool agents are stateless for storage: pool
+workers neither restore nor persist agent state. Not restored: the instruction
+position inside a handler, inbox contents, timers, and schedule lease state.
+With storage enabled, `forge run` validates stored state when the system
+starts and at each handler checkpoint; a corrupt value or a second live
+instance of a stateful declaration found there fails the run with an error
+naming the key. Errors on wake, correlation-routing and warden signal-race
+paths, and in detached children, are traced as `storage_error` but may not
+fail the run; see #615.
+
+State is keyed by declaration name. With storage enabled, starting a second
+live instance of the same declaration while the first is live is rejected
+before any write when the declaration declares memory/states or already has
+stored state:
+
+```text
+agent '<decl>': a second live instance cannot share stored state
+```
+
+This covers two aliases of one declaration in a `system` and a `spawn` of a
+declaration that is already live.
+
 ##### Dry run: `forge run --dry-run <file>`
 
 `--dry-run` parses the program, runs the same static checks as `forge check`,

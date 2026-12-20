@@ -1558,6 +1558,23 @@ fn open_forge_storage(
     Ok(Arc::new(storage))
 }
 
+/// Open agent-state storage for `forge run` only when it is opted into via a
+/// non-empty `FORGE_STORAGE_ROOT` or `[storage] root` (#601). Returns `None`
+/// without falling back to `./.forge-data` or creating a directory.
+fn open_forge_run_storage(
+    config: &forge::config::ForgeConfig,
+) -> anyhow::Result<Option<forge::runtime::storage::SharedStorage>> {
+    let storage = forge::runtime::storage::ForgeStorage::open_opt_in_from_config(
+        config.storage.as_ref(),
+        forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
+    )
+    .map_err(|e| match e {
+        forge::runtime::storage::StorageError::RootInUse { .. } => anyhow::anyhow!("{e}"),
+        other => anyhow::anyhow!("failed to open storage: {other}"),
+    })?;
+    Ok(storage.map(Arc::new))
+}
+
 fn read_source(file: &Path) -> anyhow::Result<String> {
     std::fs::read_to_string(file)
         .map_err(|e| anyhow::anyhow!("could not read {}: {}", file.display(), e))
@@ -2240,17 +2257,34 @@ async fn run_program(
         out.done(&blocked);
     }
 
-    let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
+    let run_storage = match open_forge_run_storage(&config_clone) {
+        Ok(storage) => storage,
+        Err(e) => {
+            if !out.json {
+                eprintln!("runtime error: {}", e);
+            }
+            let summary = run_summary(&cost_tracker, Some(&tracer));
+            summary.report(out);
+            let env = run_error_envelope(command, &fname, Vec::new(), e.to_string(), &summary)
+                .with_warnings(warnings.clone());
+            out.done(&env);
+        }
+    };
     let session_mgr =
-        forge::runtime::session_manager::new_shared_default_session_manager(Some(tracer.clone()));
-    let _ = session_mgr.resume_all().await;
+        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
+    let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor =
         forge::runtime::executor::TaskExecutor::new(program, Arc::clone(&providers), Some(tracer))
             .with_config(config_clone)
             .with_command_manager(cmd_mgr)
-            .with_session_manager(session_mgr)
             .with_stdout_echo(!out.json)
             .with_cost_tracker(cost_tracker.clone());
+    if let Some(storage) = run_storage {
+        executor = executor.with_storage(storage);
+    }
+    if let Some(session_mgr) = session_mgr {
+        executor = executor.with_session_manager(session_mgr);
+    }
     if let Some(se) = skill_exec {
         executor = executor.with_skill_executor(se);
     }
@@ -2413,10 +2447,22 @@ async fn run_manifest(
     let composed =
         forge::compose::merge_programs(&source_files).map_err(|errs| compose_failure(&errs))?;
 
-    let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
+    let run_storage = match open_forge_run_storage(&config_clone) {
+        Ok(storage) => storage,
+        Err(e) => {
+            if !out.json {
+                eprintln!("runtime error: {}", e);
+            }
+            let summary = run_summary(&cost_tracker, Some(&tracer));
+            summary.report(out);
+            let env = run_error_envelope(command, &fname, Vec::new(), e.to_string(), &summary)
+                .with_warnings(warnings.clone());
+            out.done(&env);
+        }
+    };
     let session_mgr =
-        forge::runtime::session_manager::new_shared_default_session_manager(Some(tracer.clone()));
-    let _ = session_mgr.resume_all().await;
+        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
+    let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
@@ -2424,9 +2470,14 @@ async fn run_manifest(
     )
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
-    .with_session_manager(session_mgr)
     .with_stdout_echo(!out.json)
     .with_cost_tracker(cost_tracker.clone());
+    if let Some(storage) = run_storage {
+        executor = executor.with_storage(storage);
+    }
+    if let Some(session_mgr) = session_mgr {
+        executor = executor.with_session_manager(session_mgr);
+    }
     if let Some(se) = skill_exec {
         executor = executor.with_skill_executor(se);
     }

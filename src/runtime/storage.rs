@@ -1,8 +1,9 @@
 // FORGE key-value storage — issue #48
 // redb-backed persistent store for agent memory and data.store/data.get.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,10 @@ fn schedule_key(agent: &str, schedule: &str) -> String {
 /// ACID key-value store backed by redb.
 pub struct ForgeStorage {
     db: Database,
+    /// Declarations with a live instance in this storage handle's run (#601).
+    /// State is keyed by declaration name, so two simultaneous instances of the
+    /// same declaration must not share it.
+    live_declarations: Mutex<HashSet<String>>,
 }
 
 /// Shared handle to a ForgeStorage instance.
@@ -189,6 +194,45 @@ impl ForgeStorage {
         let root = Self::resolve_root(config, knowledge_store_path);
         std::fs::create_dir_all(&root).map_err(StorageError::Io)?;
         Self::open(&root.join(filename))
+    }
+
+    /// True when a run may opt into storage: a non-empty `FORGE_STORAGE_ROOT`
+    /// or a configured, non-empty `[storage] root`. Never falls back to the
+    /// legacy `./.forge-data` default.
+    pub fn run_storage_configured(config: Option<&StorageConfig>) -> bool {
+        if std::env::var("FORGE_STORAGE_ROOT")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        config
+            .and_then(|c| c.root.as_deref())
+            .map(|r| !r.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Open `<root>/<filename>` only when the run opted into storage.
+    /// Returns `Ok(None)` without creating a directory otherwise (#601).
+    pub fn open_opt_in_from_config(
+        config: Option<&StorageConfig>,
+        filename: &str,
+    ) -> Result<Option<Self>, StorageError> {
+        if !Self::run_storage_configured(config) {
+            return Ok(None);
+        }
+        let root = Self::resolve_root(config, None);
+        match Self::open_from_config(config, None, filename) {
+            Ok(storage) => Ok(Some(storage)),
+            Err(StorageError::Open(e))
+                if matches!(e.as_ref(), redb::DatabaseError::DatabaseAlreadyOpen) =>
+            {
+                Err(StorageError::RootInUse {
+                    root: root.display().to_string(),
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Open the canonical wake-secret store used by both `forge wake` and
@@ -264,7 +308,26 @@ impl ForgeStorage {
         txn.commit()
             .map_err(|e| StorageError::Commit(Box::new(e)))?;
 
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            live_declarations: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Reserve the single live instance identity for a declaration (#601).
+    /// Returns `false` when another live instance already holds it.
+    pub(crate) fn claim_live_declaration(&self, declaration: &str) -> bool {
+        let mut live = self.live_declarations.lock().unwrap();
+        if live.contains(declaration) {
+            return false;
+        }
+        live.insert(declaration.to_string());
+        true
+    }
+
+    /// Release a declaration's live identity when its instance is dropped.
+    pub(crate) fn release_live_declaration(&self, declaration: &str) {
+        self.live_declarations.lock().unwrap().remove(declaration);
     }
 
     /// Store a key-value pair. Overwrites any existing value.
@@ -647,9 +710,8 @@ impl ForgeStorage {
     }
 
     /// Atomically persist an agent's memory blob alongside any correlation
-    /// upserts derived from that memory. Both writes land in a single redb
-    /// write transaction — there is no window where memory and correlation
-    /// state can diverge.
+    /// upserts derived from that memory and an optional lifecycle value. All
+    /// writes land in a single redb write transaction.
     ///
     /// `rows` contains `(agent, field, value, target_alias)` tuples for every
     /// declared correlation whose value is present in this memory snapshot.
@@ -658,6 +720,7 @@ impl ForgeStorage {
         mem_key: &str,
         mem_json: &str,
         rows: &[(String, String, String, String)],
+        lifecycle: Option<(&str, &str)>,
     ) -> Result<(), StorageError> {
         let txn = self
             .db
@@ -669,6 +732,10 @@ impl ForgeStorage {
                 .map_err(|e| StorageError::Table(Box::new(e)))?;
             kv.insert(mem_key, mem_json)
                 .map_err(|e| StorageError::Write(Box::new(e)))?;
+            if let Some((key, value)) = lifecycle {
+                kv.insert(key, value)
+                    .map_err(|e| StorageError::Write(Box::new(e)))?;
+            }
         }
         if !rows.is_empty() {
             let mut corr = txn
@@ -819,6 +886,10 @@ pub enum StorageError {
     NotADatabase {
         path: String,
     },
+    /// The storage root is already open by another process (#601).
+    RootInUse {
+        root: String,
+    },
     Transaction(Box<redb::TransactionError>),
     Table(Box<redb::TableError>),
     Commit(Box<redb::CommitError>),
@@ -887,6 +958,11 @@ impl std::fmt::Display for StorageError {
                 f,
                 "storage '{path}' is not a redb database file (magic mismatch) — it may be \
                  truncated or clobbered; rotate it: `mv <dir> .forge-data.bak-$(date +%s)`"
+            ),
+            StorageError::RootInUse { root } => write!(
+                f,
+                "storage root '{root}' is in use by another forge process; use a different \
+                 FORGE_STORAGE_ROOT or stop that process"
             ),
             StorageError::Transaction(e) => write!(f, "storage transaction: {e}"),
             StorageError::Table(e) => write!(f, "storage table: {e}"),
@@ -1277,6 +1353,7 @@ mod tests {
                 "agent:slack_specialist:memory",
                 r#"{"thread_ts":"T1"}"#,
                 &rows,
+                None,
             )
             .unwrap();
 
@@ -1293,11 +1370,20 @@ mod tests {
 
         // Empty-rows path writes memory with no correlation side-effects.
         storage
-            .store_memory_with_correlations("agent:other:memory", r#"{"foo":"bar"}"#, &[])
+            .store_memory_with_correlations(
+                "agent:other:memory",
+                r#"{"foo":"bar"}"#,
+                &[],
+                Some(("agent:other:lifecycle", "ready")),
+            )
             .unwrap();
         assert_eq!(
             storage.get("agent:other:memory").unwrap(),
             Some(r#"{"foo":"bar"}"#.to_string())
+        );
+        assert_eq!(
+            storage.get("agent:other:lifecycle").unwrap().as_deref(),
+            Some("ready")
         );
         assert!(storage
             .lookup_correlation("other", "thread_ts", "T1")

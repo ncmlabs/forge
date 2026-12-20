@@ -441,3 +441,9 @@ check = "ok"
 name = "engineering team: integrated workflow end to end (#585)"
 paths = ["tests/fixtures/engineering_team/team.forge"]
 check = "ok"
+
+[[cases]]
+name = "adoption: forge run resume fixture (#601)"
+paths = ["tests/fixtures/adoption/resume.forge"]
+check = "ok"
+run = "mock"

@@ -287,6 +287,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge run` now resumes stored agent state when storage is opted into
+  (#601): a non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root`
+  opens the shared store and restores agent memory and lifecycle state by
+  declaration name; memory and lifecycle are checkpointed at handler
+  completion and on retirement, so a later run continues where the previous
+  one stopped. Without storage, runs stay fresh and a `memory persistent`
+  agent prints one warning per run. With storage enabled, `forge run` validates
+  stored state when the system starts and at each handler checkpoint; a corrupt
+  value or a second live instance of a stateful declaration found there fails
+  the run with an error naming the key. Errors on wake, correlation-routing and
+  warden signal-race paths, and in detached children, are traced as
+  `storage_error` but may not fail the run; see #615. Not restored: instruction
+  position, inbox contents, timers and schedule lease state.
 - The command gate (E150) now follows the command origin with a frozen
   abstract domain (#577): each foreground `command` / `exec` creates a
   `Current` token, only a direct syntactic binding gets `direct = Some(token)`,
