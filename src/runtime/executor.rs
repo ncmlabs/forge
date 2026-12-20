@@ -2677,9 +2677,8 @@ impl TaskExecutor {
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.embed: {e}"))
                                     })?;
-                                    // Record and trace before the result is published (#602).
-                                    let usage =
-                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    // Trace the response first, then record usage so a
+                                    // crossing budget event follows it (#602).
                                     if let Some(ref tracer) = self.tracer {
                                         tracer.llm_response(&LLMResponseInfo {
                                             operation: "embed",
@@ -2693,6 +2692,8 @@ impl TaskExecutor {
                                             phase: None,
                                         });
                                     }
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
                                     usage?;
                                     let embedding =
                                         resp.embeddings.into_iter().next().ok_or_else(|| {
@@ -3580,12 +3581,6 @@ impl TaskExecutor {
                         .await
                         .map_err(Self::provider_error_to_runtime)?;
                     let confidence = response.estimate_confidence();
-                    let usage = self.track_usage(
-                        response.tokens_in,
-                        response.tokens_out,
-                        response.cost_usd,
-                    );
-
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             operation: "reason",
@@ -3599,6 +3594,11 @@ impl TaskExecutor {
                             phase: phase.as_deref(),
                         });
                     }
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
                     usage?;
 
                     Ok(ConfidentValue::from_llm(
@@ -3643,12 +3643,6 @@ impl TaskExecutor {
                         .await
                         .map_err(Self::provider_error_to_runtime)?;
                     let confidence = response.estimate_confidence();
-                    let usage = self.track_usage(
-                        response.tokens_in,
-                        response.tokens_out,
-                        response.cost_usd,
-                    );
-
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             operation: "classify",
@@ -3662,6 +3656,11 @@ impl TaskExecutor {
                             phase: phase.as_deref(),
                         });
                     }
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
                     usage?;
 
                     Ok(ConfidentValue::from_llm(

@@ -310,8 +310,6 @@ impl SkillExecutor {
             .map_err(Self::map_provider_error)?;
 
         let confidence = response.estimate_confidence().min(*default_confidence);
-        let usage = self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
-
         if let Some(ref tracer) = self.tracer {
             tracer.llm_response(&LLMResponseInfo {
                 operation: "skill",
@@ -325,6 +323,7 @@ impl SkillExecutor {
                 phase: None,
             });
         }
+        let usage = self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
         usage?;
 
         Ok(ConfidentValue::from_skill(
@@ -357,9 +356,6 @@ impl SkillExecutor {
                 .await
                 .map_err(Self::map_provider_error)?;
 
-            let usage =
-                self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
-
             if let Some(ref tracer) = self.tracer {
                 let confidence = response.estimate_confidence().min(*default_confidence);
                 tracer.llm_response(&LLMResponseInfo {
@@ -374,6 +370,8 @@ impl SkillExecutor {
                     phase: None,
                 });
             }
+            let usage =
+                self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
             usage?;
 
             // If no tool calls, the LLM is done

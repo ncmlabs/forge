@@ -485,6 +485,18 @@ fn main
         .filter(|(name, _)| name == "budget_exceeded")
         .collect();
     assert_eq!(budget_events.len(), 1, "one budget_exceeded event");
+    let llm_pos = log
+        .iter()
+        .position(|(name, _)| name == "llm_response")
+        .expect("response trace");
+    let budget_pos = log
+        .iter()
+        .position(|(name, _)| name == "budget_exceeded")
+        .expect("budget trace");
+    assert!(
+        llm_pos < budget_pos,
+        "response trace must precede budget_exceeded: {log:?}"
+    );
     assert!(budget_events[0].1["spent"].as_f64().unwrap() > 0.001);
     assert!((budget_events[0].1["limit"].as_f64().unwrap() - 0.001).abs() < 1e-6);
 }
@@ -806,10 +818,12 @@ async fn skill_llm_call_that_crosses_returns_budget_exceeded() {
         Arc::new(CountingProvider::new("mock", calls.clone())),
     );
     let tracker = CostTracker::new(Some(0.001), 100);
+    let tracer = Tracer::with_capture();
 
     let skill_executor = Arc::new(
         SkillExecutor::new(Arc::new(registry), demo_skill_registry())
-            .with_cost_tracker(tracker.clone()),
+            .with_cost_tracker(tracker.clone())
+            .with_tracer(Arc::new(tracer.clone())),
     );
     let program = parse_program(
         r#"
@@ -822,7 +836,7 @@ fn main
 "#,
     );
     let (providers, _) = priced_providers("unused");
-    let executor = TaskExecutor::new(program, providers, None)
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
         .with_cost_tracker(tracker.clone())
         .with_skill_executor(skill_executor)
         .with_stdout_echo(false);
@@ -838,6 +852,20 @@ fn main
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(executor.outputs().is_empty());
     assert!(tracker.is_exhausted());
+
+    let log = tracer.captured_log();
+    let llm_pos = log
+        .iter()
+        .position(|(name, _)| name == "llm_response")
+        .expect("skill response trace");
+    let budget_pos = log
+        .iter()
+        .position(|(name, _)| name == "budget_exceeded")
+        .expect("budget trace");
+    assert!(
+        llm_pos < budget_pos,
+        "skill response trace must precede budget_exceeded: {log:?}"
+    );
 }
 
 #[tokio::test]
