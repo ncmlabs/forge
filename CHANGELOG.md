@@ -287,6 +287,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Budget errors now propagate through pools and detached children (#602):
+  a pool worker that crosses the run budget ends the pool call with the typed
+  `budget_exceeded` error instead of being treated as a failed answer,
+  outvoted by successful siblings, or converted to a fallback by `try ... or`
+  or the pool `fallback` task. Exhausted trackers refuse pool and fallback
+  dispatch before any worker runs. Pool worker executors share the run's
+  tracker; when a budget is configured, `fastest` losers are drained in the
+  background so their usage is recorded, while without a budget they are
+  aborted as before. A detached child's terminal budget or retry-limit error
+  now fails the run and stops remaining system work (exit 1 under `forge
+  run`; the system stops while HTTP stays up under `forge serve`), preserving
+  the first terminal error even after the finished handle is pruned by a
+  later spawn. Ordinary detached child errors stay discarded and storage
+  errors remain traced-only (#615).
 - `[llm.budget].max_cost_usd` now stops a run (#602): `forge run`, `forge
   send`, `forge test`, `forge trace`, `forge serve`, `forge agent` and built
   binaries build one shared cost tracker from the config (after the

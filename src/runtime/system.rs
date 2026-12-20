@@ -764,10 +764,36 @@ impl SystemRuntime {
             // the system must also wait for every recorded child to finish
             // before it exits — a bound agent retiring says nothing about the
             // agents it spawned from its handlers.
-            if self.unsupervised_agents.is_empty()
-                && warded_handles.is_empty()
-                && self.instance_registry.write().await.detached_running() == 0
-            {
+            let finished_detached = match self.instance_registry.try_write() {
+                Ok(mut registry) => registry.take_detached_finished(),
+                Err(_) => Vec::new(),
+            };
+            for handle in finished_detached {
+                let result = handle.await;
+                self.instance_registry
+                    .write()
+                    .await
+                    .record_detached_result(result);
+            }
+            let detached_error = self
+                .instance_registry
+                .try_write()
+                .ok()
+                .and_then(|mut registry| registry.take_detached_terminal_error());
+            if let Some(e) = detached_error {
+                self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                    .await;
+                return Err(e);
+            }
+
+            let detached_done = self
+                .instance_registry
+                .try_write()
+                .map(|mut registry| {
+                    registry.detached_running() == 0 && !registry.has_finished_detached()
+                })
+                .unwrap_or(false);
+            if self.unsupervised_agents.is_empty() && warded_handles.is_empty() && detached_done {
                 break;
             }
 

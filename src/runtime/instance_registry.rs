@@ -12,6 +12,16 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 use crate::runtime::agent::AgentContext;
+use crate::runtime::executor::RuntimeError;
+
+/// A detached child's terminal error ends the run (#602 decision 18).
+/// Storage errors of detached children stay traced-only (see #615).
+fn detached_terminal(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::BudgetExceeded { .. } | RuntimeError::RetryLimitExceeded { .. }
+    )
+}
 
 // ── Instance Status ─────────────────────────────────────────────────────────
 
@@ -113,7 +123,12 @@ pub struct InstanceRegistry {
     /// Handles for agents spawned at runtime from inside an agent handler
     /// (fire-and-forget, issue #546). A system run must not end while any of
     /// these is still running, so the spawn site records the handle here.
-    detached: Vec<tokio::task::JoinHandle<()>>,
+    detached: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
+    /// Finished detached handles moved out of `detached` so the system can
+    /// await them without losing a terminal child error (#602).
+    detached_finished: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
+    /// First terminal error of a finished detached child.
+    detached_terminal_error: Option<RuntimeError>,
 }
 
 /// Thread-safe shared reference to the instance registry.
@@ -132,6 +147,8 @@ impl InstanceRegistry {
             by_name: HashMap::new(),
             by_alias: HashMap::new(),
             detached: Vec::new(),
+            detached_finished: Vec::new(),
+            detached_terminal_error: None,
         }
     }
 
@@ -139,22 +156,72 @@ impl InstanceRegistry {
     /// Finished handles are pruned first: only `System::start`'s wait loop calls
     /// `detached_running`, so without this a long-lived server (`forge serve`,
     /// one child per request) would grow the list for its whole life.
-    pub fn track_detached(&mut self, handle: tokio::task::JoinHandle<()>) {
-        self.detached.retain(|h| !h.is_finished());
+    /// Finished handles are kept for the system to await, so their result —
+    /// including a terminal error — is not lost (#602).
+    pub fn track_detached(&mut self, handle: tokio::task::JoinHandle<Result<(), RuntimeError>>) {
+        self.prune_detached();
         self.detached.push(handle);
     }
 
     /// How many tracked detached spawns are still running. Finished handles
-    /// are dropped so the list does not grow for the life of the run.
+    /// move out of the running list so it does not grow for the life of the
+    /// run; the system awaits them from the finished list.
     pub fn detached_running(&mut self) -> usize {
-        self.detached.retain(|h| !h.is_finished());
+        self.prune_detached();
         self.detached.len()
+    }
+
+    /// Move finished handles into the list the system awaits. Keeping them
+    /// separate preserves their results across pruning (#602).
+    fn prune_detached(&mut self) {
+        let mut running = Vec::with_capacity(self.detached.len());
+        for handle in self.detached.drain(..) {
+            if handle.is_finished() {
+                self.detached_finished.push(handle);
+            } else {
+                running.push(handle);
+            }
+        }
+        self.detached = running;
+    }
+
+    /// Hand finished detached handles to the system monitor. They are already
+    /// finished, so awaiting them does not block.
+    pub fn take_detached_finished(
+        &mut self,
+    ) -> Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>> {
+        self.prune_detached();
+        std::mem::take(&mut self.detached_finished)
+    }
+
+    /// Keep the first terminal detached child error (budget or retry limit).
+    /// Ordinary errors and storage errors stay traced/discarded as before.
+    pub fn record_detached_result(
+        &mut self,
+        result: Result<Result<(), RuntimeError>, tokio::task::JoinError>,
+    ) {
+        if let Ok(Err(e)) = result {
+            if detached_terminal(&e) && self.detached_terminal_error.is_none() {
+                self.detached_terminal_error = Some(e);
+            }
+        }
+    }
+
+    /// Take the stored detached terminal error, if one finished child raised it.
+    pub fn take_detached_terminal_error(&mut self) -> Option<RuntimeError> {
+        self.detached_terminal_error.take()
+    }
+
+    /// Whether a finished detached handle is waiting for the system to await it.
+    pub fn has_finished_detached(&self) -> bool {
+        !self.detached_finished.is_empty()
     }
 
     /// Abort every tracked detached spawn and return the handles so the
     /// caller can await their termination when the system stops on an error.
-    pub fn abort_detached(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
-        let detached = std::mem::take(&mut self.detached);
+    pub fn abort_detached(&mut self) -> Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>> {
+        let mut detached = std::mem::take(&mut self.detached);
+        detached.append(&mut self.detached_finished);
         for handle in &detached {
             handle.abort();
         }
@@ -420,14 +487,14 @@ mod tests {
         let mut reg = InstanceRegistry::new();
 
         for _ in 0..3 {
-            let finished = tokio::spawn(async {});
+            let finished = tokio::spawn(async { Ok(()) });
             while !finished.is_finished() {
                 tokio::task::yield_now().await;
             }
             reg.track_detached(finished);
         }
 
-        let running = tokio::spawn(std::future::pending::<()>());
+        let running = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
         reg.track_detached(running);
 
         assert_eq!(reg.detached.len(), 1);

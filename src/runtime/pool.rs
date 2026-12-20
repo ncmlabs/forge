@@ -8,11 +8,25 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use crate::ast::*;
+use crate::llm::cost_tracker::{BudgetError, CostTracker};
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::agent::{jaccard_similarity, AgentProcess};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::executor::{RuntimeError, TaskExecutor};
 use crate::tracer::Tracer;
+
+/// Terminal errors end the pool call instead of being treated as a failed
+/// worker answer (#602 decision 14). In this change only budget exhaustion is
+/// terminal for pools.
+pub fn is_terminal(err: &RuntimeError) -> bool {
+    matches!(err, RuntimeError::BudgetExceeded { .. })
+}
+
+fn budget_runtime_error(tracker: &CostTracker) -> RuntimeError {
+    match tracker.budget_error() {
+        BudgetError::Exceeded { spent, budget } => RuntimeError::BudgetExceeded { spent, budget },
+    }
+}
 
 // ── Worker kind ──────────────────────────────────────────────────────────────
 
@@ -116,6 +130,7 @@ impl PoolExecutor {
         event: &str,
         args: Vec<ConfidentValue>,
     ) -> Result<ConfidentValue, RuntimeError> {
+        self.check_budget()?;
         let strategy_name = strategy_label(&self.decl.strategy.node);
 
         if let Some(ref tracer) = self.tracer {
@@ -142,24 +157,33 @@ impl PoolExecutor {
         let result = match timeout_dur {
             Some(dur) => match tokio::time::timeout(dur, self.resolve(&mut join_set)).await {
                 Ok(r) => r,
-                Err(_) => {
-                    join_set.abort_all();
-                    Err(RuntimeError::PoolError(format!(
-                        "pool '{}': timeout after {}",
-                        self.decl.name.node,
-                        format_duration(&self.decl.timeout.as_ref().unwrap().node),
-                    )))
-                }
+                Err(_) => Err(RuntimeError::PoolError(format!(
+                    "pool '{}': timeout after {}",
+                    self.decl.name.node,
+                    format_duration(&self.decl.timeout.as_ref().unwrap().node),
+                ))),
             },
             None => self.resolve(&mut join_set).await,
         };
 
-        // Cancel remaining workers
-        join_set.abort_all();
+        // Cancel remaining workers unless their usage still has to reach the
+        // shared budget tracker (#602 decision 21). Without a budget this keeps
+        // the pre-existing abort behaviour byte for byte.
+        if self.has_budget() {
+            tokio::spawn(async move { while join_set.join_next().await.is_some() {} });
+        } else {
+            join_set.abort_all();
+        }
 
         // On failure, try fallback
         match result {
             Ok(val) => {
+                if let Err(e) = self.check_budget() {
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.pool_resolved(&self.decl.name.node, &strategy_name, false, None);
+                    }
+                    return Err(e);
+                }
                 if let Some(ref tracer) = self.tracer {
                     let agreement = match &val.source {
                         crate::types::ConfidenceSource::ConsensusAgreement(a) => Some(*a),
@@ -173,9 +197,33 @@ impl PoolExecutor {
                 if let Some(ref tracer) = self.tracer {
                     tracer.pool_resolved(&self.decl.name.node, &strategy_name, false, None);
                 }
-                self.try_fallback(&args).await.ok_or(e)
+                if is_terminal(&e) {
+                    return Err(e);
+                }
+                self.try_fallback(&args).await?.ok_or(e)
             }
         }
+    }
+
+    /// Refuse a pool call or fallback before dispatching once the shared
+    /// budget is exhausted (#602 decisions 14, 21).
+    fn check_budget(&self) -> Result<(), RuntimeError> {
+        let Some(ref tracker) = self.cost_tracker else {
+            return Ok(());
+        };
+        if !tracker.is_exhausted() {
+            return Ok(());
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Err(budget_runtime_error(tracker))
+    }
+
+    fn has_budget(&self) -> bool {
+        self.cost_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.summary().budget_usd.is_some())
     }
 
     // ── Worker spawning ──────────────────────────────────────────────────────
@@ -259,14 +307,18 @@ impl PoolExecutor {
         let mut best: Option<ConfidentValue> = None;
 
         while let Some(result) = join_set.join_next().await {
-            if let Ok(Ok(cv)) = result {
-                if cv.sure() {
-                    return Ok(cv);
+            match result {
+                Ok(Ok(cv)) => {
+                    if cv.sure() {
+                        return Ok(cv);
+                    }
+                    // Track highest confidence as fallback
+                    if best.as_ref().is_none_or(|b| cv.confidence > b.confidence) {
+                        best = Some(cv);
+                    }
                 }
-                // Track highest confidence as fallback
-                if best.as_ref().is_none_or(|b| cv.confidence > b.confidence) {
-                    best = Some(cv);
-                }
+                Ok(Err(e)) if is_terminal(&e) => return Err(e),
+                _ => {}
             }
         }
 
@@ -383,6 +435,7 @@ impl PoolExecutor {
         while results.len() < n {
             match join_set.join_next().await {
                 Some(Ok(Ok(cv))) => results.push(cv),
+                Some(Ok(Err(e))) if is_terminal(&e) => return Err(e),
                 Some(Ok(Err(_))) | Some(Err(_)) => continue,
                 None => break,
             }
@@ -407,8 +460,10 @@ impl PoolExecutor {
     ) -> Result<Vec<ConfidentValue>, RuntimeError> {
         let mut results = Vec::new();
         while let Some(result) = join_set.join_next().await {
-            if let Ok(Ok(cv)) = result {
-                results.push(cv);
+            match result {
+                Ok(Ok(cv)) => results.push(cv),
+                Ok(Err(e)) if is_terminal(&e) => return Err(e),
+                _ => {}
             }
         }
         if results.is_empty() {
@@ -420,8 +475,14 @@ impl PoolExecutor {
         Ok(results)
     }
 
-    async fn try_fallback(&self, args: &[ConfidentValue]) -> Option<ConfidentValue> {
-        let fallback_name = self.decl.fallback.as_ref()?;
+    async fn try_fallback(
+        &self,
+        args: &[ConfidentValue],
+    ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        self.check_budget()?;
+        let Some(fallback_name) = self.decl.fallback.as_ref() else {
+            return Ok(None);
+        };
         let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
             crate::runtime::command_manager::CommandManager::new(),
         ));
@@ -436,16 +497,18 @@ impl PoolExecutor {
         .with_cost_tracker_opt(self.cost_tracker.clone());
 
         // Look up the fallback as a task
-        let task = self
-            .program
-            .items
-            .iter()
-            .find_map(|item| match &item.node {
-                TopLevel::Task(t) if t.name.node == fallback_name.node => Some(t.clone()),
-                _ => None,
-            })?;
+        let Some(task) = self.program.items.iter().find_map(|item| match &item.node {
+            TopLevel::Task(t) if t.name.node == fallback_name.node => Some(t.clone()),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
 
-        executor.call_task(&task, args.to_vec()).await.ok()
+        match executor.call_task(&task, args.to_vec()).await {
+            Ok(val) => Ok(Some(val)),
+            Err(e) if is_terminal(&e) => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 }
 
