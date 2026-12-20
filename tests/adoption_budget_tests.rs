@@ -994,6 +994,46 @@ fn main
     assert_eq!(embed_calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn search_trace_reports_the_best_score() {
+    let program = parse_program(
+        r#"
+use
+  data.search
+
+fn main
+  results = data.search("query", 1)
+  say "done"
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let embed_provider: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        cost_usd: 0.0,
+    });
+    let mut index = VectorIndex::new(4, None);
+    index
+        .insert("doc-1", "content", vec![0.5, 0.5, 0.5, 0.5], HashMap::new())
+        .unwrap();
+    let vector_index = Arc::new(tokio::sync::Mutex::new(index));
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_embeddings(embed_provider, vector_index)
+        .with_stdout_echo(false);
+
+    executor.run().await.expect("search succeeds");
+    let log = tracer.captured_log();
+    let search = log
+        .iter()
+        .find(|(name, data)| name == "llm_response" && data["operation"] == "search")
+        .expect("search llm_response trace");
+    let confidence = search.1["confidence"].as_f64().unwrap();
+    assert!(
+        (confidence - 0.5).abs() < 1e-4,
+        "search trace must report the best score 0.5, got {confidence}"
+    );
+}
+
 // ── Wake-created agent shares the run's tracker (decision 17) ───────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

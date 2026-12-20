@@ -2763,23 +2763,6 @@ impl TaskExecutor {
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
-                                    // Record and trace before the result is published (#602).
-                                    let usage =
-                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
-                                    if let Some(ref tracer) = self.tracer {
-                                        tracer.llm_response(&LLMResponseInfo {
-                                            operation: "search",
-                                            provider: provider.name(),
-                                            model: &resp.model_used,
-                                            tokens_in: resp.tokens_used,
-                                            tokens_out: 0,
-                                            cost_usd: resp.cost_usd,
-                                            confidence: 1.0,
-                                            agent_name: self.agent_name.as_deref(),
-                                            phase: None,
-                                        });
-                                    }
-                                    usage?;
                                     let query_embedding =
                                         resp.embeddings.into_iter().next().ok_or_else(|| {
                                             RuntimeError::FlowError(
@@ -2790,6 +2773,23 @@ impl TaskExecutor {
                                     let results = vi.lock().await.search(&query_embedding, top_k);
                                     let best_score =
                                         results.first().map(|r| r.score).unwrap_or(0.0);
+
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_response(&LLMResponseInfo {
+                                            operation: "search",
+                                            provider: provider.name(),
+                                            model: &resp.model_used,
+                                            tokens_in: resp.tokens_used,
+                                            tokens_out: 0,
+                                            cost_usd: resp.cost_usd,
+                                            confidence: best_score,
+                                            agent_name: self.agent_name.as_deref(),
+                                            phase: None,
+                                        });
+                                    }
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    usage?;
 
                                     let items: Vec<ConfidentValue> = results
                                         .into_iter()
