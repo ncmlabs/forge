@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Expr, Program, Spanned, Stmt, TaskBody, TemplatePart, TopLevel};
+use crate::ast::{Expr, Program, Spanned, SpawnOption, Stmt, TaskBody, TemplatePart, TopLevel};
 use crate::diagnostic::Diagnostic;
 
 // ── Public API ──────────────────────────────────────────────────
@@ -248,12 +248,57 @@ fn check_stmt(
         }
         Stmt::For(f) => {
             check_call_sites(&f.iterable, state, origins, file, diagnostics);
+            check_oracle_prompts(&f.iterable, state, origins, file, diagnostics);
+            let mut iterable_origins = HashSet::new();
+            collect_value_origins(
+                &f.iterable,
+                state,
+                origins.as_slice(),
+                &mut iterable_origins,
+            );
+            state.bindings.insert(
+                f.binding.node.clone(),
+                BindingInfo {
+                    origins: iterable_origins,
+                    intact: None,
+                },
+            );
             let baseline = state.clone();
-            let mut body = baseline.clone();
+            let mut first = baseline.clone();
+            let mut first_diagnostics = Vec::new();
             for s in &f.body {
-                check_stmt(s, &mut body, origins, file, diagnostics);
+                check_stmt(s, &mut first, origins, file, &mut first_diagnostics);
             }
-            *state = join_states(vec![baseline, body]);
+            // The body may carry an alias into the next iteration, so walk it
+            // again from the conservative join. Report only the second walk to
+            // avoid duplicating diagnostics from the same spans.
+            let joined = join_states(vec![baseline.clone(), first]);
+            let mut second = joined;
+            for s in &f.body {
+                check_stmt(s, &mut second, origins, file, diagnostics);
+            }
+            *state = join_states(vec![baseline, second]);
+        }
+        Stmt::Spawn(spawn) => {
+            if let Some(binding) = &spawn.binding {
+                state
+                    .bindings
+                    .insert(binding.node.clone(), BindingInfo::default());
+            }
+            if let Some(alias) = &spawn.alias {
+                check_spawn_expr_sinks(alias, state, origins, file, diagnostics);
+            }
+            for option in &spawn.options {
+                match &option.node {
+                    SpawnOption::KnowledgeFilter(expr) | SpawnOption::ConfidenceCap(expr) => {
+                        check_spawn_expr_sinks(expr, state, origins, file, diagnostics);
+                    }
+                    SpawnOption::MemoryInit(_, expr) => {
+                        check_spawn_expr_sinks(expr, state, origins, file, diagnostics);
+                    }
+                    SpawnOption::Isolate(_) => {}
+                }
+            }
         }
         Stmt::Say(expr) | Stmt::ExprStmt(expr) => {
             // `say` is not a decision: it may print an unchecked value, but
@@ -322,6 +367,7 @@ fn command_binding(expr: &Spanned<Expr>) -> Option<Binding> {
         }
         Expr::Command(_) => Some(Binding::CommandRecord),
         Expr::Exec(_) => Some(Binding::Exec),
+        Expr::Paren(inner) => command_binding(inner),
         _ => None,
     }
 }
@@ -391,10 +437,15 @@ fn collect_value_origins(
                 collect_value_origins(&arg.node.value, state, origins, out);
             }
         }
-        Expr::ArrayLit(items) | Expr::Compose(items) | Expr::FanOut(items) => {
+        Expr::ArrayLit(items) | Expr::FanOut(items) => {
             for item in items {
                 collect_value_origins(item, state, origins, out);
             }
+        }
+        Expr::Compose(items) => {
+            walk_compose_stages(items, state, origins, |item, stage_state| {
+                collect_value_origins(item, stage_state, origins, out);
+            });
         }
         Expr::Index(a, b) | Expr::BinOp(a, _, b) | Expr::TryOr(a, b) => {
             collect_value_origins(a, state, origins, out);
@@ -478,6 +529,33 @@ fn collect_expr_origins(expr: &Spanned<Expr>, state: &State, origins: &[Origin])
     ids
 }
 
+/// Walk a `>>` chain left to right, binding `_pipe` for each following stage
+/// to the origins of the preceding stage's value.
+fn walk_compose_stages(
+    items: &[Spanned<Expr>],
+    state: &State,
+    origins: &[Origin],
+    mut visit: impl FnMut(&Spanned<Expr>, &State),
+) {
+    let mut stage_state = state.clone();
+    let mut left_origins: HashSet<usize> = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            stage_state.bindings.insert(
+                "_pipe".to_string(),
+                BindingInfo {
+                    origins: left_origins.clone(),
+                    intact: None,
+                },
+            );
+        }
+        visit(item, &stage_state);
+        let mut current = HashSet::new();
+        collect_value_origins(item, &stage_state, origins, &mut current);
+        left_origins = current;
+    }
+}
+
 fn emit_sink_origins(
     value: &Spanned<Expr>,
     span: &Spanned<Expr>,
@@ -500,6 +578,12 @@ fn check_call_sites(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if let Expr::Compose(items) = &expr.node {
+        walk_compose_stages(items, state, origins, |item, stage_state| {
+            check_call_sites(item, stage_state, origins, file, diagnostics);
+        });
+        return;
+    }
     match &expr.node {
         Expr::Call(c) => {
             for arg in &c.args {
@@ -529,6 +613,12 @@ fn check_oracle_prompts(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if let Expr::Compose(items) = &expr.node {
+        walk_compose_stages(items, state, origins, |item, stage_state| {
+            check_oracle_prompts(item, stage_state, origins, file, diagnostics);
+        });
+        return;
+    }
     match &expr.node {
         Expr::Reason(r) => {
             emit_sink_origins(&r.prompt, expr, state, origins, file, diagnostics);
@@ -541,6 +631,18 @@ fn check_oracle_prompts(
     walk_children(expr, &mut |child| {
         check_oracle_prompts(child, state, origins, file, diagnostics)
     });
+}
+
+fn check_spawn_expr_sinks(
+    value: &Spanned<Expr>,
+    state: &State,
+    origins: &[Origin],
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    check_call_sites(value, state, origins, file, diagnostics);
+    check_oracle_prompts(value, state, origins, file, diagnostics);
+    emit_sink_origins(value, value, state, origins, file, diagnostics);
 }
 
 /// Collect names of unchecked command records whose `.success` / `.exit_code`
@@ -1172,6 +1274,255 @@ task t
     x = command "cargo test"
     items = [x.stdout]
     give items
+"#,
+        );
+    }
+
+    #[test]
+    fn parenthesised_command_then_alias_then_oracle_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    check = (command ["cargo", "test"])
+    out = check.stdout
+    v = reason "judge {out}"
+    when v.sure -> give v
+    else -> give "unknown"
+"#,
+        );
+    }
+
+    #[test]
+    fn parenthesised_exec_then_alias_then_give_is_flagged() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    check = (exec "cargo test")
+    out = check
+    give out
+"#,
+        );
+    }
+
+    #[test]
+    fn for_loop_over_unchecked_literal_binds_origin() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    check = command "cargo test"
+    for line in [check.stdout]
+      v = reason "line: {line}"
+      when v.sure -> give v
+      else -> give "unknown"
+"#,
+        );
+    }
+
+    #[test]
+    fn for_loop_over_unchecked_collection_binds_origin() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    x = command "cargo test"
+    items = [x.stdout]
+    for item in items
+      give item
+"#,
+        );
+    }
+
+    #[test]
+    fn for_loop_over_clean_list_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    items = ["a", "b"]
+    for item in items
+      give item
+"#,
+        );
+    }
+
+    #[test]
+    fn loop_carried_alias_is_flagged_once() {
+        assert_flagged(
+            r#"
+task t
+  gives Text
+  do
+    check = command ["false"]
+    out = "clean"
+    for i in [1, 2]
+      verdict = reason "the check reported: {out}. ok?"
+      out = check.stdout
+      when verdict.sure -> give verdict
+      else -> give "unknown"
+"#,
+        );
+    }
+
+    #[test]
+    fn loop_body_gate_before_alias_use_is_clean() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    check = command "cargo test"
+    for i in [1, 2]
+      out = check.stdout
+      if check.success
+        say "ok"
+      give out
+"#,
+        );
+    }
+
+    #[test]
+    fn pipe_to_task_argument_is_flagged() {
+        assert_flagged(
+            r#"
+task relay
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task t
+  gives Text
+  do
+    check = command "cargo test"
+    check.stdout >> relay(_pipe)
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn three_stage_pipe_to_task_argument_is_flagged() {
+        assert_flagged(
+            r#"
+task relay
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task relay2
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task t
+  gives Text
+  do
+    check = command "cargo test"
+    check.stdout >> relay(_pipe) >> relay2(_pipe)
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn checked_pipe_to_task_argument_is_clean() {
+        assert_clean(
+            r#"
+task relay
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task t
+  gives Text
+  do
+    check = command "cargo test"
+    if check.success
+      say "ok"
+    check.stdout >> relay(_pipe)
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn clean_pipe_example_is_clean() {
+        assert_clean(
+            r#"
+task fetch_data
+  needs source: Text
+  gives Text
+  do
+    give source
+
+task filter
+  needs text: Text, status: Text
+  gives Text
+  do
+    give text
+
+task count
+  needs text: Text
+  gives Text
+  do
+    give text
+
+task t
+  gives Text
+  do
+    fetch_data("src") >> filter(_pipe, status: "active") >> count(_pipe)
+    give "done"
+"#,
+        );
+    }
+
+    #[test]
+    fn spawn_memory_init_with_unchecked_field_is_flagged() {
+        assert_flagged(
+            r#"
+agent a
+  on start
+    check = command "cargo test"
+    child = spawn specialist as "spec"
+      with memory topic: check.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn spawn_memory_init_with_checked_field_is_clean() {
+        assert_clean(
+            r#"
+agent a
+  on start
+    check = command "cargo test"
+    if check.success
+      say "ok"
+    child = spawn specialist as "spec"
+      with memory topic: check.stdout
+"#,
+        );
+    }
+
+    #[test]
+    fn plain_spawn_is_clean() {
+        assert_clean(
+            r#"
+agent a
+  on start
+    child = spawn specialist as "spec"
+      with memory topic: "topic"
 "#,
         );
     }

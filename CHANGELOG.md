@@ -296,7 +296,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (including a whole-result alias) clears the origin and all its aliases; a
   template never clears, rebinding clears only that name, reusing a variable
   for a new command starts a new origin, and branches join conservatively. `say`
-  of an unchecked value stays allowed.
+  of an unchecked value stays allowed. Parenthesised `command` / `exec` bindings,
+  loop variables (including aliases carried between iterations), `_pipe` stages
+  in `>>` chains, and `spawn` option values and alias expressions follow the
+  same origin rule.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one

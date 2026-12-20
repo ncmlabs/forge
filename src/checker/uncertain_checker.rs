@@ -75,6 +75,9 @@ fn check_stmt(
 ) {
     match &stmt.node {
         Stmt::Bind(name, expr) => {
+            // Reusing a name for a new binding orphans every alias that
+            // resolved to the old binding.
+            command_aliases.retain(|_, root| root != &name.node);
             if expr_is_oracle(expr) {
                 tainted.insert(name.node.clone());
                 // Only a foreground `command` record exposes `.success` /
@@ -433,5 +436,26 @@ task t
 "#,
         );
         assert!(msgs.is_empty(), "unexpected E020: {msgs:?}");
+    }
+
+    #[test]
+    fn rebinding_command_root_to_oracle_drops_alias_dispatch() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = command "cargo test"
+    b = a
+    a = reason "why did it fail"
+    when b.sure -> give a
+    else -> give "no"
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "rebound root should still be tainted: {msgs:?}"
+        );
     }
 }
