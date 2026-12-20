@@ -268,6 +268,11 @@ pub struct EmbeddingResponse {
 pub trait EmbeddingProvider: Send + Sync {
     fn name(&self) -> &str;
     fn embedding_dimensions(&self) -> usize;
+    /// Price per 1K tokens for budget admission. Unknown providers default to
+    /// a positive price (treated as paid); free providers return `0.0`.
+    fn cost_per_1k_tokens(&self) -> f32 {
+        0.001
+    }
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError>;
 }
 

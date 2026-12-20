@@ -929,6 +929,71 @@ fn main
     assert!(tracker.is_exhausted());
 }
 
+#[tokio::test]
+async fn free_mock_embedding_runs_under_a_zero_budget() {
+    let program = parse_program(
+        r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("hello")
+  say id
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let tracker = CostTracker::new(Some(0.0), 100);
+    let embed_provider: forge::llm::BoxedEmbeddingProvider = Arc::new(
+        forge::llm::providers::mock::MockEmbeddingProvider::new("mock-embed", 4),
+    );
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let executor = TaskExecutor::new(program, providers, None)
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(embed_provider, vector_index.clone())
+        .with_stdout_echo(false);
+
+    executor
+        .run()
+        .await
+        .expect("a zero-price mock embedding must run under a zero budget");
+    assert_eq!(vector_index.lock().await.entry_count(), 1);
+    assert_eq!(tracker.summary().total_cost_usd, 0.0);
+}
+
+#[tokio::test]
+async fn priced_embedding_is_refused_before_dispatch_when_exhausted() {
+    let program = parse_program(
+        r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("hello")
+  say id
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    tracker.record_usage(0, 0, 0.002).unwrap_err();
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let embed_provider: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider {
+        calls: embed_calls.clone(),
+        cost_usd: 0.01,
+    });
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let executor = TaskExecutor::new(program, providers, None)
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(embed_provider, vector_index)
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a paid embedding must be refused when exhausted");
+    assert!(matches!(err, RuntimeError::BudgetExceeded { .. }));
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 0);
+}
+
 // ── Wake-created agent shares the run's tracker (decision 17) ───────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

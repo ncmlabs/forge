@@ -1208,14 +1208,20 @@ impl TaskExecutor {
         Err(Self::budget_runtime_error(tracker))
     }
 
-    /// Refuse an exhausted run's embedding call before dispatch. The embedding
-    /// provider is not part of the chat provider registry, so it is always
-    /// treated as paid-capable.
+    /// Refuse an exhausted run's embedding call before dispatch unless the
+    /// embedding provider reports a zero price (e.g. the mock provider).
     fn ensure_embedding_budget(&self) -> Result<(), RuntimeError> {
         let Some(ref tracker) = self.cost_tracker else {
             return Ok(());
         };
         if !tracker.is_exhausted() {
+            return Ok(());
+        }
+        let may_charge = self.embedding_provider.as_ref().is_some_and(|provider| {
+            let cost = provider.cost_per_1k_tokens();
+            !cost.is_finite() || cost > 0.0
+        });
+        if !may_charge {
             return Ok(());
         }
         if let Some(ref tracer) = self.tracer {

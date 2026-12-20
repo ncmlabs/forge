@@ -427,6 +427,10 @@ impl EmbeddingProvider for OpenAICompatEmbeddingProvider {
         self.dimensions
     }
 
+    fn cost_per_1k_tokens(&self) -> f32 {
+        self.cost_per_1k_tokens
+    }
+
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
         let body = OAIEmbeddingRequest {
             model: request.model.as_deref().unwrap_or(&self.model),
