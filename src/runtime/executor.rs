@@ -215,8 +215,6 @@ pub struct TaskExecutor {
     /// Lazily built default session manager (#601): constructing it eagerly
     /// created `.forge-data/sessions` even when a run never used sessions.
     lazy_session_manager: Arc<OnceLock<SharedSessionManager>>,
-    /// Whether the lazy default manager has resumed persisted sessions once.
-    lazy_session_resumed: Arc<tokio::sync::OnceCell<()>>,
     /// Warden signal to attach when the lazy session manager is created.
     session_warden_signal: Option<tokio::sync::mpsc::Sender<AgentSignal>>,
     /// Working directory override for sandbox isolation (issue #194).
@@ -262,7 +260,6 @@ impl Clone for TaskExecutor {
             command_manager: self.command_manager.clone(),
             session_manager: self.session_manager.clone(),
             lazy_session_manager: self.lazy_session_manager.clone(),
-            lazy_session_resumed: self.lazy_session_resumed.clone(),
             session_warden_signal: self.session_warden_signal.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
@@ -332,7 +329,6 @@ impl TaskExecutor {
             command_manager: None,
             session_manager: None,
             lazy_session_manager: Arc::new(OnceLock::new()),
-            lazy_session_resumed: Arc::new(tokio::sync::OnceCell::new()),
             session_warden_signal: None,
             working_dir: None,
             correlation_driver: None,
@@ -612,14 +608,13 @@ impl TaskExecutor {
     }
 
     /// Return the configured session manager or build the default one on first
-    /// use (#601) and resume its persisted sessions once. Merely running a
-    /// program never creates `.forge-data`.
-    async fn session_manager_or_default(&self) -> SharedSessionManager {
+    /// use (#601). Recovery is done once at CLI startup; merely running a
+    /// program never creates `.forge-data` or resumes sessions from here.
+    fn session_manager_or_default(&self) -> SharedSessionManager {
         if let Some(mgr) = self.session_manager.as_ref() {
             return mgr.clone();
         }
-        let mgr = self
-            .lazy_session_manager
+        self.lazy_session_manager
             .get_or_init(|| {
                 let mgr = crate::runtime::session_manager::new_shared_default_session_manager(
                     self.tracer.clone(),
@@ -632,14 +627,7 @@ impl TaskExecutor {
                 }
                 mgr
             })
-            .clone();
-        let mgr_for_resume = mgr.clone();
-        self.lazy_session_resumed
-            .get_or_init(|| async move {
-                let _ = mgr_for_resume.resume_all().await;
-            })
-            .await;
-        mgr
+            .clone()
     }
 
     /// Configure persistent memory storage (issue #57).
@@ -851,7 +839,7 @@ impl TaskExecutor {
         session: &SessionExpr,
         env: &mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let manager = self.session_manager_or_default().await;
+        let manager = self.session_manager_or_default();
 
         let name = format!("{}", self.eval_expr(&session.name, env).await?.value);
         let agent = match &session.agent {
@@ -3393,7 +3381,7 @@ impl TaskExecutor {
                     for arg in args {
                         arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
                     }
-                    let manager = self.session_manager_or_default().await;
+                    let manager = self.session_manager_or_default();
                     let id = arg_vals
                         .first()
                         .map(|v| format!("{}", v.value))
@@ -4699,6 +4687,63 @@ fn main
             stats.llm_calls(),
             1,
             "the spawned child's LLM call must be counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_session_manager_creation_does_not_resume_sessions() {
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let old_cwd = std::env::current_dir().expect("current dir");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sessions = dir.path().join(".forge-data").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let state_path = sessions.join("seeded-session.json");
+        let seeded = serde_json::json!({
+            "id": "seeded-session",
+            "config": {
+                "name": "seeded",
+                "agent": "fake-agent",
+                "prompt": null,
+                "tools": [],
+                "timeout_secs": null,
+                "budget_usd": null,
+                "gives": null,
+                "cancel_timeout_secs": 5,
+                "working_dir": null
+            },
+            "status": "Running",
+            "external_session_id": null,
+            "process_id": null,
+            "started_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "cost_usd": 0.0,
+            "budget_exceeded": false,
+            "latest_progress": null,
+            "progress_events": [],
+            "output": null,
+            "error": null
+        });
+        let before = serde_json::to_string_pretty(&seeded).unwrap();
+        std::fs::write(&state_path, &before).unwrap();
+
+        let _guard = CwdGuard(old_cwd);
+        std::env::set_current_dir(dir.path()).unwrap();
+        let program = crate::ast::Program {
+            boundary: None,
+            items: Vec::new(),
+        };
+        let executor = TaskExecutor::new(program, Arc::new(ProviderRegistry::new("mock")), None);
+        let _manager = executor.session_manager_or_default();
+        let after = std::fs::read_to_string(&state_path).unwrap();
+        assert_eq!(
+            after, before,
+            "the lazy accessor must only create a manager, not resume persisted sessions"
         );
     }
 }

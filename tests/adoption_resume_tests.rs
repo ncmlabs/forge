@@ -810,6 +810,80 @@ fn cli_run_resumes_seeded_default_sessions_directory() {
 }
 
 #[test]
+fn cli_run_with_session_using_agent_recovers_seeded_session_once() {
+    use std::process::Command;
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let sessions = work.join(".forge-data").join("sessions");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let state_path = sessions.join("seeded-session.json");
+    let seeded = serde_json::json!({
+        "id": "seeded-session",
+        "config": {
+            "name": "seeded",
+            "agent": "fake-agent",
+            "prompt": null,
+            "tools": [],
+            "timeout_secs": null,
+            "budget_usd": null,
+            "gives": null,
+            "cancel_timeout_secs": 5,
+            "working_dir": null
+        },
+        "status": "Running",
+        "external_session_id": null,
+        "process_id": null,
+        "started_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "cost_usd": 0.0,
+        "budget_exceeded": false,
+        "latest_progress": null,
+        "progress_events": [],
+        "output": null,
+        "error": null
+    });
+    std::fs::write(&state_path, serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+    let program_path = work.join("session_agent.forge");
+    std::fs::write(
+        &program_path,
+        "agent client\n  on start\n    status = session.status(\"seeded-session\")\n    say \"done\"\n\nsystem session_use\n  use\n    c: client\n",
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.current_dir(&work)
+        .env("FORGE_CONFIG", &mock_config)
+        .env("HOME", &home)
+        .env("FORGE_MOCK", "1")
+        .env("FORGE_TRACE", "1")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT")
+        .args(["run", &program_path.to_string_lossy()]);
+    let output = cmd.output().expect("run forge binary");
+    assert!(
+        output.status.success(),
+        "session-using run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("\"event\":\"session_resume_attempted\"")
+            .count(),
+        1,
+        "startup recovery must run exactly once: {stderr}"
+    );
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(after["status"], "Failed");
+}
+
+#[test]
 fn cli_run_reports_storage_root_in_use_by_another_process() {
     use std::process::Command;
 
