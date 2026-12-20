@@ -293,12 +293,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declaration name; memory and lifecycle are checkpointed at handler
   completion and on retirement, so a later run continues where the previous
   one stopped. Without storage, runs stay fresh and a `memory persistent`
-  agent prints one warning per run. Restore and persist failures surface as a
-  runtime error naming the key (with `agent_state_restored` and
-  `storage_error` trace events) instead of silently starting fresh. A second
-  live instance of the same declaration while the first is live is rejected
-  before any write. Not restored: instruction position, inbox contents and
-  timers.
+  agent prints one warning per run. With storage enabled, `forge run` validates
+  stored state when the system starts and at each handler checkpoint; a corrupt
+  value or a second live instance of a stateful declaration found there fails
+  the run with an error naming the key. Errors on wake, correlation-routing and
+  warden signal-race paths, and in detached children, are traced as
+  `storage_error` but may not fail the run; see #615. Not restored: instruction
+  position, inbox contents, timers and schedule lease state.
 - `max_retries ... then escalate` now terminates instead of probing the
   circuit forever (#579): the failure that reaches the rolling-window threshold
   traces one terminal `Escalate` and returns `RuntimeError::RetryLimitExceeded`
