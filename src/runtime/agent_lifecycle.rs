@@ -252,8 +252,9 @@ impl AgentLifecycle {
             return Err(AgentLifecycleError::Terminated(alias.to_string()));
         }
         let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
+        let cleanup = InstanceCleanupGuard::new(task_registry, instance_id);
         let handle = tokio::spawn(async move {
-            let mut cleanup = InstanceCleanupGuard::new(task_registry, instance_id);
+            let mut cleanup = cleanup;
             let result = process.run().await;
             drop(process);
             if let Err(ref err) = result {

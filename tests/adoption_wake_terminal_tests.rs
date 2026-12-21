@@ -810,6 +810,49 @@ async fn completion_under_registry_contention_unregisters_before_result_is_visib
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn task_aborted_before_first_poll_unregisters() {
+    let src = r#"event Wake
+  n: Number
+
+agent worker
+  subscribe Wake
+  on Wake(n: Number)
+    say "woke"
+
+system wake_early_abort
+  use
+    w: worker
+"#;
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let mut runtime =
+        SystemRuntime::new(&decl, &program, mock_providers(), None, None).expect("system builds");
+    let lifecycle = runtime.ensure_lifecycle();
+    let registry = runtime.instance_registry().clone();
+
+    let first = lifecycle
+        .rehydrate_or_spawn("w")
+        .await
+        .expect("wake spawns worker");
+    assert!(!first.was_already_live);
+    assert!(
+        registry.read().await.get(&first.instance_id).is_some(),
+        "instance must be registered before the abort"
+    );
+
+    let handles = registry.write().await.abort_detached();
+    assert_eq!(handles.len(), 1);
+    for handle in handles {
+        let _ = handle.await;
+    }
+    assert!(
+        registry.read().await.get(&first.instance_id).is_none(),
+        "task aborted before its first poll must unregister its instance"
+    );
+    assert!(registry.read().await.find_by_name("worker").is_empty());
+}
+
 // Wake-task cleanup holds on panic: the instance leaves the registry and the
 // next wake creates a fresh instance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
