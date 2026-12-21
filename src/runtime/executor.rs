@@ -11,7 +11,7 @@ use crate::llm::CompletionRequest;
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::SharedCommandManager;
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::instance_registry::{InstanceInfo, InstanceStatus};
+use crate::runtime::instance_registry::{InstanceInfo, InstanceStatus, SharedInstanceRegistry};
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
 };
@@ -155,6 +155,14 @@ impl Env {
 }
 
 // ── Task Executor ─────────────────────────────────────────────────────────────
+
+/// How long a `fn main` run waits between checks of the detached registry
+/// (#623), the same order as the system monitor's poll.
+const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Bound on awaiting aborted descendants, as `SystemRuntime::stop_system_work`
+/// uses when it stops a system's detached children.
+const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The observable record of one `forge run` (#550): the shared `say` buffer,
 /// the stdout echo flag and the run's cost tracker. `TaskExecutor::run` hands
@@ -1162,6 +1170,28 @@ impl TaskExecutor {
         }
     }
 
+    /// Consume the detached registry while a `fn main` body runs (#623
+    /// decision 2): take the finished handles, await them *outside* the
+    /// registry lock, record their results and return the first terminal child
+    /// error (budget or retry limit).
+    async fn drain_detached(registry: &SharedInstanceRegistry) -> Option<RuntimeError> {
+        let finished = registry.write().await.take_detached_finished();
+        for handle in finished {
+            let result = handle.await;
+            registry.write().await.record_detached_result(result);
+        }
+        registry.write().await.take_detached_terminal_error()
+    }
+
+    /// Abort every tracked detached descendant and await the aborted handles
+    /// outside the registry lock, bounded as a system stop is (#623 decision 4).
+    async fn stop_detached(registry: &SharedInstanceRegistry) {
+        let detached = registry.write().await.abort_detached();
+        for handle in detached {
+            let _ = tokio::time::timeout(DETACHED_STOP_LIMIT, handle).await;
+        }
+    }
+
     fn provider_error_to_runtime(error: crate::llm::ProviderError) -> RuntimeError {
         match error {
             crate::llm::ProviderError::Budget(e) => Self::runtime_budget_error_from(e),
@@ -1257,7 +1287,63 @@ impl TaskExecutor {
 
         if let Some(main_decl) = main_decl {
             let mut env = Env::new();
-            return match self.exec_stmts(&main_decl.body, &mut env).await {
+            // #623 decision 1: a `fn main` run owns an instance registry, so a
+            // descendant spawned from an inline agent handler is tracked. A
+            // caller-supplied registry is reused; otherwise this run gets one.
+            let registry = self.instance_registry.clone().unwrap_or_else(|| {
+                Arc::new(tokio::sync::RwLock::new(
+                    crate::runtime::instance_registry::InstanceRegistry::new(),
+                ))
+            });
+            let exec = self.clone().with_instance_registry(registry.clone());
+            let mut body = exec.exec_stmts(&main_decl.body, &mut env);
+
+            // Decision 2: keep reading detached results while the body runs. An
+            // inline parent can stay alive after its child failed, so reading
+            // only after the body ends would never return.
+            let body_result = loop {
+                tokio::select! {
+                    // The body's own result wins over a detached error when both
+                    // are ready in the same poll (#623 decision 4).
+                    biased;
+                    result = &mut body => break result,
+                    _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
+                }
+                if let Some(e) = Self::drain_detached(&registry).await {
+                    drop(body);
+                    Self::stop_detached(&registry).await;
+                    return Err(e);
+                }
+            };
+
+            // Decision 4: an error raised by the body itself wins over a
+            // detached one; either way the descendants are stopped.
+            let body_failed = matches!(
+                &body_result,
+                Err(e) if !matches!(e, RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal)
+            );
+            if body_failed {
+                Self::stop_detached(&registry).await;
+            } else {
+                // Decision 3: wait for every detached descendant, with or
+                // without a budget. Children can spawn children, so re-check
+                // until nothing is running and nothing finished is unconsumed.
+                loop {
+                    if let Some(e) = Self::drain_detached(&registry).await {
+                        Self::stop_detached(&registry).await;
+                        return Err(e);
+                    }
+                    let mut reg = registry.write().await;
+                    let idle = reg.detached_running() == 0 && !reg.has_finished_detached();
+                    drop(reg);
+                    if idle {
+                        break;
+                    }
+                    tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
+                }
+            }
+
+            return match body_result {
                 Ok(val) => Ok(val),
                 Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
                 Err(RuntimeError::RetireSignal) => Ok(ConfidentValue::deterministic(Value::Unit)),
@@ -2040,19 +2126,28 @@ impl TaskExecutor {
                             .with_shared_output(self.output.clone())
                             .with_stdout_echo(self.stdout_echo)
                             .with_cost_tracker_opt(self.cost_tracker.clone());
+                        // #623 decision 5: take the registry write lock *before*
+                        // the spawn. A parent cancelled while it awaited the
+                        // lock has not spawned anything, and there is no
+                        // suspension point between the spawn and the track that
+                        // could drop an untracked handle.
+                        let mut registry = match self.instance_registry {
+                            Some(ref ir) => Some(ir.write().await),
+                            None => None,
+                        };
                         let handle = tokio::spawn(async move {
                             let mut child_process = child_process;
                             child_process.run().await
                         });
                         // Track the detached child in the shared registry
-                        // (#546) so `System::start` waits for it. Children
-                        // spawned from the child share the same registry
-                        // (`AgentProcess::new` is handed `self.instance_registry`),
-                        // so descendants are covered too. Without a registry
-                        // there is nothing to wait on: keep today's
-                        // fire-and-forget behaviour.
-                        if let Some(ref ir) = self.instance_registry {
-                            ir.write().await.track_detached(handle);
+                        // (#546) so `System::start` and the `fn main` run wait
+                        // for it. Children spawned from the child share the
+                        // same registry (`AgentProcess::new` is handed
+                        // `self.instance_registry`), so descendants are covered
+                        // too. Without a registry there is nothing to wait on:
+                        // keep today's fire-and-forget behaviour.
+                        if let Some(ref mut registry) = registry {
+                            registry.track_detached(handle);
                         }
                     } else {
                         // Run inline so fn main waits for the child to retire.

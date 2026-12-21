@@ -287,6 +287,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A `fn main` run now owns an instance registry, so a budget or retry-limit
+  error raised by a descendant spawned from an agent handler fails the run
+  instead of being dropped, and a successful run waits for every detached
+  descendant (with or without a budget) so its output and charge are in the
+  record when `forge run` reports (#623). A terminal error aborts the tracked
+  descendants and awaits them; a child is spawned and tracked under one
+  registry write lock, so a parent cancelled at the handoff cannot orphan it.
 - The engineering-team proof command uses a portable Python millisecond clock
   instead of GNU `date +%s%3N`, so GNU and BSD `date` both work; each pass
   records the names of the checks it ran and the script fails when any required
