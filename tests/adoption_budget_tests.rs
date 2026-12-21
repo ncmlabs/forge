@@ -102,6 +102,11 @@ struct PricedEmbeddingProvider {
     cost_usd: f32,
 }
 
+struct EmptyEmbeddingProvider {
+    calls: Arc<AtomicUsize>,
+    cost_usd: f32,
+}
+
 struct BudgetTextFailingProvider {
     calls: Arc<AtomicUsize>,
 }
@@ -196,6 +201,27 @@ impl EmbeddingProvider for PricedEmbeddingProvider {
         Ok(EmbeddingResponse {
             embeddings: vec![vec![1.0, 0.0, 0.0, 0.0]],
             model_used: "priced-embed-model".to_string(),
+            tokens_used: 10,
+            cost_usd: self.cost_usd,
+        })
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for EmptyEmbeddingProvider {
+    fn name(&self) -> &str {
+        "empty-embed"
+    }
+
+    fn embedding_dimensions(&self) -> usize {
+        4
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(EmbeddingResponse {
+            embeddings: vec![],
+            model_used: "empty-embed-model".to_string(),
             tokens_used: 10,
             cost_usd: self.cost_usd,
         })
@@ -1059,6 +1085,58 @@ fn main
     assert!(
         (confidence - 0.5).abs() < 1e-4,
         "search trace must report the best score 0.5, got {confidence}"
+    );
+}
+
+#[tokio::test]
+async fn empty_search_embedding_returns_budget_error_and_records_charge() {
+    let program = parse_program(
+        r#"
+use
+  data.search
+
+fn main
+  results = data.search("query", 1)
+  say "done"
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let embed_provider: forge::llm::BoxedEmbeddingProvider = Arc::new(EmptyEmbeddingProvider {
+        calls: embed_calls.clone(),
+        cost_usd: 0.01,
+    });
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(embed_provider, vector_index)
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the crossing embedding call must fail with the budget error");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+    assert!((tracker.summary().total_cost_usd - 0.01).abs() < 1e-6);
+    assert_eq!(tracker.summary().total_tokens_in, 10);
+    let log = tracer.captured_log();
+    let llm_pos = log
+        .iter()
+        .position(|(name, _)| name == "llm_response")
+        .expect("search response trace");
+    let budget_pos = log
+        .iter()
+        .position(|(name, _)| name == "budget_exceeded")
+        .expect("budget trace");
+    assert!(
+        llm_pos < budget_pos,
+        "response trace must precede budget_exceeded: {log:?}"
     );
 }
 

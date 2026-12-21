@@ -2764,16 +2764,18 @@ impl TaskExecutor {
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
-                                    let query_embedding =
-                                        resp.embeddings.into_iter().next().ok_or_else(|| {
-                                            RuntimeError::FlowError(
-                                                "data.search: no embedding returned".to_string(),
-                                            )
-                                        })?;
-
-                                    let results = vi.lock().await.search(&query_embedding, top_k);
-                                    let best_score =
-                                        results.first().map(|r| r.score).unwrap_or(0.0);
+                                    let query_embedding = resp.embeddings.into_iter().next();
+                                    let has_embedding = query_embedding.is_some();
+                                    let (results, best_score) =
+                                        if let Some(query_embedding) = query_embedding {
+                                            let results =
+                                                vi.lock().await.search(&query_embedding, top_k);
+                                            let best_score =
+                                                results.first().map(|r| r.score).unwrap_or(0.0);
+                                            (results, best_score)
+                                        } else {
+                                            (Vec::new(), 0.0)
+                                        };
 
                                     if let Some(ref tracer) = self.tracer {
                                         tracer.llm_response(&LLMResponseInfo {
@@ -2791,6 +2793,11 @@ impl TaskExecutor {
                                     let usage =
                                         self.track_usage(resp.tokens_used, 0, resp.cost_usd);
                                     usage?;
+                                    if !has_embedding {
+                                        return Err(RuntimeError::FlowError(
+                                            "data.search: no embedding returned".to_string(),
+                                        ));
+                                    }
 
                                     let items: Vec<ConfidentValue> = results
                                         .into_iter()
