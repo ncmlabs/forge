@@ -11,7 +11,9 @@ use crate::llm::CompletionRequest;
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::SharedCommandManager;
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::instance_registry::{InstanceInfo, InstanceStatus};
+use crate::runtime::instance_registry::{
+    detached_terminal, InstanceInfo, InstanceStatus, SharedInstanceRegistry,
+};
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
 };
@@ -155,6 +157,14 @@ impl Env {
 }
 
 // ── Task Executor ─────────────────────────────────────────────────────────────
+
+/// How long a `fn main` run waits between checks of the detached registry
+/// (#623), the same order as the system monitor's poll.
+const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Bound on awaiting aborted descendants, as `SystemRuntime::stop_system_work`
+/// uses when it stops a system's detached children.
+const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The observable record of one `forge run` (#550): the shared `say` buffer,
 /// the stdout echo flag and the run's cost tracker. `TaskExecutor::run` hands
@@ -1162,6 +1172,28 @@ impl TaskExecutor {
         }
     }
 
+    /// Consume the detached registry while a `fn main` body runs (#623
+    /// decision 2): take the finished handles, await them *outside* the
+    /// registry lock, record their results and return the first terminal child
+    /// error (budget or retry limit).
+    async fn drain_detached(registry: &SharedInstanceRegistry) -> Option<RuntimeError> {
+        let finished = registry.write().await.take_detached_finished();
+        for handle in finished {
+            let result = handle.await;
+            registry.write().await.record_detached_result(result);
+        }
+        registry.write().await.take_detached_terminal_error()
+    }
+
+    /// Abort every tracked detached descendant and await the aborted handles
+    /// outside the registry lock, bounded as a system stop is (#623 decision 4).
+    async fn stop_detached(registry: &SharedInstanceRegistry) {
+        let detached = registry.write().await.abort_detached();
+        for handle in detached {
+            let _ = tokio::time::timeout(DETACHED_STOP_LIMIT, handle).await;
+        }
+    }
+
     fn provider_error_to_runtime(error: crate::llm::ProviderError) -> RuntimeError {
         match error {
             crate::llm::ProviderError::Budget(e) => Self::runtime_budget_error_from(e),
@@ -1257,7 +1289,79 @@ impl TaskExecutor {
 
         if let Some(main_decl) = main_decl {
             let mut env = Env::new();
-            return match self.exec_stmts(&main_decl.body, &mut env).await {
+            // #623 decision 1: a `fn main` run owns an instance registry, so a
+            // descendant spawned from an inline agent handler is tracked. A
+            // caller-supplied registry is reused; otherwise this run gets one.
+            let registry = self.instance_registry.clone().unwrap_or_else(|| {
+                Arc::new(tokio::sync::RwLock::new(
+                    crate::runtime::instance_registry::InstanceRegistry::new(),
+                ))
+            });
+            let exec = self.clone().with_instance_registry(registry.clone());
+            let mut body = exec.exec_stmts(&main_decl.body, &mut env);
+
+            // Decision 2: keep reading detached results while the body runs. An
+            // inline parent can stay alive after its child failed, so reading
+            // only after the body ends would never return.
+            let body_result = loop {
+                tokio::select! {
+                    // The body's own result wins over a detached error when both
+                    // are ready in the same poll (#623 decision 4).
+                    biased;
+                    result = &mut body => break result,
+                    _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
+                }
+                // Never wait for the registry lock here: the body is not polled
+                // while this runs, and a body queued on that lock is the only
+                // future that can release the guard it waits for. The lock is
+                // FIFO, so a waiting monitor would be handed the lock only after
+                // the unpolled body released its own, and the run would never
+                // return. A contended tick is skipped; finished results are read
+                // on the next one.
+                let finished = match registry.try_write() {
+                    Ok(mut registry) => registry.take_detached_finished(),
+                    Err(_) => continue,
+                };
+                for handle in finished {
+                    // Finished handles: awaiting one does not suspend.
+                    if let Ok(Err(e)) = handle.await {
+                        if detached_terminal(&e) {
+                            drop(body);
+                            Self::stop_detached(&registry).await;
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+
+            // Decision 4: an error raised by the body itself wins over a
+            // detached one; either way the descendants are stopped.
+            let body_failed = matches!(
+                &body_result,
+                Err(e) if !matches!(e, RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal)
+            );
+            if body_failed {
+                Self::stop_detached(&registry).await;
+            } else {
+                // Decision 3: wait for every detached descendant, with or
+                // without a budget. Children can spawn children, so re-check
+                // until nothing is running and nothing finished is unconsumed.
+                loop {
+                    if let Some(e) = Self::drain_detached(&registry).await {
+                        Self::stop_detached(&registry).await;
+                        return Err(e);
+                    }
+                    let mut reg = registry.write().await;
+                    let idle = reg.detached_running() == 0 && !reg.has_finished_detached();
+                    drop(reg);
+                    if idle {
+                        break;
+                    }
+                    tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
+                }
+            }
+
+            return match body_result {
                 Ok(val) => Ok(val),
                 Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
                 Err(RuntimeError::RetireSignal) => Ok(ConfidentValue::deterministic(Value::Unit)),
@@ -2008,16 +2112,6 @@ impl TaskExecutor {
                     } else {
                         None
                     };
-                    let instance_id = if let Some(ref ir) = self.instance_registry {
-                        let id = ir.write().await.register_with_worktree(
-                            template_name,
-                            alias,
-                            isolate_branch.clone(),
-                        );
-                        Some(id)
-                    } else {
-                        None
-                    };
 
                     // 9. Spawn child process.
                     //
@@ -2030,7 +2124,7 @@ impl TaskExecutor {
                     // fn main returns. So in that case we run the child inline and await it,
                     // letting fn main act as a supervisor that waits for spawned agents to
                     // retire (issue #273 — composition of fn main + spawn + on start).
-                    if self.agent_context.is_some() {
+                    let instance_id = if self.agent_context.is_some() {
                         // Background spawn: still share the output buffer so
                         // child `say` lines land in the shared record (#437).
                         // Note: a detached child may print after `forge run`
@@ -2040,32 +2134,62 @@ impl TaskExecutor {
                             .with_shared_output(self.output.clone())
                             .with_stdout_echo(self.stdout_echo)
                             .with_cost_tracker_opt(self.cost_tracker.clone());
+                        // #623 decision 5: registration, spawn and tracking are
+                        // one continuous section under a single registry write
+                        // guard, with no suspension point inside it. A parent
+                        // cancelled while it waits for the guard has registered
+                        // and spawned nothing, so the registry never holds an
+                        // instance without a task that owns it; and a tracked
+                        // handle cannot be lost between spawn and track.
+                        let mut registry = match self.instance_registry {
+                            Some(ref ir) => Some(ir.write().await),
+                            None => None,
+                        };
+                        let instance_id = registry.as_mut().map(|registry| {
+                            registry.register_with_worktree(
+                                template_name,
+                                alias,
+                                isolate_branch.clone(),
+                            )
+                        });
                         let handle = tokio::spawn(async move {
                             let mut child_process = child_process;
                             child_process.run().await
                         });
                         // Track the detached child in the shared registry
-                        // (#546) so `System::start` waits for it. Children
-                        // spawned from the child share the same registry
-                        // (`AgentProcess::new` is handed `self.instance_registry`),
-                        // so descendants are covered too. Without a registry
-                        // there is nothing to wait on: keep today's
-                        // fire-and-forget behaviour.
-                        if let Some(ref ir) = self.instance_registry {
-                            ir.write().await.track_detached(handle);
+                        // (#546) so `System::start` and the `fn main` run wait
+                        // for it. Children spawned from the child share the
+                        // same registry (`AgentProcess::new` is handed
+                        // `self.instance_registry`), so descendants are covered
+                        // too. Without a registry there is nothing to wait on:
+                        // keep today's fire-and-forget behaviour.
+                        if let Some(ref mut registry) = registry {
+                            registry.track_detached(handle);
                         }
+                        instance_id
                     } else {
                         // Run inline so fn main waits for the child to retire.
                         // Errors are surfaced (unlike background spawn which discards them).
                         // Share our output buffer so the parent's `outputs()`
                         // includes child `say` lines (#437 — `forge run`
                         // must be able to see the whole program's output).
+                        let instance_id = if let Some(ref ir) = self.instance_registry {
+                            let id = ir.write().await.register_with_worktree(
+                                template_name,
+                                alias,
+                                isolate_branch.clone(),
+                            );
+                            Some(id)
+                        } else {
+                            None
+                        };
                         let mut child_process = child_process
                             .with_shared_output(self.output.clone())
                             .with_stdout_echo(self.stdout_echo)
                             .with_cost_tracker_opt(self.cost_tracker.clone());
                         child_process.run().await?;
-                    }
+                        instance_id
+                    };
 
                     // 10. Bind instance UUID to variable if requested
                     if let Some(ref binding) = spawn.binding {
@@ -3725,11 +3849,17 @@ impl TaskExecutor {
                     let ir = self.instance_registry.as_ref().ok_or_else(|| {
                         RuntimeError::Unsupported("find requires instance registry".into())
                     })?;
-                    let registry = ir.read().await;
+                    // No registry guard is held across an `.await` (#623
+                    // follow-up): the alias expression can call a provider, and
+                    // a `fn main` run stops polling the body every 50 ms to
+                    // drain detached results under the write lock, so a body
+                    // parked here on an await while holding the read guard
+                    // would never be polled again.
                     match &find.kind {
                         FindKind::ByAlias(alias_expr) => {
                             let alias_val = self.eval_expr(alias_expr, env).await?;
                             let alias_str = format!("{}", alias_val.value);
+                            let registry = ir.read().await;
                             match registry.find_by_alias(&alias_str) {
                                 Some(info) => Ok(instance_info_to_record(&info)),
                                 None => Err(RuntimeError::FlowError(format!(
@@ -3739,12 +3869,14 @@ impl TaskExecutor {
                             }
                         }
                         FindKind::AllByTemplate(template) => {
+                            let registry = ir.read().await;
                             let instances = registry.find_by_name(&template.node);
                             let records: Vec<ConfidentValue> =
                                 instances.iter().map(instance_info_to_record).collect();
                             Ok(ConfidentValue::deterministic(Value::Array(records)))
                         }
                         FindKind::AllByTemplateFiltered(template, state) => {
+                            let registry = ir.read().await;
                             let instances = registry.find_by_name(&template.node);
                             let records: Vec<ConfidentValue> = instances
                                 .iter()

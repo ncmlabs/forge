@@ -117,9 +117,11 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when the retry cap trips | Open |
 | [#615](https://github.com/ncmlabs/forge/issues/615) | runtime: resume checks on wake, correlation and signal-race paths | Open |
 | [#617](https://github.com/ncmlabs/forge/issues/617) | runtime: budget follow-ups for sessions and health checks | Open |
-| [#623](https://github.com/ncmlabs/forge/issues/623) | runtime: a budget error from a child spawned by a spawned agent under `fn main` does not fail the run | Open |
-| [#624](https://github.com/ncmlabs/forge/issues/624) | runtime: a budget error from an agent re-created by a wake has no consumer | Open |
+| [#623](https://github.com/ncmlabs/forge/issues/623) | runtime: a budget error from a child spawned by a spawned agent under `fn main` does not fail the run | Done ✅ |
+| [#624](https://github.com/ncmlabs/forge/issues/624) | runtime: a budget error from an agent re-created by a wake has no consumer | Done ✅ |
 | [#625](https://github.com/ncmlabs/forge/issues/625) | config: a `FORGE_CONFIG` path that does not exist is silently ignored | Open |
+| [#631](https://github.com/ncmlabs/forge/issues/631) | runtime: agents spawned by a pool worker are not tracked by the run | Open |
+| [#632](https://github.com/ncmlabs/forge/issues/632) | runtime: an agent woken under `forge serve` after its system finished has no consumer for its terminal error | Open |
 
 ## Suggested order
 

@@ -26,14 +26,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::runtime::agent::AgentProcess;
 use crate::runtime::event_bus::SharedEventBus;
 use crate::runtime::executor::RuntimeError;
-use crate::runtime::instance_registry::SharedInstanceRegistry;
+use crate::runtime::instance_registry::{detached_terminal, SharedInstanceRegistry};
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::warded::AgentBlueprint;
 
@@ -76,8 +74,6 @@ pub struct AgentLifecycle {
     event_bus: SharedEventBus,
     storage: Option<SharedStorage>,
     max_agents: Option<usize>,
-    /// Tokio handles for agents we spawned. Kept so callers can join on shutdown.
-    spawned: Arc<Mutex<HashMap<String, SpawnedAgent>>>,
     /// Set once the owning system has stopped; a later wake must not spawn.
     terminated: Arc<AtomicBool>,
     /// The owning run's shared cost tracker (#602): a wake-created agent's LLM
@@ -85,11 +81,46 @@ pub struct AgentLifecycle {
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
 }
 
-struct SpawnedAgent {
-    #[allow(dead_code)]
-    handle: JoinHandle<Result<(), RuntimeError>>,
-    #[allow(dead_code)]
+/// Removes a wake-created instance from the registry on every task exit,
+/// including panics and cancellation (#624 follow-up).
+struct InstanceCleanupGuard {
+    registry: SharedInstanceRegistry,
     instance_id: Uuid,
+    disarmed: bool,
+}
+
+impl InstanceCleanupGuard {
+    fn new(registry: SharedInstanceRegistry, instance_id: Uuid) -> Self {
+        Self {
+            registry,
+            instance_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for InstanceCleanupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut registry) = self.registry.try_write() {
+            registry.unregister(&self.instance_id);
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let registry = self.registry.clone();
+        let instance_id = self.instance_id;
+        handle.spawn(async move {
+            registry.write().await.unregister(&instance_id);
+        });
+    }
 }
 
 impl AgentLifecycle {
@@ -106,7 +137,6 @@ impl AgentLifecycle {
             event_bus,
             storage,
             max_agents,
-            spawned: Arc::new(Mutex::new(HashMap::new())),
             terminated: Arc::new(AtomicBool::new(false)),
             cost_tracker: None,
         }
@@ -212,22 +242,36 @@ impl AgentLifecycle {
         process = process.with_event_bus(self.event_bus.clone()).await;
 
         let context_ref = process.context().clone();
-        let instance_id = self.instance_registry.write().await.register_with_context(
-            &agent_name,
-            Some(alias),
-            context_ref,
-        );
-
-        let handle = tokio::spawn(async move { process.run().await });
-
-        let mut spawned = self.spawned.lock().await;
-        spawned.insert(
-            alias.to_string(),
-            SpawnedAgent {
-                handle,
-                instance_id,
-            },
-        );
+        // Spawn-to-registry handoff (#624 decisions 5, 6, 7, 8): hold the
+        // registry write guard across the terminated check, spawn and
+        // track_detached, so no suspension point can drop the handle.
+        let task_registry = self.instance_registry.clone();
+        let lifecycle = self.clone();
+        let mut registry = self.instance_registry.write().await;
+        if self.is_terminated() {
+            return Err(AgentLifecycleError::Terminated(alias.to_string()));
+        }
+        let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
+        let cleanup = InstanceCleanupGuard::new(task_registry, instance_id);
+        let handle = tokio::spawn(async move {
+            let mut cleanup = cleanup;
+            let result = process.run().await;
+            drop(process);
+            if let Err(ref err) = result {
+                if detached_terminal(err) {
+                    lifecycle.terminate();
+                }
+            }
+            cleanup
+                .registry
+                .write()
+                .await
+                .unregister(&cleanup.instance_id);
+            cleanup.disarm();
+            result
+        });
+        registry.track_detached(handle);
+        drop(registry);
 
         Ok(AgentHandle {
             alias: alias.to_string(),

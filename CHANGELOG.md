@@ -287,6 +287,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A `fn main` run now owns an instance registry, so a budget or retry-limit
+  error raised by a descendant spawned from an agent handler fails the run
+  instead of being dropped, and a successful run waits for every detached
+  descendant (with or without a budget) so its output and charge are in the
+  record when `forge run` reports (#623). A terminal error aborts the tracked
+  descendants and awaits them; a child is spawned and tracked under one
+  registry write lock, so a parent cancelled at the handoff cannot orphan it.
+- A terminal budget or retry-limit error from an agent re-created by a wake
+  now stops the system (#624): wake-created agents are tracked in the shared
+  instance registry's detached list and the system monitor is their consumer,
+  so a crossing wake-created call fails `forge run` with the typed budget
+  error and stops remaining work. The spawned task unregisters its own
+  instance id after dropping the process, so the next wake creates a fresh
+  instance, and on a terminal error it terminates the lifecycle before
+  unregistering so later wakes are rejected. When the system finishes
+  normally, the monitor closes detached tracking under the registry write
+  lock: a wake handed off before the close is consumed by the monitor, one
+  handed off after is not retained or aborted, and repeated later wakes no
+  longer grow the registry's retained handles. A wake after a terminal
+  failure is rejected; ordinary wake failures still allow the next wake.
 - The engineering-team proof command uses a portable Python millisecond clock
   instead of GNU `date +%s%3N`, so GNU and BSD `date` both work; each pass
   records the names of the checks it ran and the script fails when any required
