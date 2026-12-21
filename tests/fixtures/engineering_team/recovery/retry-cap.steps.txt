@@ -34,10 +34,22 @@ TRACE="$WORK/trace.txt"
 OUT="$WORK/out.json"
 cd "$WORK"
 
-start_ms="$(date +%s%3N)"
+now_ms() {
+  local ms
+  ms="$(python3 -c 'import time; print(int(time.time()*1000))')" || return 1
+  case "$ms" in
+    ''|*[!0-9]*)
+      echo "retry-cap: invalid millisecond clock: $ms" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$ms"
+}
+
+start_ms="$(now_ms)" || exit 1
 timeout 10 env FORGE_TRACE=1 "$FORGE" run "$P" --json >"$OUT" 2>"$TRACE"
 rc=$?
-end_ms="$(date +%s%3N)"
+end_ms="$(now_ms)" || exit 1
 elapsed_ms=$((end_ms - start_ms))
 echo "exit=$rc"
 

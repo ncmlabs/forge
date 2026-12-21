@@ -287,6 +287,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The engineering-team proof command uses a portable Python millisecond clock
+  instead of GNU `date +%s%3N`, so GNU and BSD `date` both work; each pass
+  records the names of the checks it ran and the script fails when any required
+  check is missing, and `--self-test` reruns the proof with stub `1003N` and
+  BSD-mimic `date` commands (#609, #574).
 - Review fixes for #602: system monitoring now always reads detached children
   from the shared instance registry, so a system built with
   `with_shared_infrastructure` propagates a detached child's terminal budget or
