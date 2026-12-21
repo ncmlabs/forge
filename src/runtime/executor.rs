@@ -3831,11 +3831,17 @@ impl TaskExecutor {
                     let ir = self.instance_registry.as_ref().ok_or_else(|| {
                         RuntimeError::Unsupported("find requires instance registry".into())
                     })?;
-                    let registry = ir.read().await;
+                    // No registry guard is held across an `.await` (#623
+                    // follow-up): the alias expression can call a provider, and
+                    // a `fn main` run stops polling the body every 50 ms to
+                    // drain detached results under the write lock, so a body
+                    // parked here on an await while holding the read guard
+                    // would never be polled again.
                     match &find.kind {
                         FindKind::ByAlias(alias_expr) => {
                             let alias_val = self.eval_expr(alias_expr, env).await?;
                             let alias_str = format!("{}", alias_val.value);
+                            let registry = ir.read().await;
                             match registry.find_by_alias(&alias_str) {
                                 Some(info) => Ok(instance_info_to_record(&info)),
                                 None => Err(RuntimeError::FlowError(format!(
@@ -3845,12 +3851,14 @@ impl TaskExecutor {
                             }
                         }
                         FindKind::AllByTemplate(template) => {
+                            let registry = ir.read().await;
                             let instances = registry.find_by_name(&template.node);
                             let records: Vec<ConfidentValue> =
                                 instances.iter().map(instance_info_to_record).collect();
                             Ok(ConfidentValue::deterministic(Value::Array(records)))
                         }
                         FindKind::AllByTemplateFiltered(template, state) => {
+                            let registry = ir.read().await;
                             let instances = registry.find_by_name(&template.node);
                             let records: Vec<ConfidentValue> = instances
                                 .iter()

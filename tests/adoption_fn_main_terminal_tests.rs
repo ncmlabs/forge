@@ -784,6 +784,92 @@ async fn child_spawned_while_the_run_stops_is_not_left_running() {
     );
 }
 
+// ── (h) `find` holds no registry guard across an await ──────────────────────
+
+/// `find` resolves its alias with a provider call that takes 200 ms, four times
+/// the run's 50 ms registry poll: an alias expression evaluated under the read
+/// guard stops the monitor from ever taking the write lock, and the body — the
+/// only future that could release the guard — is not polled while the monitor
+/// waits (#623 follow-up).
+const FN_MAIN_FIND_SLOW_ALIAS: &str = r#"use
+  llm.reason
+
+agent leaf
+  on start
+    say "leaf-alive"
+
+fn main
+  spawn leaf as "l"
+  prompt = "alias probe"
+  found = find "{reason prompt}"
+  say "found {found.name} as {found.alias}"
+"#;
+
+/// Answers `reason` with the alias of the instance the test spawns, after a
+/// delay that outlasts the run's registry poll.
+struct SlowAliasProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl LLMProvider for SlowAliasProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok(response(&self.name, "l", 0.0))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_evaluates_its_alias_without_holding_the_registry_lock() {
+    let tracer = Tracer::with_capture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(SlowAliasProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            delay: Duration::from_millis(200),
+        }),
+    );
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_FIND_SLOW_ALIAS),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false);
+
+    // Without the fix the run never returns: the body parks on the alias call
+    // holding the read guard, and the run polls it no more.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the run must complete while the alias expression is evaluated");
+    assert!(outcome.is_ok(), "unexpected error: {:?}", outcome.err());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the alias expression calls the provider once"
+    );
+    let lines = executor.outputs();
+    assert!(
+        lines.iter().any(|line| line == "found leaf as l"),
+        "the run must report the found instance: {lines:?}"
+    );
+}
+
 // ── (g) a registered instance always has a spawned task ─────────────────────
 
 /// The inline `failer` spawns `leaf` detached and then crosses the budget.
