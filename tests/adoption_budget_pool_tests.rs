@@ -132,9 +132,8 @@ fn main
     )
 }
 
-async fn assert_strategy_rejects_budget(strategy: &str) {
-    let gate_sibling = strategy == "fastest" || strategy == "first(1)";
-    let program = parse_program(&budget_pool_source(strategy));
+async fn assert_source_rejects_budget(label: &str, src: &str, gate_sibling: bool) {
+    let program = parse_program(src);
     let calls = Arc::new(AtomicUsize::new(0));
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
@@ -165,20 +164,20 @@ async fn assert_strategy_rejects_budget(strategy: &str) {
         .expect_err("a pool worker budget error must end the pool call");
     assert!(
         matches!(err, RuntimeError::BudgetExceeded { .. }),
-        "strategy {strategy}: unexpected error: {err:?}"
+        "{label}: unexpected error: {err:?}"
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
-        "strategy {strategy}: both workers must have been dispatched"
+        "{label}: both workers must have been dispatched"
     );
-    assert!(tracker.is_exhausted(), "strategy {strategy}");
+    assert!(tracker.is_exhausted(), "{label}");
     assert!(
         !executor
             .outputs()
             .iter()
             .any(|line| line == "fallback-ran" || line == "or-fallback"),
-        "strategy {strategy}: try/or and pool fallback must not run: {:?}",
+        "{label}: try/or and pool fallback must not run: {:?}",
         executor.outputs()
     );
 
@@ -186,6 +185,11 @@ async fn assert_strategy_rejects_budget(strategy: &str) {
         .await
         .expect("sibling worker must not hang")
         .expect("sibling completion signal");
+}
+
+async fn assert_strategy_rejects_budget(strategy: &str) {
+    let gate_sibling = strategy == "fastest" || strategy == "first(1)";
+    assert_source_rejects_budget(strategy, &budget_pool_source(strategy), gate_sibling).await;
 }
 
 #[tokio::test]
@@ -211,6 +215,77 @@ async fn majority_pool_returns_budget_error_not_sibling_success() {
 #[tokio::test]
 async fn quorum_pool_returns_budget_error_not_sibling_success() {
     assert_strategy_rejects_budget("quorum(2)").await;
+}
+
+#[tokio::test]
+async fn agent_pool_returns_budget_error_not_sibling_success() {
+    let src = r#"use
+  llm.reason
+
+agent Worker
+  on run
+    result = reason "agent probe"
+    give result
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    say "fallback-ran"
+    give "fallback"
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = try workers.send("run", "probe") or "or-fallback"
+  say result
+"#;
+    assert_source_rejects_budget("agent pool", src, true).await;
+}
+
+#[tokio::test]
+async fn nested_pool_returns_budget_error_not_sibling_success() {
+    let src = r#"use
+  llm.reason
+
+task Leaf
+  needs input: Text
+  gives Text
+  do
+    result = reason "leaf {input}"
+    give result
+
+task Outer
+  needs input: Text
+  gives Text
+  do
+    result = inner.send("run", input)
+    give result
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    say "fallback-ran"
+    give "fallback"
+
+pool inner
+  workers: Leaf * 2
+  strategy: all
+
+pool outer
+  workers: Outer * 1
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = try outer.send("run", "probe") or "or-fallback"
+  say result
+"#;
+    assert_source_rejects_budget("nested pool", src, false).await;
 }
 
 // ── Exhausted before send ────────────────────────────────────────────────────
@@ -564,25 +639,31 @@ impl LLMProvider for FastestProvider {
     }
 }
 
-fn fastest_source() -> &'static str {
-    r#"use
+fn fastest_source(timeout: Option<&str>) -> String {
+    let timeout_line = timeout
+        .map(|timeout| format!("  timeout: {timeout}\n"))
+        .unwrap_or_default();
+    format!(
+        r#"use
   llm.reason
 
 task Worker
   needs input: Text
   gives Text
   do
-    result = reason "race {input}"
+    result = reason "race {{input}}"
     give result
 
 pool racers
   workers: Worker * 2
   strategy: fastest
+{timeout_line}
 
 fn main
   result = racers.send("run", "x")
   say result
 "#
+    )
 }
 
 fn fastest_setup(
@@ -595,7 +676,21 @@ fn fastest_setup(
     mpsc::UnboundedReceiver<()>,
     mpsc::UnboundedReceiver<()>,
 ) {
-    let program = parse_program(fastest_source());
+    fastest_setup_with_timeout(budget, None)
+}
+
+fn fastest_setup_with_timeout(
+    budget: Option<f32>,
+    timeout: Option<&str>,
+) -> (
+    TaskExecutor,
+    CostTracker,
+    Arc<AtomicUsize>,
+    Arc<Notify>,
+    mpsc::UnboundedReceiver<()>,
+    mpsc::UnboundedReceiver<()>,
+) {
+    let program = parse_program(&fastest_source(timeout));
     let calls = Arc::new(AtomicUsize::new(0));
     let (started_tx, started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
@@ -661,6 +756,45 @@ async fn fastest_with_budget_waits_for_every_worker_and_counts_it() {
 }
 
 #[tokio::test]
+async fn fastest_with_budget_and_pool_timeout_aborts_the_loser() {
+    let started = tokio::time::Instant::now();
+    let (executor, tracker, calls, release, mut started_rx, mut done_rx) =
+        fastest_setup_with_timeout(Some(10.0), Some("1s"));
+    let run = tokio::spawn(async move {
+        let result = executor.run().await;
+        (result, executor.outputs())
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("slow worker must start")
+        .expect("slow worker started signal");
+    let (result, outputs) = tokio::time::timeout(Duration::from_secs(3), run)
+        .await
+        .expect("the pool must return when its timeout expires")
+        .expect("executor task");
+    result.expect("the strategy answer must survive the drain timeout");
+    assert_eq!(outputs, vec!["fast answer".to_string()]);
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "the pool must wait until its timeout before returning: {:?}",
+        started.elapsed()
+    );
+
+    release.notify_one();
+    let completed = tokio::time::timeout(Duration::from_millis(100), done_rx.recv()).await;
+    assert!(
+        !matches!(completed, Ok(Some(()))),
+        "the worker that outlived the pool timeout must be aborted"
+    );
+    assert!(
+        (tracker.summary().total_cost_usd - 0.1).abs() < 1e-6,
+        "aborted worker spend must not be recorded: {:?}",
+        tracker.summary()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn fastest_without_budget_aborts_the_loser() {
     let (executor, tracker, calls, release, _started_rx, mut done_rx) = fastest_setup(None);
     executor.run().await.expect("the fast winner must return");
@@ -671,7 +805,7 @@ async fn fastest_without_budget_aborts_the_loser() {
     release.notify_one();
     let completed = tokio::time::timeout(Duration::from_millis(100), done_rx.recv()).await;
     assert!(
-        completed.is_err(),
+        !matches!(completed, Ok(Some(()))),
         "without a budget the slower worker must be aborted"
     );
     assert!(
