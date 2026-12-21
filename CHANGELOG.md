@@ -287,6 +287,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A `fn main` run now owns an instance registry, so a budget or retry-limit
+  error raised by a descendant spawned from an agent handler fails the run
+  instead of being dropped, and a successful run waits for every detached
+  descendant (with or without a budget) so its output and charge are in the
+  record when `forge run` reports (#623). A terminal error aborts the tracked
+  descendants and awaits them; a child is spawned and tracked under one
+  registry write lock, so a parent cancelled at the handoff cannot orphan it.
 - A terminal budget or retry-limit error from an agent re-created by a wake
   now stops the system (#624): wake-created agents are tracked in the shared
   instance registry's detached list and the system monitor is their consumer,

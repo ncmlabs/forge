@@ -1,0 +1,1026 @@
+// Regression tests for #623: a terminal error from a detached descendant fails
+// a `fn main` run.
+//
+// Decisions 1 (the `fn main` run gets an instance registry), 2 (detached
+// results are read while the body runs and after it), 3 (success waits for
+// every descendant, budget or not), 4 (a terminal error aborts the descendants;
+// a body error wins) and 5 (register, spawn and track are one section under the
+// registry lock) are the contract. Order is established with the shared tracer
+// and provider gates; timeouts only detect a hang.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use forge::ast::Program;
+use forge::llm::cost_tracker::CostTracker;
+use forge::llm::providers::mock::MockProvider;
+use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+};
+use forge::runtime::event_bus::EventBus;
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
+use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+use forge::tracer::Tracer;
+use tokio::sync::{mpsc, Notify};
+
+fn parse_program(src: &str) -> Program {
+    forge::parser::parse(src).expect("test source must parse")
+}
+
+fn pop_providers() -> Arc<ProviderRegistry> {
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register("mock", Arc::new(MockProvider::new("mock")));
+    Arc::new(registry)
+}
+
+fn priced_caps() -> ProviderCapabilities {
+    ProviderCapabilities {
+        cost_per_1k_input_tokens: 1.0,
+        cost_per_1k_output_tokens: 1.0,
+        ..Default::default()
+    }
+}
+
+fn response(name: &str, content: &str, cost_usd: f32) -> CompletionResponse {
+    CompletionResponse {
+        content: content.to_string(),
+        tool_calls: vec![],
+        tokens_in: 10,
+        tokens_out: 5,
+        latency_ms: 1,
+        model_used: "mock-model".to_string(),
+        provider_name: name.to_string(),
+        cost_usd,
+    }
+}
+
+/// True once the tracer saw a `say` of `text`. Every `say` — from `fn main`,
+/// an inline parent or a detached child — emits this event, so a test can order
+/// its own gates behind one program statement.
+fn said(tracer: &Tracer, text: &str) -> bool {
+    tracer
+        .captured_log()
+        .iter()
+        .any(|(name, value)| name == "say" && value["text"].as_str() == Some(text))
+}
+
+async fn wait_for_say(tracer: &Tracer, text: &str) {
+    loop {
+        if said(tracer, text) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+// ── Programs ────────────────────────────────────────────────────────────────
+
+/// `fn main` spawns `parent` inline; `parent` spawns `worker` detached and
+/// retires before the body ends. `worker` is the delayed descendant.
+const FN_MAIN_DETACHED: &str = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "worker probe"
+    say "worker-finished"
+
+agent parent
+  on start
+    spawn worker as "child"
+    say "parent-finished"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#;
+
+/// `fn main` spawns `parent` inline; `parent` subscribes to an event that never
+/// fires, so it never retires while its detached child works.
+const FN_MAIN_PARENT_ALIVE: &str = r#"use
+  llm.reason
+
+event Never
+  n: Number
+
+agent worker
+  on start
+    result = reason "worker probe"
+    say "worker-finished"
+
+agent parent
+  subscribe Never
+  on start
+    spawn worker as "child"
+    say "parent-alive"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#;
+
+/// A two-level detached chain: `fn main` -> `parent` (inline) -> `worker`
+/// (detached) -> `leaf` (detached). The body and `worker` finish before `leaf`.
+const FN_MAIN_CHAIN: &str = r#"use
+  llm.reason
+
+agent leaf
+  on start
+    say "leaf-finished"
+
+agent worker
+  on start
+    result = reason "worker probe"
+    spawn leaf as "l"
+    say "worker-finished"
+
+agent parent
+  on start
+    spawn worker as "w"
+    say "parent-finished"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#;
+
+// ── (a) a budget error after the parent and the body finished ───────────────
+
+/// A priced provider that parks on a `Notify` per prompt label, so the test
+/// decides when the call crosses the budget.
+struct GatedProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    started: mpsc::UnboundedSender<String>,
+    worker_release: Arc<Notify>,
+    cost_usd: f32,
+    tracer: Tracer,
+    crossed_after_body: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl LLMProvider for GatedProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self.started.send(self.name.clone());
+        self.worker_release.notified().await;
+        // Record when the charge crosses the limit: only a release after the
+        // body's last statement makes this true.
+        self.crossed_after_body
+            .store(said(&self.tracer, "main-finished"), Ordering::SeqCst);
+        Ok(response(&self.name, "gated answer", self.cost_usd))
+    }
+}
+
+/// One gated run: the executor plus the handles the test uses to order it.
+struct GatedRun {
+    executor: TaskExecutor,
+    calls: Arc<AtomicUsize>,
+    started: mpsc::UnboundedReceiver<String>,
+    release: Arc<Notify>,
+    tracker: Option<CostTracker>,
+    crossed_after_body: Arc<AtomicBool>,
+}
+
+fn gated_executor(src: &str, cost_usd: f32, budget_usd: Option<f32>, tracer: &Tracer) -> GatedRun {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let crossed_after_body = Arc::new(AtomicBool::new(false));
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(GatedProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            started: started_tx,
+            worker_release: release.clone(),
+            cost_usd,
+            tracer: tracer.clone(),
+            crossed_after_body: crossed_after_body.clone(),
+        }),
+    );
+    let tracker = budget_usd.map(|budget| CostTracker::new(Some(budget), 100));
+    let mut executor = TaskExecutor::new(
+        parse_program(src),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false);
+    if let Some(ref tracker) = tracker {
+        executor = executor.with_cost_tracker(tracker.clone());
+    }
+    GatedRun {
+        executor,
+        calls,
+        started: started_rx,
+        release,
+        tracker,
+        crossed_after_body,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_budget_after_the_parent_and_the_body_finished_fails_the_run() {
+    let tracer = Tracer::with_capture();
+    let GatedRun {
+        executor,
+        calls,
+        started: mut started_rx,
+        release,
+        tracker,
+        crossed_after_body,
+    } = gated_executor(FN_MAIN_DETACHED, 2.0, Some(0.001), &tracer);
+    let tracker = tracker.expect("a budget was configured");
+
+    // The worker is parked inside the provider; release it only after the body
+    // said its last line, which itself runs after the inline parent returned.
+    let release_after_body = async {
+        wait_for_say(&tracer, "main-finished").await;
+        release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(executor.run(), release_after_body)
+    })
+    .await
+    .expect("the run must not hang waiting for the gated descendant");
+
+    let err = result.expect_err("the descendant's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the worker must call once");
+    assert!(tracker.is_exhausted(), "the crossing call must be charged");
+    let lines = executor.outputs();
+    assert!(
+        lines.iter().any(|line| line == "parent-finished"),
+        "the parent must have run: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "main-finished"),
+        "the body must have finished: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == "worker-finished"),
+        "the crossing child must not publish its result: {lines:?}"
+    );
+    // The gate proves the order: the charge crossed the limit only after the
+    // body's last statement, which itself ran after the inline parent returned.
+    assert!(
+        crossed_after_body.load(Ordering::SeqCst),
+        "the crossing call must finish after the body finished"
+    );
+    assert!(
+        started_rx.try_recv().is_ok(),
+        "the worker's call must reach the provider"
+    );
+    assert!(tracer
+        .captured_log()
+        .iter()
+        .any(|(name, _)| name == "budget_exceeded"));
+}
+
+// ── (b) a budget error while the inline parent is still alive ───────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_budget_while_the_inline_parent_lives_fails_the_run() {
+    let tracer = Tracer::with_capture();
+    let GatedRun {
+        executor,
+        calls,
+        started: mut started_rx,
+        release,
+        tracker,
+        crossed_after_body: _,
+    } = gated_executor(FN_MAIN_PARENT_ALIVE, 2.0, Some(0.001), &tracer);
+    let tracker = tracker.expect("a budget was configured");
+    // The parent blocks in its event loop waiting for `Never`, so it is alive
+    // for the whole test.
+    let executor = executor.with_event_bus(EventBus::new_shared(Some(tracer.clone())));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let run = executor.run();
+        let gate = async {
+            let label = started_rx
+                .recv()
+                .await
+                .expect("the detached worker must reach the provider");
+            assert_eq!(label, "mock");
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(run, gate);
+        result
+    })
+    .await
+    .expect("a descendant's budget error must end the run while its parent is alive");
+
+    let err = outcome.expect_err("the descendant's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(tracker.is_exhausted());
+    let lines = executor.outputs();
+    assert!(
+        lines.iter().any(|line| line == "parent-alive"),
+        "the parent must have spawned the worker: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == "worker-finished"),
+        "the crossing child must not publish its result: {lines:?}"
+    );
+}
+
+// ── (c) successful descendants finish before success ────────────────────────
+
+async fn successful_chain(budget_usd: Option<f32>) {
+    let tracer = Tracer::with_capture();
+    let cost_usd = if budget_usd.is_some() { 1.0 } else { 0.0 };
+    let GatedRun {
+        executor,
+        calls: _,
+        started: _,
+        release,
+        tracker,
+        crossed_after_body: _,
+    } = gated_executor(FN_MAIN_CHAIN, cost_usd, budget_usd, &tracer);
+
+    // The run is observed from outside: while the worker is parked in its
+    // provider, a run that does not wait for its descendants has already
+    // returned.
+    let returned = Arc::new(AtomicBool::new(false));
+    let returned_in_run = returned.clone();
+    let runner = executor.clone();
+    let run = tokio::spawn(async move {
+        let result = runner.run().await;
+        returned_in_run.store(true, Ordering::SeqCst);
+        result
+    });
+    let gate = async {
+        wait_for_say(&tracer, "main-finished").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "the run returned while a descendant was still parked"
+        );
+        release.notify_one();
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, gate) })
+            .await
+            .expect("a successful run must wait for its descendants and return");
+    result
+        .expect("the run task must not panic")
+        .expect("successful descendants must not fail the run");
+
+    let lines = executor.outputs();
+    for expected in [
+        "parent-finished",
+        "main-finished",
+        "worker-finished",
+        "leaf-finished",
+    ] {
+        assert!(
+            lines.iter().any(|line| line == expected),
+            "`{expected}` is missing when run() returned: {lines:?}"
+        );
+    }
+    if let Some(ref tracker) = tracker {
+        assert!(
+            tracker.summary().total_cost_usd > 0.0,
+            "the worker's call must be charged: {:?}",
+            tracker.summary()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_descendants_finish_before_success_without_a_budget() {
+    successful_chain(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_descendants_finish_before_success_under_a_budget() {
+    successful_chain(Some(100.0)).await;
+}
+
+// ── (d) terminal vs ordinary detached errors, without a budget ──────────────
+
+async fn run_with_tracked_result(
+    program_src: &str,
+    result: Result<(), RuntimeError>,
+) -> (Result<(), RuntimeError>, Vec<String>) {
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let handle = tokio::spawn(async move { result });
+    while !handle.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    registry.write().await.track_detached(handle);
+
+    let executor = TaskExecutor::new(parse_program(program_src), pop_providers(), None)
+        .with_stdout_echo(false)
+        .with_instance_registry(registry);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the run must not hang on a finished descendant")
+        .map(|_| ());
+    (outcome, executor.outputs())
+}
+
+#[tokio::test]
+async fn detached_retry_limit_error_fails_the_run_without_a_budget() {
+    let src = r#"fn main
+  say "body-finished"
+"#;
+    let (outcome, lines) = run_with_tracked_result(
+        src,
+        Err(RuntimeError::RetryLimitExceeded {
+            warden: "boss".to_string(),
+            agent: "worker".to_string(),
+            retries: 2,
+            window: "10s".to_string(),
+        }),
+    )
+    .await;
+    let err = outcome.expect_err("a detached retry-limit error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::RetryLimitExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "body-finished"),
+        "the body's output must be kept: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn detached_ordinary_error_does_not_fail_the_run() {
+    let src = r#"fn main
+  say "body-finished"
+"#;
+    let (outcome, lines) = run_with_tracked_result(
+        src,
+        Err(RuntimeError::LLMError("ordinary child failure".to_string())),
+    )
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "an ordinary detached error must not fail the run: {outcome:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "body-finished"),
+        "the body's output must be kept: {lines:?}"
+    );
+}
+
+/// Storage errors of detached children stay traced-only (#615): the run
+/// reports success even though the descendant failed.
+#[tokio::test]
+async fn detached_storage_error_does_not_fail_the_run() {
+    let src = r#"fn main
+  say "body-finished"
+"#;
+    let (outcome, lines) = run_with_tracked_result(
+        src,
+        Err(RuntimeError::Storage {
+            key: "agent:worker".to_string(),
+            message: "disk unavailable".to_string(),
+        }),
+    )
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "a detached storage error must not fail the run: {outcome:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "body-finished"),
+        "the body's output must be kept: {lines:?}"
+    );
+}
+
+// ── (e) CLI: single file and manifest ───────────────────────────────────────
+
+fn run_forge(dir: &Path, args: &[&str], config: &Path) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env("FORGE_CONFIG", config)
+        .env("HOME", dir)
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_OUTPUT");
+    cmd.output().expect("run forge binary")
+}
+
+fn assert_budget_envelope(output: &std::process::Output, label: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{label}: stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let doc: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{label}: bad JSON ({e}): {stdout}"));
+    assert_eq!(doc["status"], "error", "{label}: {doc}");
+    assert_eq!(doc["error"]["type"], "runtime", "{label}: {doc}");
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("budget exceeded: spent $")),
+        "{label}: unexpected error envelope: {doc}"
+    );
+    let lines = doc["data"]["output"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{label}: output array: {doc}"));
+    for expected in ["parent-finished", "main-finished"] {
+        assert!(
+            lines.iter().any(|line| line == expected),
+            "{label}: `{expected}` missing from the envelope: {doc}"
+        );
+    }
+    let summary = doc["data"]["summary"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{label}: summary object: {doc}"));
+    assert!(
+        summary["cost_usd"].as_f64().is_some_and(|cost| cost > 0.0),
+        "{label}: the charge must be present: {doc}"
+    );
+}
+
+/// The program lives under `static/`, which the example-validation manifest
+/// discovery skips: an intentionally failing run is covered here, not as an
+/// example.
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/adoption/fn_main/static")
+        .join(name)
+}
+
+#[test]
+fn cli_single_file_descendant_budget_exits_one() {
+    let program = fixture("project/main.forge");
+    let config = fixture("descendant_budget.config.toml");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = run_forge(
+        dir.path(),
+        &["run", "--json", program.to_str().expect("utf-8 path")],
+        &config,
+    );
+    assert_budget_envelope(&output, "single file");
+}
+
+#[test]
+fn cli_manifest_descendant_budget_exits_one() {
+    let source = fixture("project");
+    let config = fixture("descendant_budget.config.toml");
+    let project = tempfile::tempdir().expect("tempdir");
+    for name in ["forge.project.toml", "main.forge"] {
+        std::fs::copy(source.join(name), project.path().join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    let output = run_forge(
+        project.path(),
+        &["run", "--json", "--manifest", "forge.project.toml"],
+        &config,
+    );
+    assert_budget_envelope(&output, "manifest");
+}
+
+// ── (f) a child spawned while the run stops is not left running ─────────────
+
+/// The `worker` spawns `leaf` while the run is stopping. `leaf` parks in its
+/// provider, so the test can release it *after* `run()` returned: a child that
+/// outlived the run would then publish `leaf-ran-after-stop`.
+const FN_MAIN_STOP_RACE: &str = r#"use
+  llm.reason
+
+agent leaf
+  on start
+    result = reason "leaf probe"
+    say "leaf-ran-after-stop"
+
+agent worker
+  on start
+    result = reason "worker probe"
+    spawn leaf as "l"
+    say "worker-spawned"
+
+agent failer
+  on start
+    result = reason "failer probe"
+    say "failer-finished"
+
+agent boss
+  on start
+    spawn worker as "w"
+    spawn failer as "f"
+    say "boss-finished"
+
+fn main
+  spawn boss as "b"
+  say "main-finished"
+"#;
+
+struct LabelGatedProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    started: mpsc::UnboundedSender<String>,
+    worker_release: Arc<Notify>,
+    failer_release: Arc<Notify>,
+    leaf_release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for LabelGatedProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let label = if req.prompt.contains("failer") {
+            "failer"
+        } else if req.prompt.contains("leaf") {
+            "leaf"
+        } else {
+            "worker"
+        };
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self.started.send(label.to_string());
+        match label {
+            "failer" => self.failer_release.notified().await,
+            "leaf" => self.leaf_release.notified().await,
+            _ => self.worker_release.notified().await,
+        }
+        let cost = if label == "failer" { 2.0 } else { 0.0 };
+        Ok(response(&self.name, "gated answer", cost))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_spawned_while_the_run_stops_is_not_left_running() {
+    let tracer = Tracer::with_capture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let worker_release = Arc::new(Notify::new());
+    let failer_release = Arc::new(Notify::new());
+    let leaf_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(LabelGatedProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            started: started_tx,
+            worker_release: worker_release.clone(),
+            failer_release: failer_release.clone(),
+            leaf_release: leaf_release.clone(),
+        }),
+    );
+
+    // The run gets this registry, so the test can hold its lock while the stop
+    // path and the worker's spawn statement contend for it.
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_STOP_RACE),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_cost_tracker(tracker.clone())
+    .with_instance_registry(registry.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            // Wait until both detached children are in flight.
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("a child must call the provider");
+                seen.insert(label);
+            }
+            assert!(
+                seen.contains("worker") && seen.contains("failer"),
+                "{seen:?}"
+            );
+
+            // Hold the registry while the failer crosses the budget, then let
+            // the worker reach its `spawn leaf` statement. The stop path and
+            // the handoff now contend for the same lock.
+            let guard = registry.write().await;
+            failer_release.notify_one();
+            worker_release.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(guard);
+        };
+        let run = async {
+            let (result, ()) = tokio::join!(executor.run(), orchestrate);
+            result
+        };
+        run.await
+    })
+    .await
+    .expect("the run must stop on the failer's budget error");
+
+    let err = outcome.expect_err("the failer's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    // The leaf either never left the spawn statement or was aborted inside it;
+    // either way the two parked children made their calls.
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "worker and failer must call"
+    );
+
+    // A child that outlived the run is parked in its provider. Releasing it now
+    // must produce nothing: `leaf-ran-after-stop` would mean an orphan.
+    let settled = executor.outputs().len();
+    leaf_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = executor.outputs();
+    assert_eq!(
+        lines.len(),
+        settled,
+        "a descendant ran after run() returned: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == "leaf-ran-after-stop"),
+        "a child spawned during the stop was left running: {lines:?}"
+    );
+}
+
+// ── (h) `find` holds no registry guard across an await ──────────────────────
+
+/// `find` resolves its alias with a provider call that takes 200 ms, four times
+/// the run's 50 ms registry poll: an alias expression evaluated under the read
+/// guard stops the monitor from ever taking the write lock, and the body — the
+/// only future that could release the guard — is not polled while the monitor
+/// waits (#623 follow-up).
+const FN_MAIN_FIND_SLOW_ALIAS: &str = r#"use
+  llm.reason
+
+agent leaf
+  on start
+    say "leaf-alive"
+
+fn main
+  spawn leaf as "l"
+  prompt = "alias probe"
+  found = find "{reason prompt}"
+  say "found {found.name} as {found.alias}"
+"#;
+
+/// Answers `reason` with the alias of the instance the test spawns, after a
+/// delay that outlasts the run's registry poll.
+struct SlowAliasProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl LLMProvider for SlowAliasProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok(response(&self.name, "l", 0.0))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_evaluates_its_alias_without_holding_the_registry_lock() {
+    let tracer = Tracer::with_capture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(SlowAliasProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            delay: Duration::from_millis(200),
+        }),
+    );
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_FIND_SLOW_ALIAS),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false);
+
+    // Without the fix the run never returns: the body parks on the alias call
+    // holding the read guard, and the run polls it no more.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the run must complete while the alias expression is evaluated");
+    assert!(outcome.is_ok(), "unexpected error: {:?}", outcome.err());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the alias expression calls the provider once"
+    );
+    let lines = executor.outputs();
+    assert!(
+        lines.iter().any(|line| line == "found leaf as l"),
+        "the run must report the found instance: {lines:?}"
+    );
+}
+
+// ── (g) a registered instance always has a spawned task ─────────────────────
+
+/// The inline `failer` spawns `leaf` detached and then crosses the budget.
+/// `leaf` is the only detached child, so every running tracked task is `leaf`:
+/// a test that holds the registry lock can catch an instance whose task does
+/// not exist — the state a parent cancelled between register and spawn leaves
+/// behind (#623 follow-up).
+const FN_MAIN_ONE_DETACHED: &str = r#"use
+  llm.reason
+
+agent leaf
+  on start
+    result = reason "leaf probe"
+    say "leaf-ran-after-stop"
+
+agent failer
+  on start
+    spawn leaf as "l"
+    result = reason "failer probe"
+    say "failer-finished"
+
+fn main
+  spawn failer as "f"
+  say "main-finished"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_child_instance_always_has_a_spawned_task() {
+    let tracer = Tracer::with_capture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let worker_release = Arc::new(Notify::new());
+    let failer_release = Arc::new(Notify::new());
+    let leaf_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(LabelGatedProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            started: started_tx,
+            worker_release: worker_release.clone(),
+            failer_release: failer_release.clone(),
+            leaf_release: leaf_release.clone(),
+        }),
+    );
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_ONE_DETACHED),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_cost_tracker(tracker.clone())
+    .with_instance_registry(registry.clone());
+
+    // Take the registry lock before `run()` is polled for the first time, so
+    // the run's own acquisitions queue behind this test instead of racing it.
+    // Every look at the registry below happens under that lock: an instance
+    // seen here already owns a task, because register, spawn and track are one
+    // section of the parent's work.
+    let held = registry.write().await;
+    let wait_registry = registry.clone();
+    let (outcome, leaf_started) = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async move {
+            let mut guard = held;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if guard.find_by_alias("l").is_some() {
+                    let running = guard.detached_running();
+                    assert!(
+                        running >= 1,
+                        "the leaf is registered with no task that owns it \
+                         ({running} tracked tasks are running)"
+                    );
+                    break;
+                }
+                // Release and re-request without awaiting in between: the
+                // parent's next acquisition queues behind this test, so a lock
+                // release by the parent hands the guard straight back here
+                // with the parent parked on its following step.
+                drop(guard);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the leaf was never registered"
+                );
+                guard = wait_registry.write().await;
+                tokio::task::yield_now().await;
+            }
+            drop(guard);
+
+            // The leaf's task must reach its provider before the stop, so
+            // "ran" is decidable once the run returned.
+            let started = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(label) = started_rx.recv().await {
+                    if label == "leaf" {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(started, "the spawned leaf never called the provider");
+            failer_release.notify_one();
+            started
+        };
+        let run = async {
+            let (result, started) = tokio::join!(executor.run(), orchestrate);
+            (result, started)
+        };
+        run.await
+    })
+    .await
+    .expect("the run must stop on the parent's budget error");
+
+    let err = outcome.expect_err("the parent's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the leaf and its parent call once each"
+    );
+    // Registered and ran are the same event: the spawn section registers and
+    // spawns under one lock, so the registry holds no instance of a child that
+    // never ran.
+    let leaf_registered = registry.read().await.find_by_alias("l").is_some();
+    assert_eq!(
+        leaf_registered, leaf_started,
+        "an instance of a child that never ran (registered: {leaf_registered}, ran: {leaf_started})"
+    );
+
+    // A child that outlived the run is parked in its provider. Releasing it now
+    // must produce nothing: `leaf-ran-after-stop` would mean an orphan.
+    let settled = executor.outputs().len();
+    leaf_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = executor.outputs();
+    assert_eq!(
+        lines.len(),
+        settled,
+        "a descendant ran after run() returned: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == "leaf-ran-after-stop"),
+        "a child spawned during the stop was left running: {lines:?}"
+    );
+}
