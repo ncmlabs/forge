@@ -309,14 +309,10 @@ pub fn declaration_has_shared_state(
         return Ok(true);
     }
     let lifecycle_key = format!("agent:{}:lifecycle", decl.name.node);
-    if storage
+    Ok(storage
         .get(&lifecycle_key)
         .map_err(|e| storage_error(&lifecycle_key, e))?
-        .is_some()
-    {
-        return Ok(true);
-    }
-    Ok(false)
+        .is_some())
 }
 
 /// Validate stored agent state before a run starts spawning (#601). A corrupt
