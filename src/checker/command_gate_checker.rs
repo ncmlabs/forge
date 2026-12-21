@@ -65,7 +65,7 @@ struct OriginInfo {
 }
 
 /// Abstract value: pending tokens and the token of a direct syntactic binding
-/// are independent (R1).
+/// are independent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AbstractValue {
     pending: HashSet<Token>,
@@ -95,7 +95,7 @@ impl AbstractValue {
 
 type LoopCacheKey = Vec<(String, Option<AbstractValue>)>;
 
-/// One flat map of visible names (R3).
+/// One flat map of visible names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct State {
     bindings: HashMap<String, AbstractValue>,
@@ -553,7 +553,7 @@ impl<'a> Checker<'a> {
         Some(state)
     }
 
-    // ── Binding and pattern helpers (R2, R3) ────────────────────
+    // ── Binding and pattern helpers ────────────────────
 
     fn assign_binding(
         &mut self,
@@ -612,7 +612,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // ── Expression evaluator (R9, R10) ──────────────────────────
+    // ── Expression evaluator ──────────────────────────
 
     fn eval_expr(&mut self, expr: &Spanned<Expr>, state: &mut State) -> AbstractValue {
         match &expr.node {
@@ -844,7 +844,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // ── Gate recognition (R4, R5) ───────────────────────────────
+    // ── Gate recognition ───────────────────────────────
 
     fn command_token_from_name(&self, name: &str, state: &State) -> Option<Token> {
         let value = state.bindings.get(name)?;
@@ -1000,7 +1000,7 @@ impl<'a> Checker<'a> {
         self.gate_field_atom(subject, state).map(|(_, token)| token)
     }
 
-    // ── Diagnostic emission (R12) ───────────────────────────────
+    // ── Diagnostic emission ───────────────────────────────
 
     fn ensure_origin(&mut self, expr: &Spanned<Expr>, kind: OriginKind) -> Token {
         let site: Site = (expr.span.start, expr.span.end);
@@ -1266,7 +1266,7 @@ fn apply_cached_loop_state(state: &State, cached: &State, key: &LoopCacheKey) ->
     result
 }
 
-// ── Abstract domain operations (R1, R2, R7, R8 gate removal) ────
+// ── Abstract domain operations ────
 
 fn join_two_states(a: &State, b: &State) -> State {
     let mut names: HashSet<&String> = HashSet::new();
@@ -1300,7 +1300,7 @@ fn join_states(states: Vec<State>) -> State {
     iter.fold(first, |acc, next| join_two_states(&acc, &next))
 }
 
-/// R5: remove a gated token from every pending set. `direct` is independent
+/// Remove a gated token from every pending set. `direct` is independent
 /// and is deliberately left untouched.
 fn remove_token(state: &mut State, token: Token) {
     if token.kind == TokenKind::Historical {
@@ -1315,7 +1315,7 @@ fn site_inside(site: Site, span: Site) -> bool {
     site.0 >= span.0 && site.1 <= span.1
 }
 
-/// R8: on a loop back-edge, every token created at a site inside the loop
+/// On a loop back-edge, every token created at a site inside the loop
 /// body becomes Historical in every pending set, and a matching `direct` is
 /// cleared.
 fn promote_loop_back_edge(state: &State, body_span: Option<Site>) -> State {
@@ -2095,7 +2095,7 @@ task t
 
     #[test]
     fn loop_carried_alias_is_flagged_once() {
-        // R6/R8: the body terminates in every `when` arm, so no back-edge
+        // The body terminates in every `when` arm, so no back-edge
         // exists and the second iteration is unreachable.
         assert_clean(
             r#"
@@ -2340,7 +2340,7 @@ task summarize_dir
 
     #[test]
     fn loop_chain_needing_three_iterations_is_flagged() {
-        // R6/R8: every `when` arm returns, so the loop body has no back-edge.
+        // Every `when` arm returns, so the loop body has no back-edge.
         assert_clean(
             r#"
 task t
@@ -2657,7 +2657,7 @@ task t
         );
     }
 
-    // ── Version 3 frozen rule tests (R1–R12) ─────────────────────
+    // ── Rule tests ─────────────────────
 
     #[test]
     fn r3_new_loop_variable_is_kept_but_unused_is_clean() {
@@ -3596,7 +3596,7 @@ task t
         );
     }
 
-    // ── Abstract domain unit tests (R1, R2, R7, R8) ─────────────
+    // ── Abstract domain unit tests ─────────────
 
     fn t_current(site: Site) -> Token {
         Token::current(site)

@@ -2,7 +2,7 @@
 issues: [577, 578, 579, 601, 602]
 base: origin/development @ 899e880
 integration_branch: feature/577-adoption-blockers
-slices: [A, B, C, D, E, F]
+changes: [A, B, C, D, E, F]
 ---
 
 # Plan — fix the four adoption blockers found by the #574 proof
@@ -45,9 +45,9 @@ of a handler, any UI.
 | 20 | Small charges (`src/llm/cost_tracker.rs:41`) | Keep integer microdollars / keep fractions | The tracker **accumulates sub-microdollar charges** instead of truncating each call | Repeated tiny charges would otherwise never exhaust a budget | — |
 | 21 | Pool `fastest` losers (`src/runtime/pool.rs:158`) | Abort and document / drain and account | When a budget is configured, losing calls are **not aborted: they finish in the background and their usage is recorded**; the winner returns as before. Without a budget, behaviour is unchanged | An aborted call is still charged by a provider and would never reach the tracker, so repeated races could spend without limit | Costs the losers' full output when a budget is set. Approved by the language owner, 2026-12-20 |
 
-## Slices
+## Changes
 
-| Slice | Issue | Contract | Owns | Depends on | Risk |
+| Change | Issue | Contract | Owns | Depends on | Risk |
 |---|---|---|---|---|---|
 | A | #577 | Decisions 2–4 | `src/checker/command_gate_checker.rs`, alignment in `src/checker/uncertain_checker.rs`, their unit tests, `tests/command_acceptance_tests.rs` | — | high |
 | B | #578 | Decision 12 | `src/runtime/state_machine.rs`, `tests/state_machine_tests.rs` | — | low |
@@ -57,9 +57,9 @@ of a handler, any UI.
 | F | new | Proof and derived surfaces: every closed gap's fixture asserts the fixed behaviour (equal or stronger), closed gaps move to supported rows, retry-cap runs in both passes, the example harness honours mock pricing and an expected runtime error | `tests/fixtures/engineering_team/**`, `scripts/proof-engineering-team.sh`, `examples/validation.toml`, `tests/example_validation_tests.rs`, `docs/forge-reference.md`, `docs/proofs/574-engineering-team.md`, skill/card text, `CHANGELOG.md`, `roadmap.md` | A–E | low |
 
 Order: A, B and C in parallel; then D; then E; then F. A shared file changes owner only after the
-previous slice is integrated. Slices A–E do not edit the proof fixtures; where a slice makes the
+previous change is integrated. Changes A–E do not edit the proof fixtures; where a change makes the
 proof command fail on a gap fixture that now behaves correctly, that is expected until F and is
-stated in the slice PR.
+stated in the change PR.
 
 ## Acceptance
 
@@ -90,7 +90,7 @@ I a failed check, an exhausted retry and an exhausted budget are never reported 
 III budget enforced on the existing tracker; zero cost on non-LLM paths unchanged ·
 IV opt-in storage keeps existing runs deterministic · V cleanup precedes every terminal result ·
 VIII the terminal escalation, the budget stop and storage failures are traced ·
-IX #577 is checker-only; runtime slices add no checker rule.
+IX #577 is checker-only; runtime changes add no checker rule.
 
 ## Strongest reason this plan fails
 
