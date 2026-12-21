@@ -1,0 +1,29 @@
+# Wake-created work fixture (#624): worker retires on Init and is re-created
+# through the lifecycle while a gated sibling keeps the system open.
+use
+  llm.reason
+
+event Init
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  subscribe Init
+  subscribe Wake
+  on Init(n: Number)
+    retire
+  on Wake(n: Number)
+    result = reason "wake gated call"
+    say "wake-result"
+    retire
+
+agent sibling
+  on start
+    result = reason "sibling gated call"
+
+system wake_gated
+  use
+    w: worker
+    s: sibling
