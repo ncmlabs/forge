@@ -1276,10 +1276,18 @@ storage errors of detached children stay traced-only (see #615).
 Sessions are limited by their own per-session budget and are not part of the
 shared limit; provider health checks are not counted. See #617.
 
-A budget error is not yet propagated from a child spawned by a spawned agent
-under `fn main` (#623) or from an agent re-created by a wake (#624): the charge
-is recorded and later paid calls are refused, but the run or system may not
-stop. A `FORGE_CONFIG` path that does not exist is ignored (#625).
+Under `fn main`, `forge run` waits for every agent spawned from an agent
+handler, and for the agents those spawn, before it reports: with or without a
+budget, a run ends only when they have all ended, and a budget or retry-limit
+error from any of them fails the run with exit code `1` (#623). An agent
+re-created by a wake is tracked the same way by its system: the system waits
+for it, and its budget or retry-limit error stops the system (#624). When a run
+stops on such an error the remaining agents are aborted, but a foreground
+`command` one of them started keeps running (#613). Under `forge serve`, an
+agent woken after its system has already finished runs unobserved: its budget
+error is recorded and later paid calls are refused, but nothing is stopped.
+Agents spawned by pool workers are not tracked. A `FORGE_CONFIG` path that does
+not exist is ignored (#625).
 
 ### Environment Variable Overrides
 
