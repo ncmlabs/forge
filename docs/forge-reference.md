@@ -1244,10 +1244,11 @@ Enforcement is a **post-call stop**, not an exact ceiling:
   tasks are refused before dispatch when the tracker is already exhausted.
   The first trip emits one `budget_exceeded` trace event with `spent` and
   `limit`.
-- Pool worker executors share the run's tracker. When a budget is configured,
-  workers that lose a pool race are not aborted: they finish in the
-  background and their usage is recorded. Without a budget they are aborted
-  as before.
+- Pool worker executors share the run's tracker. With a budget configured, a
+  pool call returns after all its workers have finished or the pool's timeout
+  expires, so every worker's cost is counted and a budget error is seen before
+  the result is used. Without a budget, remaining workers are cancelled as
+  before.
 
 Without a warden the run ends with the runtime-error envelope and exit code
 `1`, preserving earlier output and the usage summary. With a warden the failure
@@ -2190,9 +2191,10 @@ result = <pool_name>.send(<method>, <args>)
 
 Pool workers share the run's cost tracker. A worker that crosses the run
 budget ends the pool call with the typed budget error rather than a failed
-answer or a fallback result. With a budget configured, `fastest` losers finish
-in the background so their usage is recorded; without a budget they are
-aborted.
+answer or a fallback result. With a budget configured, the pool call returns
+after all its workers have finished or the pool's timeout expires, so every
+worker's cost is counted and a budget error is seen before the result is used.
+Without a budget, remaining workers are cancelled as before.
 
 ### Examples
 
