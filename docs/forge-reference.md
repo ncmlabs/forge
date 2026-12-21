@@ -1246,9 +1246,11 @@ Enforcement is a **post-call stop**, not an exact ceiling:
   `limit`.
 - Pool worker executors share the run's tracker. With a budget configured, a
   pool call returns after all its workers have finished or the pool's timeout
-  expires, so every worker's cost is counted and a budget error is seen before
-  the result is used. Without a budget, remaining workers are cancelled as
-  before.
+  expires, so every worker that finishes before the pool's timeout is counted
+  and a budget error is seen before the result is used. A worker cancelled at
+  the timeout may still be charged by the provider without being counted, and
+  the pool call can still succeed with the winner's answer. Without a budget,
+  remaining workers are cancelled as before.
 
 Without a warden the run ends with the runtime-error envelope and exit code
 `1`, preserving earlier output and the usage summary. With a warden the failure
@@ -1273,6 +1275,11 @@ storage errors of detached children stay traced-only (see #615).
 
 Sessions are limited by their own per-session budget and are not part of the
 shared limit; provider health checks are not counted. See #617.
+
+A budget error is not yet propagated from a child spawned by a spawned agent
+under `fn main` (#623) or from an agent re-created by a wake (#624): the charge
+is recorded and later paid calls are refused, but the run or system may not
+stop. A `FORGE_CONFIG` path that does not exist is ignored (#625).
 
 ### Environment Variable Overrides
 
@@ -2193,10 +2200,12 @@ Pool workers share the run's cost tracker. A worker that crosses the run
 budget ends the pool call with the typed budget error rather than a failed
 answer or a fallback result. With a budget configured, the pool call returns
 after all its workers have finished or the pool's timeout expires, so every
-worker's cost is counted and a budget error is seen before the result is used.
-Without a budget, remaining workers are cancelled as before. A pool with a
-budget and no `timeout` waits for its slowest worker, so declare a `timeout`
-on pools whose workers may not return.
+worker that finishes before the pool's timeout is counted and a budget error is
+seen before the result is used. A worker cancelled at the timeout may still be
+charged by the provider without being counted, and the pool call can still
+succeed with the winner's answer. Without a budget, remaining workers are
+cancelled as before. A pool with a budget and no `timeout` waits for its
+slowest worker, so declare a `timeout` on pools whose workers may not return.
 
 ### Examples
 

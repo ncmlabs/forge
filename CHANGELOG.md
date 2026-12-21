@@ -287,6 +287,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Review fixes for #602: system monitoring now always reads detached children
+  from the shared instance registry, so a system built with
+  `with_shared_infrastructure` propagates a detached child's terminal budget or
+  retry-limit error instead of dropping it; `data.search` traces and records an
+  embedding response before rejecting an empty result, so a crossing charge
+  fails with the budget error and the tracker total includes it; LLM admission
+  returns early without a configured limit, and the redundant pre-dispatch
+  `ensure_*` checks for LLM calls are removed while the embedding pre-check is
+  kept. The reference, proof limits and roadmap record the pool-timeout
+  accounting limit and follow-ups #623, #624 and #625.
 - Budget errors now propagate through pools and detached children (#602):
   a pool worker that crosses the run budget ends the pool call with the typed
   `budget_exceeded` error instead of being treated as a failed answer,
@@ -295,10 +305,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dispatch before any worker runs; under a zero limit free pool workers still
   run and paid calls are refused per provider. Pool worker executors share the
   run's tracker; with a budget configured, a pool call returns after all its
-  workers have finished or the pool's timeout expires, so every worker's cost
-  is counted and a budget error is seen before the result is used, while
-  without a budget remaining workers are aborted as before. A detached child's
-  terminal budget or retry-limit error
+  workers have finished or the pool's timeout expires, so every worker that
+  finishes before the pool's timeout is counted and a budget error is
+  seen before the result is used; a worker cancelled at the timeout may still
+  be charged by the provider without being counted, and the pool call can
+  still succeed with the winner's answer, while without a budget remaining
+  workers are aborted as before. A detached child's terminal budget or
+  retry-limit error
   now fails the run and stops remaining system work (exit 1 under `forge
   run`; the system stops while HTTP stays up under `forge serve`), preserving
   the first terminal error even after the finished handle is pruned by a
