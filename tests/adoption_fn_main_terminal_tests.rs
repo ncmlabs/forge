@@ -784,6 +784,60 @@ async fn child_spawned_while_the_run_stops_is_not_left_running() {
     );
 }
 
+// ── (i) the monitor never waits for the registry lock ───────────────────────
+
+/// The body's own inline spawn needs the registry lock, and the test holds that
+/// lock from outside, so the body's acquisition is queued first. The monitor
+/// ticks while the body is not being polled: waiting for the lock there would
+/// take it only behind the body's FIFO handoff, which the unpolled body never
+/// claims, and the run would never return (#623 follow-up).
+const FN_MAIN_INLINE_SPAWN: &str = r#"agent leaf
+  on start
+    say "leaf-alive"
+
+fn main
+  spawn leaf as "l"
+  say "main-finished"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_monitor_never_waits_for_the_registry_lock_while_the_body_is_unpolled() {
+    let tracer = Tracer::with_capture();
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_INLINE_SPAWN),
+        pop_providers(),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry.clone());
+
+    // Hold the lock across more than two monitor ticks: the body queues on it,
+    // and the monitor must not queue behind the body.
+    let held = registry.write().await;
+    let release = async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(held);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(executor.run(), release)
+    })
+    .await
+    .expect("the run must complete once the registry lock is released");
+
+    assert!(outcome.is_ok(), "unexpected error: {:?}", outcome.err());
+    let lines = executor.outputs();
+    assert!(
+        lines.iter().any(|line| line == "main-finished"),
+        "the body must finish: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "leaf-alive"),
+        "the spawned leaf must run: {lines:?}"
+    );
+}
+
 // ── (h) `find` holds no registry guard across an await ──────────────────────
 
 /// `find` resolves its alias with a provider call that takes 200 ms, four times

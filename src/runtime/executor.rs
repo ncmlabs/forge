@@ -11,7 +11,9 @@ use crate::llm::CompletionRequest;
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::SharedCommandManager;
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::instance_registry::{InstanceInfo, InstanceStatus, SharedInstanceRegistry};
+use crate::runtime::instance_registry::{
+    detached_terminal, InstanceInfo, InstanceStatus, SharedInstanceRegistry,
+};
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
 };
@@ -1309,10 +1311,26 @@ impl TaskExecutor {
                     result = &mut body => break result,
                     _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
                 }
-                if let Some(e) = Self::drain_detached(&registry).await {
-                    drop(body);
-                    Self::stop_detached(&registry).await;
-                    return Err(e);
+                // Never wait for the registry lock here: the body is not polled
+                // while this runs, and a body queued on that lock is the only
+                // future that can release the guard it waits for. The lock is
+                // FIFO, so a waiting monitor would be handed the lock only after
+                // the unpolled body released its own, and the run would never
+                // return. A contended tick is skipped; finished results are read
+                // on the next one.
+                let finished = match registry.try_write() {
+                    Ok(mut registry) => registry.take_detached_finished(),
+                    Err(_) => continue,
+                };
+                for handle in finished {
+                    // Finished handles: awaiting one does not suspend.
+                    if let Ok(Err(e)) = handle.await {
+                        if detached_terminal(&e) {
+                            drop(body);
+                            Self::stop_detached(&registry).await;
+                            return Err(e);
+                        }
+                    }
                 }
             };
 
