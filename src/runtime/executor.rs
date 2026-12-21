@@ -2094,16 +2094,6 @@ impl TaskExecutor {
                     } else {
                         None
                     };
-                    let instance_id = if let Some(ref ir) = self.instance_registry {
-                        let id = ir.write().await.register_with_worktree(
-                            template_name,
-                            alias,
-                            isolate_branch.clone(),
-                        );
-                        Some(id)
-                    } else {
-                        None
-                    };
 
                     // 9. Spawn child process.
                     //
@@ -2116,7 +2106,7 @@ impl TaskExecutor {
                     // fn main returns. So in that case we run the child inline and await it,
                     // letting fn main act as a supervisor that waits for spawned agents to
                     // retire (issue #273 — composition of fn main + spawn + on start).
-                    if self.agent_context.is_some() {
+                    let instance_id = if self.agent_context.is_some() {
                         // Background spawn: still share the output buffer so
                         // child `say` lines land in the shared record (#437).
                         // Note: a detached child may print after `forge run`
@@ -2126,15 +2116,24 @@ impl TaskExecutor {
                             .with_shared_output(self.output.clone())
                             .with_stdout_echo(self.stdout_echo)
                             .with_cost_tracker_opt(self.cost_tracker.clone());
-                        // #623 decision 5: take the registry write lock *before*
-                        // the spawn. A parent cancelled while it awaited the
-                        // lock has not spawned anything, and there is no
-                        // suspension point between the spawn and the track that
-                        // could drop an untracked handle.
+                        // #623 decision 5: registration, spawn and tracking are
+                        // one continuous section under a single registry write
+                        // guard, with no suspension point inside it. A parent
+                        // cancelled while it waits for the guard has registered
+                        // and spawned nothing, so the registry never holds an
+                        // instance without a task that owns it; and a tracked
+                        // handle cannot be lost between spawn and track.
                         let mut registry = match self.instance_registry {
                             Some(ref ir) => Some(ir.write().await),
                             None => None,
                         };
+                        let instance_id = registry.as_mut().map(|registry| {
+                            registry.register_with_worktree(
+                                template_name,
+                                alias,
+                                isolate_branch.clone(),
+                            )
+                        });
                         let handle = tokio::spawn(async move {
                             let mut child_process = child_process;
                             child_process.run().await
@@ -2149,18 +2148,30 @@ impl TaskExecutor {
                         if let Some(ref mut registry) = registry {
                             registry.track_detached(handle);
                         }
+                        instance_id
                     } else {
                         // Run inline so fn main waits for the child to retire.
                         // Errors are surfaced (unlike background spawn which discards them).
                         // Share our output buffer so the parent's `outputs()`
                         // includes child `say` lines (#437 — `forge run`
                         // must be able to see the whole program's output).
+                        let instance_id = if let Some(ref ir) = self.instance_registry {
+                            let id = ir.write().await.register_with_worktree(
+                                template_name,
+                                alias,
+                                isolate_branch.clone(),
+                            );
+                            Some(id)
+                        } else {
+                            None
+                        };
                         let mut child_process = child_process
                             .with_shared_output(self.output.clone())
                             .with_stdout_echo(self.stdout_echo)
                             .with_cost_tracker_opt(self.cost_tracker.clone());
                         child_process.run().await?;
-                    }
+                        instance_id
+                    };
 
                     // 10. Bind instance UUID to variable if requested
                     if let Some(ref binding) = spawn.binding {

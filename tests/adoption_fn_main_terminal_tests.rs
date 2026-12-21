@@ -4,9 +4,9 @@
 // Decisions 1 (the `fn main` run gets an instance registry), 2 (detached
 // results are read while the body runs and after it), 3 (success waits for
 // every descendant, budget or not), 4 (a terminal error aborts the descendants;
-// a body error wins) and 5 (no suspension point between spawn and track) are
-// the contract. Order is established with the shared tracer and provider gates;
-// timeouts only detect a hang.
+// a body error wins) and 5 (register, spawn and track are one section under the
+// registry lock) are the contract. Order is established with the shared tracer
+// and provider gates; timeouts only detect a hang.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -765,6 +765,161 @@ async fn child_spawned_while_the_run_stops_is_not_left_running() {
     assert!(
         calls.load(Ordering::SeqCst) >= 2,
         "worker and failer must call"
+    );
+
+    // A child that outlived the run is parked in its provider. Releasing it now
+    // must produce nothing: `leaf-ran-after-stop` would mean an orphan.
+    let settled = executor.outputs().len();
+    leaf_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = executor.outputs();
+    assert_eq!(
+        lines.len(),
+        settled,
+        "a descendant ran after run() returned: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == "leaf-ran-after-stop"),
+        "a child spawned during the stop was left running: {lines:?}"
+    );
+}
+
+// ── (g) a registered instance always has a spawned task ─────────────────────
+
+/// The inline `failer` spawns `leaf` detached and then crosses the budget.
+/// `leaf` is the only detached child, so every running tracked task is `leaf`:
+/// a test that holds the registry lock can catch an instance whose task does
+/// not exist — the state a parent cancelled between register and spawn leaves
+/// behind (#623 follow-up).
+const FN_MAIN_ONE_DETACHED: &str = r#"use
+  llm.reason
+
+agent leaf
+  on start
+    result = reason "leaf probe"
+    say "leaf-ran-after-stop"
+
+agent failer
+  on start
+    spawn leaf as "l"
+    result = reason "failer probe"
+    say "failer-finished"
+
+fn main
+  spawn failer as "f"
+  say "main-finished"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_child_instance_always_has_a_spawned_task() {
+    let tracer = Tracer::with_capture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let worker_release = Arc::new(Notify::new());
+    let failer_release = Arc::new(Notify::new());
+    let leaf_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(LabelGatedProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            started: started_tx,
+            worker_release: worker_release.clone(),
+            failer_release: failer_release.clone(),
+            leaf_release: leaf_release.clone(),
+        }),
+    );
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_ONE_DETACHED),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_cost_tracker(tracker.clone())
+    .with_instance_registry(registry.clone());
+
+    // Take the registry lock before `run()` is polled for the first time, so
+    // the run's own acquisitions queue behind this test instead of racing it.
+    // Every look at the registry below happens under that lock: an instance
+    // seen here already owns a task, because register, spawn and track are one
+    // section of the parent's work.
+    let held = registry.write().await;
+    let wait_registry = registry.clone();
+    let (outcome, leaf_started) = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async move {
+            let mut guard = held;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if guard.find_by_alias("l").is_some() {
+                    let running = guard.detached_running();
+                    assert!(
+                        running >= 1,
+                        "the leaf is registered with no task that owns it \
+                         ({running} tracked tasks are running)"
+                    );
+                    break;
+                }
+                // Release and re-request without awaiting in between: the
+                // parent's next acquisition queues behind this test, so a lock
+                // release by the parent hands the guard straight back here
+                // with the parent parked on its following step.
+                drop(guard);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the leaf was never registered"
+                );
+                guard = wait_registry.write().await;
+                tokio::task::yield_now().await;
+            }
+            drop(guard);
+
+            // The leaf's task must reach its provider before the stop, so
+            // "ran" is decidable once the run returned.
+            let started = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(label) = started_rx.recv().await {
+                    if label == "leaf" {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(started, "the spawned leaf never called the provider");
+            failer_release.notify_one();
+            started
+        };
+        let run = async {
+            let (result, started) = tokio::join!(executor.run(), orchestrate);
+            (result, started)
+        };
+        run.await
+    })
+    .await
+    .expect("the run must stop on the parent's budget error");
+
+    let err = outcome.expect_err("the parent's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the leaf and its parent call once each"
+    );
+    // Registered and ran are the same event: the spawn section registers and
+    // spawns under one lock, so the registry holds no instance of a child that
+    // never ran.
+    let leaf_registered = registry.read().await.find_by_alias("l").is_some();
+    assert_eq!(
+        leaf_registered, leaf_started,
+        "an instance of a child that never ran (registered: {leaf_registered}, ran: {leaf_started})"
     );
 
     // A child that outlived the run is parked in its provider. Releasing it now
