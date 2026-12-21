@@ -8,8 +8,10 @@ It is a mock-provider proof, not a benchmark of engineering quality.
 
 Prerequisites: a checkout of this repository, a Rust toolchain capable of
 building the CLI, `bash`, `python3` 3.11 or newer (for `tomllib` in the budget
-probe), and coreutils `timeout`. Build once with `cargo build`, then run from
-the repository root:
+probe and the millisecond clock), coreutils `timeout`, and `date`. Either GNU
+or BSD `date` works: timestamps come from Python, not from the GNU-only
+`date +%s%3N` extension. Build once with `cargo build`, then run from the
+repository root:
 
 ```bash
 bash scripts/proof-engineering-team.sh
@@ -36,11 +38,19 @@ directories too. `FORGE_MOCK=1` is no longer set by the proof; replay
 (`forge test`) runs on the pinned mock config.
 
 It runs every check twice, each pass in fresh temporary directories that are
-removed on exit, and compares the two passes' observations. It prints one
-`ok <name>` or `FAIL <name>` line per check and exits non-zero with the failed
-check named on any mismatch. `ET_DIR=<dir>` points it at a copy of the fixture
-directory; the default is the checked-in path. All five step scripts, including
-the now fast `recovery/retry-cap.steps.txt` check, run in both passes.
+removed on exit, compares the two passes' observations, and checks that each
+pass ran the fixed list of required check names before printing `PROOF OK`. It
+prints one `ok <name>` or `FAIL <name>` line per check and exits non-zero with
+the failed check or missing check names named on any mismatch. `ET_DIR=<dir>`
+points it at a copy of the fixture directory; the default is the checked-in
+path. All five step scripts, including the now fast
+`recovery/retry-cap.steps.txt` check, run in both passes.
+
+`bash scripts/proof-engineering-team.sh --self-test` runs the proof twice with
+stub `date` commands first on `PATH`: one printing `1003N`, and one mimicking
+BSD `date` (`date +%s%3N` prints `<seconds>3N` and other formats pass through).
+Each run must end with the complete `PROOF OK (99 checks, 2 passes)` line or
+exit non-zero with a `proof:` message; a partial `PROOF OK` fails the self-test.
 
 Expected last line:
 
@@ -107,11 +117,11 @@ The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
 | Ordered inbox, retire/shutdown and system output in `--json` | language-enforced | `tests/fixtures/engineering_team/team.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml FORGE_TRACE=1 forge run tests/fixtures/engineering_team/team.forge --json` from a temp cwd containing `artifacts/` and a seeded `ks` store | Exit 0; record in `data.output`; all agents retire and the system exits; trace has one warden Restart, zero `subscriber disconnected`, zero `channel full` | #575, #576, #550 |
 | Restart on first crash, then escalation on the ladder | language-enforced | `tests/fixtures/engineering_team/recovery/ladder.forge` | `bash tests/fixtures/engineering_team/recovery/ladder.steps.txt` | Exit 0; `crash_restart=1`, `crash_escalate=1`, `subscriber_disconnected=0` | — |
 | Recall is filtered by `project_id` | language-enforced | `tests/fixtures/engineering_team/knowledge/other-scope.forge` and `tests/fixtures/engineering_team/knowledge/recall.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/recall.forge --json` after seeding | Package A recall: `marker=yes`, `other=no`; package B recall: `own=yes`, `marker=no` | — |
-| A late verdict on a superseded revision is rejected whatever it says | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `rejected=stale:2`; the reviewer's verdict on `A1`, re-delivered twice after `A2` became package A's current revision, is rejected by the per-package revision comparison before `check_passed` or `reviewer_sure` is looked at. `A1`'s check failed, so these are not approvals; a passing approval of a superseded revision is not exercised | — |
+| A late verdict on a superseded revision is rejected whatever it says | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `rejected=stale:2`; the reviewer's verdict on `A1`, re-delivered twice after `A2` became package A's current revision, is rejected by the per-package revision comparison before `check_passed` or `reviewer_sure` is looked at. `A1`'s check failed, so these are repeat failed-check verdicts; on its own this case does not show that a late positive approval of a superseded revision is rejected, and a passing approval of a superseded revision is not exercised | — |
 | Both packages must be verified before the objective is verified | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `verified=A:A2,B:B1`; objective advances only once both packages are recorded verified | — |
 | Duplicate closeout is rejected | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `completions=1`, `duplicate:1`; explicit completion count plus lifecycle comparison, because a failed `requires` cannot publish an event | — |
 | Cross-publisher ordering and audit bookkeeping | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `ProposedAck` and `ObjectiveVerified` acknowledgements order the exchange; `audit_matches_coordinator=true`; `attempts=A:2,B:1` | — |
-| Claimable task board with first-claim-wins and lease expiry | application logic | `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | First `forge run` process: exit 0; `T1` granted to `w1`, rejected for `w2`, then done; `T2` granted to `w2` and its lease expires. Second process with the same storage root restores and reports `ownership=T1:w1:done` and `ownership=T2:w2:expired` without granting again; the lease timer itself is in-process only. | — |
+| Claimable task board with first-claim-wins and lease expiry | application logic | `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | First `forge run` process: exit 0; `T1` granted to `w1`, rejected for `w2`, then done; `T2` granted to `w2` and its lease expires. Second process with the same storage root restores and reports `ownership=T1:w1:done` and `ownership=T2:w2:expired` without granting again; the lease timer itself is in-process only. The example checks claims when granting, but its `Done` handler accepts a completion from a worker whose claim was rejected, so it does not establish safe reassignment; a stronger test would race two claims, expire and reassign the grant, reject the old holder's late completion, and let only the current grant finish once. | — |
 | Command gate follows a result through aliases, task parameters, templates and loop iterations | language-enforced | `tests/fixtures/engineering_team/gaps/gate-alias.forge`, `tests/fixtures/engineering_team/gaps/gate-parameter.forge` and `tests/fixtures/engineering_team/gaps/gate-template.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge check tests/fixtures/engineering_team/gaps/gate-alias.forge` (same on `gate-parameter.forge` and `gate-template.forge`) and `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run <file> --json` for each file | `forge check` exits 1 with `E150` (`used before checking 'check.success'`) for all three; `forge run --json` exits 1 with `data.blocked=true`, `data.output=[]` and an `E150` diagnostic. Strict rules: a result is checked on the name bound to it, in the iteration that produces it; `requires` gives no gate credit. `gaps/gate-branch.forge` still checks OK and runs to `verified`: it inspects `check.success` but returns `verified` on both branches, so the gate proves inspection, not honesty (application logic). | #577 |
 | Terminal lifecycle state survives restore | language-enforced | `tests/fixtures/engineering_team/recovery/resume.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge check tests/fixtures/engineering_team/recovery/resume.forge` and `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` | Check still exits 2 with only `W041` (destination-only terminal state warning); transcript after `CLOSED` reports `REPORT\|objective=O1\|verified=A2\|completions=1\|lifecycle_before=closed`, rejects `open "O2"` with `ALREADY_OPEN\|lifecycle_before=closed` and `closeout` with `NOT_OPEN\|lifecycle_before=closed` | #578 |
 | `max_retries ... then escalate` is terminal | language-enforced | `tests/fixtures/engineering_team/recovery/retry-cap.forge` | `bash tests/fixtures/engineering_team/recovery/retry-cap.steps.txt` | Exit 1 in under 5 s (the `timeout 10` wrapper does not fire); trace has one `Restart`, one terminal `Escalate`, zero probe cycles; the error envelope names the limit: `warden 'foreman': agent 'worker' failed 2 times within 10s; escalated`. Limit: stopping agents is best-effort (#613). | #579 |
@@ -252,6 +262,14 @@ that remain are:
   those two events are counted as `failed_check`; because a failed check crashes
   the implementer, that negative-control run crashes and escalates the
   implementer without reaching a final record (timeout exit 124).
+- **Limits of the application-logic rows.** The task-board example checks
+  claims when granting, but it accepts a completion sent by a worker whose
+  claim was rejected, so it does not establish safe reassignment. A stronger
+  test would race two claims, expire and reassign the grant, reject the old
+  holder's late completion, and let only the current grant finish once. The
+  checked-in stale-review case repeats a *failed* verdict on the superseded
+  revision `A1`; by itself it does not show that a late *positive* approval of
+  a superseded revision is rejected.
 - **What the record lines prove.** They show that the coordinator and auditor
   observed the same event sequence, that the check command really decided
   `check_passed`, that stale and duplicate rejections were counted, that trace

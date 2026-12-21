@@ -10,6 +10,59 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+self_test_case() {
+  local label="$1" stub_dir="$2" out="$3" rc=0 last
+  PATH="$stub_dir:$PATH" bash "$SELF" >"$out" 2>&1 || rc=$?
+  last="$(tail -n 1 "$out")"
+  printf 'self-test: %s: exit=%d last=%s\n' "$label" "$rc" "$last"
+  if [ "$rc" -eq 0 ]; then
+    if [ "$last" != "PROOF OK (99 checks, 2 passes)" ]; then
+      echo "self-test: $label: exit 0 without complete PROOF OK" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if ! grep -q '^proof: ' "$out"; then
+    echo "self-test: $label: non-zero exit without a clear proof: message" >&2
+    return 1
+  fi
+  if grep -q '^PROOF OK' "$out"; then
+    echo "self-test: $label: partial PROOF OK printed on failure" >&2
+    return 1
+  fi
+  return 0
+}
+
+self_test() {
+  local real_date out1 out2
+  SELF_TEST_TMP="$(mktemp -d)"
+  trap 'rm -rf "$SELF_TEST_TMP"' EXIT
+  local tmp="$SELF_TEST_TMP"
+  real_date="$(command -v date)"
+  mkdir -p "$tmp/stub1003N" "$tmp/stubbsd"
+  printf '#!/bin/sh\necho 1003N\n' > "$tmp/stub1003N/date"
+  cat > "$tmp/stubbsd/date" <<EOF
+#!/bin/sh
+if [ "\$1" = "+%s%3N" ]; then
+  printf '%s3N\\n' "\$("$real_date" +%s)"
+  exit 0
+fi
+exec "$real_date" "\$@"
+EOF
+  chmod +x "$tmp/stub1003N/date" "$tmp/stubbsd/date"
+  out1="$tmp/stub1003N.out"
+  out2="$tmp/stubbsd.out"
+  self_test_case "date=1003N" "$tmp/stub1003N" "$out1"
+  self_test_case "date=BSD-mimic" "$tmp/stubbsd" "$out2"
+  echo "SELF-TEST OK"
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  self_test
+  exit 0
+fi
 
 ET_DIR="${ET_DIR:-$ROOT/tests/fixtures/engineering_team}"
 FORGE="${FORGE:-$ROOT/target/debug/forge}"
@@ -42,12 +95,76 @@ COUNT=0
 PASS_DIR=""
 CURRENT_PASS=0
 
+REQUIRED_CHECKS=(
+  "check:errors/illegal-transition.forge"
+  "check:errors/unchecked-command.forge"
+  "check:errors/unguarded-transition.forge"
+  "check:gaps/budget.forge"
+  "check:gaps/gate-alias.forge"
+  "check:gaps/gate-branch.forge"
+  "check:gaps/gate-parameter.forge"
+  "check:gaps/gate-template.forge"
+  "check:gaps/task-board.forge"
+  "check:knowledge/other-scope.forge"
+  "check:knowledge/recall.forge"
+  "check:knowledge/same-scope.forge"
+  "check:knowledge/seed.forge"
+  "check:recovery/ladder.forge"
+  "check:recovery/resume.forge"
+  "check:recovery/retry-cap.forge"
+  "check:team.forge"
+  "check:verification.forge"
+  "check:limit-error.forge"
+  "knowledge:seed"
+  "knowledge:recall"
+  "knowledge:other-scope"
+  "knowledge:same-scope"
+  "knowledge:noseed-recall-differs"
+  "run:verification.forge"
+  "test:verification.forge"
+  "run:gaps/gate-branch.forge"
+  "gate-blocked:gaps/gate-alias.forge"
+  "gate-blocked:gaps/gate-parameter.forge"
+  "gate-blocked:gaps/gate-template.forge"
+  "budget:priced-error"
+  "budget:plain-mock-six-calls"
+  "resume:no-storage-fresh"
+  "retry-cap:trace"
+  "team:seed"
+  "team:run-output"
+  "team:usage-matches-summary"
+  "team:trace-one-restart"
+  "team:trace-no-disconnect"
+  "team:trace-no-channel-full"
+  "team:replay"
+  "team:replay-usage-zero"
+  "team:noseed-output"
+  "team:fixtures-no-marker"
+  "steps:recovery/ladder.steps.txt"
+  "steps:recovery/retry-cap.steps.txt"
+  "steps:recovery/resume.steps.txt"
+  "steps:gaps/budget.steps.txt"
+  "steps:gaps/task-board.steps.txt"
+)
+
 new_workdir() {
   mktemp -d "$PASS_DIR/cwd.XXXXXX"
 }
 
 slug() {
   printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
+}
+
+now_ms() {
+  local ms
+  ms="$(python3 -c 'import time; print(int(time.time()*1000))')" || return 1
+  case "$ms" in
+    ''|*[!0-9]*)
+      echo "proof: invalid millisecond clock: $ms" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$ms"
 }
 
 # One small check helper: run the predicate with output captured for the
@@ -59,12 +176,29 @@ check() {
   key="$(slug "$name")"
   log="$PASS_DIR/obs/$key"
   COUNT=$((COUNT + 1))
+  printf '%s\n' "$name" >>"$PASS_DIR/ran"
   if "$@" >"$log" 2>&1; then
     printf 'ok %s\n' "$name"
   else
     printf 'FAIL %s\n' "$name"
     printf 'proof: failed check: %s (pass %s)\n' "$name" "$CURRENT_PASS" >&2
     sed 's/^/  /' "$log" >&2 || true
+    exit 1
+  fi
+}
+
+check_pass_coverage() {
+  local pass="$1"
+  local ran="$TMP_ROOT/pass$pass/ran" name missing=""
+  for name in "${REQUIRED_CHECKS[@]}"; do
+    if [ ! -f "$ran" ] || ! grep -Fxq -- "$name" "$ran"; then
+      missing="${missing:+$missing, }$name"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    printf 'FAIL pass:%s:missing-checks\n' "$pass"
+    printf 'proof: failed check: pass %s did not run required checks: %s\n' \
+      "$pass" "$missing" >&2
     exit 1
   fi
 }
@@ -289,10 +423,10 @@ check_retry_cap_trace() {
   work="$(new_workdir)"
   out="$work/out.json"
   trace="$work/trace.txt"
-  start_ms="$(date +%s%3N)"
+  start_ms="$(now_ms)" || return 1
   (cd "$work" && timeout 10 env FORGE_TRACE=1 \
     "$FORGE" run "$ET_DIR/recovery/retry-cap.forge" --json) >"$out" 2>"$trace" || rc=$?
-  end_ms="$(date +%s%3N)"
+  end_ms="$(now_ms)" || return 1
   elapsed_ms=$((end_ms - start_ms))
   if [ "$rc" -ne 1 ]; then
     cat "$out" "$trace"
@@ -709,7 +843,9 @@ run_pass() {
 }
 
 run_pass 1
+check_pass_coverage 1
 run_pass 2
+check_pass_coverage 2
 
 COMPARE_FAILED=0
 for f in "$TMP_ROOT/pass1/obs/"*; do
