@@ -63,24 +63,6 @@ impl SkillExecutor {
         self
     }
 
-    /// Refuse a paid-capable skill LLM call before dispatch once the shared run
-    /// budget is exhausted (#602). Zero-cost mock providers are never refused.
-    fn ensure_budget(&self) -> Result<(), SkillError> {
-        let Some(ref tracker) = self.cost_tracker else {
-            return Ok(());
-        };
-        if !tracker.is_exhausted() {
-            return Ok(());
-        }
-        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, None) {
-            return Ok(());
-        }
-        if let Some(ref tracer) = self.tracer {
-            tracker.attach_tracer((**tracer).clone());
-        }
-        tracker.check_exhausted().map_err(SkillError::Budget)
-    }
-
     /// Record one skill LLM call's tokens and cost in the run's tracker (#479).
     /// Returns the budget error when the record crosses the limit (#602).
     fn track_usage(
@@ -105,6 +87,9 @@ impl SkillExecutor {
 
     fn admission(&self) -> Option<&CostTracker> {
         let tracker = self.cost_tracker.as_deref()?;
+        if !tracker.has_limit() {
+            return None;
+        }
         if !crate::llm::cost_tracker::providers_may_charge(&self.providers, None) {
             return None;
         }
@@ -301,7 +286,6 @@ impl SkillExecutor {
             tracer.llm_request("skill", user);
         }
 
-        self.ensure_budget()?;
         let request = CompletionRequest::simple(user).with_system(system.to_string());
         let response = self
             .providers
@@ -346,7 +330,6 @@ impl SkillExecutor {
                 tracer.llm_request("skill_tool", &prompt);
             }
 
-            self.ensure_budget()?;
             let request = CompletionRequest::simple(&prompt)
                 .with_system(system.to_string())
                 .with_tools(tools.to_vec());

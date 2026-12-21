@@ -1177,6 +1177,9 @@ impl TaskExecutor {
         hint: Option<&crate::llm::CapabilityHint>,
     ) -> Option<&crate::llm::cost_tracker::CostTracker> {
         let tracker = self.cost_tracker.as_ref()?;
+        if !tracker.has_limit() {
+            return None;
+        }
         if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
             return None;
         }
@@ -1184,28 +1187,6 @@ impl TaskExecutor {
             tracker.attach_tracer(tracer.clone());
         }
         Some(tracker)
-    }
-
-    /// Refuse a paid-capable LLM call before dispatch once the run budget is
-    /// exhausted (#602). Zero-cost mock providers are never refused by a zero
-    /// limit: their calls cannot spend anything.
-    fn ensure_llm_budget(
-        &self,
-        hint: Option<&crate::llm::CapabilityHint>,
-    ) -> Result<(), RuntimeError> {
-        let Some(ref tracker) = self.cost_tracker else {
-            return Ok(());
-        };
-        if !tracker.is_exhausted() {
-            return Ok(());
-        }
-        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
-            return Ok(());
-        }
-        if let Some(ref tracer) = self.tracer {
-            tracker.attach_tracer(tracer.clone());
-        }
-        Err(Self::budget_runtime_error(tracker))
     }
 
     /// Refuse an exhausted run's embedding call before dispatch unless the
@@ -3577,7 +3558,6 @@ impl TaskExecutor {
                         phase: phase.clone(),
                         ..Default::default()
                     };
-                    self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
                         .resolve_and_complete_admitted(
@@ -3639,7 +3619,6 @@ impl TaskExecutor {
                         phase: phase.clone(),
                         ..Default::default()
                     };
-                    self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
                         .resolve_and_complete_admitted(
