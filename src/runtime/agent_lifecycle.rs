@@ -81,6 +81,30 @@ pub struct AgentLifecycle {
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
 }
 
+/// Removes a wake-created instance from the registry on every task exit,
+/// including panics and cancellation (#624 follow-up).
+struct InstanceCleanupGuard {
+    registry: SharedInstanceRegistry,
+    instance_id: Uuid,
+}
+
+impl Drop for InstanceCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.registry.try_write() {
+            registry.unregister(&self.instance_id);
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let registry = self.registry.clone();
+        let instance_id = self.instance_id;
+        handle.spawn(async move {
+            registry.write().await.unregister(&instance_id);
+        });
+    }
+}
+
 impl AgentLifecycle {
     pub fn new(
         blueprints: Arc<HashMap<String, AgentBlueprint>>,
@@ -211,6 +235,10 @@ impl AgentLifecycle {
         }
         let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
         let handle = tokio::spawn(async move {
+            let cleanup = InstanceCleanupGuard {
+                registry: task_registry,
+                instance_id,
+            };
             let result = process.run().await;
             drop(process);
             if let Err(ref err) = result {
@@ -218,7 +246,7 @@ impl AgentLifecycle {
                     lifecycle.terminate();
                 }
             }
-            task_registry.write().await.unregister(&instance_id);
+            drop(cleanup);
             result
         });
         registry.track_detached(handle);

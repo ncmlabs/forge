@@ -116,6 +116,71 @@ impl LLMProvider for FailingProvider {
     }
 }
 
+struct PanickingProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl LLMProvider for PanickingProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        panic!("wake provider panic");
+    }
+}
+
+struct AbortRaceProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    wake_started: mpsc::UnboundedSender<()>,
+    wake_release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for AbortRaceProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let (content, cost_usd) = if req.prompt.contains("wake gated call") {
+            let _ = self.wake_started.send(());
+            self.wake_release.notified().await;
+            ("gated answer", 0.0)
+        } else {
+            assert!(
+                req.prompt.contains("bomb budget call"),
+                "unexpected prompt: {}",
+                req.prompt
+            );
+            ("bomb answer", 2.0)
+        };
+        Ok(CompletionResponse {
+            content: content.to_string(),
+            tool_calls: Vec::new(),
+            tokens_in: 1,
+            tokens_out: 1,
+            latency_ms: 1,
+            model_used: "mock-model".to_string(),
+            provider_name: self.name.clone(),
+            cost_usd,
+        })
+    }
+}
+
 struct GatedProvider {
     name: String,
     caps: ProviderCapabilities,
@@ -681,4 +746,186 @@ system normal
     assert!(!reg.has_finished_detached());
     assert!(reg.take_detached_finished().is_empty());
     assert!(reg.abort_detached().is_empty());
+}
+
+// Wake-task cleanup holds on panic: the instance leaves the registry and the
+// next wake creates a fresh instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_wake_task_unregisters_and_next_wake_spawns_new_instance() {
+    let src = r#"use
+  llm.reason
+
+event Wake
+  n: Number
+
+agent worker
+  subscribe Wake
+  on Wake(n: Number)
+    result = reason "panic provider call"
+    say result
+
+system wake_panics
+  use
+    w: worker
+"#;
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(PanickingProvider {
+            name: "mock".to_string(),
+            caps: ProviderCapabilities::default(),
+            calls: calls.clone(),
+        }),
+    );
+    let mut runtime = SystemRuntime::new(&decl, &program, Arc::new(providers), None, None)
+        .expect("system builds");
+    let lifecycle = runtime.ensure_lifecycle();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+
+    let first = lifecycle
+        .rehydrate_or_spawn("w")
+        .await
+        .expect("first wake spawns worker");
+    assert!(!first.was_already_live);
+    publish(&bus, "Wake").await;
+    wait_for("panicking wake task to unregister", || async {
+        calls.load(Ordering::SeqCst) == 1 && registry.read().await.find_by_name("worker").is_empty()
+    })
+    .await;
+    assert!(
+        registry.read().await.get(&first.instance_id).is_none(),
+        "panicking task must remove the old instance id"
+    );
+    assert!(
+        !lifecycle.is_terminated(),
+        "a panic is not a terminal budget or retry-limit error"
+    );
+
+    let second = lifecycle
+        .rehydrate_or_spawn("w")
+        .await
+        .expect("next wake spawns a fresh worker");
+    assert!(!second.was_already_live);
+    assert_ne!(second.instance_id, first.instance_id);
+
+    let handles = registry.write().await.abort_detached();
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
+// A system stopping on another agent's terminal error aborts the running
+// wake-created task; its instance must leave the registry before start returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_error_stop_removes_running_wake_instance() {
+    let src = r#"use
+  llm.reason
+
+event Init
+  n: Number
+
+event Boom
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  subscribe Init
+  subscribe Wake
+  on Init(n: Number)
+    retire
+  on Wake(n: Number)
+    result = reason "wake gated call"
+    say "wake-result"
+    retire
+
+agent bomb
+  subscribe Boom
+  on Boom(n: Number)
+    result = reason "bomb budget call"
+    say result
+
+system wake_abort
+  use
+    w: worker
+    b: bomb
+"#;
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let (wake_started_tx, mut wake_started_rx) = mpsc::unbounded_channel();
+    let wake_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(AbortRaceProvider {
+            name: "mock".to_string(),
+            caps: ProviderCapabilities {
+                cost_per_1k_input_tokens: 1.0,
+                cost_per_1k_output_tokens: 1.0,
+                ..Default::default()
+            },
+            wake_started: wake_started_tx,
+            wake_release,
+        }),
+    );
+    let tracker = forge::llm::cost_tracker::CostTracker::new(Some(0.001), 100);
+    let mut runtime = SystemRuntime::new(&decl, &program, Arc::new(providers), None, None)
+        .expect("system builds")
+        .with_run_record(
+            Arc::new(Mutex::new(Vec::new())),
+            false,
+            Some(tracker.clone()),
+        );
+    let lifecycle = runtime.ensure_lifecycle();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    wait_for("worker and bomb to register", || async {
+        let reg = registry.read().await;
+        !reg.find_by_name("worker").is_empty() && !reg.find_by_name("bomb").is_empty()
+    })
+    .await;
+    publish(&bus, "Init").await;
+    wait_for("initial worker to retire", || async {
+        registry.read().await.find_by_name("worker").is_empty()
+    })
+    .await;
+
+    let handle = lifecycle
+        .rehydrate_or_spawn("w")
+        .await
+        .expect("wake re-creates worker");
+    assert!(!handle.was_already_live);
+    publish(&bus, "Wake").await;
+    wait_gate(&mut wake_started_rx, "wake gated call").await;
+    assert!(
+        registry.read().await.get(&handle.instance_id).is_some(),
+        "wake-created instance must be live before the stop"
+    );
+
+    publish(&bus, "Boom").await;
+    let result = tokio::time::timeout(Duration::from_secs(5), system)
+        .await
+        .expect("system must return the bomb's budget error")
+        .expect("system task join")
+        .expect_err("the bomb's budget error must fail the system");
+    assert!(
+        matches!(result, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {result:?}"
+    );
+    assert!(tracker.is_exhausted());
+    assert!(
+        registry.read().await.get(&handle.instance_id).is_none(),
+        "aborted wake task must remove its instance before start returns"
+    );
+    assert!(
+        registry.read().await.find_all().is_empty(),
+        "stop must leave no instance registered"
+    );
 }
