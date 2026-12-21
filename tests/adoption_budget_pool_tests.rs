@@ -363,6 +363,95 @@ fn main
     assert!(executor.outputs().is_empty());
 }
 
+struct FallbackLatchProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    tracker: CostTracker,
+}
+
+#[async_trait]
+impl LLMProvider for FallbackLatchProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        if idx < 2 {
+            Err(ProviderError::Unavailable {
+                provider: self.name.clone(),
+                reason: "worker failed".to_string(),
+            })
+        } else {
+            let _ = self.tracker.record_usage(0, 0, 2.0);
+            Ok(response(&self.name, "free fallback answer", 0.0))
+        }
+    }
+}
+
+#[tokio::test]
+async fn exhausted_tracker_overrides_fallback_success() {
+    let src = r#"use
+  llm.reason
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    result = reason "worker probe {input}"
+    give result
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    result = reason "fallback probe {input}"
+    give result
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = try workers.send("run", "probe") or "or-fallback"
+  say result
+"#;
+    let program = parse_program(src);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(FallbackLatchProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            tracker: tracker.clone(),
+        }),
+    );
+    let executor = TaskExecutor::new(program, Arc::new(registry), None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("an exhausted tracker must win over a successful fallback");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(tracker.is_exhausted());
+    assert!(executor.outputs().is_empty());
+}
+
 // ── Fastest losers with and without a budget (decision 21) ───────────────────
 
 struct FastestProvider {

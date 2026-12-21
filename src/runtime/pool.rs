@@ -550,7 +550,9 @@ impl PoolExecutor {
             return Ok(None);
         };
 
-        match executor.call_task(&task, args.to_vec()).await {
+        let fallback_result = executor.call_task(&task, args.to_vec()).await;
+        self.check_budget()?;
+        match fallback_result {
             Ok(val) => Ok(Some(val)),
             Err(e) if is_terminal(&e) => Err(e),
             Err(_) => Ok(None),
