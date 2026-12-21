@@ -748,6 +748,68 @@ system normal
     assert!(reg.abort_detached().is_empty());
 }
 
+// Ordinary completion unregisters before the task's result becomes available,
+// even when the registry is contended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_under_registry_contention_unregisters_before_result_is_visible() {
+    let (providers, mut gates) = gated_providers(0.0);
+    let program = parse_program(WAKE_GATED_SRC);
+    let decl = system_decl(&program);
+    let tracer = Tracer::with_capture();
+    let mut runtime = SystemRuntime::new(&decl, &program, providers, Some(tracer.clone()), None)
+        .expect("system builds");
+    let lifecycle = runtime.ensure_lifecycle();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let mut system = tokio::spawn(async move { runtime.start().await });
+
+    wait_for("worker and sibling to register", || async {
+        let reg = registry.read().await;
+        !reg.find_by_name("worker").is_empty() && !reg.find_by_name("sibling").is_empty()
+    })
+    .await;
+    publish(&bus, "Init").await;
+    wait_for("initial worker to retire", || async {
+        traced(&tracer, "AgentShutdown", "worker")
+            && registry.read().await.find_by_name("worker").is_empty()
+    })
+    .await;
+    wait_gate(&mut gates.sibling_started_rx, "sibling gated call").await;
+
+    let handle = lifecycle
+        .rehydrate_or_spawn("w")
+        .await
+        .expect("wake re-creates worker");
+    assert!(!handle.was_already_live);
+    publish(&bus, "Wake").await;
+    wait_gate(&mut gates.wake_started_rx, "wake gated call").await;
+
+    let hold = registry.read().await;
+    gates.wake_release.notify_one();
+    wait_gate(&mut gates.wake_done_rx, "wake completion").await;
+    wait_for("wake task shutdown path", || async {
+        traced(&tracer, "AgentShutdown", "worker")
+    })
+    .await;
+    gates.sibling_release.notify_one();
+    wait_gate(&mut gates.sibling_done_rx, "sibling completion").await;
+    wait_for("sibling shutdown path", || async {
+        traced(&tracer, "AgentShutdown", "sibling")
+    })
+    .await;
+    drop(hold);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), &mut system)
+        .await
+        .expect("system must finish after contention clears")
+        .expect("system task join");
+    assert!(result.is_ok(), "successful wake work failed: {result:?}");
+    assert!(
+        registry.read().await.get(&handle.instance_id).is_none(),
+        "instance must be gone when the detached handle's result is available"
+    );
+}
+
 // Wake-task cleanup holds on panic: the instance leaves the registry and the
 // next wake creates a fresh instance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -86,10 +86,28 @@ pub struct AgentLifecycle {
 struct InstanceCleanupGuard {
     registry: SharedInstanceRegistry,
     instance_id: Uuid,
+    disarmed: bool,
+}
+
+impl InstanceCleanupGuard {
+    fn new(registry: SharedInstanceRegistry, instance_id: Uuid) -> Self {
+        Self {
+            registry,
+            instance_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
 }
 
 impl Drop for InstanceCleanupGuard {
     fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
         if let Ok(mut registry) = self.registry.try_write() {
             registry.unregister(&self.instance_id);
             return;
@@ -235,10 +253,7 @@ impl AgentLifecycle {
         }
         let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
         let handle = tokio::spawn(async move {
-            let cleanup = InstanceCleanupGuard {
-                registry: task_registry,
-                instance_id,
-            };
+            let mut cleanup = InstanceCleanupGuard::new(task_registry, instance_id);
             let result = process.run().await;
             drop(process);
             if let Err(ref err) = result {
@@ -246,7 +261,12 @@ impl AgentLifecycle {
                     lifecycle.terminate();
                 }
             }
-            drop(cleanup);
+            cleanup
+                .registry
+                .write()
+                .await
+                .unregister(&cleanup.instance_id);
+            cleanup.disarm();
             result
         });
         registry.track_detached(handle);
