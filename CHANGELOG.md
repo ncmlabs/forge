@@ -287,6 +287,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Budget errors now propagate through pools and detached children (#602):
+  a pool worker that crosses the run budget ends the pool call with the typed
+  `budget_exceeded` error instead of being treated as a failed answer,
+  outvoted by successful siblings, or converted to a fallback by `try ... or`
+  or the pool `fallback` task. Exhausted trackers refuse pool and fallback
+  dispatch before any worker runs; under a zero limit free pool workers still
+  run and paid calls are refused per provider. Pool worker executors share the
+  run's tracker; with a budget configured, a pool call returns after all its
+  workers have finished or the pool's timeout expires, so every worker's cost
+  is counted and a budget error is seen before the result is used, while
+  without a budget remaining workers are aborted as before. A detached child's
+  terminal budget or retry-limit error
+  now fails the run and stops remaining system work (exit 1 under `forge
+  run`; the system stops while HTTP stays up under `forge serve`), preserving
+  the first terminal error even after the finished handle is pruned by a
+  later spawn. Ordinary detached child errors stay discarded and storage
+  errors remain traced-only (#615).
 - The engineering-team proof now asserts the fixed behaviour for the closed
   adoption blockers (#609): the three gate-bypass fixtures are expected `E150`
   check errors and blocked runs, `retry-cap` runs in both passes and asserts

@@ -2061,7 +2061,7 @@ impl TaskExecutor {
                             .with_cost_tracker_opt(self.cost_tracker.clone());
                         let handle = tokio::spawn(async move {
                             let mut child_process = child_process;
-                            let _ = child_process.run().await;
+                            child_process.run().await
                         });
                         // Track the detached child in the shared registry
                         // (#546) so `System::start` waits for it. Children

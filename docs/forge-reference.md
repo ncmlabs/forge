@@ -1238,9 +1238,17 @@ Enforcement is a **post-call stop**, not an exact ceiling:
 - Exhaustion latches for the rest of the run. A limit of `0` refuses paid
   calls from the start; a zero-cost call (a plain mock provider) is never
   refused and never exhausts the budget.
-- The budget error is never converted into success: `try ... or` and provider
-  fallback re-raise it. The first trip emits one `budget_exceeded` trace event
-  with `spent` and `limit`.
+- The budget error is never converted into success: `try ... or`, provider
+  fallback, every pool strategy (`fastest`, `first`, `all`, `majority`,
+  `quorum`) and a pool `fallback` task re-raise it. Pool calls and fallback
+  tasks are refused before dispatch when the tracker is already exhausted.
+  The first trip emits one `budget_exceeded` trace event with `spent` and
+  `limit`.
+- Pool worker executors share the run's tracker. With a budget configured, a
+  pool call returns after all its workers have finished or the pool's timeout
+  expires, so every worker's cost is counted and a budget error is seen before
+  the result is used. Without a budget, remaining workers are cancelled as
+  before.
 
 Without a warden the run ends with the runtime-error envelope and exit code
 `1`, preserving earlier output and the usage summary. With a warden the failure
@@ -1255,6 +1263,13 @@ needs a paid call fails with the budget error as its normal runtime-error
 response; requests that need no paid call keep working and the server stays
 up. The system's agents follow the same warden/unsupervised budget rules as a
 `forge run`. `forge agent` uses the same tracker for the REPL session.
+
+A detached child spawned from an agent handler shares the run's tracker. Its
+terminal error — budget exhaustion or a retry-limit error — fails the run:
+remaining system work is stopped, descendants are cancelled, and the error is
+returned with exit code `1`. Under `forge serve` the system stops while the
+HTTP server stays up. Non-terminal detached child errors are discarded, and
+storage errors of detached children stay traced-only (see #615).
 
 Sessions are limited by their own per-session budget and are not part of the
 shared limit; provider health checks are not counted. See #617.
@@ -2174,6 +2189,15 @@ Invoke a pool using dot-method syntax:
 result = <pool_name>.send(<method>, <args>)
 ```
 
+Pool workers share the run's cost tracker. A worker that crosses the run
+budget ends the pool call with the typed budget error rather than a failed
+answer or a fallback result. With a budget configured, the pool call returns
+after all its workers have finished or the pool's timeout expires, so every
+worker's cost is counted and a budget error is seen before the result is used.
+Without a budget, remaining workers are cancelled as before. A pool with a
+budget and no `timeout` waits for its slowest worker, so declare a `timeout`
+on pools whose workers may not return.
+
 ### Examples
 
 **Fact-checking pool with majority consensus:**
@@ -3009,6 +3033,11 @@ The category in `with knowledge where category == <expr>` is any Text expression
 existing = find "specialist_{topic}"
 ready_specialists = find all specialist where lifecycle == ready
 ```
+
+Inside an agent handler, `spawn` starts a detached child and the parent
+continues; the system waits for detached children before it exits. A detached
+child's terminal budget or retry-limit error fails the run, while ordinary
+child errors are discarded and storage errors are traced only.
 
 `retire` shuts down an agent instance and can export knowledge:
 
