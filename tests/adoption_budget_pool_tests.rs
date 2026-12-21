@@ -830,6 +830,100 @@ async fn detached_child_ordinary_error_does_not_fail_the_run() {
     );
 }
 
+struct LockedBudgetProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    started: mpsc::UnboundedSender<()>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for LockedBudgetProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self.started.send(());
+        self.release.notified().await;
+        Ok(response(&self.name, "detached answer", 2.0))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_child_budget_error_is_not_lost_under_registry_lock() {
+    let program = parse_program(DETACHED_SYSTEM);
+    let decl = system_decl(&program);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(LockedBudgetProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            started: started_tx,
+            release: release.clone(),
+        }),
+    );
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &decl,
+        &program,
+        Arc::new(registry),
+        Some(tracer.clone()),
+        None,
+    )
+    .expect("system builds")
+    .with_run_record(Arc::new(Mutex::new(Vec::new())), false, Some(tracker));
+    let registry = runtime.instance_registry().clone();
+    let mut system = tokio::spawn(async move { runtime.start().await });
+
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("child must start")
+        .expect("child started signal");
+
+    let guard = registry.read().await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if tracer
+                .captured_log()
+                .iter()
+                .any(|(name, _)| name == "budget_exceeded")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the child call must cross the budget");
+    tokio::task::yield_now().await;
+    drop(guard);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), &mut system)
+        .await
+        .expect("the system must return the detached child's error")
+        .expect("system task")
+        .expect_err("the detached child's budget error must fail the run");
+    assert!(
+        matches!(result, RuntimeError::BudgetExceeded { .. }),
+        "{result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn finished_detached_child_followed_by_another_spawn_keeps_its_error() {
     let mut registry = InstanceRegistry::new();
