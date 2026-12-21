@@ -929,3 +929,60 @@ system wake_abort
         "stop must leave no instance registered"
     );
 }
+
+// Error teardown closes detached tracking and terminates the lifecycle, so a
+// later wake is rejected and no detached handle is retained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_system_error_rejects_wake_and_retains_no_detached_handle() {
+    let src = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "wake budget call"
+    say result
+
+system wake_terminal_system
+  use
+    w: worker
+"#;
+    let config = ForgeConfig::from_toml_str(WAKE_BUDGET_CONFIG).expect("priced mock config");
+    let providers =
+        Arc::new(ProviderRegistry::from_config(config.clone()).expect("mock provider registry"));
+    let tracker = config.cost_tracker();
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let mut runtime = SystemRuntime::new(&decl, &program, providers, None, None)
+        .expect("system builds")
+        .with_run_record(Arc::new(Mutex::new(Vec::new())), false, Some(tracker));
+    let lifecycle = runtime.ensure_lifecycle();
+    let registry = runtime.instance_registry().clone();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system must return its terminal error")
+        .expect_err("the priced call must fail the system");
+    assert!(
+        matches!(result, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {result:?}"
+    );
+    assert!(
+        lifecycle.is_terminated(),
+        "error teardown must terminate the lifecycle"
+    );
+
+    let error = lifecycle
+        .rehydrate_or_spawn("w")
+        .await
+        .expect_err("a wake after a terminal system error must be rejected");
+    assert!(
+        matches!(error, AgentLifecycleError::Terminated(ref alias) if alias == "w"),
+        "unexpected wake error: {error:?}"
+    );
+
+    let mut reg = registry.write().await;
+    assert_eq!(reg.detached_running(), 0);
+    assert!(!reg.has_finished_detached());
+    assert!(reg.take_detached_finished().is_empty());
+    assert!(reg.abort_detached().is_empty());
+}

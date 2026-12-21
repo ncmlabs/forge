@@ -671,7 +671,7 @@ impl SystemRuntime {
             self.clock.clone(),
             self.tracer.clone(),
             self.budget_query.clone(),
-            lifecycle,
+            lifecycle.clone(),
         );
         let mut wake_handle = wake_handle;
 
@@ -704,6 +704,7 @@ impl SystemRuntime {
                             e @ (RuntimeError::Storage { .. }
                             | RuntimeError::DuplicateAgentState { .. }
                             | RuntimeError::BudgetExceeded { .. }) => {
+                                lifecycle.terminate();
                                 self.stop_system_work(&mut warded_handles, &mut wake_handle)
                                     .await;
                                 return Err(e);
@@ -738,6 +739,7 @@ impl SystemRuntime {
                 match handle.await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
+                        lifecycle.terminate();
                         if tokio::time::timeout(
                             SHUTDOWN_JOIN_LIMIT,
                             self.stop_system_work(&mut warded_handles, &mut wake_handle),
@@ -795,6 +797,7 @@ impl SystemRuntime {
                 Err(_) => (None, false),
             };
             if let Some(e) = detached_error {
+                lifecycle.terminate();
                 self.stop_system_work(&mut warded_handles, &mut wake_handle)
                     .await;
                 return Err(e);

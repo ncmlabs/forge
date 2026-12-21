@@ -239,6 +239,7 @@ impl InstanceRegistry {
     /// Abort every tracked detached spawn and return the handles so the
     /// caller can await their termination when the system stops on an error.
     pub fn abort_detached(&mut self) -> Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>> {
+        self.close_detached();
         let mut detached = std::mem::take(&mut self.detached);
         detached.append(&mut self.detached_finished);
         for handle in &detached {
@@ -543,6 +544,28 @@ mod tests {
 
         while !ran.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::task::yield_now().await;
+        }
+    }
+
+    /// #624 follow-up: error teardown closes detached tracking, so a handle
+    /// tracked after `abort_detached` is not retained.
+    #[tokio::test]
+    async fn track_detached_after_abort_retains_nothing() {
+        let mut reg = InstanceRegistry::new();
+        let running = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+        reg.track_detached(running);
+        let aborted = reg.abort_detached();
+        assert_eq!(aborted.len(), 1);
+
+        let later = tokio::spawn(async { Ok(()) });
+        reg.track_detached(later);
+        assert_eq!(reg.detached_running(), 0);
+        assert!(!reg.has_finished_detached());
+        assert!(reg.take_detached_finished().is_empty());
+        assert!(reg.abort_detached().is_empty());
+
+        for handle in aborted {
+            let _ = handle.await;
         }
     }
 }
