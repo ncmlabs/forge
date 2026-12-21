@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use forge::ast::{Program, TopLevel};
 use forge::llm::cost_tracker::CostTracker;
+use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
@@ -269,6 +270,81 @@ async fn exhausted_tracker_refuses_pool_before_dispatch() {
         "no worker or fallback may be dispatched"
     );
     assert!(executor.outputs().is_empty());
+}
+
+// ── Zero budget and free workers ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn free_task_pool_runs_under_a_zero_budget() {
+    let program = parse_program(
+        r#"task Worker
+  needs input: Text
+  gives Text
+  do
+    give "free-task"
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+
+fn main
+  result = workers.send("run", "x")
+  say result
+"#,
+    );
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register("mock", Arc::new(MockProvider::new("mock")));
+    let tracker = CostTracker::new(Some(0.0), 100);
+    let executor = TaskExecutor::new(program, Arc::new(registry), None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+
+    executor
+        .run()
+        .await
+        .expect("a deterministic task pool must run under a zero budget");
+    assert_eq!(executor.outputs(), vec!["free-task".to_string()]);
+    assert!(!tracker.is_latched_exhausted());
+    assert_eq!(tracker.summary().total_cost_usd, 0.0);
+}
+
+#[tokio::test]
+async fn free_agent_pool_runs_under_a_zero_budget() {
+    let program = parse_program(
+        r#"use
+  llm.reason
+
+agent Worker
+  on run
+    result = reason "free agent call"
+    give result
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+
+fn main
+  result = workers.send("run", "x")
+  say result
+"#,
+    );
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(MockProvider::new("mock").with_default("free-agent")),
+    );
+    let tracker = CostTracker::new(Some(0.0), 100);
+    let executor = TaskExecutor::new(program, Arc::new(registry), None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+
+    executor
+        .run()
+        .await
+        .expect("a free agent pool must run under a zero budget");
+    assert_eq!(executor.outputs(), vec!["free-agent".to_string()]);
+    assert!(!tracker.is_latched_exhausted());
+    assert_eq!(tracker.summary().total_cost_usd, 0.0);
 }
 
 // ── Fallback task's own call hits the budget ─────────────────────────────────

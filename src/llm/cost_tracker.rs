@@ -75,6 +75,13 @@ impl CostTracker {
         self.exhausted.load(Ordering::SeqCst) || self.zero_budget()
     }
 
+    /// True only once exhaustion has actually latched (a paid call crossed
+    /// the limit), without the zero-limit gate that `is_exhausted` applies.
+    /// Used where free work must still run under a zero limit.
+    pub fn is_latched_exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::SeqCst)
+    }
+
     fn report_trip(&self, spent: f32, budget: f32) {
         if !self.reported.swap(true, Ordering::SeqCst) {
             if let Some(tracer) = self.tracer.get() {

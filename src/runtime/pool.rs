@@ -251,13 +251,14 @@ impl PoolExecutor {
         terminal_error
     }
 
-    /// Refuse a pool call or fallback before dispatching once the shared
-    /// budget is exhausted (#602 decisions 14, 21).
+    /// Refuse a pool call or fallback once the shared budget has latched
+    /// exhaustion. The zero-limit gate is left to each paid call site so free
+    /// workers still run under `max_cost_usd = 0` (#602 decisions 14, 21).
     fn check_budget(&self) -> Result<(), RuntimeError> {
         let Some(ref tracker) = self.cost_tracker else {
             return Ok(());
         };
-        if !tracker.is_exhausted() {
+        if !tracker.is_latched_exhausted() {
             return Ok(());
         }
         if let Some(ref tracer) = self.tracer {
