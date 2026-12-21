@@ -132,6 +132,7 @@ impl PoolExecutor {
     ) -> Result<ConfidentValue, RuntimeError> {
         self.check_budget()?;
         let strategy_name = strategy_label(&self.decl.strategy.node);
+        let start = tokio::time::Instant::now();
 
         if let Some(ref tracer) = self.tracer {
             tracer.pool_send(
@@ -152,38 +153,50 @@ impl PoolExecutor {
             .timeout
             .as_ref()
             .map(|t| ast_duration_to_tokio(&t.node));
+        let deadline = timeout_dur.map(|dur| start + dur);
 
         // Resolve via strategy
-        let result = match timeout_dur {
-            Some(dur) => match tokio::time::timeout(dur, self.resolve(&mut join_set)).await {
-                Ok(r) => r,
-                Err(_) => Err(RuntimeError::PoolError(format!(
-                    "pool '{}': timeout after {}",
-                    self.decl.name.node,
-                    format_duration(&self.decl.timeout.as_ref().unwrap().node),
-                ))),
-            },
+        let result = match deadline {
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline, self.resolve(&mut join_set)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(RuntimeError::PoolError(format!(
+                        "pool '{}': timeout after {}",
+                        self.decl.name.node,
+                        format_duration(&self.decl.timeout.as_ref().unwrap().node),
+                    ))),
+                }
+            }
             None => self.resolve(&mut join_set).await,
         };
 
-        // Cancel remaining workers unless their usage still has to reach the
-        // shared budget tracker (#602 decision 21). Without a budget this keeps
-        // the pre-existing abort behaviour byte for byte.
-        if self.has_budget() {
-            tokio::spawn(async move { while join_set.join_next().await.is_some() {} });
+        // With a budget configured the pool call owns every worker until it
+        // finishes or the pool timeout expires; without a budget the base
+        // abort-all behaviour is unchanged (#602 decision 21).
+        let mut result = if self.has_budget() {
+            let remaining_error = self.await_remaining_workers(&mut join_set, deadline).await;
+            match result {
+                Err(e) if is_terminal(&e) => Err(e),
+                other => match remaining_error {
+                    Some(e) => Err(e),
+                    None => other,
+                },
+            }
         } else {
             join_set.abort_all();
+            result
+        };
+        if self.has_budget() {
+            if let Err(e) = self.check_budget() {
+                if !matches!(result, Err(RuntimeError::BudgetExceeded { .. })) {
+                    result = Err(e);
+                }
+            }
         }
 
         // On failure, try fallback
         match result {
             Ok(val) => {
-                if let Err(e) = self.check_budget() {
-                    if let Some(ref tracer) = self.tracer {
-                        tracer.pool_resolved(&self.decl.name.node, &strategy_name, false, None);
-                    }
-                    return Err(e);
-                }
                 if let Some(ref tracer) = self.tracer {
                     let agreement = match &val.source {
                         crate::types::ConfidenceSource::ConsensusAgreement(a) => Some(*a),
@@ -203,6 +216,39 @@ impl PoolExecutor {
                 self.try_fallback(&args).await?.ok_or(e)
             }
         }
+    }
+
+    /// Await remaining workers until they finish or the pool deadline expires.
+    /// Returns the first terminal budget error observed, if any.
+    async fn await_remaining_workers(
+        &self,
+        join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<RuntimeError> {
+        let mut terminal_error = None;
+        loop {
+            let next = match deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            join_set.abort_all();
+                            break;
+                        }
+                    }
+                }
+                None => join_set.join_next().await,
+            };
+            let Some(result) = next else {
+                break;
+            };
+            if let Ok(Err(e)) = result {
+                if is_terminal(&e) && terminal_error.is_none() {
+                    terminal_error = Some(e);
+                }
+            }
+        }
+        terminal_error
     }
 
     /// Refuse a pool call or fallback before dispatching once the shared

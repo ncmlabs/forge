@@ -155,9 +155,12 @@ async fn assert_strategy_rejects_budget(strategy: &str) {
         .with_cost_tracker(tracker.clone())
         .with_stdout_echo(false);
 
-    let err = executor
-        .run()
+    if gate_sibling {
+        release.notify_one();
+    }
+    let err = tokio::time::timeout(Duration::from_secs(5), executor.run())
         .await
+        .expect("pool call hung instead of propagating the budget error")
         .expect_err("a pool worker budget error must end the pool call");
     assert!(
         matches!(err, RuntimeError::BudgetExceeded { .. }),
@@ -178,9 +181,6 @@ async fn assert_strategy_rejects_budget(strategy: &str) {
         executor.outputs()
     );
 
-    if gate_sibling {
-        release.notify_one();
-    }
     tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
         .await
         .expect("sibling worker must not hang")
@@ -370,6 +370,7 @@ struct FastestProvider {
     caps: ProviderCapabilities,
     calls: Arc<AtomicUsize>,
     barrier: Arc<Barrier>,
+    slow_started: mpsc::UnboundedSender<()>,
     release_slow: Arc<Notify>,
     slow_done: mpsc::UnboundedSender<()>,
 }
@@ -390,6 +391,7 @@ impl LLMProvider for FastestProvider {
         if idx == 0 {
             Ok(response(&self.name, "fast answer", 0.1))
         } else {
+            let _ = self.slow_started.send(());
             self.release_slow.notified().await;
             let _ = self.slow_done.send(());
             Ok(response(&self.name, "slow answer", 0.2))
@@ -426,9 +428,11 @@ fn fastest_setup(
     Arc<AtomicUsize>,
     Arc<Notify>,
     mpsc::UnboundedReceiver<()>,
+    mpsc::UnboundedReceiver<()>,
 ) {
     let program = parse_program(fastest_source());
     let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     let mut registry = ProviderRegistry::new("mock");
@@ -439,6 +443,7 @@ fn fastest_setup(
             caps: priced_caps(),
             calls: calls.clone(),
             barrier: Arc::new(Barrier::new(2)),
+            slow_started: started_tx,
             release_slow: release.clone(),
             slow_done: done_tx,
         }),
@@ -447,41 +452,52 @@ fn fastest_setup(
     let executor = TaskExecutor::new(program, Arc::new(registry), None)
         .with_cost_tracker(tracker.clone())
         .with_stdout_echo(false);
-    (executor, tracker, calls, release, done_rx)
+    (executor, tracker, calls, release, started_rx, done_rx)
 }
 
 #[tokio::test]
-async fn fastest_with_budget_drains_and_accounts_for_the_loser() {
-    let (executor, tracker, calls, release, mut done_rx) = fastest_setup(Some(10.0));
-    executor
-        .run()
+async fn fastest_with_budget_waits_for_every_worker_and_counts_it() {
+    let (executor, tracker, calls, release, mut started_rx, mut done_rx) =
+        fastest_setup(Some(10.0));
+    let mut run = tokio::spawn(async move {
+        let result = executor.run().await;
+        (result, executor.outputs())
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
         .await
-        .expect("the fast winner must return as before");
-    assert_eq!(executor.outputs(), vec!["fast answer".to_string()]);
+        .expect("slow worker must start")
+        .expect("slow worker started signal");
     assert!(
         (tracker.summary().total_cost_usd - 0.1).abs() < 1e-6,
         "only the winner is recorded while the slow worker is still in flight: {:?}",
         tracker.summary()
     );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut run)
+            .await
+            .is_err(),
+        "the pool returned before the slow worker finished"
+    );
 
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+    let (result, outputs) = tokio::time::timeout(Duration::from_secs(2), run)
         .await
-        .expect("slow worker completion signal")
-        .expect("slow worker completion");
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while (tracker.summary().total_cost_usd - 0.3).abs() > 1e-5 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the loser's usage must reach the tracker after the background drain");
+        .expect("pool call must finish after the slow worker is released")
+        .expect("executor task");
+    result.expect("the fast winner must return as before");
+    assert_eq!(outputs, vec!["fast answer".to_string()]);
+    assert_eq!(done_rx.recv().await, Some(()));
+    assert!(
+        (tracker.summary().total_cost_usd - 0.3).abs() < 1e-5,
+        "both workers' usage must be recorded before the pool returns: {:?}",
+        tracker.summary()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
 async fn fastest_without_budget_aborts_the_loser() {
-    let (executor, tracker, calls, release, mut done_rx) = fastest_setup(None);
+    let (executor, tracker, calls, release, _started_rx, mut done_rx) = fastest_setup(None);
     executor.run().await.expect("the fast winner must return");
     assert_eq!(executor.outputs(), vec!["fast answer".to_string()]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
