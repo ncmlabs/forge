@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# task-board (#584) — claimable task board with a 1s lease on the task whose
-# owner goes silent. The run is bounded by `timeout 30` so a stalled machine
-# cannot hang CI before the lease expires.
+# task-board (#601, #584) — claimable task board with a 1s lease and persisted
+# board memory across two `forge run` processes sharing one storage root.
 #
 # Run from the repository root, after `cargo build -q`:
 #   bash tests/fixtures/engineering_team/gaps/task-board.steps.txt
+#
+# Process 1 grants T1 to w1, rejects w2, completes T1, grants T2 to w2 and
+# expires its lease. Process 2 restores the board's ownership table, reports it
+# and retires without granting anything again. Without the persisted board the
+# second process would repeat the full claim flow and fail the expected
+# transcript.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,28 +31,38 @@ mkdir -p "$WORK/home"
 export HOME="$WORK/home"
 unset FORGE_MOCK FORGE_APP_CONFIG FORGE_BUDGET FORGE_PROVIDER FORGE_TRACE FORGE_STORAGE_ROOT FORGE_OUTPUT
 export FORGE_CONFIG="$CFG"
-OUT="$WORK/out.json"
+export FORGE_STORAGE_ROOT="$WORK/store"
+OUT1="$WORK/out1.json"
+OUT2="$WORK/out2.json"
 cd "$WORK"
 
-timeout 30 "$FORGE" run "$P" --json >"$OUT" 2>/dev/null
-rc=$?
-echo "exit=$rc"
+timeout 30 "$FORGE" run "$P" --json >"$OUT1" 2>"$WORK/err1"
+rc1=$?
+timeout 30 "$FORGE" run "$P" --json >"$OUT2" 2>"$WORK/err2"
+rc2=$?
+echo "first_exit=$rc1"
+echo "second_exit=$rc2"
 
-python3 - "$OUT" "$EXPECTED" <<'PY'
+python3 - "$OUT1" "$OUT2" "$EXPECTED" <<'PY'
 import json, sys
 
-data = json.load(open(sys.argv[1]))["data"]
-expected = open(sys.argv[2]).read().splitlines()
-if data["output"] != expected:
-    print("data.output mismatch")
+first = json.load(open(sys.argv[1]))["data"]["output"]
+second = json.load(open(sys.argv[2]))["data"]["output"]
+expected = open(sys.argv[3]).read().splitlines()
+actual = first + second
+if actual != expected:
+    print("combined data.output mismatch")
     print(f"expected={expected}")
-    print(f"actual={data['output']}")
+    print(f"first={first}")
+    print(f"second={second}")
     sys.exit(1)
-print("data.output matches expected")
+print("combined data.output matches expected")
+print(f"first_lines={len(first)} second_lines={len(second)}")
 PY
 out_rc=$?
 
 status=0
-[ "$rc" -eq 0 ] || status=1
+[ "$rc1" -eq 0 ] || status=1
+[ "$rc2" -eq 0 ] || status=1
 [ "$out_rc" -eq 0 ] || status=1
 exit "$status"

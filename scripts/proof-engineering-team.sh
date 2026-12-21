@@ -4,9 +4,9 @@
 # Runs every checked-in fixture under tests/fixtures/engineering_team/ twice
 # from fresh temporary directories, compares each program's JSON output with
 # its expected file, checks the compile-time and parse diagnostics, inspects
-# the team trace, runs the five step scripts (the 45-second retry-cap probe in
-# the first pass only), and verifies that both passes produced the same
-# observations.  Mock provider only: no network or provider credentials.
+# the team trace, runs the five step scripts in both passes, and verifies that
+# both passes produced the same observations.  Mock provider only: no network
+# or provider credentials.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -129,6 +129,204 @@ check_file_error() {
     return 1
   fi
   echo "rc=$rc code=$expected"
+}
+
+check_gate_blocked() {
+  local rel="$1" out rc=0 work
+  work="$(new_workdir)"
+  out="$PASS_DIR/run-$(slug "$rel").json"
+  (cd "$work" && timeout 60 "$FORGE" run "$ET_DIR/$rel" --json) >"$out" 2>&1 || rc=$?
+  if [ "$rc" -ne 1 ]; then
+    cat "$out"
+    echo "forge run exit=$rc; expected blocked exit 1"
+    return 1
+  fi
+  python3 - "$out" <<'PY'
+import json
+import sys
+
+doc = json.load(open(sys.argv[1]))
+data = doc.get("data", {})
+codes = [
+    d.get("code")
+    for d in data.get("diagnostics", [])
+    if isinstance(d, dict)
+]
+ok = (
+    doc.get("status") == "error"
+    and data.get("blocked") is True
+    and data.get("output") == []
+    and codes.count("E150") >= 1
+)
+print(f"status={doc.get('status')} blocked={data.get('blocked')} diagnostics={codes}")
+if not ok:
+    sys.exit(1)
+PY
+}
+
+check_budget_priced_error() {
+  local out trace rc=0 work
+  work="$(new_workdir)"
+  out="$work/out.json"
+  trace="$work/trace.txt"
+  (cd "$work" && timeout 60 env FORGE_CONFIG="$ET_DIR/gaps/budget.config.toml" \
+    FORGE_TRACE=1 "$FORGE" run "$ET_DIR/gaps/budget.forge" --json) \
+    >"$out" 2>"$trace" || rc=$?
+  if [ "$rc" -ne 1 ]; then
+    cat "$out" "$trace"
+    echo "forge run exit=$rc; expected budget error exit 1"
+    return 1
+  fi
+  python3 - "$out" "$trace" <<'PY'
+import json
+import sys
+
+doc = json.load(open(sys.argv[1]))
+data = doc.get("data", {})
+summary = data.get("summary", {})
+message = doc.get("error", {}).get("message") or ""
+trace = open(sys.argv[2], encoding="utf-8").read().splitlines()
+llm_calls = sum('"event":"llm_response"' in line for line in trace)
+budget_events = sum('"event":"budget_exceeded"' in line for line in trace)
+budget_escalations = sum(
+    '"event":"ward_action"' in line
+    and '"failure_type":"Budget"' in line
+    and '"response":"Escalate"' in line
+    for line in trace
+)
+ok = (
+    doc.get("status") == "error"
+    and doc.get("error", {}).get("type") == "runtime"
+    and "budget exceeded:" in message
+    and data.get("output") == []
+    and summary.get("llm_calls") == 1
+    and summary.get("warden_events") == 1
+    and llm_calls == 1
+    and budget_events == 1
+    and budget_escalations == 1
+)
+print(
+    f"status={doc.get('status')} llm_calls={summary.get('llm_calls')} "
+    f"budget_events={budget_events} budget_escalations={budget_escalations}"
+)
+if not ok:
+    print(f"error={doc.get('error')} trace_llm_calls={llm_calls}")
+    sys.exit(1)
+PY
+}
+
+check_budget_plain_mock() {
+  local out err rc=0 work
+  work="$(new_workdir)"
+  out="$work/out.json"
+  err="$work/err.txt"
+  (cd "$work" && timeout 60 env FORGE_CONFIG="$ET_DIR/mock.config.toml" \
+    "$FORGE" run "$ET_DIR/gaps/budget.forge" --json) >"$out" 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$out" "$err"
+    echo "forge run exit=$rc; expected success with plain mock config"
+    return 1
+  fi
+  python3 - "$out" "$ET_DIR/gaps/budget.expected.txt" <<'PY'
+import json
+import sys
+
+doc = json.load(open(sys.argv[1]))
+data = doc.get("data", {})
+expected = open(sys.argv[2]).read().splitlines()
+ok = (
+    doc.get("status") == "success"
+    and data.get("output") == expected
+    and data.get("summary", {}).get("llm_calls") == 6
+)
+print(
+    f"status={doc.get('status')} llm_calls={data.get('summary', {}).get('llm_calls')} "
+    f"output_matches_expected={'yes' if data.get('output') == expected else 'no'}"
+)
+if not ok:
+    sys.exit(1)
+PY
+}
+
+check_resume_without_storage() {
+  local work1 work2 out1 out2 err1 err2 rc1=0 rc2=0
+  work1="$(new_workdir)"
+  work2="$(new_workdir)"
+  out1="$PASS_DIR/resume-nostore1.json"
+  out2="$PASS_DIR/resume-nostore2.json"
+  err1="$PASS_DIR/resume-nostore1.err"
+  err2="$PASS_DIR/resume-nostore2.err"
+  (cd "$work1" && timeout 60 env -u FORGE_STORAGE_ROOT \
+    "$FORGE" run "$ET_DIR/recovery/resume.forge" --json) >"$out1" 2>"$err1" || rc1=$?
+  (cd "$work2" && timeout 60 env -u FORGE_STORAGE_ROOT \
+    "$FORGE" run "$ET_DIR/recovery/resume.forge" --json) >"$out2" 2>"$err2" || rc2=$?
+  if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+    cat "$out1" "$err1" "$out2" "$err2"
+    echo "forge run without storage exited $rc1/$rc2; expected 0/0"
+    return 1
+  fi
+  python3 - "$out1" "$out2" <<'PY'
+import json
+import sys
+
+expected = [
+    "RUN_RESTORED|objective=|verified=|completions=0|lifecycle_before=waiting",
+    "RUN_WROTE|objective=X1|verified=X2|completions=1|lifecycle_before=waiting",
+]
+out1 = json.load(open(sys.argv[1]))["data"]["output"]
+out2 = json.load(open(sys.argv[2]))["data"]["output"]
+ok = out1 == expected and out2 == expected
+print(f"first_fresh={'yes' if out1 == expected else 'no'} second_fresh={'yes' if out2 == expected else 'no'}")
+if not ok:
+    print(f"first={out1}")
+    print(f"second={out2}")
+    sys.exit(1)
+PY
+}
+
+check_retry_cap_trace() {
+  local out trace rc=0 work start_ms end_ms elapsed_ms restarts escalations probes
+  work="$(new_workdir)"
+  out="$work/out.json"
+  trace="$work/trace.txt"
+  start_ms="$(date +%s%3N)"
+  (cd "$work" && timeout 10 env FORGE_TRACE=1 \
+    "$FORGE" run "$ET_DIR/recovery/retry-cap.forge" --json) >"$out" 2>"$trace" || rc=$?
+  end_ms="$(date +%s%3N)"
+  elapsed_ms=$((end_ms - start_ms))
+  if [ "$rc" -ne 1 ]; then
+    cat "$out" "$trace"
+    echo "forge run exit=$rc; expected retry-limit exit 1"
+    return 1
+  fi
+  restarts="$(grep '"event":"ward_action"' "$trace" | grep -c '"response":"Restart"' || true)"
+  escalations="$(grep '"event":"ward_action"' "$trace" | grep -c '"response":"Escalate"' || true)"
+  probes="$(grep -c 'half-open recovery\|died during recovery' "$trace" || true)"
+  python3 - "$out" "$restarts" "$escalations" "$probes" "$elapsed_ms" <<'PY'
+import json
+import sys
+
+doc = json.load(open(sys.argv[1]))
+restarts, escalations, probes, elapsed_ms = map(int, sys.argv[2:6])
+expected = "warden 'foreman': agent 'worker' failed 2 times within 10s; escalated"
+message = doc.get("error", {}).get("message", "")
+ok = (
+    doc.get("status") == "error"
+    and message == expected
+    and restarts == 1
+    and escalations == 1
+    and probes == 0
+    and elapsed_ms < 5000
+)
+print(
+    f"status={doc.get('status')} restarts={restarts} escalations={escalations} "
+    f"probes={probes} under_5s={'yes' if elapsed_ms < 5000 else 'no'} "
+    f"error_matches_retry_limit={'yes' if message == expected else 'no'}"
+)
+if not ok:
+    print(f"elapsed_ms={elapsed_ms} error={doc.get('error')}")
+    sys.exit(1)
+PY
 }
 
 check_resume() {
@@ -442,6 +640,9 @@ run_pass() {
       errors/*.forge)
         check "check:$rel" check_file_error "$rel"
         ;;
+      gaps/gate-alias.forge|gaps/gate-parameter.forge|gaps/gate-template.forge)
+        check "check:$rel" check_file_error "$rel"
+        ;;
       recovery/resume.forge)
         check "check:$rel" check_resume
         ;;
@@ -461,9 +662,6 @@ run_pass() {
 
   for rel in \
     verification.forge \
-    gaps/gate-alias.forge \
-    gaps/gate-parameter.forge \
-    gaps/gate-template.forge \
     gaps/gate-branch.forge
   do
     check "run:$rel" run_json_compare "$rel"
@@ -471,6 +669,20 @@ run_pass() {
       check "test:$rel" run_replay "$rel"
     fi
   done
+
+  for rel in \
+    gaps/gate-alias.forge \
+    gaps/gate-parameter.forge \
+    gaps/gate-template.forge
+  do
+    # Negative control: with the old gate bypass the run succeeded (exit 0)
+    # and printed verified; it now fails as a blocked run.
+    check "gate-blocked:$rel" check_gate_blocked "$rel"
+  done
+  check "budget:priced-error" check_budget_priced_error
+  check "budget:plain-mock-six-calls" check_budget_plain_mock
+  check "resume:no-storage-fresh" check_resume_without_storage
+  check "retry-cap:trace" check_retry_cap_trace
 
   dir="$PASS_DIR/team"
   mkdir -p "$dir"
@@ -487,17 +699,13 @@ run_pass() {
 
   for rel in \
     recovery/ladder.steps.txt \
+    recovery/retry-cap.steps.txt \
     recovery/resume.steps.txt \
     gaps/budget.steps.txt \
     gaps/task-board.steps.txt
   do
     check "steps:$rel" run_steps "$rel"
   done
-  if [ "$pass" -eq 1 ]; then
-    check "steps:recovery/retry-cap.steps.txt" run_steps "recovery/retry-cap.steps.txt"
-  else
-    printf 'skip steps:recovery/retry-cap.steps.txt (first pass only; ~45 s)\n'
-  fi
 }
 
 run_pass 1
