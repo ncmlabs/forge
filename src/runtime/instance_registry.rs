@@ -4,7 +4,6 @@
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -130,9 +129,6 @@ pub struct InstanceRegistry {
     detached_finished: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
     /// First terminal error of a finished detached child.
     detached_terminal_error: Option<RuntimeError>,
-    /// Set once any detached child is tracked, so the system monitor can skip
-    /// locked detached bookkeeping when the run has never spawned a child.
-    detached_signal: Arc<AtomicBool>,
 }
 
 /// Thread-safe shared reference to the instance registry.
@@ -153,13 +149,7 @@ impl InstanceRegistry {
             detached: Vec::new(),
             detached_finished: Vec::new(),
             detached_terminal_error: None,
-            detached_signal: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Shared signal set once any detached child has been tracked.
-    pub fn detached_signal(&self) -> Arc<AtomicBool> {
-        self.detached_signal.clone()
     }
 
     /// Record a fire-and-forget spawn (issue #546) so the run can wait for it.
@@ -169,7 +159,6 @@ impl InstanceRegistry {
     /// Finished handles are kept for the system to await, so their result —
     /// including a terminal error — is not lost (#602).
     pub fn track_detached(&mut self, handle: tokio::task::JoinHandle<Result<(), RuntimeError>>) {
-        self.detached_signal.store(true, Ordering::SeqCst);
         self.prune_detached();
         self.detached.push(handle);
     }

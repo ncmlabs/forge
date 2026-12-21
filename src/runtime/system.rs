@@ -4,7 +4,6 @@
 // wires event routing between them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -69,7 +68,6 @@ pub struct SystemRuntime {
     wiring: Vec<Vec<String>>,        // parsed compose chains as alias sequences
     event_bus: SharedEventBus,
     instance_registry: SharedInstanceRegistry,
-    detached_signal: Arc<AtomicBool>,
     storage: Option<crate::runtime::storage::SharedStorage>,
     /// The starting `forge run`'s record (#550). `None` — a system started
     /// outside `forge run` (`serve`) — keeps each agent's private buffers.
@@ -194,7 +192,6 @@ impl SystemRuntime {
         let event_bus: SharedEventBus =
             Arc::new(tokio::sync::RwLock::new(EventBus::new(tracer.clone())));
         let registry = InstanceRegistry::new();
-        let detached_signal = registry.detached_signal();
         let instance_registry: SharedInstanceRegistry =
             Arc::new(tokio::sync::RwLock::new(registry));
 
@@ -249,7 +246,6 @@ impl SystemRuntime {
             wiring,
             event_bus,
             instance_registry,
-            detached_signal,
             storage: None,
             run_record: None,
             blueprints,
@@ -769,35 +765,30 @@ impl SystemRuntime {
             // the system must also wait for every recorded child to finish
             // before it exits — a bound agent retiring says nothing about the
             // agents it spawned from its handlers.
-            let detached_done = if self.detached_signal.load(Ordering::SeqCst) {
-                let finished_detached = self
-                    .instance_registry
-                    .write()
-                    .await
-                    .take_detached_finished();
-                for handle in finished_detached {
-                    let result = handle.await;
-                    self.instance_registry
-                        .write()
-                        .await
-                        .record_detached_result(result);
-                }
-                let (detached_error, detached_done) = {
+            let (detached_error, detached_done) = match self.instance_registry.try_write() {
+                Ok(mut registry) => {
+                    let finished_detached = registry.take_detached_finished();
+                    drop(registry);
+                    for handle in finished_detached {
+                        let result = handle.await;
+                        self.instance_registry
+                            .write()
+                            .await
+                            .record_detached_result(result);
+                    }
                     let mut registry = self.instance_registry.write().await;
                     (
                         registry.take_detached_terminal_error(),
                         registry.detached_running() == 0 && !registry.has_finished_detached(),
                     )
-                };
-                if let Some(e) = detached_error {
-                    self.stop_system_work(&mut warded_handles, &mut wake_handle)
-                        .await;
-                    return Err(e);
                 }
-                detached_done
-            } else {
-                true
+                Err(_) => (None, false),
             };
+            if let Some(e) = detached_error {
+                self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                    .await;
+                return Err(e);
+            }
             if self.unsupervised_agents.is_empty() && warded_handles.is_empty() && detached_done {
                 break;
             }
