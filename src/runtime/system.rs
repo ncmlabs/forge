@@ -765,7 +765,7 @@ impl SystemRuntime {
             // the system must also wait for every recorded child to finish
             // before it exits — a bound agent retiring says nothing about the
             // agents it spawned from its handlers.
-            let (detached_error, detached_done) = match self.instance_registry.try_write() {
+            let (detached_error, system_done) = match self.instance_registry.try_write() {
                 Ok(mut registry) => {
                     let finished_detached = registry.take_detached_finished();
                     drop(registry);
@@ -777,10 +777,20 @@ impl SystemRuntime {
                             .record_detached_result(result);
                     }
                     let mut registry = self.instance_registry.write().await;
-                    (
-                        registry.take_detached_terminal_error(),
-                        registry.detached_running() == 0 && !registry.has_finished_detached(),
-                    )
+                    let error = registry.take_detached_terminal_error();
+                    let detached_done =
+                        registry.detached_running() == 0 && !registry.has_finished_detached();
+                    let done = error.is_none()
+                        && detached_done
+                        && self.unsupervised_agents.is_empty()
+                        && warded_handles.is_empty();
+                    if done {
+                        // Close under the same write guard as the final
+                        // check (#624 decision 9): a wake tracking after this
+                        // runs unobserved; one tracked before was consumed.
+                        registry.close_detached();
+                    }
+                    (error, done)
                 }
                 Err(_) => (None, false),
             };
@@ -789,7 +799,7 @@ impl SystemRuntime {
                     .await;
                 return Err(e);
             }
-            if self.unsupervised_agents.is_empty() && warded_handles.is_empty() && detached_done {
+            if system_done {
                 break;
             }
 

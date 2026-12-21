@@ -16,7 +16,7 @@ use crate::runtime::executor::RuntimeError;
 
 /// A detached child's terminal error ends the run (#602 decision 18).
 /// Storage errors of detached children stay traced-only (see #615).
-fn detached_terminal(err: &RuntimeError) -> bool {
+pub(crate) fn detached_terminal(err: &RuntimeError) -> bool {
     matches!(
         err,
         RuntimeError::BudgetExceeded { .. } | RuntimeError::RetryLimitExceeded { .. }
@@ -129,6 +129,10 @@ pub struct InstanceRegistry {
     detached_finished: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
     /// First terminal error of a finished detached child.
     detached_terminal_error: Option<RuntimeError>,
+    /// Set by the system monitor on normal completion (#624): later detached
+    /// handles are dropped instead of retained, so they run unobserved and are
+    /// never aborted by the shutdown path.
+    detached_closed: bool,
 }
 
 /// Thread-safe shared reference to the instance registry.
@@ -149,6 +153,7 @@ impl InstanceRegistry {
             detached: Vec::new(),
             detached_finished: Vec::new(),
             detached_terminal_error: None,
+            detached_closed: false,
         }
     }
 
@@ -159,8 +164,19 @@ impl InstanceRegistry {
     /// Finished handles are kept for the system to await, so their result —
     /// including a terminal error — is not lost (#602).
     pub fn track_detached(&mut self, handle: tokio::task::JoinHandle<Result<(), RuntimeError>>) {
+        if self.detached_closed {
+            // Dropping a JoinHandle detaches the task; it keeps running.
+            return;
+        }
         self.prune_detached();
         self.detached.push(handle);
+    }
+
+    /// Close detached tracking once the system monitor has consumed every
+    /// tracked handle and is about to exit (#624). A handle tracked after this
+    /// is neither retained nor aborted.
+    pub fn close_detached(&mut self) {
+        self.detached_closed = true;
     }
 
     /// How many tracked detached spawns are still running. Finished handles
@@ -174,6 +190,9 @@ impl InstanceRegistry {
     /// Move finished handles into the list the system awaits. Keeping them
     /// separate preserves their results across pruning (#602).
     fn prune_detached(&mut self) {
+        if self.detached_closed {
+            return;
+        }
         let mut running = Vec::with_capacity(self.detached.len());
         for handle in self.detached.drain(..) {
             if handle.is_finished() {
@@ -499,5 +518,31 @@ mod tests {
 
         assert_eq!(reg.detached.len(), 1);
         assert_eq!(reg.detached_running(), 1);
+    }
+
+    /// #624 decision 9: after the system monitor closes detached tracking, a
+    /// later handle is dropped (the task keeps running) and the finished list
+    /// stays empty.
+    #[tokio::test]
+    async fn track_detached_after_close_drops_handle_and_keeps_lists_empty() {
+        let mut reg = InstanceRegistry::new();
+        reg.close_detached();
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = ran.clone();
+        let handle = tokio::spawn(async move {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        reg.track_detached(handle);
+
+        assert_eq!(reg.detached_running(), 0);
+        assert!(!reg.has_finished_detached());
+        assert!(reg.take_detached_finished().is_empty());
+        assert!(reg.abort_detached().is_empty());
+
+        while !ran.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
     }
 }
