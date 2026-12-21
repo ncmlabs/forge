@@ -1177,6 +1177,9 @@ impl TaskExecutor {
         hint: Option<&crate::llm::CapabilityHint>,
     ) -> Option<&crate::llm::cost_tracker::CostTracker> {
         let tracker = self.cost_tracker.as_ref()?;
+        if !tracker.has_limit() {
+            return None;
+        }
         if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
             return None;
         }
@@ -1184,28 +1187,6 @@ impl TaskExecutor {
             tracker.attach_tracer(tracer.clone());
         }
         Some(tracker)
-    }
-
-    /// Refuse a paid-capable LLM call before dispatch once the run budget is
-    /// exhausted (#602). Zero-cost mock providers are never refused by a zero
-    /// limit: their calls cannot spend anything.
-    fn ensure_llm_budget(
-        &self,
-        hint: Option<&crate::llm::CapabilityHint>,
-    ) -> Result<(), RuntimeError> {
-        let Some(ref tracker) = self.cost_tracker else {
-            return Ok(());
-        };
-        if !tracker.is_exhausted() {
-            return Ok(());
-        }
-        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
-            return Ok(());
-        }
-        if let Some(ref tracer) = self.tracer {
-            tracker.attach_tracer(tracer.clone());
-        }
-        Err(Self::budget_runtime_error(tracker))
     }
 
     /// Refuse an exhausted run's embedding call before dispatch unless the
@@ -2764,16 +2745,18 @@ impl TaskExecutor {
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
-                                    let query_embedding =
-                                        resp.embeddings.into_iter().next().ok_or_else(|| {
-                                            RuntimeError::FlowError(
-                                                "data.search: no embedding returned".to_string(),
-                                            )
-                                        })?;
-
-                                    let results = vi.lock().await.search(&query_embedding, top_k);
-                                    let best_score =
-                                        results.first().map(|r| r.score).unwrap_or(0.0);
+                                    let query_embedding = resp.embeddings.into_iter().next();
+                                    let has_embedding = query_embedding.is_some();
+                                    let (results, best_score) =
+                                        if let Some(query_embedding) = query_embedding {
+                                            let results =
+                                                vi.lock().await.search(&query_embedding, top_k);
+                                            let best_score =
+                                                results.first().map(|r| r.score).unwrap_or(0.0);
+                                            (results, best_score)
+                                        } else {
+                                            (Vec::new(), 0.0)
+                                        };
 
                                     if let Some(ref tracer) = self.tracer {
                                         tracer.llm_response(&LLMResponseInfo {
@@ -2791,6 +2774,11 @@ impl TaskExecutor {
                                     let usage =
                                         self.track_usage(resp.tokens_used, 0, resp.cost_usd);
                                     usage?;
+                                    if !has_embedding {
+                                        return Err(RuntimeError::FlowError(
+                                            "data.search: no embedding returned".to_string(),
+                                        ));
+                                    }
 
                                     let items: Vec<ConfidentValue> = results
                                         .into_iter()
@@ -3570,7 +3558,6 @@ impl TaskExecutor {
                         phase: phase.clone(),
                         ..Default::default()
                     };
-                    self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
                         .resolve_and_complete_admitted(
@@ -3632,7 +3619,6 @@ impl TaskExecutor {
                         phase: phase.clone(),
                         ..Default::default()
                     };
-                    self.ensure_llm_budget(Some(&hint))?;
                     let response = self
                         .providers
                         .resolve_and_complete_admitted(

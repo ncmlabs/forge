@@ -75,6 +75,11 @@ impl CostTracker {
         self.exhausted.load(Ordering::SeqCst) || self.zero_budget()
     }
 
+    /// True when a limit was configured, including a zero limit.
+    pub fn has_limit(&self) -> bool {
+        self.budget_usd.is_some()
+    }
+
     /// True only once exhaustion has actually latched (a paid call crossed
     /// the limit), without the zero-limit gate that `is_exhausted` applies.
     /// Used where free work must still run under a zero limit.

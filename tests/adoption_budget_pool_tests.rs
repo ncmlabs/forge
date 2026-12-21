@@ -883,6 +883,33 @@ system detached_probe
     p: parent
 "#;
 
+const DETACHED_SYSTEM_WITH_IDLE_SIBLING: &str = r#"use
+  llm.reason
+
+event Idle
+  n: Number
+
+agent worker
+  on start
+    result = reason "detached probe"
+    say "child-finished"
+
+agent parent
+  on start
+    spawn worker as "child"
+    say "parent-continues"
+
+agent sibling
+  subscribe Idle
+  on Idle(n: Number)
+    say "idle"
+
+system detached_probe
+  use
+    p: parent
+    s: sibling
+"#;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detached_child_budget_error_fails_the_system() {
     let program = parse_program(DETACHED_SYSTEM);
@@ -909,6 +936,51 @@ async fn detached_child_budget_error_fails_the_system() {
     )
     .expect("system builds")
     .with_run_record(output.clone(), false, Some(tracker.clone()));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("the system must not hang waiting for a failed detached child");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "unexpected result: {result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(tracker.is_exhausted());
+    let lines = output.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|line| line == "parent-continues"),
+        "the spawning parent must continue: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == "child-finished"),
+        "the crossing child must not publish its result: {lines:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_child_budget_error_fails_system_with_shared_infrastructure() {
+    let program = parse_program(DETACHED_SYSTEM_WITH_IDLE_SIBLING);
+    let decl = system_decl(&program);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(FixedCostProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            cost_usd: 2.0,
+        }),
+    );
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let tracer = Tracer::with_capture();
+    let event_bus = forge::runtime::event_bus::EventBus::new_shared(Some(tracer.clone()));
+    let instance_registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let runtime = SystemRuntime::new(&decl, &program, Arc::new(registry), Some(tracer), None)
+        .expect("system builds")
+        .with_run_record(output.clone(), false, Some(tracker.clone()))
+        .with_shared_infrastructure(event_bus, instance_registry);
 
     let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
         .await
