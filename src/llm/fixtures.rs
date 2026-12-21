@@ -317,9 +317,14 @@ pub fn wrap_providers(
         FixtureMode::Replay(path) => {
             let state = Arc::new(ReplayState::load(path)?);
             for (name, inner) in providers.iter_mut() {
+                // Replay spends nothing, so it must not advertise a price to
+                // budget checks either (#602).
+                let mut caps = inner.capabilities().clone();
+                caps.cost_per_1k_input_tokens = 0.0;
+                caps.cost_per_1k_output_tokens = 0.0;
                 *inner = Arc::new(ReplayProvider {
                     name: name.clone(),
-                    caps: inner.capabilities().clone(),
+                    caps,
                     fixtures: Arc::clone(&state),
                 });
             }
@@ -416,6 +421,31 @@ mod tests {
         assert_eq!(replayed.cost_usd, 0.0);
         assert_eq!(replayed.latency_ms, 0);
         assert_eq!(replayed.content, "paid response");
+    }
+
+    #[tokio::test]
+    async fn replay_provider_capabilities_report_zero_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture_path(&dir);
+
+        let priced: BoxedProvider = Arc::new(
+            MockProvider::new("mock")
+                .with_default("paid response")
+                .with_cost(Some(1.0), Some(1.0)),
+        );
+        let mut recording = one(priced);
+        wrap_providers(&mut recording, &FixtureMode::Record(path.clone())).unwrap();
+        complete(&recording, "a priced prompt").await.unwrap();
+
+        let mut replaying = one(Arc::new(
+            MockProvider::new("mock")
+                .with_default("unused")
+                .with_cost(Some(1.0), Some(1.0)),
+        ));
+        wrap_providers(&mut replaying, &FixtureMode::Replay(path)).unwrap();
+        let caps = replaying["mock"].capabilities();
+        assert_eq!(caps.cost_per_1k_input_tokens, 0.0);
+        assert_eq!(caps.cost_per_1k_output_tokens, 0.0);
     }
 
     #[tokio::test]

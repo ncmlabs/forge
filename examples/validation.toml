@@ -4,6 +4,8 @@
 # Warnings are allowed and remain visible in the test summary.
 # `check = "error"` means the example intentionally fails with the listed text.
 # `run = "mock"` means the example may execute in required CI with FORGE_MOCK=1.
+# `run_error = "<substring>"` means the mock run must fail with a runtime error
+# containing that text instead of succeeding.
 # `run = "live_only"` means runtime execution requires external agents, providers,
 # credentials, or side effects and is skipped by required CI.
 #
@@ -386,22 +388,22 @@ check = "error"
 expect = ["unguarded transition"]
 
 [[cases]]
-name = "engineering team gap: gate alias (#577)"
+name = "engineering team: gate alias rejected (#577)"
 paths = ["tests/fixtures/engineering_team/gaps/gate-alias.forge"]
-check = "ok"
-run = "mock"
+check = "error"
+expect = ["used before checking"]
 
 [[cases]]
-name = "engineering team gap: gate parameter (#577)"
+name = "engineering team: gate parameter rejected (#577)"
 paths = ["tests/fixtures/engineering_team/gaps/gate-parameter.forge"]
-check = "ok"
-run = "mock"
+check = "error"
+expect = ["used before checking"]
 
 [[cases]]
-name = "engineering team gap: gate template (#577)"
+name = "engineering team: gate template rejected (#577)"
 paths = ["tests/fixtures/engineering_team/gaps/gate-template.forge"]
-check = "ok"
-run = "mock"
+check = "error"
+expect = ["used before checking"]
 
 [[cases]]
 name = "engineering team: checked result, dishonest branch (#582)"
@@ -416,24 +418,25 @@ check = "ok"
 run = "mock"
 
 [[cases]]
-name = "engineering team: retry cap probe, never terminates (#579)"
+name = "engineering team: retry cap terminates at the limit (#579)"
 paths = ["tests/fixtures/engineering_team/recovery/retry-cap.forge"]
 check = "ok"
 
 [[cases]]
-name = "engineering team: coordinator resume, terminal state lost (#578)"
+name = "engineering team: coordinator resume keeps terminal state (#578)"
 paths = ["tests/fixtures/engineering_team/recovery/resume.forge"]
 check = "ok"
 
 [[cases]]
-name = "engineering team gap: configured budget not enforced (#584)"
+name = "engineering team: configured budget stops the run (#602)"
 paths = ["tests/fixtures/engineering_team/gaps/budget.forge"]
 check = "ok"
 run = "mock"
 config = "tests/fixtures/engineering_team/gaps/budget.config.toml"
+run_error = "budget exceeded:"
 
 [[cases]]
-name = "engineering team gap: claimable task board (#584)"
+name = "engineering team: claimable task board with storage (#601)"
 paths = ["tests/fixtures/engineering_team/gaps/task-board.forge"]
 check = "ok"
 
@@ -441,3 +444,9 @@ check = "ok"
 name = "engineering team: integrated workflow end to end (#585)"
 paths = ["tests/fixtures/engineering_team/team.forge"]
 check = "ok"
+
+[[cases]]
+name = "adoption: forge run resume fixture (#601)"
+paths = ["tests/fixtures/adoption/resume.forge"]
+check = "ok"
+run = "mock"

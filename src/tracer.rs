@@ -463,6 +463,18 @@ impl Tracer {
         );
     }
 
+    /// The run budget latch tripped (#602). Emitted once when the tracker first
+    /// becomes exhausted, with the spend that reached or crossed the limit.
+    pub fn budget_exceeded(&self, spent: f32, limit: f32) {
+        self.emit(
+            "budget_exceeded",
+            serde_json::json!({
+                "spent": spent,
+                "limit": limit,
+            }),
+        );
+    }
+
     pub fn schedule_errored(&self, agent: &str, schedule: &str, error: &str, retry_count: u32) {
         self.emit(
             "schedule_errored",
@@ -827,6 +839,36 @@ impl Tracer {
     }
 
     // ── Agent lifecycle tracing (issue #255) ───────────────────────────────
+
+    /// Restored agent memory and/or lifecycle state from storage (#601).
+    pub fn agent_state_restored(
+        &self,
+        agent: &str,
+        memory_keys: &[String],
+        lifecycle_state: Option<&str>,
+    ) {
+        self.emit(
+            "agent_state_restored",
+            serde_json::json!({
+                "agent": agent,
+                "memory_keys_restored": memory_keys,
+                "lifecycle_state": lifecycle_state,
+            }),
+        );
+    }
+
+    /// A storage read/write for agent state failed and surfaced as a runtime
+    /// error naming the key (#601).
+    pub fn storage_error(&self, agent: &str, key: &str, error: &str) {
+        self.emit(
+            "storage_error",
+            serde_json::json!({
+                "agent": agent,
+                "key": key,
+                "error": error,
+            }),
+        );
+    }
 
     pub fn agent_started(&self, agent: &str, pid: u32) {
         self.emit(

@@ -3,12 +3,12 @@
 // calls LLM providers. See issue #9.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::CompletionRequest;
-use crate::runtime::agent::{AgentContext, EmittedEvent};
+use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::SharedCommandManager;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::instance_registry::{InstanceInfo, InstanceStatus};
@@ -51,6 +51,29 @@ pub enum RuntimeError {
 
     #[error("pool error: {0}")]
     PoolError(String),
+
+    #[error(
+        "warden '{warden}': agent '{agent}' failed {retries} times within {window}; escalated"
+    )]
+    RetryLimitExceeded {
+        warden: String,
+        agent: String,
+        retries: u64,
+        window: String,
+    },
+
+    #[error(
+        "budget exceeded: spent ${} of ${}",
+        crate::llm::cost_tracker::format_usd(*spent),
+        crate::llm::cost_tracker::format_usd(*budget)
+    )]
+    BudgetExceeded { spent: f32, budget: f32 },
+
+    #[error("storage error for key '{key}': {message}")]
+    Storage { key: String, message: String },
+
+    #[error("agent '{agent}': a second live instance cannot share stored state")]
+    DuplicateAgentState { agent: String },
 
     // Control flow — not a real error, used to propagate `give` values
     #[error("give signal (internal)")]
@@ -144,6 +167,22 @@ pub struct RunRecord {
     pub cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
 }
 
+/// Create and resume the default session manager only when its directory
+/// already exists on disk (#601). Returns `None` without creating anything
+/// when the directory is absent.
+pub async fn resume_default_sessions_if_present(
+    tracer: Option<Tracer>,
+) -> Option<SharedSessionManager> {
+    let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
+    if !sessions_dir.exists() {
+        return None;
+    }
+    let manager = crate::runtime::session_manager::new_shared_default_session_manager(tracer);
+    let _ = manager.resume_all().await;
+    Some(manager)
+}
+
 pub struct TaskExecutor {
     program: Program,
     providers: Arc<ProviderRegistry>,
@@ -180,6 +219,11 @@ pub struct TaskExecutor {
     command_manager: Option<SharedCommandManager>,
     /// Session manager for long-running external agent sessions (issue #190).
     session_manager: Option<SharedSessionManager>,
+    /// Lazily built default session manager (#601): constructing it eagerly
+    /// created `.forge-data/sessions` even when a run never used sessions.
+    lazy_session_manager: Arc<OnceLock<SharedSessionManager>>,
+    /// Warden signal to attach when the lazy session manager is created.
+    session_warden_signal: Option<tokio::sync::mpsc::Sender<AgentSignal>>,
     /// Working directory override for sandbox isolation (issue #194).
     working_dir: Option<std::path::PathBuf>,
     /// Correlation driver for inbound event routing (issue #334).
@@ -222,6 +266,8 @@ impl Clone for TaskExecutor {
             vector_index: self.vector_index.clone(),
             command_manager: self.command_manager.clone(),
             session_manager: self.session_manager.clone(),
+            lazy_session_manager: self.lazy_session_manager.clone(),
+            session_warden_signal: self.session_warden_signal.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
             agent_lifecycle: self.agent_lifecycle.clone(),
@@ -288,9 +334,9 @@ impl TaskExecutor {
             embedding_provider: None,
             vector_index: None,
             command_manager: None,
-            session_manager: Some(
-                crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone()),
-            ),
+            session_manager: None,
+            lazy_session_manager: Arc::new(OnceLock::new()),
+            session_warden_signal: None,
             working_dir: None,
             correlation_driver: None,
             agent_lifecycle: None,
@@ -513,6 +559,9 @@ impl TaskExecutor {
         if let Some(ref mgr) = self.session_manager {
             mgr.set_event_bus(bus.clone());
         }
+        if let Some(mgr) = self.lazy_session_manager.get() {
+            mgr.set_event_bus(bus.clone());
+        }
         self.event_bus = Some(bus);
         self
     }
@@ -551,6 +600,41 @@ impl TaskExecutor {
     /// Get a reference to the session manager.
     pub fn session_manager(&self) -> Option<&SharedSessionManager> {
         self.session_manager.as_ref()
+    }
+
+    /// Attach a warden signal (used by agents) to sessions, lazily if the
+    /// default session manager has not been built yet.
+    pub fn set_session_warden_signal(&mut self, tx: tokio::sync::mpsc::Sender<AgentSignal>) {
+        if let Some(ref mgr) = self.session_manager {
+            mgr.set_warden_signal(tx.clone());
+        }
+        if let Some(mgr) = self.lazy_session_manager.get() {
+            mgr.set_warden_signal(tx.clone());
+        }
+        self.session_warden_signal = Some(tx);
+    }
+
+    /// Return the configured session manager or build the default one on first
+    /// use (#601). Recovery is done once at CLI startup; merely running a
+    /// program never creates `.forge-data` or resumes sessions from here.
+    fn session_manager_or_default(&self) -> SharedSessionManager {
+        if let Some(mgr) = self.session_manager.as_ref() {
+            return mgr.clone();
+        }
+        self.lazy_session_manager
+            .get_or_init(|| {
+                let mgr = crate::runtime::session_manager::new_shared_default_session_manager(
+                    self.tracer.clone(),
+                );
+                if let Some(ref bus) = self.event_bus {
+                    mgr.set_event_bus(bus.clone());
+                }
+                if let Some(ref tx) = self.session_warden_signal {
+                    mgr.set_warden_signal(tx.clone());
+                }
+                mgr
+            })
+            .clone()
     }
 
     /// Configure persistent memory storage (issue #57).
@@ -762,11 +846,7 @@ impl TaskExecutor {
         session: &SessionExpr,
         env: &mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let Some(manager) = self.session_manager.as_ref() else {
-            return Err(RuntimeError::Unsupported(
-                "session requires a session manager".to_string(),
-            ));
-        };
+        let manager = self.session_manager_or_default();
 
         let name = format!("{}", self.eval_expr(&session.name, env).await?.value);
         let agent = match &session.agent {
@@ -1070,16 +1150,105 @@ impl TaskExecutor {
 
     /// Run the program starting from `fn main`, or from a `system` declaration
     /// if no `fn main` is present.
-    /// Accumulate an LLM call's tokens and cost into the run tracker (#475),
-    /// when one is attached. Budget enforcement is unchanged: the run path does
-    /// not abort on `BudgetError`, the tracker only feeds the run summary.
-    fn track_usage(&self, tokens_in: u32, tokens_out: u32, cost_usd: f32) {
-        if let Some(ref tracker) = self.cost_tracker {
-            let _ = tracker.record_usage(tokens_in, tokens_out, cost_usd);
+    fn budget_runtime_error(tracker: &crate::llm::cost_tracker::CostTracker) -> RuntimeError {
+        Self::runtime_budget_error_from(tracker.budget_error())
+    }
+
+    fn runtime_budget_error_from(error: crate::llm::cost_tracker::BudgetError) -> RuntimeError {
+        match error {
+            crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget } => {
+                RuntimeError::BudgetExceeded { spent, budget }
+            }
         }
     }
 
+    fn provider_error_to_runtime(error: crate::llm::ProviderError) -> RuntimeError {
+        match error {
+            crate::llm::ProviderError::Budget(e) => Self::runtime_budget_error_from(e),
+            other => RuntimeError::LLMError(other.to_string()),
+        }
+    }
+
+    /// Admission hook for provider attempts: only pass the tracker when this
+    /// call can charge, so a free call under a zero limit still runs. The
+    /// registry checks it before every attempt in the chain/fallback walk.
+    fn llm_admission(
+        &self,
+        hint: Option<&crate::llm::CapabilityHint>,
+    ) -> Option<&crate::llm::cost_tracker::CostTracker> {
+        let tracker = self.cost_tracker.as_ref()?;
+        if !tracker.has_limit() {
+            return None;
+        }
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
+            return None;
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Some(tracker)
+    }
+
+    /// Refuse an exhausted run's embedding call before dispatch unless the
+    /// embedding provider reports a zero price (e.g. the mock provider).
+    fn ensure_embedding_budget(&self) -> Result<(), RuntimeError> {
+        let Some(ref tracker) = self.cost_tracker else {
+            return Ok(());
+        };
+        if !tracker.is_exhausted() {
+            return Ok(());
+        }
+        let may_charge = self.embedding_provider.as_ref().is_some_and(|provider| {
+            let cost = provider.cost_per_1k_tokens();
+            !cost.is_finite() || cost > 0.0
+        });
+        if !may_charge {
+            return Ok(());
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Err(Self::budget_runtime_error(tracker))
+    }
+
+    /// Accumulate an LLM call's tokens and cost into the run tracker (#475),
+    /// returning the typed budget error when the record crosses the limit
+    /// (#602). Callers trace the response first, then propagate this result.
+    fn track_usage(
+        &self,
+        tokens_in: u32,
+        tokens_out: u32,
+        cost_usd: f32,
+    ) -> Result<(), RuntimeError> {
+        if let Some(ref tracker) = self.cost_tracker {
+            if let Some(ref tracer) = self.tracer {
+                tracker.attach_tracer(tracer.clone());
+            }
+            match tracker.record_usage(tokens_in, tokens_out, cost_usd) {
+                Ok(()) => {}
+                Err(_) => {
+                    return Err(Self::budget_runtime_error(tracker));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run(&self) -> Result<ConfidentValue, RuntimeError> {
+        if self.storage.is_none() {
+            let mut warned = std::collections::HashSet::new();
+            for item in &self.program.items {
+                if let TopLevel::Agent(agent) = &item.node {
+                    if agent.memory_persistent && warned.insert(agent.name.node.clone()) {
+                        eprintln!(
+                            "warning: agent '{}' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root",
+                            agent.name.node
+                        );
+                    }
+                }
+            }
+        }
+
         // Try fn main first
         let main_decl = self.program.items.iter().find_map(|item| match &item.node {
             TopLevel::FnMain(m) => Some(m),
@@ -1106,7 +1275,7 @@ impl TaskExecutor {
             let system_config = self.config.as_ref().and_then(|c| c.system.as_ref());
             // System agents write into this run's record (#550): same `say`
             // buffer, stdout echo and cost tracker as `fn main` and children.
-            let system_runtime = crate::runtime::system::SystemRuntime::new(
+            let mut system_runtime = crate::runtime::system::SystemRuntime::new(
                 system_decl,
                 &self.program,
                 self.providers.clone(),
@@ -1118,6 +1287,9 @@ impl TaskExecutor {
                 self.stdout_echo,
                 self.cost_tracker.clone(),
             );
+            if let Some(ref storage) = self.storage {
+                system_runtime = system_runtime.with_shared_storage(storage.clone());
+            }
             system_runtime.start().await?;
             return Ok(ConfidentValue::deterministic(Value::Unit));
         }
@@ -1158,6 +1330,16 @@ impl TaskExecutor {
                 // agents use the same instance as endpoint recall (#309).
                 if let Some(ref ks) = self.knowledge_store {
                     runtime = runtime.with_shared_knowledge_store(ks.clone());
+                }
+                if let Some(ref storage) = self.storage {
+                    runtime = runtime.with_shared_storage(storage.clone());
+                }
+                if self.cost_tracker.is_some() {
+                    runtime = runtime.with_run_record(
+                        self.output.clone(),
+                        self.stdout_echo,
+                        self.cost_tracker.clone(),
+                    );
                 }
                 Ok(Some(runtime))
             }
@@ -1472,8 +1654,20 @@ impl TaskExecutor {
                                 (&self.storage, &self.agent_name)
                             {
                                 let key = format!("agent:{}:memory", name);
-                                if let Ok(json) = ctx.memory.to_json() {
-                                    let _ = storage.store(&key, &json);
+                                let json =
+                                    ctx.memory.to_json().map_err(|e| RuntimeError::Storage {
+                                        key: key.clone(),
+                                        message: e.to_string(),
+                                    })?;
+                                if let Err(e) = storage.store(&key, &json) {
+                                    let err = RuntimeError::Storage {
+                                        key: key.clone(),
+                                        message: e.to_string(),
+                                    };
+                                    if let Some(t) = self.tracer.as_ref() {
+                                        t.storage_error(name, &key, &err.to_string());
+                                    }
+                                    return Err(err);
                                 }
                             }
                         }
@@ -1620,6 +1814,33 @@ impl TaskExecutor {
                         }
                     }
 
+                    // Identity (#601): state is keyed by declaration name, so a
+                    // second live instance of a declaration that declares
+                    // memory/states (or already has stored state) is rejected
+                    // before it can restore or write anything.
+                    let live_claim = if let Some(ref storage) = self.storage {
+                        if crate::runtime::agent::declaration_has_shared_state(
+                            storage,
+                            &agent_decl,
+                        )? {
+                            Some(
+                                crate::runtime::agent::LiveStateClaim::acquire(
+                                    storage.clone(),
+                                    &agent_decl.name.node,
+                                )
+                                .ok_or_else(|| {
+                                    RuntimeError::DuplicateAgentState {
+                                        agent: agent_decl.name.node.clone(),
+                                    }
+                                })?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     // 2. Evaluate alias (for registry name)
                     let instance_name = if let Some(ref alias_expr) = spawn.alias {
                         let val = self.eval_expr(alias_expr, env).await?;
@@ -1718,6 +1939,12 @@ impl TaskExecutor {
                         self.instance_registry.clone(),
                         inherited_ks,
                     );
+                    if let Some(claim) = live_claim {
+                        child_process = child_process.with_live_claim(claim);
+                    }
+                    if let Some(err) = child_process.take_startup_error() {
+                        return Err(err);
+                    }
 
                     // 5. Transfer knowledge from parent to child
                     if let Some(ref cat) = knowledge_category {
@@ -1815,7 +2042,7 @@ impl TaskExecutor {
                             .with_cost_tracker_opt(self.cost_tracker.clone());
                         let handle = tokio::spawn(async move {
                             let mut child_process = child_process;
-                            let _ = child_process.run().await;
+                            child_process.run().await
                         });
                         // Track the detached child in the shared registry
                         // (#546) so `System::start` waits for it. Children
@@ -2427,9 +2654,28 @@ impl TaskExecutor {
                                         texts: vec![content.clone()],
                                         model: None,
                                     };
+                                    self.ensure_embedding_budget()?;
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.embed: {e}"))
                                     })?;
+                                    // Trace the response first, then record usage so a
+                                    // crossing budget event follows it (#602).
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_response(&LLMResponseInfo {
+                                            operation: "embed",
+                                            provider: provider.name(),
+                                            model: &resp.model_used,
+                                            tokens_in: resp.tokens_used,
+                                            tokens_out: 0,
+                                            cost_usd: resp.cost_usd,
+                                            confidence: 1.0,
+                                            agent_name: self.agent_name.as_deref(),
+                                            phase: None,
+                                        });
+                                    }
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    usage?;
                                     let embedding =
                                         resp.embeddings.into_iter().next().ok_or_else(|| {
                                             RuntimeError::FlowError(
@@ -2463,22 +2709,6 @@ impl TaskExecutor {
                                             RuntimeError::FlowError(format!("data.embed: {e}"))
                                         })?;
 
-                                    // Emit trace event for cost tracking
-                                    self.track_usage(resp.tokens_used, 0, resp.cost_usd);
-                                    if let Some(ref tracer) = self.tracer {
-                                        tracer.llm_response(&LLMResponseInfo {
-                                            operation: "embed",
-                                            provider: provider.name(),
-                                            model: &resp.model_used,
-                                            tokens_in: resp.tokens_used,
-                                            tokens_out: 0,
-                                            cost_usd: resp.cost_usd,
-                                            confidence: 1.0,
-                                            agent_name: self.agent_name.as_deref(),
-                                            phase: None,
-                                        });
-                                    }
-
                                     return Ok(ConfidentValue::deterministic(Value::Text(id)));
                                 }
                                 "search" => {
@@ -2511,19 +2741,44 @@ impl TaskExecutor {
                                         texts: vec![query.clone()],
                                         model: None,
                                     };
+                                    self.ensure_embedding_budget()?;
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
-                                    let query_embedding =
-                                        resp.embeddings.into_iter().next().ok_or_else(|| {
-                                            RuntimeError::FlowError(
-                                                "data.search: no embedding returned".to_string(),
-                                            )
-                                        })?;
+                                    let query_embedding = resp.embeddings.into_iter().next();
+                                    let has_embedding = query_embedding.is_some();
+                                    let (results, best_score) =
+                                        if let Some(query_embedding) = query_embedding {
+                                            let results =
+                                                vi.lock().await.search(&query_embedding, top_k);
+                                            let best_score =
+                                                results.first().map(|r| r.score).unwrap_or(0.0);
+                                            (results, best_score)
+                                        } else {
+                                            (Vec::new(), 0.0)
+                                        };
 
-                                    let results = vi.lock().await.search(&query_embedding, top_k);
-                                    let best_score =
-                                        results.first().map(|r| r.score).unwrap_or(0.0);
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_response(&LLMResponseInfo {
+                                            operation: "search",
+                                            provider: provider.name(),
+                                            model: &resp.model_used,
+                                            tokens_in: resp.tokens_used,
+                                            tokens_out: 0,
+                                            cost_usd: resp.cost_usd,
+                                            confidence: best_score,
+                                            agent_name: self.agent_name.as_deref(),
+                                            phase: None,
+                                        });
+                                    }
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    usage?;
+                                    if !has_embedding {
+                                        return Err(RuntimeError::FlowError(
+                                            "data.search: no embedding returned".to_string(),
+                                        ));
+                                    }
 
                                     let items: Vec<ConfidentValue> = results
                                         .into_iter()
@@ -2548,22 +2803,6 @@ impl TaskExecutor {
                                             ConfidentValue::deterministic(Value::Record(fields))
                                         })
                                         .collect();
-
-                                    // Emit trace event for cost tracking
-                                    self.track_usage(resp.tokens_used, 0, resp.cost_usd);
-                                    if let Some(ref tracer) = self.tracer {
-                                        tracer.llm_response(&LLMResponseInfo {
-                                            operation: "search",
-                                            provider: provider.name(),
-                                            model: &resp.model_used,
-                                            tokens_in: resp.tokens_used,
-                                            tokens_out: 0,
-                                            cost_usd: resp.cost_usd,
-                                            confidence: best_score,
-                                            agent_name: self.agent_name.as_deref(),
-                                            phase: None,
-                                        });
-                                    }
 
                                     // Confidence derived from best cosine similarity score
                                     return Ok(ConfidentValue::derived(
@@ -2602,16 +2841,32 @@ impl TaskExecutor {
                                     // #375: a failing skill must not crash the handler. Demote
                                     // SkillError to a zero-confidence ConfidentValue so that
                                     // `when sure / else` dispatch routes failure through
-                                    // `else`, mirroring `reason`/`classify` semantics.
-                                    return Ok(skill_executor
+                                    // `else`, mirroring `reason`/`classify` semantics. A budget
+                                    // error is never demoted into application failure (#602).
+                                    let result = skill_executor
                                         .execute(&skill_name, &method_name, &arg_map)
-                                        .await
-                                        .unwrap_or_else(|e| {
-                                            ConfidentValue::from_skill_error(format!(
-                                                "skill.{}.{}: {}",
-                                                skill_name, method_name, e
-                                            ))
-                                        }));
+                                        .await;
+                                    return match result {
+                                        Ok(val) => Ok(val),
+                                        Err(crate::runtime::skill::SkillError::Budget(e)) => {
+                                            let Some(ref tracker) = self.cost_tracker else {
+                                                return match e {
+                                                    crate::llm::cost_tracker::BudgetError::Exceeded {
+                                                        spent,
+                                                        budget,
+                                                    } => Err(RuntimeError::BudgetExceeded {
+                                                        spent,
+                                                        budget,
+                                                    }),
+                                                };
+                                            };
+                                            Err(Self::budget_runtime_error(tracker))
+                                        }
+                                        Err(e) => Ok(ConfidentValue::from_skill_error(format!(
+                                            "skill.{}.{}: {}",
+                                            skill_name, method_name, e
+                                        ))),
+                                    };
                                 } else {
                                     return Err(RuntimeError::Unsupported(
                                         "skill calls require a skill executor — configure [skills] in forge.config.toml".to_string(),
@@ -3241,11 +3496,7 @@ impl TaskExecutor {
                     for arg in args {
                         arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
                     }
-                    let manager = self.session_manager.as_ref().ok_or_else(|| {
-                        RuntimeError::Unsupported(
-                            "session.* requires a session manager".to_string(),
-                        )
-                    })?;
+                    let manager = self.session_manager_or_default();
                     let id = arg_vals
                         .first()
                         .map(|v| format!("{}", v.value))
@@ -3309,12 +3560,14 @@ impl TaskExecutor {
                     };
                     let response = self
                         .providers
-                        .resolve_and_complete(request, Some(&hint))
+                        .resolve_and_complete_admitted(
+                            request,
+                            Some(&hint),
+                            self.llm_admission(Some(&hint)),
+                        )
                         .await
-                        .map_err(|e| RuntimeError::LLMError(e.to_string()))?;
+                        .map_err(Self::provider_error_to_runtime)?;
                     let confidence = response.estimate_confidence();
-                    self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
-
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             operation: "reason",
@@ -3328,6 +3581,12 @@ impl TaskExecutor {
                             phase: phase.as_deref(),
                         });
                     }
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
+                    usage?;
 
                     Ok(ConfidentValue::from_llm(
                         Value::Text(response.content),
@@ -3362,12 +3621,14 @@ impl TaskExecutor {
                     };
                     let response = self
                         .providers
-                        .resolve_and_complete(request, Some(&hint))
+                        .resolve_and_complete_admitted(
+                            request,
+                            Some(&hint),
+                            self.llm_admission(Some(&hint)),
+                        )
                         .await
-                        .map_err(|e| RuntimeError::LLMError(e.to_string()))?;
+                        .map_err(Self::provider_error_to_runtime)?;
                     let confidence = response.estimate_confidence();
-                    self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
-
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             operation: "classify",
@@ -3381,6 +3642,12 @@ impl TaskExecutor {
                             phase: phase.as_deref(),
                         });
                     }
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
+                    usage?;
 
                     Ok(ConfidentValue::from_llm(
                         Value::Text(response.content.trim().to_string()),
@@ -3494,6 +3761,7 @@ impl TaskExecutor {
                 // ── Composition ───────────────────────────────────────────────
                 Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
                     Ok(val) => Ok(val),
+                    Err(e @ RuntimeError::BudgetExceeded { .. }) => Err(e),
                     Err(_) => self.eval_expr(fallback, env).await,
                 },
 

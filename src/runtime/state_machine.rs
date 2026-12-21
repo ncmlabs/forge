@@ -54,6 +54,9 @@ impl StateMachine {
                     to: t.node.to.node.clone(),
                     condition: None, // conditions not evaluated at runtime yet
                 });
+            // Destination-only states are terminal: keep them valid targets
+            // for set_current while rejecting every transition out of them.
+            graph.entry(t.node.to.node.clone()).or_default();
         }
 
         Self {

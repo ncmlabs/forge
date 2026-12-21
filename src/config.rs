@@ -267,6 +267,36 @@ pub struct CapabilityOverride {
 }
 
 impl ForgeConfig {
+    /// Startup configuration resolution for compiled binaries: use a
+    /// discoverable disk config, otherwise the embedded TOML, then apply the
+    /// environment overrides exactly once to that chosen config. Validation
+    /// errors propagate instead of silently falling back to mock.
+    pub fn resolve_for_binary(embedded: Option<&str>) -> Result<Self, ConfigError> {
+        if let Some(path) = Self::resolve_path() {
+            let config = Self::load(&path)?;
+            return Self::apply_env_overrides(config);
+        }
+        if let Some(toml_str) = embedded {
+            let config = Self::from_toml_str(toml_str)?;
+            return Self::apply_env_overrides(config);
+        }
+        eprintln!("warning: no configuration found; falling back to mock provider config");
+        Self::apply_env_overrides(Self::default_mock_config())
+    }
+
+    /// Build the run's shared cost tracker from the validated `[llm.budget]`
+    /// section (after `FORGE_BUDGET` overrides). No configured limit keeps the
+    /// tracker unlimited, matching the pre-#602 behaviour.
+    pub fn cost_tracker(&self) -> crate::llm::cost_tracker::CostTracker {
+        match self.llm.budget.as_ref() {
+            Some(budget) => crate::llm::cost_tracker::CostTracker::new(
+                budget.max_cost_usd,
+                budget.alert_at_pct.unwrap_or(100),
+            ),
+            None => crate::llm::cost_tracker::CostTracker::new(None, 100),
+        }
+    }
+
     /// Parse a ForgeConfig from a TOML string (used by embedded configs in built binaries).
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let config: ForgeConfig =
@@ -482,16 +512,27 @@ impl ForgeConfig {
 
         // FORGE_BUDGET override
         if let Ok(budget) = std::env::var("FORGE_BUDGET") {
-            if let Ok(val) = budget.parse::<f32>() {
-                let budget_config = config.llm.budget.get_or_insert(BudgetConfig {
-                    max_cost_usd: None,
-                    max_total_tokens: None,
-                    alert_at_pct: None,
+            let val = budget
+                .parse::<f32>()
+                .map_err(|_| ConfigError::InvalidBudget {
+                    field: "FORGE_BUDGET (max_cost_usd)".to_string(),
+                    value: budget.clone(),
+                })?;
+            if !val.is_finite() || val < 0.0 {
+                return Err(ConfigError::InvalidBudget {
+                    field: "FORGE_BUDGET (max_cost_usd)".to_string(),
+                    value: budget,
                 });
-                budget_config.max_cost_usd = Some(val);
             }
+            let budget_config = config.llm.budget.get_or_insert(BudgetConfig {
+                max_cost_usd: None,
+                max_total_tokens: None,
+                alert_at_pct: None,
+            });
+            budget_config.max_cost_usd = Some(val);
         }
 
+        config.validate_budget()?;
         Ok(config)
     }
 
@@ -510,6 +551,54 @@ impl ForgeConfig {
             )));
         }
         self.check_fallback_cycles()?;
+        self.validate_budget()?;
+        self.validate_costs()?;
+        Ok(())
+    }
+
+    fn validate_costs(&self) -> Result<(), ConfigError> {
+        for (name, provider) in &self.providers {
+            if let Some(caps) = provider.capabilities.as_ref() {
+                for (field, value) in [
+                    ("cost_per_1k_input", caps.cost_per_1k_input),
+                    ("cost_per_1k_output", caps.cost_per_1k_output),
+                ] {
+                    if let Some(value) = value {
+                        if !value.is_finite() || value < 0.0 {
+                            return Err(ConfigError::InvalidCost {
+                                field: format!("[providers.{name}.capabilities].{field}"),
+                                value: value.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(embeddings) = self.embeddings.as_ref() {
+            if let Some(value) = embeddings.cost_per_1k_tokens {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(ConfigError::InvalidCost {
+                        field: "[embeddings].cost_per_1k_tokens".to_string(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_budget(&self) -> Result<(), ConfigError> {
+        let Some(budget) = self.llm.budget.as_ref() else {
+            return Ok(());
+        };
+        if let Some(value) = budget.max_cost_usd {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ConfigError::InvalidBudget {
+                    field: "[llm.budget].max_cost_usd".to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -608,6 +697,12 @@ pub enum ConfigError {
     UnknownProvider(String),
     #[error("circular fallback chain starting at '{0}'")]
     CircularFallback(String),
+    /// #602: a configured budget limit must be finite and non-negative.
+    #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
+    InvalidBudget { field: String, value: String },
+    /// #602: configured per-1k-token prices must be finite and non-negative.
+    #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
+    InvalidCost { field: String, value: String },
     /// #485: `[server.static]` left core with static file serving.
     #[error("`[server.static]` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)")]
     StaticRemoved,
@@ -633,6 +728,52 @@ mod tests {
         assert_eq!(config.llm.default, "mock");
         assert!(config.providers.contains_key("mock"));
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn config_rejects_non_finite_and_negative_costs() {
+        for value in ["nan", "inf", "-inf", "-1.0"] {
+            for field in ["cost_per_1k_input", "cost_per_1k_output"] {
+                let toml_str = format!(
+                    r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+
+[providers.mock.capabilities]
+{field} = {value}
+"#
+                );
+                let err = ForgeConfig::from_toml_str(&toml_str)
+                    .expect_err("invalid provider cost must be rejected");
+                assert!(
+                    err.to_string().contains(field),
+                    "error must name {field}: {err}"
+                );
+            }
+        }
+
+        for value in ["nan", "inf", "-1.0"] {
+            let toml_str = format!(
+                r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+
+[embeddings]
+provider = "mock"
+cost_per_1k_tokens = {value}
+"#
+            );
+            let err = ForgeConfig::from_toml_str(&toml_str)
+                .expect_err("invalid embedding cost must be rejected");
+            assert!(
+                err.to_string().contains("cost_per_1k_tokens"),
+                "error must name cost_per_1k_tokens: {err}"
+            );
+        }
     }
 
     #[test]

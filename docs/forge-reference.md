@@ -1186,6 +1186,101 @@ type = mock
 model = mock-model
 ```
 
+#### Run Budget
+
+`[llm.budget]` declares one shared budget for a run. `max_cost_usd` is
+enforced across agents, tasks, pools, skills, embeddings and warden restarts
+(including agents created by a wake); `max_total_tokens` is accepted but
+**not enforced**. `alert_at_pct` controls the warning printed once per tracker
+when spend reaches that percentage of the limit.
+
+```toml
+[llm.budget]
+max_cost_usd = 0.50
+alert_at_pct = 80
+```
+
+Limits must be finite and non-negative; anything else is a configuration error
+at startup naming the field. `FORGE_BUDGET` overrides `max_cost_usd` after the
+config file is loaded (and is validated the same way). With no configured
+limit the tracker only accumulates usage for the summary, exactly as before.
+Configured provider and embedding `cost_per_1k_*` prices must also be finite
+and non-negative; a non-finite or negative charge reported with a budget
+configured fails closed and latches exhaustion.
+
+The budget applies to `forge run` (single file and manifest), `forge send`,
+`forge test`, `forge trace`, `forge serve`, `forge agent` and generated
+binaries. `forge test` replays stored responses at zero cost, so replay never
+charges the budget. `data.embed` / `data.search` are server-only capabilities
+and are only reachable under `forge serve`; their embedding calls share the
+serving process's tracker. Embedding providers report their price for
+admission, so a zero-price mock embedding call is not refused by a zero or
+exhausted budget. Generated binaries resolve the disk config first, else the
+embedded config, apply the environment overrides once to that choice, and fail
+at startup on an invalid config instead of silently falling back to mock.
+
+Enforcement is a **post-call stop**, not an exact ceiling:
+
+- Before a paid-capable LLM, skill or embedding call, an exhausted tracker
+  refuses dispatch only when the provider(s) that call resolves to — its
+  default, phase chain or capability choice plus fallback chain — can charge.
+  Admission is checked before every provider attempt, so exhaustion while a
+  primary call is in flight stops the chain before a fallback is dispatched.
+  An unrelated priced provider in the registry does not block a free call.
+  The refusal error is `budget exceeded: spent $X of $Y`.
+- After a response, its `llm_response` trace is emitted first and its usage is
+  recorded; if the record reaches or crosses the limit (equality fails: `>=`),
+  the `budget_exceeded` trace follows, then the call fails with the same error
+  before its result is bound, tool calls run or the handler continues.
+- Budget admission and accounting are separate steps: admission refuses future
+  paid calls once exhausted, while accounting charges every call already
+  admitted when the limit is reached, including calls already in flight.
+- Exhaustion latches for the rest of the run. A limit of `0` refuses paid
+  calls from the start; a zero-cost call (a plain mock provider) is never
+  refused and never exhausts the budget.
+- The budget error is never converted into success: `try ... or`, provider
+  fallback, every pool strategy (`fastest`, `first`, `all`, `majority`,
+  `quorum`) and a pool `fallback` task re-raise it. Pool calls and fallback
+  tasks are refused before dispatch when the tracker is already exhausted.
+  The first trip emits one `budget_exceeded` trace event with `spent` and
+  `limit`.
+- Pool worker executors share the run's tracker. With a budget configured, a
+  pool call returns after all its workers have finished or the pool's timeout
+  expires, so every worker that finishes before the pool's timeout is counted
+  and a budget error is seen before the result is used. A worker cancelled at
+  the timeout may still be charged by the provider without being counted, and
+  the pool call can still succeed with the winner's answer. Without a budget,
+  remaining workers are cancelled as before.
+
+Without a warden the run ends with the runtime-error envelope and exit code
+`1`, preserving earlier output and the usage summary. With a warden the failure
+is classified once as `budget` (never also `crash`), and whatever `on budget`
+says — including `restart`, `downgrade` or no policy — the action taken is a
+terminal `Escalate`: the supervision group is stopped and the budget error is
+returned. A restart against an exhausted shared budget would loop.
+
+Under `forge serve` the budget is for the process lifetime and is shared by the
+HTTP executor and the system runtime's agents. Once exhausted, a request that
+needs a paid call fails with the budget error as its normal runtime-error
+response; requests that need no paid call keep working and the server stays
+up. The system's agents follow the same warden/unsupervised budget rules as a
+`forge run`. `forge agent` uses the same tracker for the REPL session.
+
+A detached child spawned from an agent handler shares the run's tracker. Its
+terminal error — budget exhaustion or a retry-limit error — fails the run:
+remaining system work is stopped, descendants are cancelled, and the error is
+returned with exit code `1`. Under `forge serve` the system stops while the
+HTTP server stays up. Non-terminal detached child errors are discarded, and
+storage errors of detached children stay traced-only (see #615).
+
+Sessions are limited by their own per-session budget and are not part of the
+shared limit; provider health checks are not counted. See #617.
+
+A budget error is not yet propagated from a child spawned by a spawned agent
+under `fn main` (#623) or from an agent re-created by a wake (#624): the charge
+is recorded and later paid calls are refused, but the run or system may not
+stop. A `FORGE_CONFIG` path that does not exist is ignored (#625).
+
 ### Environment Variable Overrides
 
 Environment variables override configuration file settings:
@@ -1195,12 +1290,14 @@ Environment variables override configuration file settings:
 | `FORGE_CONFIG=path` | Specify a custom configuration file path |
 | `FORGE_MOCK=1` | Enable mock provider (deterministic, for testing) |
 | `FORGE_PROVIDER=name` | Override the default provider at runtime |
+| `FORGE_BUDGET=usd` | Override `[llm.budget].max_cost_usd` (finite, non-negative) |
 
 **Example:**
 ```bash
 FORGE_PROVIDER=openai-local forge run script.forge
 FORGE_CONFIG=/etc/forge/prod.toml forge run script.forge
 FORGE_MOCK=1 forge test suite.forge
+FORGE_BUDGET=0.25 forge run script.forge
 ```
 
 ### CLI Commands
@@ -1287,6 +1384,52 @@ executed` (`--json` reports the `check` error envelope with `data.blocked`).
 Warnings never block — human mode prints them, JSON mode lists them in the
 envelope's `warnings`, and the run executes and exits with its own code.
 
+##### Resuming stored agent state (#601)
+
+`forge run` opens agent-state storage only when storage is opted into: a
+non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root` in
+`forge.config.toml`. `forge run` and `forge send` use `<root>/store.redb`;
+`forge serve` keeps agent state in `<root>/server.redb`. One storage root
+cannot be open in two processes at once: a locked root fails `forge run` with
+`storage root '<path>' is in use by another forge process; use a different
+FORGE_STORAGE_ROOT or stop that process`. It never falls back to the legacy
+`./.forge-data` default and creates no directory when neither is configured —
+unless the program itself uses sessions, which store under the default
+sessions directory (`<cwd>/.forge-data/sessions`) as before. Without storage,
+runs stay fresh and deterministic; a program containing a `memory persistent`
+agent prints one warning per run on stderr (`--json` mode does not add it to
+the envelope's `warnings`):
+
+```text
+warning: agent '<name>' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root
+```
+
+With storage enabled, agent memory and lifecycle state are restored by
+declaration name and written after each handler completes and when the agent
+retires, so a later run (whether `forge run`, `forge trace`, or a compiled
+executable) resumes the stored state. Restored values are traced with one
+`agent_state_restored` event. Pool agents are stateless for storage: pool
+workers neither restore nor persist agent state. Not restored: the instruction
+position inside a handler, inbox contents, timers, and schedule lease state.
+With storage enabled, `forge run` validates stored state when the system
+starts and at each handler checkpoint; a corrupt value or a second live
+instance of a stateful declaration found there fails the run with an error
+naming the key. Errors on wake, correlation-routing and warden signal-race
+paths, and in detached children, are traced as `storage_error` but may not
+fail the run; see #615.
+
+State is keyed by declaration name. With storage enabled, starting a second
+live instance of the same declaration while the first is live is rejected
+before any write when the declaration declares memory/states or already has
+stored state:
+
+```text
+agent '<decl>': a second live instance cannot share stored state
+```
+
+This covers two aliases of one declaration in a `system` and a `spawn` of a
+declaration that is already live.
+
 ##### Dry run: `forge run --dry-run <file>`
 
 `--dry-run` parses the program, runs the same static checks as `forge check`,
@@ -1359,8 +1502,9 @@ no recorded response for provider 'mock' (prompt starts: "…"); re-record with:
 - Fixtures are keyed by request content plus occurrence order, not by call
   site. Identical prompts replay in arrival order, so re-record after changing
   the program, its inputs, or its control flow.
-- Embedding providers are not recorded or replayed. Programs that use
-  `data.embed` / `data.search` still reach the embedding endpoint.
+- Embedding providers are not recorded or replayed. `data.embed` /
+  `data.search` are server-only and only reachable under `forge serve`; those
+  programs still reach the embedding endpoint.
 - Missing-fixture errors get a diagnostic code with the JSON envelope (#475).
 - Manifest runs are not supported yet: `--record` and `forge test` take a single
   `.forge` file, and `--manifest` plus `--record` is rejected.
@@ -2052,6 +2196,17 @@ Invoke a pool using dot-method syntax:
 result = <pool_name>.send(<method>, <args>)
 ```
 
+Pool workers share the run's cost tracker. A worker that crosses the run
+budget ends the pool call with the typed budget error rather than a failed
+answer or a fallback result. With a budget configured, the pool call returns
+after all its workers have finished or the pool's timeout expires, so every
+worker that finishes before the pool's timeout is counted and a budget error is
+seen before the result is used. A worker cancelled at the timeout may still be
+charged by the provider without being counted, and the pool call can still
+succeed with the winner's answer. Without a budget, remaining workers are
+cancelled as before. A pool with a budget and no `timeout` waits for its
+slowest worker, so declare a `timeout` on pools whose workers may not return.
+
 ### Examples
 
 **Fact-checking pool with majority consensus:**
@@ -2123,7 +2278,7 @@ warden <name>
 | `manages [...]` | Yes | List of agent or task names this warden supervises |
 | `on <failure>: <response>, <scope>` | No | Policy for a specific failure type |
 | `after <N>: <response>` | No | Escalation step after N occurrences |
-| `max_retries <N> per <duration> then escalate` | No | Rate-limited retry cap |
+| `max_retries <N> per <duration> then escalate` | No | Terminal rate-limited retry cap |
 
 ### Failure Types
 
@@ -2135,6 +2290,11 @@ warden <name>
 | `contradiction` | Agent output contradicted a verified claim or prior state |
 | `budget` | Agent exceeded its token or cost budget |
 | `timeout` | Agent did not respond within the allowed time |
+
+Budget exhaustion is always terminal: regardless of the declared `on budget`
+response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the
+warden traces one `Escalate` action for the failing agent, stops the group, and
+returns the typed budget error. See **Run Budget** under configuration.
 
 ### Responses
 
@@ -2166,6 +2326,22 @@ on stuck: nudge, self
 ```
 
 This means: on first stuck, nudge the agent. After 3 stuck occurrences, restart it. After 5, escalate.
+
+### Retry Cap
+
+`max_retries <N> per <duration> then escalate` counts failures across the whole
+warden group in the rolling window. The Nth failure in the window trips the cap
+and is terminal: the warden traces one `Escalate` action for the failing agent,
+and the system ends with a runtime error. When the cap trips the system stops
+its wardens and agents on a best-effort basis; agents created by a wake or
+spawned from a handler may still be running until the process exits. Complete
+cancellation is tracked in #613. In `forge run` that is a runtime-error
+envelope with the output produced so far and the usage summary, and exit code
+`1`; under `serve` the agent system terminates, its last supervision snapshot
+keeps the tripped state, and the HTTP server keeps running. A later wake for an
+agent of the terminated system is rejected instead of spawning. `max_retries 0`
+allows no restart: the first failure trips the cap. The `after N: escalate`
+ladder is separate and keeps its non-terminal behaviour.
 
 ### Compiler Enforcement
 
@@ -2449,15 +2625,41 @@ The uncertain checker rejects any code path where a tainted value reaches `give`
 
 ### Deterministic Gate (E150)
 
-`command` / `exec` results carry a second, stricter taint: they are **unchecked** until the body dispatches them. An unchecked result may not reach `give` (including its `with key: value` metadata), an `emit` argument, a `memory` assignment, or the prompt of a `reason` / `classify` -- that is error **E150** (``command result `x` used before checking `x.success` ``). The rule exists because a failed command must never be reinterpreted as success by an oracle verdict (#431).
+`command` / `exec` results carry a second, stricter taint: they are **unchecked** until the body dispatches them. An unchecked result may not reach `give` (including its `with key: value` metadata), the expression of an `is`-bodied task, an `on fail: give` expression, an `emit` argument (including a session hook's `emit`), a `memory` assignment value or index, a `reason` prompt, a `classify` input, an argument of a task/function/flow call (including `_pipe`), a `spawn` alias or expression-valued option, or leave a flow stage with pending bindings -- that is error **E150**. The rule exists because a failed command must never be reinterpreted as success by an oracle verdict (#431).
 
-What clears the gate depends on what the binding actually is at runtime:
+The checker tracks two independent pieces per value: `pending`, the set of unchecked result tokens, and `direct`, the token of a direct syntactic binding. Tokens are `Current(site)` for a result produced by this execution path and `Historical(site)` for a result carried around a loop back-edge; a site is the foreground `command` / `exec` expression's source span. Every foreground `command` / `exec` node creates a `Current(site)` token wherever it appears. Only `name = <command or exec expression>` (parentheses stripped) gives `name.direct = Current(site)`; every other binding -- aliases, fields, templates, loop variables, pattern names, `_pipe`, and the spawn result -- copies `pending` and sets `direct` to `None`.
 
-| Dispatch | `command` record | `exec` (`Text`) | `command ... background true` handle |
-|----------|------------------|-----------------|--------------------------------------|
-| `if x.success`, `if x.exit_code != 0`, or the same in an `else if` | clears -- the deterministic verdict; counts for both branches and for every statement after the `if` | **not a gate**: `exec` returns `Text`, so these fields do not exist (#507) | **not a gate**: a handle has no such fields; inspect it with `command.status` |
-| `match x.exit_code` | clears | not a gate (#507) | not a gate |
-| `when x.sure` / `.unsure` / `.unreliable` | clears -- `command` derives confidence from the exit status (0.9 on exit 0, 0.3 otherwise), so `.sure` (threshold 0.8) is exactly `success` | clears -- the only gate for `exec` | clears |
+Bindings use one flat map of visible names. A binding whose name already exists outside a loop iteration, match arm or pipe stage overwrites it and the overwrite survives, matching the runtime. A name that was new inside one of those scopes is removed by the runtime at scope exit, but the checker keeps its last abstract value; this is a sound over-approximation because reading the name before it is rebound is already a runtime error, and rebinding replaces the kept value. Paths on which a loop body or match arm did not run use the state from before the construct.
+
+Only these forms are gates, and only when the subject is a name whose value has `direct = Some(t)` with `t` a `Current` token:
+
+- `if x.success`, `if not x.success`, or either parenthesised;
+- `x.success == <bool literal>` (either operand order);
+- `x.exit_code == <number literal>` or `x.exit_code != <number literal>` (either operand order);
+- `match x.success` or `match x.exit_code`;
+- `when x.sure` / `.unsure` / `.unreliable` / `.conflicted` (including the threshold form) for a direct `command` or `exec` binding;
+- the pipe form `x >> _pipe.success` / `x >> _pipe.exit_code` with the same wrappers.
+
+`.success` / `.exit_code` gates require a foreground `command` record; `exec` returns `Text` and is gated only by confidence dispatch. A background `command ... background true` handle is exempt from E150. There is **no** gate from `and` / `or` boolean combinations, `try`/`or`, templates, calls, aliases, a value with `direct = None`, a `Historical` token, or a `requires` condition.
+
+| Gate form | Direct `command` | Direct `exec` |
+|---|---|---|
+| `if` / `else if` `.success` / `.exit_code` forms | clears | not a gate (#507) |
+| `match` `.success` / `.exit_code` | clears | not a gate (#507) |
+| `when` confidence dispatch | clears | clears |
+| pipe `x >> _pipe.success` / `.exit_code` | clears | not a gate |
+
+A gate evaluates its condition (checking nested sinks), then removes the gated token from `pending` in every value in the state, leaves `direct` untouched, and continues to all successors. In `if` / `else if` and `when`, clauses are evaluated in order on the false path of the previous clause, so a later clause's gate applies to its own branch and everything after it, never to an earlier branch. A `match` gate applies to the subject once before the arms, including the no-match path. A gate inside a branch applies only to that branch before the join.
+
+`give` ends the path, so a returned path does not enter later joins. An `if` or `when` without `else` has an implicit fall-through path. A `match` has a no-match path equal to the state after the subject unless an arm is a wildcard `_` or a bare binding pattern. Joining paths unions `pending`; `direct` is `Some(t)` only when every incoming path has exactly `Some(t)` (a literal, a missing name, or a different token gives `None`), while a name missing on one path keeps the other path's `pending`.
+
+A `for` loop evaluates its iterable once and assigns the loop variable the iterable's `pending` with `direct = None`. The loop head is the join of the state before the loop and the back-edge state. Before joining a back-edge, every `Current(site)` whose site lies inside the loop body becomes `Historical(site)` in every `pending`, and `direct` is cleared wherever it was that token; `Historical` tokens are never removed by any gate. The loop runs to a stable head, suppresses diagnostics during the fixed-point walks, and emits diagnostics only from the walk over the stable head; after the loop the state is the join of the zero-iteration state and the promoted back-edge state.
+
+A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
+
+The roots checked are tasks (`do`, `is` and `if_fails`), pure functions, `fn main`, endpoints, flow stages, agent handlers and `if stuck` bodies. Parameters start with empty values. At the end of a flow stage, the names the stage binds at its top level (including inside `if`/`when`, but not inside `for` bodies or `match` arms) are sinks if their flat-map value has non-empty pending, because stages export those bindings. For a handler, each `requires` condition is evaluated in order for nested sinks with no gate credit, its `on fail: give <expr>` policy is a sink, and then the body is checked.
+
+The diagnostic names the origin by line and column and, when it has one, the bound variable: ``command result 'x' (line 4, column 9) used before checking 'x.success'``. A `Historical` token adds `from an earlier loop iteration`. Help for a direct `command` origin says ``check x.success right after the command runs``; for `exec` it names confidence dispatch with `when x.sure`; for a `Historical` token it says ``check each result in the iteration that produces it``. The checker never suggests `.success` on a name that is not the direct binding.
 
 ```forge
 task accept_tests
@@ -2470,14 +2672,15 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision.
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 
-- The taint is not propagated through plain variables or constructors, so `report = TestReport(failures: tests.stdout)` followed by `classify report.failures` is not flagged.
+- Propagation is coarse: field-sensitive collection analysis, callee summaries and memory provenance are not tracked, so passing an unchecked value into a task flags the call site but the task's own body is not analysed against that caller's origin.
 - Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `session` prompts are not.
 - `transition` statements take no value, so they are never flagged.
 - `command ... background true` handles are exempt from E150 (they are inspected through `command.status`); `when h.sure` on that status is now equivalent to a success check, because background confidence follows the process outcome (#507).
+- A name newly introduced inside a loop iteration, match arm or pipe stage is kept by the checker after that scope even though the runtime removes it; reading it there is only flagged if the runtime would already fail with an undefined variable.
 
 ### Correct Pattern: Taint Cleared via `when`
 
@@ -2670,7 +2873,9 @@ Background `status()` and `output()` confidence follow the process outcome, like
 
 ### Deterministic Gate (E150)
 
-A command result is **unchecked** until the body dispatches it. Using `result.stdout` / `result.stderr` in `give` (including its `with key: value` metadata), in an `emit` argument, in a `memory` assignment, or in a `reason` / `classify` prompt before the body branched on `result.success` (or `result.exit_code`) is error **E150**: ``command result `result` used before checking `result.success` ``. The rule makes the #431 failure mode impossible -- an oracle verdict cannot reinterpret a failed command as success.
+A command result is **unchecked** until the body dispatches it. Using `result.stdout` / `result.stderr` in `give` (including its `with key: value` metadata), in an `is` task body, in an `on fail: give`, in an `emit` argument, in a `memory` assignment or index, in a `reason` / `classify` prompt, or as a task/function/flow argument before the body gates the direct result is error **E150**: ``command result 'result' (line 4, column 9) used before checking 'result.success'``. Pending tokens follow fields, templates, constructors, collections, pipe `_pipe`, loop bindings and match patterns; `Historical` tokens produced in earlier loop iterations are never cleared by a gate and are reported as `from an earlier loop iteration`. The rule makes the #431 failure mode impossible -- an oracle verdict cannot reinterpret a failed command as success.
+
+The fallback of `try ... or` is checked against every state the first operand can fail in, including intermediate binding updates made while it evaluates.
 
 ```forge
 task run_tests
@@ -2683,14 +2888,23 @@ task run_tests
       give "tests failed: {result.stderr}"
 ```
 
-`if result.success` counts for both branches and for every statement after the `if`, and it also satisfies the `uncertain` gate on the same variable, so `give result.stdout` needs no extra `when result.sure`.
+`if result.success` counts for both branches and for every statement after the `if`, and it also satisfies the `uncertain` gate on the same variable, so `give result.stdout` needs no extra `when result.sure`. The same token follows aliases of the result (`out = result.stdout`), so gating `result` clears `out` too, but an alias of the whole result is not itself a gate (`r2 = r; if r2.success` clears nothing), a name that may hold several results has `direct = None`, a template containing the command output never gates, and `requires` conditions give no gate credit. Passing an unchecked value as an argument to a task, function or flow call is E150 at the call site; the same rule applies to `spawn` options and alias expressions, and `say` of an unchecked value stays allowed. At the end of a flow stage, the names the stage binds at its top level (not names nested only in `for` bodies or `match` arms) are sinks when their flat-map value has non-empty pending, because stages export those bindings.
 
-The field gate is only valid on a foreground `command` record, because only that value has `.success` / `.exit_code`:
+An unchecked `command` or `exec` result must be gated before it is piped into an oracle prompt; `exec "ls -la" >> reason "...{_pipe}"` is E150 until the `exec` result is gated:
+
+```forge
+output = exec "ls -la"
+when output.sure -> give output >> reason "List the file count from: {_pipe}"
+```
+
+The field gate is only valid on a foreground `command` record, because only that value has `.success` / `.exit_code`; `if x.success` / `if not x.success` / parenthesised forms, `x.success == <bool literal>`, `x.exit_code == <number literal>` / `!= <number literal>` in either operand order, `match x.success` / `match x.exit_code`, confidence dispatch for a direct `command` or `exec` binding, and the pipe wrappers `x >> _pipe.success` / `x >> _pipe.exit_code` are the only gates. Boolean combinations (`and` / `or`), `try`/`or`, templates, calls, aliases, non-direct values and `requires` conditions never gate.
 
 - `exec` returns `Text`, so `if x.exit_code != 0` on an `exec` binding is a runtime type error and is **not** a gate -- `when x.sure -> ...` is the supported dispatch for `exec`, and the checker reports the binding as unchecked (#507).
 - A `command ... background true` handle has no such fields either; inspect it with `command.status(handle)` (also #507).
+- Bindings use one flat map: loop variables, match pattern names and `_pipe` survive after their scope, and a new name kept by the checker is sound because the runtime would already reject reading it.
+- `give` ends a path, so it does not enter later joins; `if` / `when` without `else` fall through, and a `match` has a no-match path unless covered by `_` or a bare binding arm.
 
-See §17 for the full dispatch table and the limitations of the static rule.
+See §17 for the full domain, gate table, sink list and limitations of the static rule.
 
 ---
 
@@ -2828,6 +3042,11 @@ The category in `with knowledge where category == <expr>` is any Text expression
 existing = find "specialist_{topic}"
 ready_specialists = find all specialist where lifecycle == ready
 ```
+
+Inside an agent handler, `spawn` starts a detached child and the parent
+continues; the system waits for detached children before it exits. A detached
+child's terminal budget or retry-limit error fails the run, while ordinary
+child errors are discarded and storage errors are traced only.
 
 `retire` shuts down an agent instance and can export knowledge:
 

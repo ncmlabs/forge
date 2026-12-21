@@ -458,28 +458,9 @@ fn config_resolution_code(embed_config: Option<&str>) -> String {
     let mut code = embedded_block;
     code.push_str(
         r#"
-fn resolve_config() -> forge::config::ForgeConfig {
-    // Standard load checks FORGE_CONFIG env, ./forge.config.toml, ~/.forge/config.toml
-    let config = forge::config::ForgeConfig::load_or_default();
-
-    // If standard load found a real config, use it
-    if std::env::var("FORGE_CONFIG").is_ok()
-        || std::path::Path::new("forge.config.toml").exists()
-        || dirs::home_dir()
-            .map(|h| h.join(".forge/config.toml").exists())
-            .unwrap_or(false)
-    {
-        return config;
-    }
-
-    // Fall back to embedded config
-    if let Some(toml_str) = EMBEDDED_CONFIG {
-        if let Ok(cfg) = forge::config::ForgeConfig::from_toml_str(toml_str) {
-            return cfg;
-        }
-    }
-
-    config
+fn resolve_config() -> anyhow::Result<forge::config::ForgeConfig> {
+    forge::config::ForgeConfig::resolve_for_binary(EMBEDDED_CONFIG)
+        .map_err(|e| anyhow::anyhow!("{}", e))
 }
 "#,
     );
@@ -505,15 +486,29 @@ const SOURCES: &[(&str, &str)] = &[
 async fn main() -> anyhow::Result<()> {{
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
-    let config = resolve_config();
+    let config = resolve_config()?;
+    let cost_tracker = config.cost_tracker();
+    let storage = forge::runtime::storage::ForgeStorage::open_opt_in_from_config(
+        config.storage.as_ref(),
+        forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
+    )
+    .map_err(|e| match e {{
+        forge::runtime::storage::StorageError::RootInUse {{ .. }} => anyhow::anyhow!("{{}}", e),
+        other => anyhow::anyhow!("failed to open storage: {{}}", other),
+    }})?;
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(None).await;
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
-    let session_mgr = forge::runtime::session_manager::new_shared_default_session_manager(None);
-    let _ = session_mgr.resume_all().await;
-    let executor = forge::runtime::executor::TaskExecutor::new(
+    let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_command_manager(cmd_mgr).with_session_manager(session_mgr);
+    ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker);
+    if let Some(storage) = storage {{
+        executor = executor.with_storage(Arc::new(storage));
+    }}
+    if let Some(session_mgr) = session_mgr {{
+        executor = executor.with_session_manager(session_mgr);
+    }}
     match executor.run().await {{
         Ok(_) => Ok(()),
         Err(e) => {{
@@ -872,8 +867,9 @@ async fn main() -> anyhow::Result<()> {{
     {server_url_code}
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
-    let config = resolve_config();
+    let config = resolve_config()?;
     let storage_config = config.storage.clone();
+    let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
 
@@ -901,7 +897,8 @@ async fn main() -> anyhow::Result<()> {{
         storage,
         Some(instance_registry),
         None,
-    );
+    )
+    .with_cost_tracker_opt(Some(cost_tracker));
 
     match cli.command {{
 {match_arms}
@@ -1054,7 +1051,7 @@ async fn main() -> anyhow::Result<()> {{
 
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
-    let mut config = resolve_config();
+    let mut config = resolve_config()?;
 
     // Print which config was loaded
     if let Some(ref path) = cli.config {{
@@ -1081,6 +1078,7 @@ async fn main() -> anyhow::Result<()> {{
 
     let registry = forge::llm::registry::ProviderRegistry::from_config(config.clone())
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
+    let cost_tracker = config.cost_tracker();
 
     // Startup health check: test all provider connectivity
     let health_results = registry.health_check_all().await;
@@ -1108,7 +1106,8 @@ async fn main() -> anyhow::Result<()> {{
     let _ = session_mgr.resume_all().await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr);
+    ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
+    .with_cost_tracker(cost_tracker);
 
     let event_bus = forge::runtime::event_bus::EventBus::new_shared(None);
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry =

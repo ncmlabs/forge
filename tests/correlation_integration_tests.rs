@@ -240,7 +240,7 @@ async fn memory_and_correlation_land_in_one_write_txn() {
         "slack_specialist".to_string(),
     )];
     storage
-        .store_memory_with_correlations("agent:slack_specialist:memory", mem_json, &rows)
+        .store_memory_with_correlations("agent:slack_specialist:memory", mem_json, &rows, None)
         .unwrap();
 
     // Both sides are present.

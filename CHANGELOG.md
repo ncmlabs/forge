@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `data.output` with its expected file, checks the `E150`/`E044`/`E045`
   diagnostics and the `W041`-only resume check, checks the team trace for one
   warden Restart and no dropped deliveries, runs the five step scripts (the
-  45-second retry-cap probe in the first pass only), and fails if the two
-  passes' observations differ. `docs/proofs/574-engineering-team.md` gives the
+  retry-cap check now runs in both passes), and fails if the two passes'
+  observations differ. `docs/proofs/574-engineering-team.md` gives the
   capability matrix, language-enforced versus application-owned behaviour,
   ranked gaps and the per-path recommendation.
 - `emit` in `fn main` is now a check error, `E165` (#532): the runtime has no
@@ -287,6 +287,132 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The engineering-team proof command uses a portable Python millisecond clock
+  instead of GNU `date +%s%3N`, so GNU and BSD `date` both work; each pass
+  records the names of the checks it ran and the script fails when any required
+  check is missing, and `--self-test` reruns the proof with stub `1003N` and
+  BSD-mimic `date` commands (#609, #574).
+- Review fixes for #602: system monitoring now always reads detached children
+  from the shared instance registry, so a system built with
+  `with_shared_infrastructure` propagates a detached child's terminal budget or
+  retry-limit error instead of dropping it; `data.search` traces and records an
+  embedding response before rejecting an empty result, so a crossing charge
+  fails with the budget error and the tracker total includes it; LLM admission
+  returns early without a configured limit, and the redundant pre-dispatch
+  `ensure_*` checks for LLM calls are removed while the embedding pre-check is
+  kept. The reference, proof limits and roadmap record the pool-timeout
+  accounting limit and follow-ups #623, #624 and #625.
+- Budget errors now propagate through pools and detached children (#602):
+  a pool worker that crosses the run budget ends the pool call with the typed
+  `budget_exceeded` error instead of being treated as a failed answer,
+  outvoted by successful siblings, or converted to a fallback by `try ... or`
+  or the pool `fallback` task. Exhausted trackers refuse pool and fallback
+  dispatch before any worker runs; under a zero limit free pool workers still
+  run and paid calls are refused per provider. Pool worker executors share the
+  run's tracker; with a budget configured, a pool call returns after all its
+  workers have finished or the pool's timeout expires, so every worker that
+  finishes before the pool's timeout is counted and a budget error is
+  seen before the result is used; a worker cancelled at the timeout may still
+  be charged by the provider without being counted, and the pool call can
+  still succeed with the winner's answer, while without a budget remaining
+  workers are aborted as before. A detached child's terminal budget or
+  retry-limit error
+  now fails the run and stops remaining system work (exit 1 under `forge
+  run`; the system stops while HTTP stays up under `forge serve`), preserving
+  the first terminal error even after the finished handle is pruned by a
+  later spawn. Ordinary detached child errors stay discarded and storage
+  errors remain traced-only (#615).
+- The engineering-team proof now asserts the fixed behaviour for the closed
+  adoption blockers (#609): the three gate-bypass fixtures are expected `E150`
+  check errors and blocked runs, `retry-cap` runs in both passes and asserts
+  exit 1 with one Restart, one terminal Escalate and the retry-limit error in
+  under 5 seconds, `resume` asserts terminal-state restore plus `forge run`
+  restore with storage and fresh runs without it, `task-board` asserts board
+  state survives a second `forge run` process, and `budget` asserts exit 1 with
+  one call, the budget error envelope and one `budget_exceeded`/Budget Escalate
+  trace event, then exit 0 with all six calls under the plain mock config. The
+  example validation harness accepts an optional `run_error` expectation on a
+  mock-run case, and `scripts/proof-engineering-team.sh` prints
+  `PROOF OK (99 checks, 2 passes)`. `docs/proofs/574-engineering-team.md` moves
+  the closed gaps to supported rows and updates the adoption guidance.
+- `[llm.budget].max_cost_usd` now stops a run (#602): `forge run`, `forge
+  send`, `forge test`, `forge trace`, `forge serve`, `forge agent` and built
+  binaries build one shared cost tracker from the config (after the
+  `FORGE_BUDGET` override) across agents, tasks, pools, skills, embeddings,
+  warden restarts and wake-created agents. Generated binaries resolve the disk
+  config first, else the embedded config, apply environment overrides once,
+  and fail at startup on invalid config rather than falling back to mock.
+  Admission is checked before every provider attempt, including fallback
+  chains, and only when the call's resolved providers can charge.
+  `forge test` replay reports zero cost. After a response its `llm_response`
+  trace is emitted and usage recorded, then a record that reaches or crosses
+  the limit fails with `budget exceeded: spent $X of $Y` and follows with the
+  `budget_exceeded` trace. An exhausted tracker refuses later paid calls
+  before dispatch, and exhaustion latches. A zero limit refuses paid calls
+  from the start while zero-cost calls (including a free mock embedding) never
+  exhaust. Limits and `cost_per_1k_*` prices must be finite and non-negative
+  at config load; non-finite or negative reported charges fail closed with a
+  budget configured. Budget admission and accounting are separate steps:
+  calls already admitted when the limit is reached are charged. Without a
+  warden the run ends with the runtime-error envelope and exit 1; with a
+  warden the failure is classified once as `budget`, always escalates
+  terminally, and returns the budget error. `try ... or` and provider fallback
+  re-raise the error; skill budget failures use a typed error. The tracker
+  accumulates sub-microdollar charges instead of truncating each call, formats
+  tiny amounts distinguishably, warns once per tracker, and emits one
+  `budget_exceeded` trace event. `max_total_tokens` remains unenforced.
+  Sessions are limited by their own per-session budget and are not part of the
+  shared limit; provider health checks are not counted. See #617.
+- `forge run` now resumes stored agent state when storage is opted into
+  (#601): a non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root`
+  opens the shared store and restores agent memory and lifecycle state by
+  declaration name; memory and lifecycle are checkpointed at handler
+  completion and on retirement, so a later run continues where the previous
+  one stopped. Without storage, runs stay fresh and a `memory persistent`
+  agent prints one warning per run. With storage enabled, `forge run` validates
+  stored state when the system starts and at each handler checkpoint; a corrupt
+  value or a second live instance of a stateful declaration found there fails
+  the run with an error naming the key. Errors on wake, correlation-routing and
+  warden signal-race paths, and in detached children, are traced as
+  `storage_error` but may not fail the run; see #615. Not restored: instruction
+  position, inbox contents, timers and schedule lease state.
+- The command gate (E150) now follows a command result to every use (#577):
+  copying a result's output into a variable, passing it to a task or function,
+  interpolating it into a template, putting it in a collection or constructor,
+  or reusing a result from an earlier loop iteration no longer bypasses the
+  check. A result is cleared only by branching on `.success` or `.exit_code` of
+  the name assigned directly to the command result, using `if x.success` /
+  `if not x.success` (also parenthesised), `x.success == <bool>`,
+  `x.exit_code == <number>` or `!= <number>` in either operand order,
+  `match x.success` / `match x.exit_code`, confidence dispatch
+  (`when x.sure` / `.unsure` / `.unreliable` / `.conflicted`) for a direct
+  `command` or `exec` assignment, and the pipe forms `x >> _pipe.success` /
+  `x >> _pipe.exit_code` with the same wrappers. Boolean combinations,
+  `try`/`or`, templates, calls, aliases of the whole command record, names that
+  may hold several results, and `requires` conditions never clear a result.
+  `give` ends a path, branches join conservatively, and `match` has a no-match
+  path unless covered. A result produced inside a loop must be checked in the
+  iteration that produces it; a result carried from an earlier iteration stays
+  unchecked. Diagnostics name the command's line and column and the bound
+  variable when present, and never suggest `.success` on a name that is not
+  the direct binding. Parenthesised `command` / `exec`, endpoints and
+  `if stuck` bodies are checked too; `say` of an unchecked value stays allowed.
+- `max_retries ... then escalate` now terminates instead of probing the
+  circuit forever (#579): the failure that reaches the rolling-window threshold
+  traces one terminal `Escalate` and returns `RuntimeError::RetryLimitExceeded`
+  from the warded runtime and from the system run. `forge run` exits 1 with the
+  runtime-error envelope preserving earlier output and the usage summary; under
+  `serve` the agent system terminates with its tripped supervision snapshot
+  kept and the server stays up. When the cap trips the system stops its wardens
+  and agents on a best-effort basis; agents created by a wake or spawned from a
+  handler may still be running until the process exits. Complete cancellation
+  is tracked in #613. A wake for an agent of the terminated system is rejected.
+  Automatic half-open probe recovery is removed; the `after N: escalate` ladder
+  is unchanged.
+- A terminal lifecycle state now survives restore (#578): destination-only states
+  are part of the state graph with no outgoing edges, so `set_current` accepts
+  them while unknown states stay rejected and every transition out of a terminal
+  state remains illegal.
 - Events from one emitter could reach a subscriber out of order (#575): every
   `subscribe` got its own bus channel and its own forwarder task, so the merge
   order across event names was a scheduling race. An agent now registers one

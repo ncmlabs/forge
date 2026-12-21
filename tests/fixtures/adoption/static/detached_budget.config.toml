@@ -1,0 +1,15 @@
+# Priced mock config for the detached-child budget fixture (#602).
+[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = 0.001
+alert_at_pct = 100
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[providers.mock.capabilities]
+cost_per_1k_input = 1.0
+cost_per_1k_output = 1.0

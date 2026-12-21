@@ -2,7 +2,7 @@
 // Stateful agents with memory, handler dispatch, stuck detection,
 // state machines, timers, events, and requires guards.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -155,6 +155,9 @@ pub enum AgentSignal {
     Crash {
         agent_name: String,
     },
+    /// System shutdown: stop every managed agent and leave the supervision
+    /// loop without treating it as a failure.
+    Shutdown,
 }
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────
@@ -278,6 +281,117 @@ impl AgentContext {
     }
 }
 
+// ── Shared-state identity (#601) ─────────────────────────────────────────────
+
+fn storage_error(key: &str, err: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::Storage {
+        key: key.to_string(),
+        message: err.to_string(),
+    }
+}
+
+/// True when two live instances of this declaration would share stored state:
+/// it declares memory or a lifecycle, or stored state already exists under its
+/// declaration name.
+pub fn declaration_has_shared_state(
+    storage: &crate::runtime::storage::SharedStorage,
+    decl: &AgentDecl,
+) -> Result<bool, RuntimeError> {
+    if !decl.memory.is_empty() || decl.lifecycle.is_some() {
+        return Ok(true);
+    }
+    let memory_key = format!("agent:{}:memory", decl.name.node);
+    if storage
+        .get(&memory_key)
+        .map_err(|e| storage_error(&memory_key, e))?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let lifecycle_key = format!("agent:{}:lifecycle", decl.name.node);
+    Ok(storage
+        .get(&lifecycle_key)
+        .map_err(|e| storage_error(&lifecycle_key, e))?
+        .is_some())
+}
+
+/// Validate stored agent state before a run starts spawning (#601). A corrupt
+/// value must fail naming its key rather than silently starting fresh.
+pub fn validate_stored_agent_state(
+    storage: &crate::runtime::storage::SharedStorage,
+    decl: &AgentDecl,
+    states: Option<&StatesDecl>,
+) -> Result<(), RuntimeError> {
+    let memory_key = format!("agent:{}:memory", decl.name.node);
+    match storage.get(&memory_key) {
+        Ok(Some(json)) => {
+            serde_json::from_str::<HashMap<String, ConfidentValue>>(&json)
+                .map_err(|e| storage_error(&memory_key, e))?;
+        }
+        Ok(None) => {}
+        Err(e) => return Err(storage_error(&memory_key, e)),
+    }
+    if let Some(states_decl) = states {
+        let lifecycle_key = format!("agent:{}:lifecycle", decl.name.node);
+        match storage.get(&lifecycle_key) {
+            Ok(Some(saved)) => {
+                let state_machine = StateMachine::new(states_decl);
+                if !state_machine.graph.contains_key(&saved) {
+                    return Err(storage_error(
+                        &lifecycle_key,
+                        format!("unknown lifecycle state '{}'", saved),
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return Err(storage_error(&lifecycle_key, e)),
+        }
+    }
+    Ok(())
+}
+
+/// RAII claim for one live instance of a declaration in shared storage.
+pub struct LiveStateClaim {
+    storage: crate::runtime::storage::SharedStorage,
+    declaration: String,
+}
+
+impl LiveStateClaim {
+    pub fn acquire(
+        storage: crate::runtime::storage::SharedStorage,
+        declaration: &str,
+    ) -> Option<Self> {
+        if storage.claim_live_declaration(declaration) {
+            Some(Self {
+                storage,
+                declaration: declaration.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for LiveStateClaim {
+    fn drop(&mut self) {
+        self.storage.release_live_declaration(&self.declaration);
+    }
+}
+
+fn restored_memory_keys(json: &str, declared: &[Spanned<FieldDef>]) -> Vec<String> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let declared_names: HashSet<&str> = declared.iter().map(|fd| fd.node.name.as_str()).collect();
+    let mut keys: Vec<String> = map
+        .keys()
+        .filter(|k| declared_names.contains(k.as_str()))
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
 // ── Agent Process ────────────────────────────────────────────────────────────
 
 /// Runtime agent process: holds declaration, context, and executor.
@@ -310,6 +424,11 @@ pub struct AgentProcess {
     /// `true`, so no start handler can publish before every agent subscribed.
     /// `None` — a standalone or runtime-spawned agent — never waits.
     start_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Storage read/parse failure recorded at construction (#601); `run()`
+    /// returns it instead of silently starting fresh.
+    startup_error: Option<RuntimeError>,
+    /// Live identity held in shared storage while this agent is alive (#601).
+    live_claim: Option<LiveStateClaim>,
 }
 
 impl AgentProcess {
@@ -330,28 +449,83 @@ impl AgentProcess {
         instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
         shared_knowledge_store: Option<SharedKnowledgeStore>,
     ) -> Self {
+        let mut startup_error: Option<RuntimeError> = None;
+        let mut memory_restored_keys: Vec<String> = Vec::new();
+        let mut lifecycle_restored: Option<String> = None;
         let mut memory = AgentMemory::new(&decl.memory);
 
-        // Load memory from storage if available
-        // For persistent agents: always load (ACID guarantee, issue #57)
-        // For non-persistent agents: load if storage provided (CLI mode persistence)
+        // Load memory from storage if available (#57/#601). A storage failure
+        // is recorded and surfaced by `run()`, not swallowed.
         if let Some(ref store) = storage {
             let key = format!("agent:{}:memory", decl.name.node);
-            if let Ok(Some(json)) = store.get(&key) {
-                let _ = memory.restore_from_json(&json);
+            match store.get(&key) {
+                Ok(Some(json)) => match memory.restore_from_json(&json) {
+                    Ok(()) => {
+                        memory_restored_keys = restored_memory_keys(&json, &decl.memory);
+                    }
+                    Err(e) => {
+                        let err = storage_error(&key, e);
+                        if let Some(t) = tracer.as_ref() {
+                            t.storage_error(&decl.name.node, &key, &err.to_string());
+                        }
+                        startup_error = Some(err);
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    let err = storage_error(&key, e);
+                    if let Some(t) = tracer.as_ref() {
+                        t.storage_error(&decl.name.node, &key, &err.to_string());
+                    }
+                    startup_error = Some(err);
+                }
             }
         }
         let state_machine = states.map(|s| {
             let mut sm = StateMachine::new(s);
-            // Restore lifecycle state from persistent storage if available
             if let Some(ref store) = storage {
                 let key = format!("agent:{}:lifecycle", decl.name.node);
-                if let Ok(Some(saved_state)) = store.get(&key) {
-                    sm.set_current(&saved_state);
+                match store.get(&key) {
+                    Ok(Some(saved_state)) => {
+                        if sm.graph.contains_key(&saved_state) {
+                            sm.set_current(&saved_state);
+                            lifecycle_restored = Some(saved_state);
+                        } else if startup_error.is_none() {
+                            let err = storage_error(
+                                &key,
+                                format!("unknown lifecycle state '{}'", saved_state),
+                            );
+                            if let Some(t) = tracer.as_ref() {
+                                t.storage_error(&decl.name.node, &key, &err.to_string());
+                            }
+                            startup_error = Some(err);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if startup_error.is_none() {
+                            let err = storage_error(&key, e);
+                            if let Some(t) = tracer.as_ref() {
+                                t.storage_error(&decl.name.node, &key, &err.to_string());
+                            }
+                            startup_error = Some(err);
+                        }
+                    }
                 }
             }
             sm
         });
+        if startup_error.is_none()
+            && (!memory_restored_keys.is_empty() || lifecycle_restored.is_some())
+        {
+            if let Some(t) = tracer.as_ref() {
+                t.agent_state_restored(
+                    &decl.name.node,
+                    &memory_restored_keys,
+                    lifecycle_restored.as_deref(),
+                );
+            }
+        }
         let timer_manager = TimerManager::new(&decl.timers);
         let stuck_threshold = decl
             .stuck_policy
@@ -435,13 +609,10 @@ impl AgentProcess {
         let cmd_mgr = Arc::new(Mutex::new(
             crate::runtime::command_manager::CommandManager::new(),
         ));
-        let session_mgr =
-            crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
         let mut executor = TaskExecutor::new(program, registry, tracer)
             .with_agent_context(context.clone())
             .with_timer_engine(timer_engine.clone())
-            .with_command_manager(cmd_mgr)
-            .with_session_manager(session_mgr);
+            .with_command_manager(cmd_mgr);
 
         // Wire instance registry into executor (issue #82)
         if let Some(ir) = instance_registry {
@@ -475,7 +646,85 @@ impl AgentProcess {
             worktree_branch: None,
             shared_output: None,
             start_gate: None,
+            startup_error,
+            live_claim: None,
         }
+    }
+
+    /// Take a storage restore error recorded at construction (#601) so a spawn
+    /// site can reject before spawning.
+    pub fn take_startup_error(&mut self) -> Option<RuntimeError> {
+        self.startup_error.take()
+    }
+
+    /// Attach an already-acquired live identity claim (#601).
+    pub fn with_live_claim(mut self, claim: LiveStateClaim) -> Self {
+        self.live_claim = Some(claim);
+        self
+    }
+
+    fn storage_failure(&self, key: &str, err: impl std::fmt::Display) -> RuntimeError {
+        let err = storage_error(key, err);
+        if let Some(t) = self.executor.tracer() {
+            t.storage_error(&self.decl.name.node, key, &err.to_string());
+        }
+        err
+    }
+
+    /// Persist memory (with correlation rows) and lifecycle state after a
+    /// handler completes or the agent retires (#57/#601).
+    fn persist_state(&self) -> Result<(), RuntimeError> {
+        let ctx = self.context.lock().unwrap();
+        let Some(store) = self.storage.as_ref() else {
+            return Ok(());
+        };
+        let key = format!("agent:{}:memory", self.decl.name.node);
+        let json = ctx
+            .memory
+            .to_json()
+            .map_err(|e| self.storage_failure(&key, e))?;
+        // Collect correlation upserts atomically with the memory blob so
+        // external events can never route into a session whose memory isn't
+        // yet on disk (issue #334).
+        let mut correlation_rows: Vec<(String, String, String, String)> =
+            Vec::with_capacity(self.decl.correlates.len());
+        for correlate_sp in &self.decl.correlates {
+            let field = correlate_sp.node.field_name.node.as_str();
+            if let Some(cv) = ctx.memory.get(field) {
+                if let Value::Text(s) = &cv.value {
+                    if !s.is_empty() {
+                        correlation_rows.push((
+                            self.decl.name.node.clone(),
+                            field.to_string(),
+                            s.clone(),
+                            self.decl.name.node.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        let lifecycle = ctx.state_machine.as_ref().map(|sm| {
+            (
+                format!("agent:{}:lifecycle", self.decl.name.node),
+                sm.current.clone(),
+            )
+        });
+        store
+            .store_memory_with_correlations(
+                &key,
+                &json,
+                &correlation_rows,
+                lifecycle.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .map_err(|e| self.storage_failure(&key, e))?;
+        if !correlation_rows.is_empty() {
+            if let Some(t) = self.executor.tracer() {
+                for (agent, field, value, target) in &correlation_rows {
+                    t.correlation_registered(agent, field, value, target);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Share the spawning parent's `say` output buffer (#437).
@@ -544,9 +793,7 @@ impl AgentProcess {
     pub fn with_warden_signal(mut self, tx: mpsc::Sender<AgentSignal>) -> Self {
         // Wire warden signal into the session manager so contradictions
         // detected during verification can reach the warden.
-        if let Some(mgr) = self.executor.session_manager() {
-            mgr.set_warden_signal(tx.clone());
-        }
+        self.executor.set_session_warden_signal(tx.clone());
         self.warden_tx = Some(tx);
         self
     }
@@ -641,6 +888,22 @@ impl AgentProcess {
             Ok(Ok(_)) => None,
             Ok(Err(RuntimeError::GiveSignal(val, ..))) => Some(val),
             Ok(Err(e)) => {
+                // Retirement is a handler outcome that must checkpoint the
+                // transition/memory it made before the agent exits (#601).
+                if matches!(e, RuntimeError::RetireSignal) {
+                    if let Err(pe) = self.persist_state() {
+                        if let Some(t) = self.executor.tracer() {
+                            t.handler_completed(
+                                &self.decl.name.node,
+                                event,
+                                "error",
+                                handler_started_at.elapsed().as_millis() as u64,
+                                None,
+                            );
+                        }
+                        return Err(pe);
+                    }
+                }
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
                         &self.decl.name.node,
@@ -707,56 +970,9 @@ impl AgentProcess {
             });
         }
 
-        // Persist memory and lifecycle state after handler execution
-        // Ensures both survive across CLI invocations (forge send / binary)
-        {
-            let ctx = self.context.lock().unwrap();
-            if let Some(ref store) = self.storage {
-                let key = format!("agent:{}:memory", self.decl.name.node);
-                if let Ok(json) = ctx.memory.to_json() {
-                    // Collect correlation upserts atomically with the memory
-                    // blob so external events can never route into a session
-                    // whose memory isn't yet on disk (issue #334).
-                    let mut correlation_rows: Vec<(String, String, String, String)> =
-                        Vec::with_capacity(self.decl.correlates.len());
-                    for correlate_sp in &self.decl.correlates {
-                        let field = correlate_sp.node.field_name.node.as_str();
-                        if let Some(cv) = ctx.memory.get(field) {
-                            if let Value::Text(s) = &cv.value {
-                                if !s.is_empty() {
-                                    correlation_rows.push((
-                                        self.decl.name.node.clone(),
-                                        field.to_string(),
-                                        s.clone(),
-                                        self.decl.name.node.clone(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if correlation_rows.is_empty() {
-                        let _ = store.store(&key, &json);
-                    } else {
-                        let rows_for_trace = correlation_rows.clone();
-                        if store
-                            .store_memory_with_correlations(&key, &json, &correlation_rows)
-                            .is_ok()
-                        {
-                            if let Some(t) = self.executor.tracer() {
-                                for (agent, field, value, target) in &rows_for_trace {
-                                    t.correlation_registered(agent, field, value, target);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Persist lifecycle state
-                if let Some(ref sm) = ctx.state_machine {
-                    let lc_key = format!("agent:{}:lifecycle", self.decl.name.node);
-                    let _ = store.store(&lc_key, &sm.current);
-                }
-            }
-        }
+        // Persist memory and lifecycle state after handler execution.
+        // Ensures both survive across CLI invocations (forge send / binary/run).
+        self.persist_state()?;
 
         // Check stuck detection and execute stuck policy if needed
         let is_stuck = self.context.lock().unwrap().stuck_detector.is_stuck();
@@ -779,6 +995,10 @@ impl AgentProcess {
                 match self.executor.exec_stmts(&policy.node.body, &mut env).await {
                     Ok(_) => {}
                     Err(RuntimeError::GiveSignal(val, ..)) => return Ok(Some(val)),
+                    Err(RuntimeError::RetireSignal) => {
+                        self.persist_state()?;
+                        return Err(RuntimeError::RetireSignal);
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -923,6 +1143,24 @@ impl AgentProcess {
     /// events, dispatch to handlers, and drain emitted events back through the bus.
     /// Returns when all event channels are closed.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
+        if let Some(err) = self.startup_error.take() {
+            return Err(err);
+        }
+        // Reserve the declaration's live identity before any handler can write
+        // shared state (#601).
+        if self.live_claim.is_none() {
+            if let Some(ref storage) = self.storage {
+                if declaration_has_shared_state(storage, &self.decl)? {
+                    self.live_claim = Some(
+                        LiveStateClaim::acquire(storage.clone(), &self.decl.name.node).ok_or_else(
+                            || RuntimeError::DuplicateAgentState {
+                                agent: self.decl.name.node.clone(),
+                            },
+                        )?,
+                    );
+                }
+            }
+        }
         // Two-phase startup (#545): wait for the system to finish subscribing
         // every agent before `on start` dispatches. `wait_for` returns at once
         // when the flag already reads `true`, so a warden restart after the

@@ -1,9 +1,6 @@
-# Retry cap probe (issue #579). The worker crashes on every turn, so the
-# warden's `max_retries 2 per 10s then escalate` trips its circuit breaker and
-# then probes the half-open circuit every cooldown cycle forever: `then
-# escalate` is parsed and ignored, so the run never reaches a terminal state
-# and never exits. A caller needed one terminal `Escalate` ward action at the
-# cap plus a worded exit instead of an unbounded probe loop.
+# Retry cap (#579). The worker crashes on every turn, so the warden's
+# `max_retries 2 per 10s then escalate` restarts it once and then trips its
+# terminal cap: one `Escalate` ward action and a retry-limit runtime error.
 
 event Probe
   n: Number

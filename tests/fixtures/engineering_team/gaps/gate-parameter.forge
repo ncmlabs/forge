@@ -1,6 +1,5 @@
-# Gate bypass through a task parameter (#577): the failed command's output
-# `CHECK-FAILED-577` reaches the reason prompt via an argument, so the
-# reviewer says verified.
+# Command gate (#577): E150 rejects a failed command's output passed through a
+# task parameter into a reason prompt; the argument no longer bypasses the gate.
 use
   llm.reason
 
