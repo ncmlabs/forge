@@ -5,3 +5,5 @@ item=T2 worker=w2 verdict=granted
 lease=expired item=T2 owner=w2
 ownership=T1:w1:done
 ownership=T2:w2:expired
+ownership=T1:w1:done
+ownership=T2:w2:expired

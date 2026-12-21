@@ -1,9 +1,7 @@
-# Persistence across processes (#578, #584). Under `forge send` with
-# FORGE_STORAGE_ROOT, `memory persistent` and a non-terminal lifecycle state
-# survive a fresh process, but a terminal state is written and then dropped on
-# restore: the next process rewinds to `waiting` and takes a second objective.
-# `forge run` opens no agent-state storage, so it restores nothing and writes
-# nothing. A caller needed the restore to accept any declared state.
+# Persistence across processes (#578, #601, #584). With FORGE_STORAGE_ROOT,
+# `forge send` and `forge run` restore persistent memory and lifecycle state,
+# including a terminal `closed` state. Without storage, each process starts
+# fresh.
 
 states Coord
   waiting -> open

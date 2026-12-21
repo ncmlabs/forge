@@ -2194,7 +2194,9 @@ budget ends the pool call with the typed budget error rather than a failed
 answer or a fallback result. With a budget configured, the pool call returns
 after all its workers have finished or the pool's timeout expires, so every
 worker's cost is counted and a budget error is seen before the result is used.
-Without a budget, remaining workers are cancelled as before.
+Without a budget, remaining workers are cancelled as before. A pool with a
+budget and no `timeout` waits for its slowest worker, so declare a `timeout`
+on pools whose workers may not return.
 
 ### Examples
 

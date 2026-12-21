@@ -104,6 +104,20 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | [#484](https://github.com/ncmlabs/forge/issues/484) | checker: deterministic gate beats oracle — failed command cannot be overruled by reason | Done ✅ |
 | [#574](https://github.com/ncmlabs/forge/issues/574) | proof: multi-agent engineering workflow, capability matrix and gap ranking (slices #582–#586) | Done ✅ |
 
+### Adoption blockers — close the gaps found by the #574 proof
+
+| Issue | Title | Status |
+| ----- | ----- | ------ |
+| [#577](https://github.com/ncmlabs/forge/issues/577) | checker: command gate follows a result through aliases, task parameters, templates and loop iterations | Done ✅ |
+| [#578](https://github.com/ncmlabs/forge/issues/578) | runtime: terminal lifecycle state survives restore | Done ✅ |
+| [#579](https://github.com/ncmlabs/forge/issues/579) | runtime: `max_retries ... then escalate` is terminal | Done ✅ |
+| [#601](https://github.com/ncmlabs/forge/issues/601) | runtime: `forge run` resumes stored agent state when storage is opted into | Done ✅ |
+| [#602](https://github.com/ncmlabs/forge/issues/602) | runtime: configured run budget stops the run | Done ✅ |
+| [#609](https://github.com/ncmlabs/forge/issues/609) | proof: engineering-team proof asserts the fixed behaviour | Done ✅ |
+| [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when the retry cap trips | Open |
+| [#615](https://github.com/ncmlabs/forge/issues/615) | runtime: resume checks on wake, correlation and signal-race paths | Open |
+| [#617](https://github.com/ncmlabs/forge/issues/617) | runtime: budget follow-ups for sessions and health checks | Open |
+
 ## Suggested order
 
 1. #489 — unblock CI.

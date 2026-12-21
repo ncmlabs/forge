@@ -1,6 +1,5 @@
-# Gate bypass through a variable alias (#577): the failed command's output
-# `CHECK-FAILED-577` reaches the reason prompt via a copied variable, so the
-# reviewer says verified.
+# Command gate (#577): E150 rejects a failed command's output copied through a
+# variable alias into a reason prompt; the alias no longer bypasses the gate.
 use
   llm.reason
 
