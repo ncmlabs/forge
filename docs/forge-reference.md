@@ -1285,8 +1285,8 @@ for it, and its budget or retry-limit error stops the system (#624). When a run
 stops on such an error the remaining agents are aborted, but a foreground
 `command` one of them started keeps running (#613). Under `forge serve`, an
 agent woken after its system has already finished runs unobserved: its budget
-error is recorded and later paid calls are refused, but nothing is stopped.
-Agents spawned by pool workers are not tracked. A `FORGE_CONFIG` path that does
+error is recorded and later paid calls are refused, but nothing is stopped
+(#632). Agents spawned by pool workers are not tracked (#631). A `FORGE_CONFIG` path that does
 not exist is ignored (#625).
 
 ### Environment Variable Overrides
