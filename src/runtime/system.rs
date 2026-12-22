@@ -828,6 +828,7 @@ impl SystemRuntime {
                         registry.detached_running() == 0 && !registry.has_finished_detached();
                     let done = error.is_none()
                         && detached_done
+                        && self.run_owner.cleanup_running() == 0
                         && self.unsupervised_agents.is_empty()
                         && warded_handles.is_empty();
                     if done {
