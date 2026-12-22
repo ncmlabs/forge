@@ -35,6 +35,10 @@ use crate::tracer::Tracer;
 /// Bound for each join while stopping remaining system work on a terminal error.
 const SHUTDOWN_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+fn spawn_refused() -> RuntimeError {
+    RuntimeError::FlowError("spawn refused: the run is stopping".into())
+}
+
 type WardedHandle = (
     mpsc::Sender<AgentSignal>,
     JoinHandle<Result<(), RuntimeError>>,
@@ -593,16 +597,49 @@ impl SystemRuntime {
         }
 
         process = process.with_start_gate(start_gate.clone());
-        process = process.with_event_bus(self.event_bus.clone()).await;
 
+        // Admission (#640 decision 5 and 6): identity before subscription, then
+        // the registry write guard, then the bus write guard, then subscribe,
+        // register, own and spawn with no suspension point after the guards.
+        let instance_id = Uuid::new_v4();
+        let owner = self.run_owner.clone();
+        process = process
+            .with_instance_id(instance_id)
+            .with_run_owner(owner.clone());
         let context_ref = process.context().clone();
-        let instance_id = self.instance_registry.write().await.register_with_context(
+
+        let mut registry = self.instance_registry.write().await;
+        if owner.is_stopped() {
+            return Err(spawn_refused());
+        }
+        let mut bus_guard = self.event_bus.write().await;
+        if owner.is_stopped() {
+            return Err(spawn_refused());
+        }
+        process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
+        registry.register_with_id_with_context(
+            instance_id,
             &blueprint.decl.name.node,
             Some(alias),
             context_ref,
         );
-
-        let handle = tokio::spawn(async move { process.run().await });
+        if !owner.own_instance(instance_id) {
+            registry.unregister(&instance_id);
+            bus_guard.unsubscribe_instance(&instance_id);
+            return Err(spawn_refused());
+        }
+        process.arm_for_run();
+        let handle = match owner.try_spawn(async move { process.run().await }) {
+            Some(handle) => handle,
+            None => {
+                owner.forget_instance(&instance_id);
+                registry.unregister(&instance_id);
+                bus_guard.unsubscribe_instance(&instance_id);
+                return Err(spawn_refused());
+            }
+        };
+        drop(bus_guard);
+        drop(registry);
 
         self.unsupervised_agents.insert(
             alias.to_string(),
