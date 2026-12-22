@@ -21,7 +21,7 @@ use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
-use crate::runtime::task_owner::RunOwner;
+use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
 use crate::tracer::Tracer;
 
@@ -737,7 +737,7 @@ impl WardedRuntime {
 
     /// A refused spawn caused by a stopped owner is the stop, not a failure.
     fn is_stop_refusal(&self, err: &RuntimeError) -> bool {
-        matches!(err, RuntimeError::FlowError(message) if message == "spawn refused: the run is stopping")
+        matches!(err, RuntimeError::FlowError(message) if message == SPAWN_REFUSED)
             && self
                 .run_owner
                 .as_ref()
@@ -978,10 +978,6 @@ async fn poll_agents(
 /// call (`file.read` on stalled storage) cannot be cancelled, and the warden
 /// must not stop supervising every other agent for it.
 const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
-
-fn spawn_refused() -> RuntimeError {
-    RuntimeError::FlowError("spawn refused: the run is stopping".into())
-}
 
 /// Wait up to `limit` for an aborted task to finish. `true` when it ended in
 /// time, `false` when it did not — the caller carries on either way.

@@ -14,13 +14,20 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::runtime::event_bus::SharedEventBus;
+use crate::runtime::executor::RuntimeError;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     Open,
-    ClosedNormal,
     Stopped,
+}
+
+/// The refusal every admission path returns once the run is stopping (#653).
+pub(crate) const SPAWN_REFUSED: &str = "spawn refused: the run is stopping";
+
+pub(crate) fn spawn_refused() -> RuntimeError {
+    RuntimeError::FlowError(SPAWN_REFUSED.into())
 }
 
 struct Inner {
@@ -111,13 +118,6 @@ impl RunOwner {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
-    }
-
-    pub fn close_normal(&self) {
-        let mut inner = lock_inner(&self.inner);
-        if inner.admission == Admission::Open {
-            inner.admission = Admission::ClosedNormal;
-        }
     }
 
     pub fn own_instance(&self, id: Uuid) -> bool {
@@ -248,17 +248,18 @@ impl RunOwner {
         self.spawn_async(fut, false)
     }
 
+    /// Spawn `fut` into `set` under this owner's admission. `None` means the
+    /// owner refused it; `Some` carries the spawned task's id, so the caller
+    /// can attribute a join error to the work it spawned.
     pub fn try_spawn_in_set<T: Send + 'static>(
         &self,
         set: &mut JoinSet<T>,
         fut: impl Future<Output = T> + Send + 'static,
-    ) -> bool {
-        let Some(id) = self.reserve_task(false) else {
-            return false;
-        };
+    ) -> Option<tokio::task::Id> {
+        let id = self.reserve_task(false)?;
         if tokio::runtime::Handle::try_current().is_err() {
             self.cancel_reservation(id);
-            return false;
+            return None;
         }
         let guard = TaskGuard {
             inner: Arc::clone(&self.inner),
@@ -269,15 +270,9 @@ impl RunOwner {
             _guard: guard,
         };
         let abort = set.spawn(tracked);
+        let task_id = abort.id();
         self.finish_spawn(id, abort, true);
-        true
-    }
-
-    pub fn try_spawn_blocking<T: Send + 'static>(
-        &self,
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<JoinHandle<T>> {
-        self.spawn_blocking_impl(f, false)
+        Some(task_id)
     }
 
     pub fn spawn_cleanup<T: Send + 'static>(
@@ -427,7 +422,7 @@ mod tests {
     async fn set_task_completes_and_leaves_owner_empty() {
         let owner = RunOwner::new();
         let mut set = JoinSet::new();
-        assert!(owner.try_spawn_in_set(&mut set, async { 11 }));
+        assert!(owner.try_spawn_in_set(&mut set, async { 11 }).is_some());
         assert_eq!(owner.running(), 1);
         assert_eq!(set.join_next().await.unwrap().unwrap(), 11);
         assert_eq!(owner.running(), 0);
@@ -440,67 +435,15 @@ mod tests {
         let polled = Arc::new(AtomicBool::new(false));
         let polled_in_task = polled.clone();
         let mut set = JoinSet::new();
-        let admitted = owner.try_spawn_in_set(&mut set, async move {
-            polled_in_task.store(true, Ordering::SeqCst);
-        });
+        let admitted = owner
+            .try_spawn_in_set(&mut set, async move {
+                polled_in_task.store(true, Ordering::SeqCst);
+            })
+            .is_some();
         assert!(!admitted);
         tokio::task::yield_now().await;
         assert!(!polled.load(Ordering::SeqCst));
         assert_eq!(owner.running(), 0);
-    }
-
-    #[tokio::test]
-    async fn blocking_task_completes_and_leaves_owner_empty() {
-        let owner = RunOwner::new();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let handle = owner
-            .try_spawn_blocking(move || {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-                13
-            })
-            .expect("admitted");
-        entered_rx.await.unwrap();
-        assert_eq!(owner.running(), 1);
-        let _ = release_tx.send(());
-        assert_eq!(handle.await.unwrap(), 13);
-        assert_eq!(owner.running(), 0);
-    }
-
-    #[tokio::test]
-    async fn panicking_blocking_task_leaves_owner_empty() {
-        let owner = RunOwner::new();
-        let handle = owner
-            .try_spawn_blocking(|| -> () { panic!("blocking boom") })
-            .unwrap();
-        let err = handle.await.unwrap_err();
-        assert!(err.is_panic());
-        assert_eq!(owner.running(), 0);
-    }
-
-    #[tokio::test]
-    async fn stopped_owner_refuses_blocking_spawn_without_running_closure() {
-        let owner = RunOwner::new();
-        owner.seal();
-        let ran = Arc::new(AtomicBool::new(false));
-        let ran_in_task = ran.clone();
-        let result = owner.try_spawn_blocking(move || {
-            ran_in_task.store(true, Ordering::SeqCst);
-        });
-        assert!(result.is_none());
-        tokio::task::yield_now().await;
-        assert!(!ran.load(Ordering::SeqCst));
-        assert_eq!(owner.running(), 0);
-    }
-
-    #[tokio::test]
-    async fn close_normal_still_accepts_spawns() {
-        let owner = RunOwner::new();
-        owner.close_normal();
-        assert_eq!(owner.admission(), Admission::ClosedNormal);
-        let handle = owner.try_spawn(async { 1 }).expect("admitted");
-        assert_eq!(handle.await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -708,7 +651,6 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let ran_async = ran.clone();
         let ran_set = ran.clone();
-        let ran_blocking = ran.clone();
         let ran_cleanup = ran.clone();
         let ran_cleanup_blocking = ran.clone();
         std::thread::spawn(move || {
@@ -718,12 +660,9 @@ mod tests {
                 })
                 .is_none();
             let mut set = JoinSet::new();
-            let set_refused = !owner.try_spawn_in_set(&mut set, async move {
-                ran_set.store(true, Ordering::SeqCst);
-            });
-            let blocking_refused = owner
-                .try_spawn_blocking(move || {
-                    ran_blocking.store(true, Ordering::SeqCst);
+            let set_refused = owner
+                .try_spawn_in_set(&mut set, async move {
+                    ran_set.store(true, Ordering::SeqCst);
                 })
                 .is_none();
             let cleanup_refused = owner
@@ -739,7 +678,6 @@ mod tests {
             let _ = tx.send((
                 async_refused,
                 set_refused,
-                blocking_refused,
                 cleanup_refused,
                 cleanup_blocking_refused,
                 owner.running(),
@@ -748,7 +686,7 @@ mod tests {
         let result = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("spawn method hung or panicked without a runtime");
-        assert_eq!(result, (true, true, true, true, true, 0));
+        assert_eq!(result, (true, true, true, true, 0));
         assert!(!ran.load(Ordering::SeqCst));
     }
 
@@ -920,6 +858,18 @@ mod tests {
 
         let _ = release_tx.send(());
         assert_eq!(handle.await.unwrap(), 11);
+        assert_eq!(owner.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn panicking_cleanup_blocking_task_leaves_owner_empty() {
+        let owner = RunOwner::new();
+        let handle = owner
+            .spawn_cleanup_blocking(|| -> () { panic!("blocking boom") })
+            .expect("cleanup admitted");
+        let err = handle.await.unwrap_err();
+        assert!(err.is_panic());
+        assert_eq!(owner.cleanup_running(), 0);
         assert_eq!(owner.running(), 0);
     }
 

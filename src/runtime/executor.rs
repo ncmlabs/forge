@@ -17,7 +17,7 @@ use crate::runtime::instance_registry::{
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
 };
-use crate::runtime::task_owner::RunOwner;
+use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{LLMResponseInfo, Tracer};
@@ -166,12 +166,6 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// Bound on awaiting aborted descendants, as `SystemRuntime::stop_system_work`
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// The error a `spawn` returns when the run it would join is already stopping
-/// (#639).
-fn spawn_refused() -> RuntimeError {
-    RuntimeError::FlowError("spawn refused: the run is stopping".into())
-}
 
 /// Removes the worktree of a spawn that never handed it to a child process
 /// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
@@ -4282,24 +4276,18 @@ impl TaskExecutor {
                 type StageResult = (usize, Result<StageBindings, RuntimeError>);
                 let mut set: tokio::task::JoinSet<StageResult> = tokio::task::JoinSet::new();
                 // A stage's declared index travels in its result, and a panic
-                // ends the task before it can return one: every stage records
-                // its own task id and index on entry, so a join error is still
-                // attributed to the stage it belongs to.
-                let stage_ids: Arc<std::sync::Mutex<HashMap<tokio::task::Id, usize>>> =
-                    Arc::new(std::sync::Mutex::new(HashMap::new()));
+                // ends the task before it can return one: the id of the task
+                // each stage was spawned as is recorded here at spawn time, so
+                // a join error is still attributed to the stage it belongs to.
+                let mut stage_ids: HashMap<tokio::task::Id, usize> = HashMap::new();
                 for (index, stage_name) in wave.iter().enumerate() {
                     let stage_decl = stage_map[stage_name].clone();
                     let flow_args_clone = flow_args.clone();
                     let stage_outputs_clone = stage_outputs.clone();
                     let executor_clone = self.clone();
                     let name = stage_name.clone();
-                    let stage_ids_for_task = stage_ids.clone();
 
                     let stage = async move {
-                        stage_ids_for_task
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(tokio::task::id(), index);
                         let result = executor_clone
                             .execute_stage(
                                 &name,
@@ -4310,14 +4298,14 @@ impl TaskExecutor {
                             .await;
                         (index, result)
                     };
-                    let refused = match self.run_owner() {
-                        Some(owner) => !owner.try_spawn_in_set(&mut set, stage),
+                    let task_id = match self.run_owner() {
+                        Some(owner) => owner.try_spawn_in_set(&mut set, stage),
                         None => {
-                            set.spawn(stage);
-                            false
+                            let abort = set.spawn(stage);
+                            Some(abort.id())
                         }
                     };
-                    if refused {
+                    let Some(task_id) = task_id else {
                         // The wave never started: refuse it. A sibling parked in
                         // a synchronous call cannot be aborted, so the drain is
                         // bounded and the owner counts what is left.
@@ -4325,7 +4313,8 @@ impl TaskExecutor {
                         return Err(RuntimeError::FlowError(
                             "flow refused: the run is stopping".into(),
                         ));
-                    }
+                    };
+                    stage_ids.insert(task_id, index);
                 }
 
                 // A failing or panicking stage takes its siblings down with it.
@@ -4370,24 +4359,14 @@ impl TaskExecutor {
                         }
                         Some(Err(e)) if e.is_cancelled() => {
                             // The abort this wave asked for; not a failure.
-                            let index = stage_ids
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&e.id())
-                                .copied();
-                            if let Some(index) = index {
+                            if let Some(&index) = stage_ids.get(&e.id()) {
                                 if let Some(done) = stage_joined.get_mut(index) {
                                     *done = true;
                                 }
                             }
                         }
                         Some(Err(e)) => {
-                            let index = stage_ids
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&e.id())
-                                .copied()
-                                .unwrap_or(usize::MAX);
+                            let index = stage_ids.get(&e.id()).copied().unwrap_or(usize::MAX);
                             if let Some(done) = stage_joined.get_mut(index) {
                                 *done = true;
                             }

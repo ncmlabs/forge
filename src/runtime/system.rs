@@ -25,19 +25,15 @@ use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
-use crate::runtime::task_owner::RunOwner;
+use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::wake_service::{
     BudgetQuery, ScheduleRegistration, WakeService, WakeServiceConfig,
 };
 use crate::runtime::warded::{AgentBlueprint, SharedWardenSnapshots, WardedRuntime};
 use crate::tracer::Tracer;
 
-/// Bound for each join while stopping remaining system work on a terminal error.
+/// Bound for the whole stop of remaining system work on a terminal error.
 const SHUTDOWN_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-fn spawn_refused() -> RuntimeError {
-    RuntimeError::FlowError("spawn refused: the run is stopping".into())
-}
 
 type WardedHandle = (
     mpsc::Sender<AgentSignal>,
@@ -905,7 +901,6 @@ impl SystemRuntime {
     /// start gate sender alive and `false` until this returns (#640 decision 16).
     async fn stop_partial_startup(&mut self) {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
-        self.run_owner.seal();
         let outstanding = self
             .run_owner
             .stop(

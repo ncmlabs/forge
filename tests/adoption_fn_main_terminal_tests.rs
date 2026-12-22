@@ -2786,6 +2786,10 @@ fn main
 struct DelayedFirstErrorProvider {
     name: String,
     caps: ProviderCapabilities,
+    /// Set by the `first` branch from inside its synchronous wait, so the
+    /// `second` branch returns only once the first stage's failing poll is
+    /// already in flight and the wave's abort cannot cancel it.
+    first_holding: Arc<Notify>,
 }
 
 #[async_trait]
@@ -2804,6 +2808,7 @@ impl LLMProvider for DelayedFirstErrorProvider {
             // the lower-declared failure still reaches the wave after the
             // budget error is joined.
             let _ = tokio::task::block_in_place(|| {
+                self.first_holding.notify_one();
                 std::thread::sleep(Duration::from_millis(100));
             });
             Err(ProviderError::Rejected {
@@ -2811,6 +2816,10 @@ impl LLMProvider for DelayedFirstErrorProvider {
                 reason: "first failed".to_string(),
             })
         } else {
+            // `second` crosses the budget at once; returning before `first`
+            // holds its synchronous wait would let the wave's abort cancel that
+            // stage before it has failed, which flips the declared-order result.
+            self.first_holding.notified().await;
             Ok(response(&self.name, "second answer", 2.0))
         }
     }
@@ -2829,6 +2838,7 @@ async fn terminal_stage_error_waits_for_lower_declared_stages() {
         Arc::new(DelayedFirstErrorProvider {
             name: "mock".to_string(),
             caps: priced_caps(),
+            first_holding: Arc::new(Notify::new()),
         }),
     );
     let executor = TaskExecutor::new(
