@@ -2337,6 +2337,10 @@ impl TaskExecutor {
                             }) {
                                 Some(handle) => handle,
                                 None => {
+                                    // A refused spawn keeps no claim on the id.
+                                    if let Some(owner) = self.run_owner() {
+                                        owner.forget_instance(&instance_id);
+                                    }
                                     if let Some(ref mut reg) = reg {
                                         reg.unregister(&instance_id);
                                     }
