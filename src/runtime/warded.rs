@@ -399,6 +399,52 @@ impl WardedRuntime {
         }
 
         let context_ref = process.context().clone();
+        if let Some(owner) = self.run_owner.clone() {
+            // Admission under the system's run owner (#640 decisions 5 and 6):
+            // identity before subscription, registry write guard then bus write
+            // guard, and no suspension point after the guards are taken.
+            let instance_id = Uuid::new_v4();
+            process = process
+                .with_instance_id(instance_id)
+                .with_run_owner(owner.clone());
+            let mut registry = self.instance_registry.write().await;
+            if owner.is_stopped() {
+                return Err(spawn_refused());
+            }
+            let mut bus_guard = self.event_bus.write().await;
+            if owner.is_stopped() {
+                return Err(spawn_refused());
+            }
+            process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
+            registry.register_with_id_with_context(instance_id, name, None, context_ref);
+            if !owner.own_instance(instance_id) {
+                registry.unregister(&instance_id);
+                bus_guard.unsubscribe_instance(&instance_id);
+                return Err(spawn_refused());
+            }
+            process.arm_for_run();
+            let handle = match owner.try_spawn(async move { process.run().await }) {
+                Some(handle) => handle,
+                None => {
+                    owner.forget_instance(&instance_id);
+                    registry.unregister(&instance_id);
+                    bus_guard.unsubscribe_instance(&instance_id);
+                    return Err(spawn_refused());
+                }
+            };
+            drop(bus_guard);
+            drop(registry);
+            self.agents.insert(
+                name.to_string(),
+                ManagedAgent {
+                    blueprint: blueprint.clone(),
+                    handle,
+                    instance_id,
+                },
+            );
+            return Ok(());
+        }
+
         // Lock order: instance registry, then event bus (no path takes them in
         // reverse). Keep the registry write guard until the subscriptions exist
         // so no observer sees a live instance before it is on the bus (#575).
@@ -447,6 +493,9 @@ impl WardedRuntime {
                     .write()
                     .await
                     .unsubscribe_instance(&agent.instance_id);
+                if let Some(owner) = &self.run_owner {
+                    owner.forget_instance(&agent.instance_id);
+                }
                 agent.handle.abort();
                 stopped.push((name.clone(), agent.handle));
             }
@@ -485,6 +534,9 @@ impl WardedRuntime {
             .write()
             .await
             .unsubscribe_instance(instance_id);
+        if let Some(owner) = &self.run_owner {
+            owner.forget_instance(instance_id);
+        }
     }
 
     /// The main monitoring loop.
@@ -865,6 +917,10 @@ async fn poll_agents(
 /// call (`file.read` on stalled storage) cannot be cancelled, and the warden
 /// must not stop supervising every other agent for it.
 const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
+
+fn spawn_refused() -> RuntimeError {
+    RuntimeError::FlowError("spawn refused: the run is stopping".into())
+}
 
 /// Wait up to `limit` for an aborted task to finish. `true` when it ended in
 /// time, `false` when it did not — the caller carries on either way.
