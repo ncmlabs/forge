@@ -17,6 +17,7 @@ use crate::runtime::instance_registry::{
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
 };
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{LLMResponseInfo, Tracer};
@@ -234,6 +235,9 @@ pub struct TaskExecutor {
     lazy_session_manager: Arc<OnceLock<SharedSessionManager>>,
     /// Warden signal to attach when the lazy session manager is created.
     session_warden_signal: Option<tokio::sync::mpsc::Sender<AgentSignal>>,
+    /// Owner of this run's work (#639): every spawn the executor admits is
+    /// registered, owned and tracked through it.
+    run_owner: Option<RunOwner>,
     /// Working directory override for sandbox isolation (issue #194).
     working_dir: Option<std::path::PathBuf>,
     /// Correlation driver for inbound event routing (issue #334).
@@ -278,6 +282,7 @@ impl Clone for TaskExecutor {
             session_manager: self.session_manager.clone(),
             lazy_session_manager: self.lazy_session_manager.clone(),
             session_warden_signal: self.session_warden_signal.clone(),
+            run_owner: self.run_owner.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
             agent_lifecycle: self.agent_lifecycle.clone(),
@@ -347,6 +352,7 @@ impl TaskExecutor {
             session_manager: None,
             lazy_session_manager: Arc::new(OnceLock::new()),
             session_warden_signal: None,
+            run_owner: None,
             working_dir: None,
             correlation_driver: None,
             agent_lifecycle: None,
@@ -562,6 +568,17 @@ impl TaskExecutor {
     ) -> Self {
         self.instance_registry = Some(registry);
         self
+    }
+
+    /// Attach the run owner that admits and tracks this run's spawns (#639).
+    pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.run_owner = Some(owner);
+        self
+    }
+
+    /// The run owner this executor spawns under, if any.
+    pub fn run_owner(&self) -> Option<&RunOwner> {
+        self.run_owner.as_ref()
     }
 
     /// Attach the event bus for inter-agent communication (issue #83).

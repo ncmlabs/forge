@@ -813,6 +813,7 @@ impl AgentProcess {
                 .unwrap_or_else(|e| e.into_inner())
                 .set_owner(owner.clone());
         }
+        self.executor = self.executor.clone().with_run_owner(owner.clone());
         self.run_owner = Some(owner);
         self
     }
