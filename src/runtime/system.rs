@@ -917,7 +917,7 @@ impl SystemRuntime {
         self.unsupervised_agents.clear();
         if outstanding > 0 {
             eprintln!(
-                "system '{}': stopped with {} task(s) still outstanding",
+                "system '{}': stopped with {} task(s) or instance(s) still outstanding",
                 self.name, outstanding
             );
         }
@@ -971,7 +971,7 @@ impl SystemRuntime {
 
         if outstanding > 0 {
             eprintln!(
-                "system '{}': stopped with {} task(s) still outstanding",
+                "system '{}': stopped with {} task(s) or instance(s) still outstanding",
                 self.name, outstanding
             );
         }

@@ -1300,7 +1300,7 @@ impl TaskExecutor {
         // stop is bounded and this is the honest record of what it left.
         if outstanding > 0 {
             eprintln!(
-                "warning: run stopped with {} task(s) still outstanding",
+                "warning: run stopped with {} task(s) or instance(s) still outstanding",
                 outstanding
             );
         }

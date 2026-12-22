@@ -364,7 +364,7 @@ impl RunOwner {
                 bus.prune_closed();
             }
         }
-        outstanding
+        outstanding + lock_inner(&self.inner).owned.len()
     }
 }
 
@@ -774,7 +774,7 @@ mod tests {
         let outstanding = owner
             .stop(&registry, Some(&bus), Duration::from_millis(100))
             .await;
-        assert_eq!(outstanding, 0);
+        assert_eq!(outstanding, 1);
         assert!(tokio::time::Instant::now() - start >= Duration::from_millis(100));
         assert_eq!(owner.pending_cleanup(), 1);
         assert_eq!(bus.read().await.subscriber_count("Ping"), 1);
@@ -846,7 +846,7 @@ mod tests {
         let outstanding = owner
             .stop(&registry, Some(&bus), Duration::from_millis(100))
             .await;
-        assert_eq!(outstanding, 0);
+        assert_eq!(outstanding, 1);
         assert!(tokio::time::Instant::now() - start >= Duration::from_millis(100));
         assert_eq!(owner.pending_cleanup(), 1);
         assert!(registry.read().await.get(&id).is_none());
