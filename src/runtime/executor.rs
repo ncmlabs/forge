@@ -4388,6 +4388,13 @@ impl TaskExecutor {
                     }
                 }
 
+                // What did not end is dropped with the set, which aborts it. A
+                // stage inside a synchronous call is abortable but not joinable,
+                // so the flow returns the lowest declared failure instead of
+                // waiting for it; with an owner that stage is one of its tasks
+                // and the stop counts it as outstanding.
+                drop(set);
+
                 if let Some((_, error)) = failure {
                     return Err(error);
                 }
