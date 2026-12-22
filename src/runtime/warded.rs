@@ -482,24 +482,7 @@ impl WardedRuntime {
     /// `.await`, and a task inside a synchronous call must not stall the
     /// supervision loop — nor multiply the bound by the group size.
     async fn stop_agents(&mut self, names: &[String]) {
-        let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
-        for name in names {
-            if let Some(agent) = self.agents.remove(name) {
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&agent.instance_id);
-                self.event_bus
-                    .write()
-                    .await
-                    .unsubscribe_instance(&agent.instance_id);
-                if let Some(owner) = &self.run_owner {
-                    owner.forget_instance(&agent.instance_id);
-                }
-                agent.handle.abort();
-                stopped.push((name.clone(), agent.handle));
-            }
-        }
+        let stopped = self.remove_agents(names).await;
         if stopped.is_empty() {
             return;
         }
@@ -521,6 +504,58 @@ impl WardedRuntime {
                 "[warden] {}: agents {:?} did not all stop within {:?}; continuing \
                  without waiting for them",
                 self.warden.decl.name.node, names, STOP_JOIN_LIMIT,
+            );
+        }
+    }
+
+    /// Remove agents from supervision: unregister, unsubscribe and forget them
+    /// from the owner, then abort their tasks. Returns the aborted handles so
+    /// the caller chooses whether to wait for them.
+    async fn remove_agents(
+        &mut self,
+        names: &[String],
+    ) -> Vec<(String, JoinHandle<Result<(), RuntimeError>>)> {
+        let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
+        for name in names {
+            if let Some(agent) = self.agents.remove(name) {
+                self.instance_registry
+                    .write()
+                    .await
+                    .unregister(&agent.instance_id);
+                self.event_bus
+                    .write()
+                    .await
+                    .unsubscribe_instance(&agent.instance_id);
+                if let Some(owner) = &self.run_owner {
+                    owner.forget_instance(&agent.instance_id);
+                }
+                agent.handle.abort();
+                stopped.push((name.clone(), agent.handle));
+            }
+        }
+        stopped
+    }
+
+    /// Stop every agent on a terminal path. Under a system owner the owner is
+    /// sealed and the agents are aborted and dropped from supervision without
+    /// waiting: the system's single bounded wait and registry/bus sweep cover
+    /// them (#640 decision 16). A standalone warden keeps its bounded
+    /// `STOP_JOIN_LIMIT` wait.
+    async fn stop_agents_terminal(&mut self, names: &[String], label: &str) {
+        if let Some(owner) = self.run_owner.clone() {
+            owner.seal();
+            for name in names {
+                if let Some(agent) = self.agents.remove(name) {
+                    agent.handle.abort();
+                }
+            }
+        } else if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(names))
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "[warden] {}: stop did not finish within {:?}; continuing to return the {} error",
+                self.warden.decl.name.node, STOP_JOIN_LIMIT, label,
             );
         }
     }
@@ -626,15 +661,7 @@ impl WardedRuntime {
                                     | RuntimeError::DuplicateAgentState { .. }
                             ) {
                                 let names: Vec<String> = self.agents.keys().cloned().collect();
-                                if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
-                                    .await
-                                    .is_err()
-                                {
-                                    eprintln!(
-                                        "[warden] {}: stop did not finish within {:?}; continuing to return the storage error",
-                                        self.warden.decl.name.node, STOP_JOIN_LIMIT,
-                                    );
-                                }
+                                self.stop_agents_terminal(&names, "storage").await;
                                 self.update_shared_snapshot().await;
                                 return Err(runtime_err);
                             }
@@ -659,6 +686,17 @@ impl WardedRuntime {
                         }
                         Err(join_err) => {
                             self.forget_finished_instance(&instance_id).await;
+                            // A cancelled join while the owner is stopped is the
+                            // stop, not a crash: no failure signal, no
+                            // `ward_action` trace and no restart (#640 decision 16).
+                            if join_err.is_cancelled()
+                                && self
+                                    .run_owner
+                                    .as_ref()
+                                    .is_some_and(|owner| owner.is_stopped())
+                            {
+                                continue;
+                            }
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
@@ -714,15 +752,7 @@ impl WardedRuntime {
             self.warden.decl.name.node, agent_name,
         );
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
-            .await
-            .is_err()
-        {
-            eprintln!(
-                "[warden] {}: stop did not finish within {:?}; continuing to return the budget error",
-                self.warden.decl.name.node, STOP_JOIN_LIMIT,
-            );
-        }
+        self.stop_agents_terminal(&names, "budget").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
@@ -764,15 +794,7 @@ impl WardedRuntime {
         );
         self.terminal_circuit_breaker = true;
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
-            .await
-            .is_err()
-        {
-            eprintln!(
-                "[warden] {}: stop did not finish within {:?}; continuing to return the retry-limit error",
-                self.warden.decl.name.node, STOP_JOIN_LIMIT,
-            );
-        }
+        self.stop_agents_terminal(&names, "retry-limit").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
