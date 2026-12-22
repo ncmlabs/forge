@@ -172,9 +172,10 @@ impl PoolExecutor {
             );
         }
 
-        // Spawn workers
+        // Spawn workers. A refused call runs neither the strategy nor the
+        // fallback (decision 15).
         let mut join_set = JoinSet::new();
-        self.spawn_workers(&mut join_set, event, &args);
+        self.spawn_workers(&mut join_set, event, &args)?;
 
         // Compute timeout
         let timeout_dur = self
@@ -304,19 +305,25 @@ impl PoolExecutor {
 
     // ── Worker spawning ──────────────────────────────────────────────────────
 
+    /// Spawn the pool's workers, under the run's owner when it has one. A
+    /// refusal aborts the workers already started and is reported so the caller
+    /// runs neither the remaining workers nor a fallback (decision 15).
     fn spawn_workers(
         &self,
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
         event: &str,
         args: &[ConfidentValue],
-    ) {
+    ) -> Result<(), RuntimeError> {
         for _ in 0..self.worker_count {
             match &self.worker_kind {
                 WorkerKind::Task(task_decl) => {
                     let executor = self.task_executor();
                     let decl = task_decl.clone();
                     let args = args.to_vec();
-                    join_set.spawn(async move { executor.call_task(&decl, args).await });
+                    let fut = async move { executor.call_task(&decl, args).await };
+                    if !self.spawn_worker(join_set, fut) {
+                        return Err(self.worker_refused(join_set));
+                    }
                 }
                 WorkerKind::Agent(agent_decl) => {
                     let decl = agent_decl.as_ref().clone();
@@ -326,15 +333,20 @@ impl PoolExecutor {
                     let output = self.output.clone();
                     let stdout_echo = self.stdout_echo;
                     let cost_tracker = self.cost_tracker.clone();
+                    let registry = self.instance_registry.clone();
+                    let owner = self.run_owner.clone();
                     let event = event.to_string();
                     let args = args.to_vec();
-                    join_set.spawn(async move {
-                        let process = AgentProcess::new(
-                            decl, None, providers, tracer, program, None, None, None,
+                    let fut = async move {
+                        let mut process = AgentProcess::new(
+                            decl, None, providers, tracer, program, None, registry, None,
                         )
                         .with_shared_output(output)
                         .with_stdout_echo(stdout_echo)
                         .with_cost_tracker_opt(cost_tracker);
+                        if let Some(owner) = owner {
+                            process = process.with_run_owner(owner);
+                        }
                         let mut params = HashMap::new();
                         for (i, arg) in args.into_iter().enumerate() {
                             params.insert(format!("arg_{}", i), arg);
@@ -343,10 +355,44 @@ impl PoolExecutor {
                             .dispatch(&event, params)
                             .await
                             .map(|opt| opt.unwrap_or(ConfidentValue::deterministic(Value::Unit)))
-                    });
+                    };
+                    if !self.spawn_worker(join_set, fut) {
+                        return Err(self.worker_refused(join_set));
+                    }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Start one worker under the run's owner, or on the runtime when there is
+    /// no owner. `false` means the owner refused it.
+    fn spawn_worker<T: Send + 'static>(
+        &self,
+        join_set: &mut JoinSet<T>,
+        fut: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> bool {
+        match self.run_owner.as_ref() {
+            Some(owner) => owner.try_spawn_in_set(join_set, fut),
+            None => {
+                join_set.spawn(fut);
+                true
+            }
+        }
+    }
+
+    /// The refusal a stopped owner gives: abort what already started, then
+    /// report it (decision 15).
+    fn worker_refused<T: Send + 'static>(&self, join_set: &mut JoinSet<T>) -> RuntimeError {
+        join_set.abort_all();
+        self.refused()
+    }
+
+    fn refused(&self) -> RuntimeError {
+        RuntimeError::PoolError(format!(
+            "pool '{}': refused, the run is stopping",
+            self.decl.name.node
+        ))
     }
 
     /// The executor a pool task runs under: the run's registry and owner when
