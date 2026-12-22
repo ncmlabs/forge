@@ -3,6 +3,7 @@
 // current-thread scheduling. No sleeps order events.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -460,6 +461,74 @@ async fn aborted_wake_cleanup_defers_unregister_and_forget_to_cleanup_task() {
     }
 }
 
+/// Guards: the cleanup guard's deferred task does not forget an instance once
+/// the owner is stopped; the owned id stays for the owner's stop to report.
+/// Fails without this change: the deferred cleanup task forgets the instance
+/// even though the owner is stopped, so `pending_cleanup()` drops to zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_owner_keeps_instance_owned_when_deferred_cleanup_runs() {
+    let program = parse_program(WAKE_AGENT_SRC);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    let blueprint = blueprint_from(&program, "worker", mock_providers(), &tracer);
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(HashMap::from([("worker".to_string(), blueprint)])),
+            registry.clone(),
+            bus,
+            None,
+            None,
+        )
+        .with_run_owner(owner.clone()),
+    );
+    let handle = lifecycle
+        .rehydrate_or_spawn("worker")
+        .await
+        .expect("wake creates worker");
+    let instance_id = handle.instance_id;
+    assert!(owner.owned_instances().contains(&instance_id));
+
+    // Hold the registry write guard so the aborted task's drop guard cannot
+    // unregister directly and must defer to an owner cleanup task.
+    let mut registry_guard = registry.write().await;
+    let aborted = registry_guard.abort_detached();
+    assert_eq!(aborted.len(), 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.cleanup_running() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred cleanup task must be admitted");
+    owner.seal();
+    drop(registry_guard);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.cleanup_running() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred cleanup must finish");
+    assert!(
+        registry.read().await.get(&instance_id).is_none(),
+        "the deferred cleanup must still unregister the instance"
+    );
+    assert_eq!(
+        owner.pending_cleanup(),
+        1,
+        "a stopped owner's cleanup must leave the id for its stop to report"
+    );
+    for handle in aborted {
+        let _ = handle.await;
+    }
+    let outstanding = owner.stop(&registry, None, Duration::from_secs(1)).await;
+    assert_eq!(outstanding, 0);
+}
+
 async fn late_schedule_fire_publishes_nothing(mode: ScheduleMode) {
     let clock = MockClock::new(0);
     let tracer = Tracer::with_capture();
@@ -676,6 +745,85 @@ async fn concurrent_rehydrates_both_admitted_after_registry_contention() {
     .expect("both concurrent rehydrations must be admitted");
     assert!(first.is_ok(), "alpha rehydrate failed: {first:?}");
     assert!(second.is_ok(), "beta rehydrate failed: {second:?}");
+}
+
+/// Guards: wake admissions are serialised through the lifecycle's admission
+/// mutex, so concurrent admissions cannot livelock re-trying the alternating
+/// registry/bus lock order across threads.
+/// Fails without this change: sixteen concurrent admissions under continuous
+/// bus and registry contention can spin without all completing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wake_admissions_do_not_livelock_under_lock_contention() {
+    let mut src = String::from("event WakeDue\n  n: Number\n\n");
+    for i in 0..16 {
+        src.push_str(&format!(
+            "agent a{i}\n  subscribe WakeDue\n  on WakeDue(n: Number)\n    say \"a{i}\"\n\n"
+        ));
+    }
+    let program = parse_program(&src);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    let providers = mock_providers();
+    let mut blueprints = HashMap::new();
+    for i in 0..16 {
+        let name = format!("a{i}");
+        blueprints.insert(
+            name.clone(),
+            blueprint_from(&program, &name, providers.clone(), &tracer),
+        );
+    }
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(blueprints),
+            registry.clone(),
+            bus.clone(),
+            None,
+            None,
+        )
+        .with_run_owner(owner),
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let contention = tokio::spawn({
+        let bus = bus.clone();
+        let registry = registry.clone();
+        let stop = stop.clone();
+        async move {
+            while !stop.load(Ordering::SeqCst) {
+                let bus_guard = bus.write().await;
+                let registry_guard = registry.read().await;
+                tokio::task::yield_now().await;
+                drop(registry_guard);
+                drop(bus_guard);
+            }
+        }
+    });
+
+    let mut tasks = Vec::new();
+    for i in 0..16 {
+        let lifecycle = lifecycle.clone();
+        let name = format!("a{i}");
+        tasks.push(tokio::spawn(async move {
+            lifecycle.rehydrate_or_spawn(&name).await
+        }));
+    }
+    let results = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.expect("admission task join"));
+        }
+        results
+    })
+    .await
+    .expect("concurrent wake admissions must not livelock");
+    stop.store(true, Ordering::SeqCst);
+    contention.await.expect("contention task join");
+    for result in results {
+        assert!(result.is_ok(), "wake admission failed: {result:?}");
+    }
 }
 
 // ── (3) late webhook wakes publish nothing and answer 503 ──────────────────
