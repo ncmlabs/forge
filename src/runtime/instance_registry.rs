@@ -319,6 +319,9 @@ impl InstanceRegistry {
         worktree_branch: Option<String>,
     ) -> Uuid {
         let id = id.unwrap_or_else(Uuid::new_v4);
+        if self.by_id.contains_key(&id) {
+            self.unregister(&id);
+        }
         let info = InstanceInfo {
             instance_id: id,
             agent_name: agent_name.to_string(),
@@ -350,7 +353,9 @@ impl InstanceRegistry {
                 }
             }
             if let Some(ref alias) = info.alias {
-                self.by_alias.remove(alias);
+                if self.by_alias.get(alias) == Some(instance_id) {
+                    self.by_alias.remove(alias);
+                }
             }
         }
     }
@@ -522,6 +527,48 @@ mod tests {
         let info = reg.find_by_alias("worktree_bot").expect("alias lookup");
         assert_eq!(info.instance_id, id);
         assert_eq!(info.worktree_branch.as_deref(), Some("wt"));
+    }
+
+    #[test]
+    fn registering_same_id_twice_keeps_one_entry() {
+        let mut reg = InstanceRegistry::new();
+        let id = Uuid::new_v4();
+        reg.register_with_id(id, "worker", None);
+        reg.register_with_id(id, "worker", None);
+
+        let found = reg.find_by_name("worker");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].instance_id, id);
+        assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn re_registering_id_under_new_name_clears_old_name() {
+        let mut reg = InstanceRegistry::new();
+        let id = Uuid::new_v4();
+        reg.register_with_id(id, "old_name", Some("old_alias"));
+        reg.register_with_id(id, "new_name", Some("new_alias"));
+
+        assert!(reg.find_by_name("old_name").is_empty());
+        assert!(reg.find_by_alias("old_alias").is_none());
+        let found = reg.find_by_name("new_name");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].instance_id, id);
+        assert_eq!(reg.find_by_alias("new_alias").unwrap().instance_id, id);
+    }
+
+    #[test]
+    fn unregistering_id_keeps_alias_owned_by_another_instance() {
+        let mut reg = InstanceRegistry::new();
+        let first = reg.register_with_id(Uuid::new_v4(), "worker", Some("shared"));
+        let second = reg.register_with_id(Uuid::new_v4(), "worker", Some("shared"));
+
+        reg.unregister(&first);
+
+        let found = reg
+            .find_by_alias("shared")
+            .expect("alias still maps to second");
+        assert_eq!(found.instance_id, second);
     }
 
     #[test]
