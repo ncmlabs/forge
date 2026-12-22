@@ -25,6 +25,7 @@ use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::wake_service::{
     BudgetQuery, ScheduleRegistration, WakeService, WakeServiceConfig,
 };
@@ -84,6 +85,8 @@ pub struct SystemRuntime {
     /// callers (HTTP server / correlation driver) must share the same instance
     /// so that rehydrated agents register in one `InstanceRegistry`.
     agent_lifecycle: Option<Arc<AgentLifecycle>>,
+    /// Owns admission, instance ids and tracked tasks for this system run (#613, #640).
+    run_owner: RunOwner,
 }
 
 impl SystemRuntime {
@@ -257,6 +260,7 @@ impl SystemRuntime {
             clock: None,
             budget_query: None,
             agent_lifecycle: None,
+            run_owner: RunOwner::new(),
         })
     }
 
@@ -638,6 +642,7 @@ impl SystemRuntime {
 
         // Spawn supervised agents via warded runtimes
         for warded in &mut self.warded_runtimes {
+            warded.set_run_owner(self.run_owner.clone());
             warded.set_start_gate(start_gate_rx.clone());
             warded.spawn_all().await?;
         }
@@ -971,6 +976,11 @@ impl SystemRuntime {
         )
         .with_lifecycle(lifecycle);
         Some(service.spawn())
+    }
+
+    /// The run owner that tracks this system run's agents and tasks (#613, #640).
+    pub fn run_owner(&self) -> &RunOwner {
+        &self.run_owner
     }
 
     /// Get a reference to the shared event bus.

@@ -21,6 +21,7 @@ use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
 use crate::tracer::Tracer;
 
@@ -89,6 +90,9 @@ pub struct WardedRuntime {
     start_gate: Option<tokio::sync::watch::Receiver<bool>>,
     /// Latched once the retry cap trips so later snapshots keep the terminal state.
     terminal_circuit_breaker: bool,
+    /// Run owner of the enclosing system (#640); `None` — a standalone warden
+    /// keeps its existing behaviour.
+    run_owner: Option<RunOwner>,
 }
 
 impl WardedRuntime {
@@ -164,6 +168,7 @@ impl WardedRuntime {
             shared_snapshots: None,
             start_gate: None,
             terminal_circuit_breaker: false,
+            run_owner: None,
         }
     }
 
@@ -236,6 +241,7 @@ impl WardedRuntime {
             shared_snapshots: None,
             start_gate: None,
             terminal_circuit_breaker: false,
+            run_owner: None,
         }
     }
 
@@ -284,6 +290,12 @@ impl WardedRuntime {
     /// from here, including warden restarts. Call before `spawn_all`.
     pub fn set_run_record(&mut self, record: RunRecord) {
         self.run_record = Some(record);
+    }
+
+    /// Hand the enclosing system's run owner to every agent spawned from here
+    /// (#613, #640). Call before `spawn_all`.
+    pub fn set_run_owner(&mut self, owner: RunOwner) {
+        self.run_owner = Some(owner);
     }
 
     /// Hand the system start gate to every agent spawned from here (#545).
