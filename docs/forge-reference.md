@@ -1283,16 +1283,19 @@ error from any of them fails the run with exit code `1` (#623). An agent
 re-created by a wake is tracked the same way by its system: the system waits
 for it, and its budget or retry-limit error stops the system (#624), and agents
 spawned by pool workers are tracked too (#631). A terminal error — budget
-exhaustion, a retry-limit error or a storage error — stops everything the run
-started: agents, detached children, wake-created agents, pool workers, flow
-stages, timers and commands, inside one 3-second deadline. Work still inside a
-blocking call at that deadline is reported on stderr as outstanding; the stop
-is bounded and never claims such a task has ended. Work arriving after the stop
-is refused: `spawn refused`, `flow refused`, `pool … refused`, `exec refused` /
-`command refused`, webhooks answer `503`, and a schedule fire is skipped (zero
-deliveries, counted as a schedule error like a refused wake). Normal completion
-does not stop the run's wakes. Parallel flow stages are aborted together when
-one fails, and the earliest declared failing stage's error is returned.
+exhaustion or a retry-limit error, or a storage error raised by the run body or
+a supervised or unsupervised system agent (not by a detached child or a pool
+worker) — stops everything the run started: agents, detached children,
+wake-created agents, pool workers, flow stages, timers and commands, inside one
+3-second deadline. Work still inside a blocking call at that deadline is
+reported on stderr as outstanding; the stop is bounded and never claims such a
+task has ended. Work arriving after the stop is refused: `spawn refused`, `flow
+refused`, `pool … refused`, `exec refused`, a foreground `command refused`; a
+background `command` reports `run stopped`. Webhooks answer `503`, and a
+schedule fire is skipped (zero deliveries, counted as a schedule error like a
+refused wake). Normal completion does not stop the run's wakes. Parallel flow
+stages are aborted together when one fails, and the earliest declared failing
+stage's error is returned.
 
 **Limit:** only the direct child process of `command` and `exec` is killed, on
 Unix and Windows. A shell command's grandchildren can survive, so use the argv

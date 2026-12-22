@@ -301,8 +301,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused pool call runs neither a worker nor its fallback.
 - Agent resources are cleaned up on every exit path, including abort before
   first poll, abort mid-handler and panic (#590): timers and background
-  commands are cancelled, a worktree is removed before the stop returns, and
-  exactly one `AgentShutdown` is traced for an armed agent.
+  commands are cancelled, a worktree is removed before the stop returns when
+  removal finishes inside the deadline (otherwise it is reported outstanding),
+  and exactly one `AgentShutdown` is traced for an armed agent.
 - A terminal error now reaches all work a run started — agents, detached
   children, wake-created agents, pool workers, flow stages, timers and
   commands — within the single deadline, and late wakes publish nothing (part
