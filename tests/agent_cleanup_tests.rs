@@ -3,6 +3,7 @@
 // Verifies that timers, background commands, worktrees and shutdown traces are
 // cleaned up on every agent exit path.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -404,4 +405,186 @@ async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
     assert!(handle.await.unwrap_err().is_cancelled());
 
     drop(repo);
+}
+
+// ── Step 3: armed shutdown trace on abort and panic ──────────────────────────
+
+fn shutdown_events(tracer: &Tracer, agent: &str) -> Vec<String> {
+    tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, value)| name == "AgentShutdown" && value["agent"] == agent)
+        .map(|(_, value)| value["reason"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn abort_before_first_poll_traces_one_aborted_shutdown() {
+    let tracer = Tracer::with_capture();
+    let mut agent = AgentProcess::new(
+        agent_with_handlers(
+            "early",
+            vec![],
+            vec![start_handler(vec![reason_say("never")])],
+        ),
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    );
+    agent.arm_for_run();
+
+    let handle = tokio::spawn(async move { agent.run().await });
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    assert!(
+        !tracer
+            .captured_log()
+            .iter()
+            .any(|(name, _)| name == "AgentStarted"),
+        "the aborted task was polled before the abort"
+    );
+    assert_eq!(shutdown_events(&tracer, "early"), vec!["aborted"]);
+}
+
+#[tokio::test]
+async fn abort_mid_handler_traces_one_aborted_shutdown() {
+    let (registry, entered_rx, _release_tx) = gated_registry();
+    let tracer = Tracer::with_capture();
+    let decl = agent_with_handlers("mid", vec![], vec![start_handler(vec![reason_say("hold")])]);
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        registry,
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    );
+    agent.arm_for_run();
+
+    let handle = tokio::spawn(async move { agent.run().await });
+    entered_rx
+        .await
+        .expect("handler never reached the gated provider");
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .any(|(name, value)| name == "HandlerStarted" && value["agent"] == "mid"),
+        "the handler did not start before the abort"
+    );
+
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    assert_eq!(shutdown_events(&tracer, "mid"), vec!["aborted"]);
+}
+
+#[tokio::test]
+async fn normal_retire_traces_one_shutdown() {
+    let tracer = Tracer::with_capture();
+    let mut agent = AgentProcess::new(
+        agent_with_handlers("retirer", vec![], vec![start_handler(vec![retire_self()])]),
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    );
+
+    assert!(agent.run().await.is_ok());
+    drop(agent);
+    assert_eq!(shutdown_events(&tracer, "retirer"), vec!["retire"]);
+}
+
+#[tokio::test]
+async fn dispatch_only_use_traces_no_shutdown() {
+    let tracer = Tracer::with_capture();
+    let handler = spanned(OnHandler {
+        event: spanned("greet".into()),
+        params: vec![],
+        payload_type: None,
+        requires: vec![],
+        body: vec![spanned(Stmt::Give(
+            spanned(Expr::Template(vec![spanned(TemplatePart::Text(
+                "ok".into(),
+            ))])),
+            vec![],
+        ))],
+    });
+    let agent = AgentProcess::new(
+        agent_with_handlers("dispatcher", vec![], vec![handler]),
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    );
+
+    agent.dispatch("greet", HashMap::new()).await.unwrap();
+    drop(agent);
+    assert!(shutdown_events(&tracer, "dispatcher").is_empty());
+}
+
+struct PanicProvider {
+    inner: MockProvider,
+}
+
+#[async_trait]
+impl LLMProvider for PanicProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        panic!("provider panic");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_handler_traces_one_panic_shutdown() {
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(PanicProvider {
+            inner: MockProvider::new("mock"),
+        }),
+    );
+    let tracer = Tracer::with_capture();
+    let decl = agent_with_handlers(
+        "panicker",
+        vec![],
+        vec![start_handler(vec![reason_say("boom")])],
+    );
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        Arc::new(registry),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    );
+    agent.arm_for_run();
+
+    let handle = tokio::spawn(async move { agent.run().await });
+    assert!(handle.await.unwrap_err().is_panic());
+    assert_eq!(shutdown_events(&tracer, "panicker"), vec!["panic"]);
 }

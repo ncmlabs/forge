@@ -432,11 +432,25 @@ pub struct AgentProcess {
     live_claim: Option<LiveStateClaim>,
     /// Run owner that tracks blocking cleanup work for this agent (#613, #637).
     run_owner: Option<RunOwner>,
+    /// True once this process was committed to a run task (#590, #637).
+    armed_for_run: bool,
+    /// True once `shutdown()` traced this process's orderly shutdown.
+    shutdown_traced: bool,
 }
 
 impl Drop for AgentProcess {
     fn drop(&mut self) {
         self.cleanup_resources();
+        if self.armed_for_run && !self.shutdown_traced {
+            let reason = if std::thread::panicking() {
+                "panic"
+            } else {
+                "aborted"
+            };
+            if let Some(t) = self.executor.tracer() {
+                t.agent_shutdown(&self.decl.name.node, reason);
+            }
+        }
     }
 }
 
@@ -658,6 +672,8 @@ impl AgentProcess {
             startup_error,
             live_claim: None,
             run_owner: None,
+            armed_for_run: false,
+            shutdown_traced: false,
         }
     }
 
@@ -790,6 +806,12 @@ impl AgentProcess {
     pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
         self.run_owner = Some(owner);
         self
+    }
+
+    /// Mark this process as committed to a run task so an abort or panic
+    /// traces one `AgentShutdown` from `Drop` (#590, #637).
+    pub fn arm_for_run(&mut self) {
+        self.armed_for_run = true;
     }
 
     /// Get a reference to the shared context.
@@ -1185,6 +1207,7 @@ impl AgentProcess {
     /// events, dispatch to handlers, and drain emitted events back through the bus.
     /// Returns when all event channels are closed.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
+        self.arm_for_run();
         if let Some(err) = self.startup_error.take() {
             self.cleanup_resources();
             return Err(err);
@@ -1381,6 +1404,7 @@ impl AgentProcess {
     /// handler, error, closed channel — goes through here, so no path forgets
     /// to publish pending emits and unsubscribe.
     async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
+        self.shutdown_traced = true;
         self.drain_event_sink().await?;
         self.event_inbox = None;
         if let Some(bus) = self.event_bus.clone() {
