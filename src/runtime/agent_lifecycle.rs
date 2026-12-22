@@ -33,6 +33,7 @@ use crate::runtime::event_bus::SharedEventBus;
 use crate::runtime::executor::RuntimeError;
 use crate::runtime::instance_registry::{detached_terminal, SharedInstanceRegistry};
 use crate::runtime::storage::SharedStorage;
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::warded::AgentBlueprint;
 
 /// Result of a `rehydrate_or_spawn` call.
@@ -76,6 +77,9 @@ pub struct AgentLifecycle {
     max_agents: Option<usize>,
     /// Set once the owning system has stopped; a later wake must not spawn.
     terminated: Arc<AtomicBool>,
+    /// The owning run's owner, when this lifecycle belongs to a run (#641).
+    /// A stopped owner also terminates the lifecycle.
+    run_owner: Option<RunOwner>,
     /// The owning run's shared cost tracker (#602): a wake-created agent's LLM
     /// calls count against the same budget as the rest of the run.
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
@@ -138,8 +142,16 @@ impl AgentLifecycle {
             storage,
             max_agents,
             terminated: Arc::new(AtomicBool::new(false)),
+            run_owner: None,
             cost_tracker: None,
         }
+    }
+
+    /// Attach the owning run's owner (#641). A stopped owner terminates the
+    /// lifecycle and wake-created agents are admitted and tracked by it.
+    pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.run_owner = Some(owner);
+        self
     }
 
     /// Share the owning run's cost tracker with wake-created agents (#602).
@@ -156,6 +168,7 @@ impl AgentLifecycle {
     /// True once the owning system has terminated.
     pub fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
+            || self.run_owner.as_ref().is_some_and(RunOwner::is_stopped)
     }
 
     /// If a live instance of the agent bound to `alias` exists in the

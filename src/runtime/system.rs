@@ -282,7 +282,8 @@ impl SystemRuntime {
             self.event_bus.clone(),
             self.storage.clone(),
             self.max_agents,
-        );
+        )
+        .with_run_owner(self.run_owner.clone());
         if let Some(tracker) = self
             .run_record
             .as_ref()
