@@ -52,16 +52,18 @@ cleaned up on every exit, including abort (#590).
 
 ## Slices (disjoint files)
 
-Order: 1, then 2, then 3 and 5 in parallel, then 4, then 6. Integration branch
+Order: 1, then 2, then 4, then 3 and 5 in parallel, then 6. (Revised: the pool and system
+slices need the executor to carry the owner, which slice 4 adds. The two `PoolExecutor::new` call
+sites in `executor.rs` therefore move from slice 4 to slice 3.) Integration branch
 `feature/613-run-ownership`.
 
 | # | Risk | Depends | Owns | Contract |
 |---|---|---|---|---|
 | 1 Run owner | high | — | `src/runtime/task_owner.rs` (new), `src/runtime/mod.rs`, `src/runtime/instance_registry.rs` | `RunOwner`: admission states `Open / ClosedNormal / Stopped`, owned instance ids, tracked tasks (async and blocking) with a drop guard that removes its own entry, `stop(registry, bus, deadline) -> outstanding`. Stop order: set flag, abort, unregister and unsubscribe owned ids, wait, prune. Two owners on one registry do not affect each other. Registry: register-with-id; `unregister` forgets the owned id. Existing detached API keeps working until callers migrate |
 | 2 Resource cleanup (#590), run as two parts with disjoint files: A subprocesses and timers, B agent | high | 1 | A: `src/runtime/command_manager.rs`, `src/runtime/timer_engine.rs`, `src/runtime/skill_executor.rs`. B: `src/runtime/agent.rs`, `tests/agent_cleanup_tests.rs` | Decisions 8, 13, 14. `CommandManager` takes the `Command` (not a spawned child), tracks its tasks under the owner and has `Drop`. Timers keep an abort handle and use a biased select. A synchronous subscribe variant for decision 6. Cleanup order: timers, commands, worktree |
-| 3 Pool wiring (#631) | low | 1, 2 | `src/runtime/pool.rs` | Task workers, agent workers and the fallback executor receive the run's registry and owner; decision 15. Winner, timeout, fallback and budget behaviour otherwise unchanged. A pool worker does not subscribe itself to the bus |
-| 4 Executor | high | 1, 2, 3 | `src/runtime/executor.rs`, `tests/adoption_fn_main_terminal_tests.rs` | `run` creates the owner and shuts down its own command manager on a terminal stop. Detached **and inline** spawns follow decisions 5 and 6; an inline instance stays registered on normal exit. Flow stages in a `JoinSet` under the owner, wave order kept, decision 15. `command` and `exec` through the slice-2 helper. Correlation emit follows decision 7, including a stop after a successful rehydrate. Worktree guard from creation. Owner passed at both `PoolExecutor::new` sites |
-| 5 System and wardens | high | 1, 2 | `src/runtime/system.rs`, `src/runtime/warded.rs` | `start` creates the owner. Unsupervised agents, warded runtimes and managed agents follow decisions 5 and 6. Decisions 12 and 16. A cancelled join during stop is not a crash and traces no `ward_action`. Restarts and the `after N` ladder do not seal the run. A warded runtime never stops the owner it runs under |
+| 3 Pool wiring (#631) | low | 1, 2, 4 | `src/runtime/pool.rs`, and the two `PoolExecutor::new` call sites in `src/runtime/executor.rs` | Task workers, agent workers and the fallback executor receive the run's registry and owner; decision 15. Winner, timeout, fallback and budget behaviour otherwise unchanged. A pool worker does not subscribe itself to the bus |
+| 4 Executor | high | 1, 2 | `src/runtime/executor.rs`, `tests/adoption_fn_main_terminal_tests.rs` | `run` creates the owner and shuts down its own command manager on a terminal stop. Detached **and inline** spawns follow decisions 5 and 6; an inline instance stays registered on normal exit. Flow stages in a `JoinSet` under the owner, wave order kept, decision 15. `command` and `exec` through the slice-2 helper. Correlation emit follows decision 7, including a stop after a successful rehydrate. Worktree guard from creation |
+| 5 System and wardens | high | 1, 2, 4 | `src/runtime/system.rs`, `src/runtime/warded.rs` | `start` creates the owner. Unsupervised agents, warded runtimes and managed agents follow decisions 5 and 6. Decisions 12 and 16. A cancelled join during stop is not a crash and traces no `ward_action`. Restarts and the `after N` ladder do not seal the run. A warded runtime never stops the owner it runs under |
 | 6 Wakes and acceptance | high | 1, 2, 4, 5 | `src/runtime/agent_lifecycle.rs`, `src/runtime/wake_service.rs`, `src/runtime/http_server.rs`, `tests/adoption_owner_stop_tests.rs` (new), `tests/fixtures/adoption/owner/` (new), `docs/forge-reference.md`, `CHANGELOG.md` | Wake creation follows decisions 5 and 6; decision 7 on schedule (both modes) and webhook (both modes) paths; catch-up part of decision 16; the cleanup guard starts no task once the owner is stopped. Cross-slice acceptance suite below. The reference documents the direct-child limit on unix and Windows and recommends argv-form `command` where termination matters. #613 stays open on #643 |
 
 One existing assertion changes: `tests/adoption_fn_main_terminal_tests.rs` (near line 1053) expects
@@ -117,7 +119,8 @@ aborted agent; no false crash trace. III and IV: no accounting or purity change.
 
 Both supports returned blockers with concrete failure scenarios; I confirmed each against the code
 at a3fec69 and accepted all of them. They changed decisions 2, 6, 7 and 8 and added 12 to 16.
-Nothing was rejected, so no blocker is open. Accepted notes: unbiased timer select, the cleanup
+Nothing was rejected, so no blocker is open. Known limit recorded at the slice 2 audit: a skill subprocess is killed when its task is aborted,
+but the run does not wait for its exit. Accepted notes: unbiased timer select, the cleanup
 guard's fallback spawn, bounded owner memory under `forge serve`, and the invalid multi-filter
 `cargo test` command.
 
