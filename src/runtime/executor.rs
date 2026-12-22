@@ -167,6 +167,31 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The error a `spawn` returns when the run it would join is already stopping
+/// (#639).
+fn spawn_refused() -> RuntimeError {
+    RuntimeError::FlowError("spawn refused: the run is stopping".into())
+}
+
+/// Removes the worktree of a spawn that never handed it to a child process
+/// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
+/// whose `Drop` then owns the removal.
+struct WorktreeGuard(Option<String>);
+
+impl WorktreeGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        if let Some(branch) = self.0.take() {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
+    }
+}
+
 /// The observable record of one `forge run` (#550): the shared `say` buffer,
 /// the stdout echo flag and the run's cost tracker. `TaskExecutor::run` hands
 /// it to a system's runtime so its agents write into the same record as
@@ -1915,6 +1940,13 @@ impl TaskExecutor {
                 }
 
                 Stmt::Spawn(spawn) => {
+                    // The run may already be stopping: refuse before any side
+                    // effect — no worktree, no state claim, no registration (#639).
+                    let owner = self.run_owner.clone();
+                    if owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
+                        return Err(spawn_refused());
+                    }
+
                     // 1. Find agent declaration by template name
                     let template_name = &spawn.template.node;
                     let mut agent_decl: Option<AgentDecl> = None;
@@ -2000,6 +2032,7 @@ impl TaskExecutor {
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
                     let mut isolate_branch: Option<String> = None;
                     let mut isolate_dir: Option<std::path::PathBuf> = None;
+                    let mut worktree_guard = WorktreeGuard(None);
 
                     for opt in &spawn.options {
                         match &opt.node {
@@ -2042,6 +2075,7 @@ impl TaskExecutor {
                                     .map_err(|e| {
                                         RuntimeError::FlowError(format!("isolate: {}", e))
                                     })?;
+                                worktree_guard = WorktreeGuard(Some(branch.clone()));
                                 isolate_branch = Some(branch);
                                 isolate_dir = Some(dir);
                             }
@@ -2084,6 +2118,25 @@ impl TaskExecutor {
                         self.instance_registry.clone(),
                         inherited_ks,
                     );
+                    // The worktree reaches the child before its startup error is
+                    // read, so a process that fails startup still owns it and
+                    // removes it on drop (#639).
+                    if let Some(dir) = isolate_dir {
+                        child_process = child_process.with_working_dir(dir);
+                    }
+                    if let Some(ref branch) = isolate_branch {
+                        child_process = child_process.with_worktree_branch(branch.clone());
+                    }
+                    worktree_guard.disarm();
+                    // Identity before subscription (plan decision 5): the child
+                    // is admitted under the id the run owner and the bus both
+                    // know (#639).
+                    let instance_id = uuid::Uuid::new_v4();
+                    if let Some(ref owner) = owner {
+                        child_process = child_process
+                            .with_instance_id(instance_id)
+                            .with_run_owner(owner.clone());
+                    }
                     if let Some(claim) = live_claim {
                         child_process = child_process.with_live_claim(claim);
                     }
@@ -2132,14 +2185,6 @@ impl TaskExecutor {
                         let child_ctx = child_process.context();
                         let mut ctx = child_ctx.lock().unwrap();
                         ctx.memory.set(&field, val);
-                    }
-
-                    // 7. Apply sandbox isolation (issue #194)
-                    if let Some(dir) = isolate_dir {
-                        child_process = child_process.with_working_dir(dir);
-                    }
-                    if let Some(ref branch) = isolate_branch {
-                        child_process = child_process.with_worktree_branch(branch.clone());
                     }
 
                     // 8. Wire event bus
