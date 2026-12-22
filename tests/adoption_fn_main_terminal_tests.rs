@@ -9,7 +9,7 @@
 // and provider gates; timeouts only detect a hang.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,6 +26,8 @@ use forge::llm::{
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+use forge::runtime::storage::ForgeStorage;
+use forge::runtime::task_owner::RunOwner;
 use forge::tracer::Tracer;
 use tokio::sync::{mpsc, Notify};
 
@@ -1081,5 +1083,382 @@ async fn a_registered_child_instance_always_has_a_spawned_task() {
     assert!(
         !lines.iter().any(|line| line == "leaf-ran-after-stop"),
         "a child spawned during the stop was left running: {lines:?}"
+    );
+}
+
+// ── (j) a spawn that reaches admission after the stop began is refused ──────
+
+/// `fn main` -> `boss` (inline) -> `parent` and `failer` (detached). `parent`
+/// parks inside its provider call; `failer` crosses the budget when released,
+/// which starts the run's terminal stop. The park is a synchronous section
+/// inside the parent's poll, so the abort cannot end the task before the parent
+/// reaches its `spawn child` statement — the only way a spawner is still alive
+/// once the owner is sealed (plan decision 3). That statement must refuse it:
+/// nothing registered, nothing subscribed, nothing started.
+const FN_MAIN_POLL_HELD_PARENT: &str = r#"use
+  llm.reason
+
+event Never
+  n: Number
+
+agent child
+  subscribe Never
+  on start
+    say "child-ran"
+
+agent failer
+  on start
+    result = reason "failer probe"
+    say "failer-finished"
+
+agent parent
+  on start
+    result = reason "parent probe"
+    spawn child as "c"
+    say "parent-spawned"
+
+agent boss
+  on start
+    spawn parent as "p"
+    spawn failer as "f"
+    say "boss-finished"
+
+fn main
+  spawn boss as "b"
+  say "main-finished"
+"#;
+
+/// Holds the parent inside its current poll on a std channel the test releases,
+/// and gates the failer's budget-crossing call on a `Notify`.
+struct PollHeldProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    park: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    failer_release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for PollHeldProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let label = if req.prompt.contains("parent probe") {
+            "parent"
+        } else if req.prompt.contains("failer probe") {
+            "failer"
+        } else {
+            "other"
+        };
+        let _ = self.started.send(label.to_string());
+        match label {
+            // The parent's call is already admitted and costs nothing, so it
+            // returns normally once released even though the budget is spent.
+            "parent" => {
+                let _ = self.park.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                Ok(response(&self.name, "held answer", 0.0))
+            }
+            "failer" => {
+                self.failer_release.notified().await;
+                Ok(response(&self.name, "budget answer", 2.0))
+            }
+            _ => Ok(response(&self.name, "free answer", 0.0)),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_spawned_after_the_terminal_stop_began_is_refused() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let (park_tx, park_rx) = std::sync::mpsc::channel();
+    let failer_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(PollHeldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            park: std::sync::Mutex::new(park_rx),
+            failer_release: failer_release.clone(),
+        }),
+    );
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_POLL_HELD_PARENT),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_cost_tracker(CostTracker::new(Some(0.001), 100))
+    .with_instance_registry(registry.clone())
+    .with_event_bus(bus.clone())
+    .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            // Wait until the parent is inside its provider call, then cross the
+            // budget. The parent stays inside its poll until the owner is
+            // sealed: releasing it earlier would let it spawn before the stop.
+            loop {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("the parent must reach its provider");
+                if label == "parent" {
+                    break;
+                }
+            }
+            failer_release.notify_one();
+            while !owner.is_stopped() {
+                tokio::task::yield_now().await;
+            }
+            park_tx.send(()).expect("the parent is parked");
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the descendant's budget error must end the run");
+
+    let err = outcome.expect_err("the descendant's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    // The refusal left nothing behind: no instance, no subscription, no output.
+    let instances = registry.read().await.find_all();
+    assert!(
+        instances.is_empty(),
+        "the stopped run left instances registered: {instances:?}"
+    );
+    let subscriptions = bus.read().await.subscription_info();
+    assert!(
+        subscriptions.is_empty(),
+        "the refused child left a subscription: {subscriptions:?}"
+    );
+    let lines = executor.outputs();
+    assert!(
+        !lines.iter().any(|line| line == "child-ran"),
+        "the refused child ran: {lines:?}"
+    );
+
+    // The parent got past its park and into the spawn statement: its handler
+    // ended in an error, and the refusal is the only error it can meet there.
+    let parent_failed = tracer.captured_log().iter().any(|(name, value)| {
+        name == "HandlerCompleted"
+            && value["agent"].as_str() == Some("parent")
+            && value["status"].as_str() == Some("error")
+    });
+    assert!(
+        parent_failed,
+        "the parent's handler must end at the refused spawn"
+    );
+}
+
+// ── (k) a terminal stop leaves no instance and no subscription ──────────────
+
+/// The `FN_MAIN_PARENT_ALIVE` shape with an event bus attached: the inline
+/// parent is subscribed and registered, its detached child fails the run, and
+/// after the stop neither the parent nor the child is registered or subscribed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_stop_leaves_no_instance_or_subscription_for_the_run() {
+    let tracer = Tracer::with_capture();
+    let GatedRun {
+        executor,
+        calls,
+        started: mut started_rx,
+        release,
+        tracker,
+        crossed_after_body: _,
+    } = gated_executor(FN_MAIN_PARENT_ALIVE, 2.0, Some(0.001), &tracer);
+    let tracker = tracker.expect("a budget was configured");
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let executor = executor
+        .with_instance_registry(registry.clone())
+        .with_event_bus(bus.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let release_worker = async {
+            let label = started_rx
+                .recv()
+                .await
+                .expect("the detached worker must reach the provider");
+            assert_eq!(label, "mock");
+            // While the run is live the inline parent is registered and
+            // subscribed: the empty assertions after the stop are not vacuous.
+            assert!(
+                registry.read().await.find_by_alias("p").is_some(),
+                "the inline parent must be registered while the run is live"
+            );
+            let live = bus.read().await.subscription_info();
+            assert!(
+                live.iter().any(|info| info.agent_id == "parent"),
+                "the inline parent must be subscribed while the run is live: {live:?}"
+            );
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(executor.run(), release_worker);
+        result
+    })
+    .await
+    .expect("the run must stop on the worker's budget error");
+
+    let err = outcome.expect_err("the worker's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "only the worker calls");
+    assert!(
+        tracker.summary().total_cost_usd > 0.0,
+        "the worker's call must be charged"
+    );
+
+    let instances = registry.read().await.find_all();
+    assert!(
+        instances.is_empty(),
+        "the stopped run left instances registered: {instances:?}"
+    );
+    let subscriptions = bus.read().await.subscription_info();
+    assert!(
+        subscriptions.is_empty(),
+        "the stopped run left subscriptions: {subscriptions:?}"
+    );
+}
+
+// ── (l) a failed startup after worktree creation leaves no worktree ─────────
+
+/// A real git repository entered as the process working directory:
+/// `sandbox::create_worktree` runs `git worktree add` relative to the current
+/// directory. The lock serialises tests that move the process cwd.
+static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+struct TempRepo {
+    path: PathBuf,
+    old_cwd: PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+impl TempRepo {
+    fn new() -> Self {
+        let lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_cwd = std::env::current_dir().expect("current directory");
+        let id = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
+        let raw =
+            std::env::temp_dir().join(format!("forge-639-worktree-{}-{}", std::process::id(), id));
+        std::fs::create_dir_all(&raw).expect("create temp repo dir");
+        let path = std::fs::canonicalize(&raw).expect("canonicalize temp repo dir");
+        std::env::set_current_dir(&path).expect("enter temp repo dir");
+        let repo = Self {
+            path,
+            old_cwd,
+            _lock: lock,
+        };
+        run_git(&repo.path, &["init", "-q"]);
+        run_git(
+            &repo.path,
+            &["config", "user.email", "forge-test@example.invalid"],
+        );
+        run_git(&repo.path, &["config", "user.name", "forge test"]);
+        std::fs::write(repo.path.join("seed.txt"), "seed\n").expect("write seed file");
+        run_git(&repo.path, &["add", "seed.txt"]);
+        run_git(&repo.path, &["commit", "-q", "-m", "seed"]);
+        repo
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.old_cwd);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+const FN_MAIN_ISOLATE_FAILS: &str = r#"agent child
+  on start
+    say "child-ran"
+
+fn main
+  spawn child as "c"
+      isolate worktree "feature/639-failed-startup"
+  say "main-finished"
+"#;
+
+/// Corrupt stored memory makes the child's startup fail inside the spawn
+/// statement, after `create_worktree` succeeded. The child process owns the
+/// worktree by then, so its drop has to remove it before `run()` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_startup_after_worktree_creation_leaves_no_worktree() {
+    let repo = TempRepo::new();
+    let branch = "feature/639-failed-startup";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(
+        !worktree.exists(),
+        "the worktree must not exist before the run"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_path = dir.path().join("store.redb");
+    {
+        let storage = ForgeStorage::open(&store_path).expect("open store");
+        storage
+            .store("agent:child:memory", "{ not memory json")
+            .expect("seed corrupt memory");
+    }
+    let storage = Arc::new(ForgeStorage::open(&store_path).expect("reopen store"));
+
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_ISOLATE_FAILS),
+        pop_providers(),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry)
+    .with_storage(storage);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), executor.run())
+        .await
+        .expect("the run must not hang on the child's startup error");
+    let err = outcome.expect_err("a child whose startup fails must fail the spawn");
+    assert!(
+        matches!(err, RuntimeError::Storage { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !worktree.exists(),
+        "a startup failure after worktree creation left {} behind",
+        worktree.display()
     );
 }
