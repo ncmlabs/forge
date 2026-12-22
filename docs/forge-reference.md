@@ -2898,6 +2898,8 @@ task watch_once
 
 Background `status()` and `output()` confidence follow the process outcome, like foreground `command`, at both record and field level: 0.9 when the process completed successfully, 0.3 when it failed, was cancelled or timed out, and 0.5 while it is still running. A background `command` still running when `fn main` completes is ended with the run; a successful run waits for its cleanup (worktree removal, command reaping) before returning, and stop warnings count outstanding tasks and still-owned instances.
 
+When a run stops, only the direct child process of `command` and `exec` is killed; see the run-ownership notes under Run Budget in §6 for the shell-grandchildren limit.
+
 ### Deterministic Gate (E150)
 
 A command result is **unchecked** until the body dispatches it. Using `result.stdout` / `result.stderr` in `give` (including its `with key: value` metadata), in an `is` task body, in an `on fail: give`, in an `emit` argument, in a `memory` assignment or index, in a `reason` / `classify` prompt, or as a task/function/flow argument before the body gates the direct result is error **E150**: ``command result 'result' (line 4, column 9) used before checking 'result.success'``. Pending tokens follow fields, templates, constructors, collections, pipe `_pipe`, loop bindings and match patterns; `Historical` tokens produced in earlier loop iterations are never cleared by a gate and are reported as `from an earlier loop iteration`. The rule makes the #431 failure mode impossible -- an oracle verdict cannot reinterpret a failed command as success.
