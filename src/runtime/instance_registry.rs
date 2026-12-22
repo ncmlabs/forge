@@ -250,7 +250,12 @@ impl InstanceRegistry {
 
     /// Register a new agent instance with an optional alias. Returns the generated instance ID.
     pub fn register(&mut self, agent_name: &str, alias: Option<&str>) -> Uuid {
-        self.register_inner(agent_name, alias, None)
+        self.register_inner(None, agent_name, alias, None)
+    }
+
+    /// Register an agent instance under a caller-supplied ID.
+    pub fn register_with_id(&mut self, id: Uuid, agent_name: &str, alias: Option<&str>) -> Uuid {
+        self.register_inner(Some(id), agent_name, alias, None)
     }
 
     /// Register a new agent instance with a shared AgentContext for deep introspection.
@@ -260,7 +265,18 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Arc<Mutex<AgentContext>>,
     ) -> Uuid {
-        self.register_inner(agent_name, alias, Some(context))
+        self.register_inner(None, agent_name, alias, Some(context))
+    }
+
+    /// Register an agent instance under a caller-supplied ID with a shared context.
+    pub fn register_with_id_with_context(
+        &mut self,
+        id: Uuid,
+        agent_name: &str,
+        alias: Option<&str>,
+        context: Arc<Mutex<AgentContext>>,
+    ) -> Uuid {
+        self.register_inner(Some(id), agent_name, alias, Some(context))
     }
 
     /// Register a new agent instance with worktree branch for sandbox isolation (issue #194).
@@ -270,26 +286,42 @@ impl InstanceRegistry {
         alias: Option<&str>,
         worktree_branch: Option<String>,
     ) -> Uuid {
-        self.register_full(agent_name, alias, None, worktree_branch)
+        self.register_full(None, agent_name, alias, None, worktree_branch)
+    }
+
+    /// Register an agent instance under a caller-supplied ID with a worktree branch.
+    pub fn register_with_id_with_worktree(
+        &mut self,
+        id: Uuid,
+        agent_name: &str,
+        alias: Option<&str>,
+        worktree_branch: Option<String>,
+    ) -> Uuid {
+        self.register_full(Some(id), agent_name, alias, None, worktree_branch)
     }
 
     fn register_inner(
         &mut self,
+        id: Option<Uuid>,
         agent_name: &str,
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
     ) -> Uuid {
-        self.register_full(agent_name, alias, context, None)
+        self.register_full(id, agent_name, alias, context, None)
     }
 
     fn register_full(
         &mut self,
+        id: Option<Uuid>,
         agent_name: &str,
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
         worktree_branch: Option<String>,
     ) -> Uuid {
-        let id = Uuid::new_v4();
+        let id = id.unwrap_or_else(Uuid::new_v4);
+        if self.by_id.contains_key(&id) {
+            self.unregister(&id);
+        }
         let info = InstanceInfo {
             instance_id: id,
             agent_name: agent_name.to_string(),
@@ -321,7 +353,9 @@ impl InstanceRegistry {
                 }
             }
             if let Some(ref alias) = info.alias {
-                self.by_alias.remove(alias);
+                if self.by_alias.get(alias) == Some(instance_id) {
+                    self.by_alias.remove(alias);
+                }
             }
         }
     }
@@ -461,6 +495,80 @@ mod tests {
         let info = found.unwrap();
         assert_eq!(info.instance_id, id);
         assert_eq!(info.alias.as_deref(), Some("room_42_bot"));
+    }
+
+    #[test]
+    fn register_with_id_stores_given_id_and_alias_lookup_finds_it() {
+        let mut reg = InstanceRegistry::new();
+        let id = Uuid::new_v4();
+        let returned = reg.register_with_id(id, "worker", Some("given_id_bot"));
+
+        assert_eq!(returned, id);
+        let info = reg.get(&id).expect("stored under given id");
+        assert_eq!(info.instance_id, id);
+        assert_eq!(info.agent_name, "worker");
+
+        let by_alias = reg.find_by_alias("given_id_bot").expect("alias lookup");
+        assert_eq!(by_alias.instance_id, id);
+    }
+
+    #[test]
+    fn register_with_id_with_worktree_stores_given_id() {
+        let mut reg = InstanceRegistry::new();
+        let id = Uuid::new_v4();
+        let returned = reg.register_with_id_with_worktree(
+            id,
+            "worker",
+            Some("worktree_bot"),
+            Some("wt".into()),
+        );
+
+        assert_eq!(returned, id);
+        let info = reg.find_by_alias("worktree_bot").expect("alias lookup");
+        assert_eq!(info.instance_id, id);
+        assert_eq!(info.worktree_branch.as_deref(), Some("wt"));
+    }
+
+    #[test]
+    fn registering_same_id_twice_keeps_one_entry() {
+        let mut reg = InstanceRegistry::new();
+        let id = Uuid::new_v4();
+        reg.register_with_id(id, "worker", None);
+        reg.register_with_id(id, "worker", None);
+
+        let found = reg.find_by_name("worker");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].instance_id, id);
+        assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn re_registering_id_under_new_name_clears_old_name() {
+        let mut reg = InstanceRegistry::new();
+        let id = Uuid::new_v4();
+        reg.register_with_id(id, "old_name", Some("old_alias"));
+        reg.register_with_id(id, "new_name", Some("new_alias"));
+
+        assert!(reg.find_by_name("old_name").is_empty());
+        assert!(reg.find_by_alias("old_alias").is_none());
+        let found = reg.find_by_name("new_name");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].instance_id, id);
+        assert_eq!(reg.find_by_alias("new_alias").unwrap().instance_id, id);
+    }
+
+    #[test]
+    fn unregistering_id_keeps_alias_owned_by_another_instance() {
+        let mut reg = InstanceRegistry::new();
+        let first = reg.register_with_id(Uuid::new_v4(), "worker", Some("shared"));
+        let second = reg.register_with_id(Uuid::new_v4(), "worker", Some("shared"));
+
+        reg.unregister(&first);
+
+        let found = reg
+            .find_by_alias("shared")
+            .expect("alias still maps to second");
+        assert_eq!(found.instance_id, second);
     }
 
     #[test]

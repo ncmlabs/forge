@@ -30,6 +30,7 @@ pub mod storage;
 pub mod structured_parse;
 pub mod system;
 pub mod task_history_aggregator;
+pub mod task_owner;
 pub mod timer_engine;
 pub mod type_registry;
 pub mod vector_index;
