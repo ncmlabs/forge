@@ -5,6 +5,7 @@
 // output lines into shared buffers that agents can poll via command.output().
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -67,6 +69,7 @@ pub struct CommandManager {
     processes: HashMap<HandleId, Arc<Mutex<ProcessState>>>,
     /// Senders to request kill from the watcher task.
     kill_senders: HashMap<HandleId, oneshot::Sender<()>>,
+    owner: Option<RunOwner>,
 }
 
 impl Default for CommandManager {
@@ -80,6 +83,20 @@ impl CommandManager {
         Self {
             processes: HashMap::new(),
             kill_senders: HashMap::new(),
+            owner: None,
+        }
+    }
+
+    pub fn with_owner(mut self, owner: RunOwner) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    fn spawn_task<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static) {
+        if let Some(ref owner) = self.owner {
+            let _ = owner.spawn_cleanup(fut);
+        } else {
+            tokio::spawn(fut);
         }
     }
 
@@ -123,7 +140,7 @@ impl CommandManager {
 
         // Spawn stdout reader task
         let state_for_stdout = Arc::clone(&state);
-        tokio::spawn(async move {
+        self.spawn_task(async move {
             let reader = BufReader::new(child_stdout);
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -133,7 +150,7 @@ impl CommandManager {
 
         // Spawn stderr reader task
         let state_for_stderr = Arc::clone(&state);
-        tokio::spawn(async move {
+        self.spawn_task(async move {
             let reader = BufReader::new(child_stderr);
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -145,7 +162,7 @@ impl CommandManager {
         let state_for_wait = Arc::clone(&state);
         let timeout_dur = timeout;
         let handle_for_trace = handle_id.clone();
-        tokio::spawn(async move {
+        self.spawn_task(async move {
             let start = std::time::Instant::now();
 
             // Create a future that sleeps for the timeout duration, or never
@@ -335,6 +352,12 @@ impl CommandManager {
     }
 }
 
+impl Drop for CommandManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
 // ── Tests (issue #507 — confidence follows exit status) ──────────────────────
 
 #[cfg(test)]
@@ -478,5 +501,40 @@ mod tests {
             record_fields(&output)["complete"].value,
             Value::Bool(true)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_manager_kills_child_before_owner_stop_returns() {
+        use tokio::sync::RwLock;
+
+        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        let mut mgr = CommandManager::new().with_owner(owner.clone());
+
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg("exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("child pid") as i32;
+        let _handle = mgr
+            .spawn_background(child, "sh -c 'exec sleep 600'".to_string(), None, None)
+            .unwrap();
+        assert_eq!(owner.running(), 3);
+
+        drop(mgr);
+
+        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
+        let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
+        assert_eq!(outstanding, 0);
+        let result = unsafe { libc::kill(pid, 0) };
+        assert_eq!(result, -1, "child process {pid} still exists");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }
