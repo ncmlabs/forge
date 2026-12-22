@@ -1475,12 +1475,21 @@ impl TaskExecutor {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
-                    let mut reg = registry.write().await;
-                    let idle = reg.detached_running() == 0
-                        && !reg.has_finished_detached()
-                        && owner.cleanup_running() == 0;
-                    drop(reg);
-                    if idle {
+                    let detached_idle = {
+                        let mut reg = registry.write().await;
+                        reg.detached_running() == 0 && !reg.has_finished_detached()
+                    };
+                    if detached_idle {
+                        // A live background command is an owner cleanup task,
+                        // so normal completion ends it and waits for its
+                        // watcher/reaping instead of waiting for its timeout.
+                        // Descendants share the manager, so this runs only once
+                        // no detached descendant is still running.
+                        if let Some(ref mgr) = self.command_manager {
+                            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+                        }
+                    }
+                    if detached_idle && owner.cleanup_running() == 0 {
                         break;
                     }
                     tokio::time::sleep(DETACHED_POLL_INTERVAL).await;

@@ -2278,6 +2278,116 @@ async fn a_foreground_exec_dies_with_the_run() {
     foreground_command_dies_with_the_run(sleeper_exec_program, "exec").await;
 }
 
+// ── a live background command is ended and reaped before fn main returns ────
+
+/// Answers the body's provider call only when the test releases it, so the
+/// background command has time to write its pid before `fn main` finishes.
+struct BodyGateProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for BodyGateProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.release.notified().await;
+        Ok(response(&self.name, "body-answer", 0.0))
+    }
+}
+
+/// Guards: a background command still running when `fn main` completes is ended
+/// with the run, and the run waits for its cleanup before returning `Ok`.
+/// Fails without this change: the run waits for the command's 30 s timeout.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fn_main_ends_a_live_background_command_and_waits_for_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("sleep.pid");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    let _fifo_io = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("open the fifo");
+    let src = format!(
+        r#"use
+  llm.reason
+
+fn main
+  handle = command ["sh", "-c", "echo $$ > {fifo}; exec sleep 600"] background true timeout 30s
+  result = reason "body gate"
+  say result
+"#,
+        fifo = fifo.display()
+    );
+    let release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(BodyGateProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            release: release.clone(),
+        }),
+    );
+    let manager = Arc::new(std::sync::Mutex::new(CommandManager::new()));
+    let executor = TaskExecutor::new(
+        parse_program(&src),
+        Arc::new(providers),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_command_manager(manager);
+
+    let sleep_pid = Arc::new(AtomicUsize::new(0));
+    let _sleep_guard = SleepGuard(sleep_pid.clone());
+    let start = std::time::Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let orchestrate = async {
+            let fifo_read = fifo.clone();
+            let pid_slot = sleep_pid.clone();
+            let pid = tokio::task::spawn_blocking(move || {
+                let pid = read_pid(&fifo_read);
+                if let Some(pid) = pid {
+                    pid_slot.store(pid, Ordering::SeqCst);
+                }
+                pid
+            })
+            .await
+            .expect("fifo read task")
+            .expect("the background command must write its pid");
+            assert!(pid_alive(pid), "the background child must be running");
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("fn main must not wait for the background command timeout");
+    let elapsed = start.elapsed();
+
+    assert!(outcome.is_ok(), "unexpected error: {outcome:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the run waited for the background command timeout: {elapsed:?}"
+    );
+    let pid = sleep_pid.load(Ordering::SeqCst);
+    assert!(
+        !pid_alive(pid),
+        "the background child {pid} still exists after the run returned"
+    );
+}
+
 // ── parallel flow stages run under the owner (#639) ──────────────────────────
 
 /// Two stages in one wave: `held` parks in its provider call for good, `bad`
