@@ -278,9 +278,13 @@ impl AgentLifecycle {
         }
 
         if let Some(owner) = self.run_owner.clone() {
-            // Admission under the run owner (#641 decisions 5 and 6):
-            // identity before subscription, registry write guard then bus
-            // write guard, and no suspension point after the guards are taken.
+            // Admission under the run owner (#641 decisions 5 and 6), with
+            // identity before subscription and no suspension point after the
+            // guards are taken.
+            // (a) Never await one lock while holding the other, so a normal
+            // completion can still take the registry to close detached tracking.
+            // (b) Keep the lock that was waited for and try the other without
+            // blocking, so concurrent admissions cannot livelock re-trying.
             let instance_id = Uuid::new_v4();
             process = process
                 .with_instance_id(instance_id)
@@ -290,25 +294,19 @@ impl AgentLifecycle {
             let lifecycle = self.clone();
             let (mut registry, mut bus_guard) = loop {
                 let registry = self.instance_registry.write().await;
-                if self.is_terminated() {
-                    return Err(AgentLifecycleError::Terminated(alias.to_string()));
+                if let Ok(bus_guard) = self.event_bus.try_write() {
+                    break (registry, bus_guard);
                 }
-                match self.event_bus.try_write() {
-                    Ok(bus_guard) => {
-                        if self.is_terminated() {
-                            return Err(AgentLifecycleError::Terminated(alias.to_string()));
-                        }
-                        break (registry, bus_guard);
-                    }
-                    Err(_) => {
-                        // Never hold the registry lock while waiting for the
-                        // bus: a normal system completion needs it to close
-                        // detached tracking and return (#624).
-                        drop(registry);
-                        drop(self.event_bus.write().await);
-                    }
+                drop(registry);
+                let bus_guard = self.event_bus.write().await;
+                if let Ok(registry) = self.instance_registry.try_write() {
+                    break (registry, bus_guard);
                 }
+                drop(bus_guard);
             };
+            if self.is_terminated() {
+                return Err(AgentLifecycleError::Terminated(alias.to_string()));
+            }
             process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
             registry.register_with_id_with_context(
                 instance_id,

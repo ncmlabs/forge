@@ -582,6 +582,102 @@ async fn late_schedule_wake_publishes_nothing_after_stop() {
     late_schedule_fire_publishes_nothing(ScheduleMode::Wake).await;
 }
 
+// ── concurrent wake admissions under lock contention ────────────────────────
+
+const TWO_WAKE_AGENTS_SRC: &str = r#"event WakeDue
+  n: Number
+
+agent alpha
+  subscribe WakeDue
+  on WakeDue(n: Number)
+    say "alpha"
+
+agent beta
+  subscribe WakeDue
+  on WakeDue(n: Number)
+    say "beta"
+"#;
+
+fn two_wake_agents_lifecycle() -> (Arc<AgentLifecycle>, SharedEventBus, SharedInstanceRegistry) {
+    let program = parse_program(TWO_WAKE_AGENTS_SRC);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    let providers = mock_providers();
+    let mut blueprints = HashMap::new();
+    for agent in ["alpha", "beta"] {
+        blueprints.insert(
+            agent.to_string(),
+            blueprint_from(&program, agent, providers.clone(), &tracer),
+        );
+    }
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(blueprints),
+            registry.clone(),
+            bus.clone(),
+            None,
+            None,
+        )
+        .with_run_owner(owner),
+    );
+    (lifecycle, bus, registry)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_rehydrates_both_admitted_after_bus_contention() {
+    let (lifecycle, bus, _registry) = two_wake_agents_lifecycle();
+    let bus_guard = bus.write().await;
+    let first_task = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.rehydrate_or_spawn("alpha").await }
+    });
+    let second_task = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.rehydrate_or_spawn("beta").await }
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    drop(bus_guard);
+
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (first, second) = tokio::join!(first_task, second_task);
+        (first.expect("first join"), second.expect("second join"))
+    })
+    .await
+    .expect("both concurrent rehydrations must be admitted");
+    assert!(first.is_ok(), "alpha rehydrate failed: {first:?}");
+    assert!(second.is_ok(), "beta rehydrate failed: {second:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_rehydrates_both_admitted_after_registry_contention() {
+    let (lifecycle, _bus, registry) = two_wake_agents_lifecycle();
+    let registry_guard = registry.read().await;
+    let first_task = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.rehydrate_or_spawn("alpha").await }
+    });
+    let second_task = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.rehydrate_or_spawn("beta").await }
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    drop(registry_guard);
+
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (first, second) = tokio::join!(first_task, second_task);
+        (first.expect("first join"), second.expect("second join"))
+    })
+    .await
+    .expect("both concurrent rehydrations must be admitted");
+    assert!(first.is_ok(), "alpha rehydrate failed: {first:?}");
+    assert!(second.is_ok(), "beta rehydrate failed: {second:?}");
+}
+
 // ── (3) late webhook wakes publish nothing and answer 503 ──────────────────
 
 const WEBHOOK_AGENT_SRC: &str = r#"event WebhookEvent
