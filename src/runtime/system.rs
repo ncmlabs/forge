@@ -782,18 +782,8 @@ impl SystemRuntime {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         lifecycle.terminate();
-                        if tokio::time::timeout(
-                            SHUTDOWN_JOIN_LIMIT,
-                            self.stop_system_work(&mut warded_handles, &mut wake_handle),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            eprintln!(
-                                "system '{}': stop did not finish within {:?}; continuing to return the error",
-                                self.name, SHUTDOWN_JOIN_LIMIT,
-                            );
-                        }
+                        self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                            .await;
                         return Err(e);
                     }
                     Err(join_err) => {
@@ -851,8 +841,7 @@ impl SystemRuntime {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        self.stop_system_work(&mut warded_handles, &mut wake_handle)
-            .await;
+        self.drain_wake_service(&mut wake_handle).await;
 
         eprintln!("system '{}': all agents exited", self.name);
         Ok(())
@@ -898,50 +887,83 @@ impl SystemRuntime {
         Ok(())
     }
 
-    /// Stop every remaining part of the system before returning from `start`:
-    /// other warded runtimes (graceful shutdown signal), unsupervised agents,
-    /// detached children and the wake service. Timers die with their agents.
+    /// Stop every remaining part of the system on an error path before
+    /// returning from `start`: seal the run owner, ask wardens to shut down,
+    /// stop owned agents and detached children, then join the warden supervision
+    /// loops and the wake service inside the one shutdown deadline. Normal
+    /// completion never calls this — it only drains the wake service (#640
+    /// decisions 12 and 16).
     async fn stop_system_work(
         &mut self,
         warded_handles: &mut Vec<WardedHandle>,
         wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
     ) {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
+        self.run_owner.seal();
+
         for (tx, _) in warded_handles.iter() {
-            let _ = tx.send(AgentSignal::Shutdown).await;
+            let _ = tokio::time::timeout_at(deadline, tx.send(AgentSignal::Shutdown)).await;
         }
+
+        let mut detached_handles = Vec::new();
+        if let Ok(mut registry) =
+            tokio::time::timeout_at(deadline, self.instance_registry.write()).await
+        {
+            detached_handles = registry.abort_detached();
+        }
+
+        let outstanding = self
+            .run_owner
+            .stop(
+                &self.instance_registry,
+                Some(&self.event_bus),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        self.unsupervised_agents.clear();
+
+        if !detached_handles.is_empty() {
+            let _ = tokio::time::timeout_at(deadline, async {
+                for handle in detached_handles {
+                    let _ = handle.await;
+                }
+            })
+            .await;
+        }
+
         for (_, handle) in warded_handles.drain(..) {
             let abort = handle.abort_handle();
-            if tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, handle).await.is_err() {
                 abort.abort();
             }
         }
 
-        let aliases: Vec<String> = self.unsupervised_agents.keys().cloned().collect();
-        for alias in aliases {
-            if let Some(agent) = self.unsupervised_agents.remove(&alias) {
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&agent.instance_id);
-                self.event_bus
-                    .write()
-                    .await
-                    .unsubscribe_instance(&agent.instance_id);
-                agent.handle.abort();
-                let _ = tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, agent.handle).await;
+        if let Some(handle) = wake_handle.take() {
+            handle.shutdown();
+            let abort = handle.join.abort_handle();
+            match tokio::time::timeout_at(deadline, handle.join).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => eprintln!("system '{}': wake_service error: {e}", self.name),
+                Ok(Err(e)) => eprintln!("system '{}': wake_service panicked: {e}", self.name),
+                Err(_) => abort.abort(),
             }
         }
 
-        let detached = self.instance_registry.write().await.abort_detached();
-        for handle in detached {
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle).await;
+        if outstanding > 0 {
+            eprintln!(
+                "system '{}': stopped with {} task(s) still outstanding",
+                self.name, outstanding
+            );
         }
+    }
 
-        // Drain the WakeService cleanly so its claim release lands on disk
-        // before the monitor returns (test harnesses and replay rely on this).
+    /// Drain the WakeService cleanly on normal completion so its claim release
+    /// lands on disk before the monitor returns. Normal completion does not seal
+    /// the owner or reject later wakes (#640 decision 12).
+    async fn drain_wake_service(
+        &mut self,
+        wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
+    ) {
         if let Some(handle) = wake_handle.take() {
             handle.shutdown();
             match handle.join.await {
