@@ -287,8 +287,22 @@ impl WakeService {
     /// the past, fire exactly once (policy `once`, the MVP default). 5s stagger
     /// between fires so the bus doesn't see a thundering herd after a restart.
     pub async fn catchup(&self) -> Result<(), WakeServiceError> {
+        let (_keep_tx, mut shutdown_rx) = broadcast::channel(1);
+        self.catchup_until(&mut shutdown_rx).await.map(|_| ())
+    }
+
+    /// Catch-up sweep that stops staggering when shutdown is signalled. A fire
+    /// already in progress is never cancelled; no further fire starts after
+    /// shutdown. Returns true when shutdown ended catch-up early (#641).
+    async fn catchup_until(
+        &self,
+        shutdown_rx: &mut broadcast::Receiver<()>,
+    ) -> Result<bool, WakeServiceError> {
         let now_ms = self.clock.now_ms();
         let mut fired_any = false;
+        if shutdown_requested(shutdown_rx) {
+            return Ok(true);
+        }
         for reg in &self.schedules {
             let Some(state) = self
                 .storage
@@ -300,14 +314,23 @@ impl WakeService {
                 continue;
             }
             if state.next_run_at_ms <= now_ms {
+                if shutdown_requested(shutdown_rx) {
+                    return Ok(true);
+                }
                 if fired_any {
-                    tokio::time::sleep(self.config.catchup_stagger).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.config.catchup_stagger) => {}
+                        _ = shutdown_rx.recv() => return Ok(true),
+                    }
+                    if shutdown_requested(shutdown_rx) {
+                        return Ok(true);
+                    }
                 }
                 self.fire_once(reg).await?;
                 fired_any = true;
             }
         }
-        Ok(())
+        Ok(shutdown_requested(shutdown_rx))
     }
 
     /// One sweep of the tick loop: fire every schedule whose `next_run_at_ms`
@@ -549,7 +572,9 @@ impl WakeService {
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<(), WakeServiceError> {
         self.reconcile()?;
-        self.catchup().await?;
+        if self.catchup_until(&mut shutdown_rx).await? {
+            return Ok(());
+        }
         let mut ticker = tokio::time::interval(self.config.tick_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Prime the first tick so we don't immediately sweep after catchup.
@@ -595,6 +620,14 @@ fn mode_of(schedule: &ScheduleField) -> Option<ScheduleMode> {
 
 fn precision_of(schedule: &ScheduleField) -> Option<Precision> {
     schedule.precision.as_ref().map(|p| p.node)
+}
+
+fn shutdown_requested(shutdown_rx: &mut broadcast::Receiver<()>) -> bool {
+    match shutdown_rx.try_recv() {
+        Ok(()) => true,
+        Err(broadcast::error::TryRecvError::Empty) => false,
+        Err(_) => true,
+    }
 }
 
 /// Extract the plain-text portion of a prompt expression. v1 only supports
