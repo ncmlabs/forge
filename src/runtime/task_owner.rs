@@ -862,6 +862,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn panicking_cleanup_blocking_task_leaves_owner_empty() {
+        let owner = RunOwner::new();
+        let handle = owner
+            .spawn_cleanup_blocking(|| -> () { panic!("blocking boom") })
+            .expect("cleanup admitted");
+        let err = handle.await.unwrap_err();
+        assert!(err.is_panic());
+        assert_eq!(owner.cleanup_running(), 0);
+        assert_eq!(owner.running(), 0);
+    }
+
+    #[tokio::test]
     async fn spawn_cleanup_after_seal_is_admitted() {
         let owner = RunOwner::new();
         owner.seal();
