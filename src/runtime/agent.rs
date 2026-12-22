@@ -1567,6 +1567,14 @@ impl AgentProcess {
 
         if let Some(ref bus) = self.event_bus {
             let bus_guard = bus.read().await;
+            // A stopped run publishes nothing: drop the buffered emits (#650).
+            if self
+                .run_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_stopped())
+            {
+                return Ok(());
+            }
             for event in emitted {
                 let payload = EventPayload {
                     event_name: event.name,
