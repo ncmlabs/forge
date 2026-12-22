@@ -1208,6 +1208,14 @@ impl AgentProcess {
         }
     }
 
+    /// Trace an early error exit that returns before `shutdown()` (#637).
+    fn trace_error_exit(&mut self) {
+        self.shutdown_traced = true;
+        if let Some(t) = self.executor.tracer() {
+            t.agent_shutdown(&self.decl.name.node, "error");
+        }
+    }
+
     /// Run the agent event loop: receive events from the bus and timer expiry
     /// events, dispatch to handlers, and drain emitted events back through the bus.
     /// Returns when all event channels are closed.
@@ -1215,6 +1223,7 @@ impl AgentProcess {
         self.arm_for_run();
         if let Some(err) = self.startup_error.take() {
             self.cleanup_resources();
+            self.trace_error_exit();
             return Err(err);
         }
         // Reserve the declaration's live identity before any handler can write
@@ -1225,6 +1234,7 @@ impl AgentProcess {
                     Ok(has) => has,
                     Err(err) => {
                         self.cleanup_resources();
+                        self.trace_error_exit();
                         return Err(err);
                     }
                 };
@@ -1233,6 +1243,7 @@ impl AgentProcess {
                         Some(claim) => self.live_claim = Some(claim),
                         None => {
                             self.cleanup_resources();
+                            self.trace_error_exit();
                             return Err(RuntimeError::DuplicateAgentState {
                                 agent: self.decl.name.node.clone(),
                             });
@@ -1272,6 +1283,7 @@ impl AgentProcess {
                     // Drain any events the start handler emitted into the bus.
                     if let Err(err) = self.drain_event_sink().await {
                         self.cleanup_resources();
+                        self.trace_error_exit();
                         return Err(err);
                     }
                 }
@@ -1409,13 +1421,13 @@ impl AgentProcess {
     /// handler, error, closed channel — goes through here, so no path forgets
     /// to publish pending emits and unsubscribe.
     async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
-        self.shutdown_traced = true;
         self.drain_event_sink().await?;
         self.event_inbox = None;
         if let Some(bus) = self.event_bus.clone() {
             bus.write().await.prune_closed();
         }
         if let Some(t) = self.executor.tracer() {
+            self.shutdown_traced = true;
             t.agent_shutdown(&self.decl.name.node, reason);
         }
         Ok(())

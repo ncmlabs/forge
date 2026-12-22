@@ -20,6 +20,7 @@ use forge::llm::{
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::storage::ForgeStorage;
 use forge::runtime::task_owner::RunOwner;
 use forge::tracer::Tracer;
 
@@ -587,4 +588,71 @@ async fn panicking_handler_traces_one_panic_shutdown() {
     let handle = tokio::spawn(async move { agent.run().await });
     assert!(handle.await.unwrap_err().is_panic());
     assert_eq!(shutdown_events(&tracer, "panicker"), vec!["panic"]);
+}
+
+// ── Correction 1: shutdown flag timing and early error exits ─────────────────
+
+#[tokio::test]
+async fn abort_while_shutdown_is_suspended_traces_one_aborted_shutdown() {
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let mut decl = agent_with_handlers(
+        "suspended",
+        vec![],
+        vec![start_handler(vec![retire_self()])],
+    );
+    decl.subscriptions = vec![spanned(SubscribeDecl {
+        event_name: spanned("Ping".into()),
+        filter: None,
+    })];
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_event_bus(bus.clone())
+    .await;
+
+    // Hold the bus write guard so shutdown suspends in its drain step.
+    let guard = bus.write().await;
+    let handle = tokio::spawn(async move { agent.run().await });
+    tokio::task::yield_now().await;
+    assert!(
+        shutdown_events(&tracer, "suspended").is_empty(),
+        "shutdown traced before it was aborted"
+    );
+
+    handle.abort();
+    drop(guard);
+    assert!(handle.await.unwrap_err().is_cancelled());
+    assert_eq!(shutdown_events(&tracer, "suspended"), vec!["aborted"]);
+}
+
+#[tokio::test]
+async fn startup_error_traces_one_error_shutdown_and_no_aborted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).expect("storage"));
+    storage
+        .store("agent:broken:memory", "{ definitely not json")
+        .expect("store corrupt memory");
+    let tracer = Tracer::with_capture();
+    let mut agent = AgentProcess::new(
+        agent_with_handlers("broken", vec![], vec![]),
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        Some(storage),
+        None,
+        None,
+    );
+
+    assert!(agent.run().await.is_err());
+    drop(agent);
+    assert_eq!(shutdown_events(&tracer, "broken"), vec!["error"]);
 }
