@@ -476,6 +476,9 @@ impl WakeService {
             fields,
         };
         let bus = self.event_bus.read().await;
+        if self.lifecycle.as_ref().is_some_and(|lc| lc.is_terminated()) {
+            return 0;
+        }
         bus.publish(&payload)
     }
 
@@ -533,6 +536,9 @@ impl WakeService {
             fields: std::collections::HashMap::new(),
         };
         let bus = self.event_bus.read().await;
+        if lifecycle.is_terminated() {
+            return 0;
+        }
         bus.publish(&payload)
     }
 

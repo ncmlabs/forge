@@ -274,7 +274,7 @@ impl AgentLifecycle {
             let task_registry = self.instance_registry.clone();
             let lifecycle = self.clone();
             let (mut registry, mut bus_guard) = loop {
-                let mut registry = self.instance_registry.write().await;
+                let registry = self.instance_registry.write().await;
                 if self.is_terminated() {
                     return Err(AgentLifecycleError::Terminated(alias.to_string()));
                 }
