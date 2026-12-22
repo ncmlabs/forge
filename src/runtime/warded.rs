@@ -708,11 +708,30 @@ impl WardedRuntime {
                 }
             }
 
+            // A stop sealed by another warden (or the system) is not a
+            // supervision failure: stop acting and return cleanly.
+            if self
+                .run_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_stopped())
+            {
+                return Ok(());
+            }
+
             // Update shared snapshot after state changes
             self.update_shared_snapshot().await;
         }
 
         Ok(())
+    }
+
+    /// A refused spawn caused by a stopped owner is the stop, not a failure.
+    fn is_stop_refusal(&self, err: &RuntimeError) -> bool {
+        matches!(err, RuntimeError::FlowError(message) if message == "spawn refused: the run is stopping")
+            && self
+                .run_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_stopped())
     }
 
     /// Handle a failure signal: resolve policy, execute response, apply scope.
@@ -833,7 +852,12 @@ impl WardedRuntime {
                 // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
                 self.stop_agent(&agent_name).await;
                 if self.blueprints.contains_key(&agent_name) {
-                    self.spawn_one(&agent_name).await?;
+                    if let Err(err) = self.spawn_one(&agent_name).await {
+                        if self.is_stop_refusal(&err) {
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
                 }
             }
             WardResponse::Escalate => {
@@ -898,7 +922,12 @@ impl WardedRuntime {
                     .collect();
                 self.stop_agents(&other_names).await;
                 for name in other_names {
-                    self.spawn_one(&name).await?;
+                    if let Err(err) = self.spawn_one(&name).await {
+                        if self.is_stop_refusal(&err) {
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
                 }
             }
         }
