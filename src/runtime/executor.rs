@@ -9,7 +9,7 @@ use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::CompletionRequest;
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
-use crate::runtime::command_manager::SharedCommandManager;
+use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::instance_registry::{
     detached_terminal, InstanceInfo, InstanceStatus, SharedInstanceRegistry,
@@ -3538,19 +3538,22 @@ impl TaskExecutor {
 
                     let start = std::time::Instant::now();
 
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(&cmd_str)
-                            .output(),
+                    // #639: a foreground command runs under the run owner, which
+                    // kills it on timeout or cancellation and waits for the exit
+                    // before the run can stop.
+                    let mut cmd = tokio::process::Command::new("sh");
+                    cmd.arg("-c").arg(&cmd_str);
+                    let result = run_foreground(
+                        cmd,
+                        Some(std::time::Duration::from_secs(30)),
+                        self.run_owner(),
                     )
                     .await;
 
                     let elapsed = start.elapsed();
 
                     match result {
-                        Ok(Ok(output)) => {
+                        Ok(output) => {
                             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
                             let success = output.status.success();
@@ -3563,11 +3566,16 @@ impl TaskExecutor {
 
                             Ok(ConfidentValue::from_exec(Value::Text(text), confidence))
                         }
-                        Ok(Err(e)) => Err(RuntimeError::FlowError(format!("exec failed: {}", e))),
-                        Err(_) => Err(RuntimeError::FlowError(format!(
+                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => {
+                            Err(RuntimeError::FlowError(format!("exec failed: {}", e)))
+                        }
+                        Err(ForegroundError::Timeout) => Err(RuntimeError::FlowError(format!(
                             "exec timed out after 30s: {}",
                             cmd_str
                         ))),
+                        Err(ForegroundError::Stopped) => Err(RuntimeError::FlowError(
+                            "exec refused: the run is stopping".into(),
+                        )),
                     }
                 }
 
@@ -3674,12 +3682,15 @@ impl TaskExecutor {
                     }
 
                     let start = std::time::Instant::now();
-                    let result = tokio::time::timeout(timeout_dur, process.output()).await;
+                    // #639: a foreground command runs under the run owner, which
+                    // refuses it once the run is stopping, kills it on timeout
+                    // and waits for its exit before the run can finish.
+                    let result = run_foreground(process, Some(timeout_dur), self.run_owner()).await;
                     let elapsed = start.elapsed();
 
                     // 8. Build structured result
                     match result {
-                        Ok(Ok(output)) => {
+                        Ok(output) => {
                             let stdout = String::from_utf8_lossy(&output.stdout)
                                 .trim_end()
                                 .to_string();
@@ -3718,14 +3729,19 @@ impl TaskExecutor {
 
                             Ok(ConfidentValue::from_exec(Value::Record(fields), confidence))
                         }
-                        Ok(Err(e)) => Err(RuntimeError::FlowError(format!(
-                            "command failed to spawn: {}",
-                            e
-                        ))),
-                        Err(_) => Err(RuntimeError::FlowError(format!(
+                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => {
+                            Err(RuntimeError::FlowError(format!(
+                                "command failed to spawn: {}",
+                                e
+                            )))
+                        }
+                        Err(ForegroundError::Timeout) => Err(RuntimeError::FlowError(format!(
                             "command timed out after {:?}: {}",
                             timeout_dur, cmd_display
                         ))),
+                        Err(ForegroundError::Stopped) => Err(RuntimeError::FlowError(
+                            "command refused: the run is stopping".into(),
+                        )),
                     }
                 }
 
