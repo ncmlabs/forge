@@ -2763,6 +2763,92 @@ async fn the_first_declared_failing_stage_wins(first: &str, second: &str) {
     );
 }
 
+/// Two stages in one wave: the first-declared stage fails with an ordinary
+/// error after a short delay, the second-declared stage crosses the budget at
+/// once.
+const FN_FLOW_DECLARED_TERMINAL: &str = r#"use
+  llm.reason
+
+flow declaredfail
+  gives Text
+
+  stage first
+    give reason "first probe"
+
+  stage second
+    give reason "second probe"
+
+fn main
+  say declaredfail()
+"#;
+
+struct DelayedFirstErrorProvider {
+    name: String,
+    caps: ProviderCapabilities,
+}
+
+#[async_trait]
+impl LLMProvider for DelayedFirstErrorProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if req.prompt.contains("first") {
+            // A synchronous wait cannot be interrupted by the wave's abort, so
+            // the lower-declared failure still reaches the wave after the
+            // budget error is joined.
+            let _ = tokio::task::block_in_place(|| {
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            Err(ProviderError::Rejected {
+                provider: self.name.clone(),
+                reason: "first failed".to_string(),
+            })
+        } else {
+            Ok(response(&self.name, "second answer", 2.0))
+        }
+    }
+}
+
+/// Guards: a terminal stage error takes the eager path only when every lower
+/// declared stage has already been joined; otherwise the drain decides by
+/// declared order.
+/// Fails without this change: the second-declared stage's budget error is
+/// joined first and returned instead of the first-declared ordinary error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stage_error_waits_for_lower_declared_stages() {
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(DelayedFirstErrorProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+        }),
+    );
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_DECLARED_TERMINAL),
+        Arc::new(providers),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(RunOwner::new())
+    .with_cost_tracker(CostTracker::new(Some(0.001), 100));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the wave must end");
+    let err = outcome.expect_err("both stages failed");
+    assert!(
+        matches!(err, RuntimeError::LLMError(ref msg) if msg.contains("first failed")),
+        "the first-declared stage's error must win: {err:?}"
+    );
+}
+
 /// Two stages in one wave: `budget` crosses the budget while `held` is inside a
 /// synchronous call that an abort cannot interrupt.
 const FN_FLOW_BUDGET_STAGE: &str = r#"use

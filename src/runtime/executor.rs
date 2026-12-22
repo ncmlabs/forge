@@ -4337,6 +4337,7 @@ impl TaskExecutor {
                 // abort caused are not failures. Results are applied in the
                 // wave's declared order, not in completion order.
                 let mut results: Vec<(usize, StageBindings)> = Vec::with_capacity(wave.len());
+                let mut stage_joined: Vec<bool> = vec![false; wave.len()];
                 let mut failure: Option<(usize, RuntimeError)> = None;
                 let mut drain_deadline: Option<tokio::time::Instant> = None;
                 while !set.is_empty() {
@@ -4352,8 +4353,16 @@ impl TaskExecutor {
                     };
                     let mut failed = false;
                     match joined {
-                        Some(Ok((_, (index, Ok(bindings))))) => results.push((index, bindings)),
+                        Some(Ok((_, (index, Ok(bindings))))) => {
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
+                            results.push((index, bindings));
+                        }
                         Some(Ok((_, (index, Err(e))))) => {
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
                             if failure.as_ref().is_none_or(|(first, _)| index < *first) {
                                 failure = Some((index, e));
                             }
@@ -4361,6 +4370,16 @@ impl TaskExecutor {
                         }
                         Some(Err(e)) if e.is_cancelled() => {
                             // The abort this wave asked for; not a failure.
+                            let index = stage_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&e.id())
+                                .copied();
+                            if let Some(index) = index {
+                                if let Some(done) = stage_joined.get_mut(index) {
+                                    *done = true;
+                                }
+                            }
                         }
                         Some(Err(e)) => {
                             let index = stage_ids
@@ -4369,6 +4388,9 @@ impl TaskExecutor {
                                 .get(&e.id())
                                 .copied()
                                 .unwrap_or(usize::MAX);
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
                             if failure.as_ref().is_none_or(|(first, _)| index < *first) {
                                 failure = Some((
                                     index,
@@ -4385,10 +4407,15 @@ impl TaskExecutor {
                         // the owner and returning lets the run's own stop be
                         // the single bounded wait instead of adding a second
                         // stop deadline for a synchronously held sibling (#650).
-                        if failure
-                            .as_ref()
-                            .is_some_and(|(_, error)| detached_terminal(error))
-                        {
+                        // The eager path is only taken once every lower-declared
+                        // stage has been joined, so the declared-order rule
+                        // still holds when an earlier stage can still fail.
+                        if failure.as_ref().is_some_and(|(index, error)| {
+                            detached_terminal(error)
+                                && stage_joined
+                                    .get(..*index)
+                                    .is_some_and(|lower| lower.iter().all(|&done| done))
+                        }) {
                             if let Some(owner) = self.run_owner() {
                                 owner.seal();
                                 let (_, error) = failure.expect("failure recorded");
