@@ -901,7 +901,6 @@ impl SystemRuntime {
     /// start gate sender alive and `false` until this returns (#640 decision 16).
     async fn stop_partial_startup(&mut self) {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
-        self.run_owner.seal();
         let outstanding = self
             .run_owner
             .stop(
