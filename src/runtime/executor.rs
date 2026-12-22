@@ -3646,6 +3646,9 @@ impl TaskExecutor {
 
                         process.stdout(std::process::Stdio::piped());
                         process.stderr(std::process::Stdio::piped());
+                        // #639: a background child dies with its handle, so a
+                        // run that stops takes its commands down with it.
+                        process.kill_on_drop(true);
 
                         if let Some(ref tracer) = self.tracer {
                             tracer.command_call(&cmd_display);
