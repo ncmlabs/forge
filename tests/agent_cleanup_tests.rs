@@ -656,3 +656,183 @@ async fn startup_error_traces_one_error_shutdown_and_no_aborted() {
     drop(agent);
     assert_eq!(shutdown_events(&tracer, "broken"), vec!["error"]);
 }
+
+// ── Correction 2: owner reaches resources; worktree waits for commands ───────
+
+#[tokio::test]
+async fn owner_tracks_agent_timer_task() {
+    let (registry, entered_rx, _release_tx) = gated_registry();
+    let owner = RunOwner::new();
+    let decl = agent_with_handlers(
+        "timed",
+        vec![timer_field("timeout", 600)],
+        vec![start_handler(vec![
+            start_timer("timeout"),
+            reason_say("hold"),
+        ])],
+    );
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        registry,
+        None,
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_run_owner(owner.clone());
+
+    let handle = tokio::spawn(async move { agent.run().await });
+    entered_rx
+        .await
+        .expect("handler never reached the gated provider");
+    assert_eq!(
+        owner.running(),
+        1,
+        "owner must count the agent's timer task"
+    );
+
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    for _ in 0..100 {
+        if owner.running() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        owner.running(),
+        0,
+        "timer task must end when the agent is aborted"
+    );
+}
+
+#[cfg(unix)]
+fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("failed to run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+}
+
+#[cfg(unix)]
+struct KillPid(i32);
+
+#[cfg(unix)]
+impl Drop for KillPid {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
+#[cfg(unix)]
+fn assert_process_gone(pid: i32) {
+    let result = unsafe { libc::kill(pid, 0) };
+    assert_eq!(result, -1, "child process {pid} still exists");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH),
+        "child process {pid} was not reaped"
+    );
+}
+
+#[cfg(unix)]
+fn background_sleep_handler(fifo: &Path) -> Spanned<OnHandler> {
+    let script = format!("echo $$ > '{}' && exec sleep 600", fifo.display());
+    let bind = spanned(Stmt::Bind(
+        spanned("bg".into()),
+        spanned(Expr::Command(CommandExpr {
+            cmd: Box::new(spanned(Expr::Template(vec![spanned(TemplatePart::Text(
+                script,
+            ))]))),
+            working_dir: None,
+            timeout: Some(spanned(Duration {
+                value: 600,
+                unit: DurationUnit::Seconds,
+            })),
+            background: Some(spanned(true)),
+            env: None,
+        })),
+    ));
+    start_handler(vec![bind, reason_say("hold")])
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_with_worktree_waits_for_background_command_before_removing() {
+    let repo = TempRepo::new();
+    let branch = format!("feature/cmd-cleanup-{}", std::process::id());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch).expect("create worktree");
+    let fifo = repo.path.join("pid.fifo");
+    mkfifo(&fifo);
+
+    let (registry, entered_rx, _release_tx) = gated_registry();
+    let owner = RunOwner::new();
+    let mut decl = agent_with_handlers("worker", vec![], vec![background_sleep_handler(&fifo)]);
+    decl.subscriptions = vec![spanned(SubscribeDecl {
+        event_name: spanned("Ping".into()),
+        filter: None,
+    })];
+    let bus = EventBus::new_shared(None);
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        registry,
+        None,
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_working_dir(worktree.clone())
+    .with_worktree_branch(branch)
+    .with_run_owner(owner.clone())
+    .with_event_bus(bus.clone())
+    .await;
+
+    let instance_registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let handle = owner
+        .try_spawn(async move { agent.run().await })
+        .expect("agent task admitted");
+    entered_rx
+        .await
+        .expect("handler never reached the gated provider");
+
+    let fifo_for_read = fifo.clone();
+    let pid_text = tokio::task::spawn_blocking(move || {
+        std::fs::read_to_string(&fifo_for_read).expect("read pid from fifo")
+    })
+    .await
+    .expect("fifo read task");
+    let pid: i32 = pid_text.trim().parse().expect("sleep pid");
+    let _kill_guard = KillPid(pid);
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{pid}/cwd")).expect("read sleep cwd"),
+        worktree,
+        "background command did not run in the worktree"
+    );
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "sleep process {pid} was not alive before the abort"
+    );
+    assert!(
+        owner.running() >= 2,
+        "owner must track the agent run and its background command tasks"
+    );
+
+    let outstanding = owner
+        .stop(&instance_registry, None, StdDuration::from_secs(5))
+        .await;
+    assert_eq!(outstanding, 0, "owner reported outstanding tasks");
+    assert!(
+        !worktree.exists(),
+        "worktree survived owner.stop() returning 0"
+    );
+    assert_process_gone(pid);
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    drop(repo);
+}

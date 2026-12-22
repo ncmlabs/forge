@@ -804,6 +804,15 @@ impl AgentProcess {
 
     /// Attach the run owner that tracks blocking cleanup tasks (#613, #637).
     pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.timer_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_owner(owner.clone());
+        if let Some(mgr) = self.executor.command_manager() {
+            mgr.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_owner(owner.clone());
+        }
         self.run_owner = Some(owner);
         self
     }
@@ -1189,21 +1198,41 @@ impl AgentProcess {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cancel_all();
+
+        let has_worktree = self.worktree_branch.is_some();
+        let mut watchers = Vec::new();
         if let Some(mgr) = self.executor.command_manager() {
-            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
-        }
-        if let Some(branch) = self.worktree_branch.take() {
-            let mut scheduled = false;
-            if let Some(owner) = self.run_owner.as_ref() {
-                let branch_for_task = branch.clone();
-                scheduled = owner
-                    .spawn_cleanup_blocking(move || {
-                        let _ = crate::runtime::sandbox::remove_worktree(&branch_for_task);
-                    })
-                    .is_some();
+            let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.shutdown_all();
+            if has_worktree {
+                watchers = mgr.take_watchers();
             }
-            if !scheduled {
-                let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
+
+        if let Some(branch) = self.worktree_branch.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let branch_for_task = branch.clone();
+                    let task = async move {
+                        for watcher in watchers {
+                            let _ = watcher.await;
+                        }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::runtime::sandbox::remove_worktree(&branch_for_task);
+                        })
+                        .await;
+                    };
+                    if let Some(owner) = self.run_owner.as_ref() {
+                        if owner.spawn_cleanup(task).is_none() {
+                            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+                        }
+                    } else {
+                        handle.spawn(task);
+                    }
+                }
+                Err(_) => {
+                    let _ = crate::runtime::sandbox::remove_worktree(&branch);
+                }
             }
         }
     }
