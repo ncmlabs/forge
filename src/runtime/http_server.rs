@@ -1415,6 +1415,9 @@ async fn handle_wake_webhook(
                 Ok(handle) => {
                     rehydrated = !handle.was_already_live;
                 }
+                Err(crate::runtime::agent_lifecycle::AgentLifecycleError::Terminated(_)) => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
+                }
                 Err(e) => {
                     emit_wake_event(
                         &state,
@@ -1473,7 +1476,20 @@ async fn handle_wake_webhook(
 
     if let Some(ref bus) = state.event_bus {
         let guard = bus.read().await;
+        if state
+            .agent_lifecycle
+            .as_ref()
+            .is_some_and(|lc| lc.is_terminated())
+        {
+            return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
+        }
         guard.publish(&event_payload);
+    } else if state
+        .agent_lifecycle
+        .as_ref()
+        .is_some_and(|lc| lc.is_terminated())
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
     }
 
     // 8. Trace the successful receipt.

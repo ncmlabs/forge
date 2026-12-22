@@ -1281,13 +1281,31 @@ handler, and for the agents those spawn, before it reports: with or without a
 budget, a run ends only when they have all ended, and a budget or retry-limit
 error from any of them fails the run with exit code `1` (#623). An agent
 re-created by a wake is tracked the same way by its system: the system waits
-for it, and its budget or retry-limit error stops the system (#624). When a run
-stops on such an error the remaining agents are aborted, but a foreground
-`command` one of them started keeps running (#613). Under `forge serve`, an
-agent woken after its system has already finished runs unobserved: its budget
-error is recorded and later paid calls are refused, but nothing is stopped
-(#632). Agents spawned by pool workers are not tracked (#631). A `FORGE_CONFIG` path that does
-not exist is ignored (#625).
+for it, and its budget or retry-limit error stops the system (#624), and agents
+spawned by pool workers are tracked too (#631). A terminal error — budget
+exhaustion or a retry-limit error, or a storage error raised by the run body or
+a supervised or unsupervised system agent (not by a detached child or a pool
+worker) — stops everything the run started: agents, detached children,
+wake-created agents, pool workers, flow stages, timers and commands, inside one
+3-second deadline. Work still inside a blocking call at that deadline is
+reported on stderr as outstanding; the stop is bounded and never claims such a
+task has ended. Work arriving after the stop is refused: `spawn refused`, `flow
+refused`, `pool … refused`, `exec refused`, a foreground `command refused`; a
+background `command` reports `run stopped`. Webhooks answer `503`, and a
+schedule fire is skipped (zero deliveries, counted as a schedule error like a
+refused wake). Normal completion does not stop the run's wakes. Parallel flow
+stages are aborted together when one fails, and the earliest declared failing
+stage's error is returned.
+
+**Limit:** only the direct child process of `command` and `exec` is killed, on
+Unix and Windows. A shell command's grandchildren can survive, so use the argv
+form where termination matters (#643). Process groups and signal handling are
+tracked in #643; #613 stays open until that lands.
+
+Under `forge serve`, an agent woken after its system has already finished runs
+unobserved: its budget error is recorded and later paid calls are refused, but
+nothing is stopped (#632). A `FORGE_CONFIG` path that does not exist is ignored
+(#625).
 
 ### Environment Variable Overrides
 
@@ -2340,10 +2358,11 @@ This means: on first stuck, nudge the agent. After 3 stuck occurrences, restart 
 `max_retries <N> per <duration> then escalate` counts failures across the whole
 warden group in the rolling window. The Nth failure in the window trips the cap
 and is terminal: the warden traces one `Escalate` action for the failing agent,
-and the system ends with a runtime error. When the cap trips the system stops
-its wardens and agents on a best-effort basis; agents created by a wake or
-spawned from a handler may still be running until the process exits. Complete
-cancellation is tracked in #613. In `forge run` that is a runtime-error
+and the system ends with a runtime error. When the cap trips, the system stops
+everything the run started on the same 3-second deadline as any terminal error:
+wardens, agents, detached children, wake-created agents, pool workers, flow
+stages, timers and commands; work still inside a blocking call at the deadline
+is reported on stderr as outstanding. In `forge run` that is a runtime-error
 envelope with the output produced so far and the usage summary, and exit code
 `1`; under `serve` the agent system terminates, its last supervision snapshot
 keeps the tripped state, and the HTTP server keeps running. A later wake for an
