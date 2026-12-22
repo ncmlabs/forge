@@ -13,6 +13,8 @@ use crate::llm::registry::ProviderRegistry;
 use crate::runtime::agent::{jaccard_similarity, AgentProcess};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::executor::{RuntimeError, TaskExecutor};
+use crate::runtime::instance_registry::SharedInstanceRegistry;
+use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
 
 /// Terminal errors end the pool call instead of being treated as a failed
@@ -51,6 +53,12 @@ pub struct PoolExecutor {
     output: Arc<std::sync::Mutex<Vec<String>>>,
     stdout_echo: bool,
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    /// The run's registry and owner, inherited from the executor that owns the
+    /// pool (#631): a worker's descendants are then the run's, so `forge run`
+    /// waits for them and reads their terminal errors. `None` keeps the old
+    /// fire-and-forget wiring for a directly built pool.
+    instance_registry: Option<SharedInstanceRegistry>,
+    run_owner: Option<RunOwner>,
 }
 
 impl PoolExecutor {
@@ -94,6 +102,8 @@ impl PoolExecutor {
             output: Arc::new(std::sync::Mutex::new(Vec::new())),
             stdout_echo: true,
             cost_tracker: None,
+            instance_registry: None,
+            run_owner: None,
         })
     }
 
@@ -124,12 +134,40 @@ impl PoolExecutor {
         self
     }
 
+    /// Let workers inherit the run's instance registry (#631). `None` leaves
+    /// the workers unregistered, matching a standalone pool.
+    pub fn with_instance_registry_opt(mut self, registry: Option<SharedInstanceRegistry>) -> Self {
+        if let Some(registry) = registry {
+            self.instance_registry = Some(registry);
+        }
+        self
+    }
+
+    /// Let workers spawn under the run's owner, so their descendants are
+    /// admitted and tracked by the run (#631, #639). `None` spawns workers on
+    /// the runtime directly.
+    pub fn with_run_owner_opt(mut self, owner: Option<RunOwner>) -> Self {
+        if let Some(owner) = owner {
+            self.run_owner = Some(owner);
+        }
+        self
+    }
+
     /// Dispatch work to the pool and resolve via the declared strategy.
     pub async fn send(
         &self,
         event: &str,
         args: Vec<ConfidentValue>,
     ) -> Result<ConfidentValue, RuntimeError> {
+        // Decision 15: work arriving after the stop is refused on entry. The
+        // refusal is not a worker failure, so no fallback follows it.
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            return Err(self.refused());
+        }
         self.check_budget()?;
         let strategy_name = strategy_label(&self.decl.strategy.node);
         let start = tokio::time::Instant::now();
@@ -143,9 +181,10 @@ impl PoolExecutor {
             );
         }
 
-        // Spawn workers
+        // Spawn workers. A refused call runs neither the strategy nor the
+        // fallback (decision 15).
         let mut join_set = JoinSet::new();
-        self.spawn_workers(&mut join_set, event, &args);
+        self.spawn_workers(&mut join_set, event, &args)?;
 
         // Compute timeout
         let timeout_dur = self
@@ -275,30 +314,25 @@ impl PoolExecutor {
 
     // ── Worker spawning ──────────────────────────────────────────────────────
 
+    /// Spawn the pool's workers, under the run's owner when it has one. A
+    /// refusal aborts the workers already started and is reported so the caller
+    /// runs neither the remaining workers nor a fallback (decision 15).
     fn spawn_workers(
         &self,
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
         event: &str,
         args: &[ConfidentValue],
-    ) {
+    ) -> Result<(), RuntimeError> {
         for _ in 0..self.worker_count {
             match &self.worker_kind {
                 WorkerKind::Task(task_decl) => {
-                    let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
-                        crate::runtime::command_manager::CommandManager::new(),
-                    ));
-                    let executor = TaskExecutor::new(
-                        self.program.clone(),
-                        self.providers.clone(),
-                        self.tracer.clone(),
-                    )
-                    .with_command_manager(cmd_mgr)
-                    .with_shared_output(self.output.clone())
-                    .with_stdout_echo(self.stdout_echo)
-                    .with_cost_tracker_opt(self.cost_tracker.clone());
+                    let executor = self.task_executor();
                     let decl = task_decl.clone();
                     let args = args.to_vec();
-                    join_set.spawn(async move { executor.call_task(&decl, args).await });
+                    let fut = async move { executor.call_task(&decl, args).await };
+                    if !self.spawn_worker(join_set, fut) {
+                        return Err(self.worker_refused(join_set));
+                    }
                 }
                 WorkerKind::Agent(agent_decl) => {
                     let decl = agent_decl.as_ref().clone();
@@ -308,15 +342,20 @@ impl PoolExecutor {
                     let output = self.output.clone();
                     let stdout_echo = self.stdout_echo;
                     let cost_tracker = self.cost_tracker.clone();
+                    let registry = self.instance_registry.clone();
+                    let owner = self.run_owner.clone();
                     let event = event.to_string();
                     let args = args.to_vec();
-                    join_set.spawn(async move {
-                        let process = AgentProcess::new(
-                            decl, None, providers, tracer, program, None, None, None,
+                    let fut = async move {
+                        let mut process = AgentProcess::new(
+                            decl, None, providers, tracer, program, None, registry, None,
                         )
                         .with_shared_output(output)
                         .with_stdout_echo(stdout_echo)
                         .with_cost_tracker_opt(cost_tracker);
+                        if let Some(owner) = owner {
+                            process = process.with_run_owner(owner);
+                        }
                         let mut params = HashMap::new();
                         for (i, arg) in args.into_iter().enumerate() {
                             params.insert(format!("arg_{}", i), arg);
@@ -325,10 +364,73 @@ impl PoolExecutor {
                             .dispatch(&event, params)
                             .await
                             .map(|opt| opt.unwrap_or(ConfidentValue::deterministic(Value::Unit)))
-                    });
+                    };
+                    if !self.spawn_worker(join_set, fut) {
+                        return Err(self.worker_refused(join_set));
+                    }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Start one worker under the run's owner, or on the runtime when there is
+    /// no owner. `false` means the owner refused it.
+    fn spawn_worker<T: Send + 'static>(
+        &self,
+        join_set: &mut JoinSet<T>,
+        fut: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> bool {
+        match self.run_owner.as_ref() {
+            Some(owner) => owner.try_spawn_in_set(join_set, fut),
+            None => {
+                join_set.spawn(fut);
+                true
+            }
+        }
+    }
+
+    /// The refusal a stopped owner gives: abort what already started, then
+    /// report it (decision 15).
+    fn worker_refused<T: Send + 'static>(&self, join_set: &mut JoinSet<T>) -> RuntimeError {
+        join_set.abort_all();
+        self.refused()
+    }
+
+    fn refused(&self) -> RuntimeError {
+        RuntimeError::PoolError(format!(
+            "pool '{}': refused, the run is stopping",
+            self.decl.name.node
+        ))
+    }
+
+    /// The executor a pool task runs under: the run's registry and owner when
+    /// the pool inherited them, with a command manager that stops with the run
+    /// (#631). The worker and the fallback share it unchanged.
+    fn task_executor(&self) -> TaskExecutor {
+        let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::runtime::command_manager::CommandManager::new(),
+        ));
+        let mut executor = TaskExecutor::new(
+            self.program.clone(),
+            self.providers.clone(),
+            self.tracer.clone(),
+        )
+        .with_command_manager(cmd_mgr.clone())
+        .with_shared_output(self.output.clone())
+        .with_stdout_echo(self.stdout_echo)
+        .with_cost_tracker_opt(self.cost_tracker.clone());
+        if let Some(ref registry) = self.instance_registry {
+            executor = executor.with_instance_registry(registry.clone());
+        }
+        if let Some(ref owner) = self.run_owner {
+            cmd_mgr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_owner(owner.clone());
+            executor = executor.with_run_owner(owner.clone());
+        }
+        executor
     }
 
     // ── Strategy dispatch ────────────────────────────────────────────────────
@@ -526,22 +628,19 @@ impl PoolExecutor {
         &self,
         args: &[ConfidentValue],
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        // Decision 15: a stopped run builds and runs no fallback either.
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            return Err(self.refused());
+        }
         self.check_budget()?;
         let Some(fallback_name) = self.decl.fallback.as_ref() else {
             return Ok(None);
         };
-        let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::runtime::command_manager::CommandManager::new(),
-        ));
-        let executor = TaskExecutor::new(
-            self.program.clone(),
-            self.providers.clone(),
-            self.tracer.clone(),
-        )
-        .with_command_manager(cmd_mgr)
-        .with_shared_output(self.output.clone())
-        .with_stdout_echo(self.stdout_echo)
-        .with_cost_tracker_opt(self.cost_tracker.clone());
+        let executor = self.task_executor();
 
         // Look up the fallback as a task
         let Some(task) = self.program.items.iter().find_map(|item| match &item.node {
