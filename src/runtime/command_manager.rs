@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Child;
-use tokio::sync::oneshot;
+use tokio::process::{Child, ChildStderr, ChildStdout};
+use tokio::sync::{oneshot, Notify};
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::runtime::confidence::{ConfidentValue, Value};
@@ -61,6 +62,7 @@ pub struct ProcessState {
     pub stderr_buf: Vec<String>,
     pub cmd_display: String,
     pub started_at: Instant,
+    pub stdout_notify: Arc<Notify>,
 }
 
 // ── CommandManager ───────────────────────────────────────────────────────────
@@ -69,7 +71,14 @@ pub struct CommandManager {
     processes: HashMap<HandleId, Arc<Mutex<ProcessState>>>,
     /// Senders to request kill from the watcher task.
     kill_senders: HashMap<HandleId, oneshot::Sender<()>>,
+    reader_aborts: HashMap<HandleId, Arc<Mutex<Vec<AbortHandle>>>>,
     owner: Option<RunOwner>,
+}
+
+fn abort_readers(handles: &Mutex<Vec<AbortHandle>>) {
+    for handle in handles.lock().unwrap().drain(..) {
+        handle.abort();
+    }
 }
 
 impl Default for CommandManager {
@@ -83,6 +92,7 @@ impl CommandManager {
         Self {
             processes: HashMap::new(),
             kill_senders: HashMap::new(),
+            reader_aborts: HashMap::new(),
             owner: None,
         }
     }
@@ -97,6 +107,16 @@ impl CommandManager {
             let _ = owner.spawn_cleanup(fut);
         } else {
             tokio::spawn(fut);
+        }
+    }
+
+    fn spawn_abortable_task(
+        &self,
+        fut: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<AbortHandle> {
+        match self.owner {
+            Some(ref owner) => owner.try_spawn(fut).map(|handle| handle.abort_handle()),
+            None => Some(tokio::spawn(fut).abort_handle()),
         }
     }
 
@@ -130,6 +150,7 @@ impl CommandManager {
             stderr_buf: Vec::new(),
             cmd_display: cmd_display.clone(),
             started_at: Instant::now(),
+            stdout_notify: Arc::new(Notify::new()),
         }));
 
         // Kill channel: cancel sends (), watcher receives and kills child
@@ -137,31 +158,44 @@ impl CommandManager {
 
         self.processes.insert(handle_id.clone(), Arc::clone(&state));
         self.kill_senders.insert(handle_id.clone(), kill_tx);
+        let reader_aborts = Arc::new(Mutex::new(Vec::new()));
+        self.reader_aborts
+            .insert(handle_id.clone(), Arc::clone(&reader_aborts));
 
-        // Spawn stdout reader task
+        // Spawn stdout reader task (ordinary abortable task)
         let state_for_stdout = Arc::clone(&state);
-        self.spawn_task(async move {
+        if let Some(abort) = self.spawn_abortable_task(async move {
             let reader = BufReader::new(child_stdout);
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                state_for_stdout.lock().unwrap().stdout_buf.push(line);
+                let notify = {
+                    let mut s = state_for_stdout.lock().unwrap();
+                    s.stdout_buf.push(line);
+                    Arc::clone(&s.stdout_notify)
+                };
+                notify.notify_one();
             }
-        });
+        }) {
+            reader_aborts.lock().unwrap().push(abort);
+        }
 
-        // Spawn stderr reader task
+        // Spawn stderr reader task (ordinary abortable task)
         let state_for_stderr = Arc::clone(&state);
-        self.spawn_task(async move {
+        if let Some(abort) = self.spawn_abortable_task(async move {
             let reader = BufReader::new(child_stderr);
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 state_for_stderr.lock().unwrap().stderr_buf.push(line);
             }
-        });
+        }) {
+            reader_aborts.lock().unwrap().push(abort);
+        }
 
         // Spawn watcher task — handles: natural exit, cancel, and timeout
         let state_for_wait = Arc::clone(&state);
         let timeout_dur = timeout;
         let handle_for_trace = handle_id.clone();
+        let reader_aborts_for_wait = Arc::clone(&reader_aborts);
         self.spawn_task(async move {
             let start = std::time::Instant::now();
 
@@ -208,6 +242,7 @@ impl CommandManager {
                         }
                         s.status = ProcessStatus::Cancelled;
                     }
+                    abort_readers(&reader_aborts_for_wait);
                     let _ = child.kill().await;
                     false
                 }
@@ -220,6 +255,7 @@ impl CommandManager {
                         }
                         s.status = ProcessStatus::TimedOut;
                     }
+                    abort_readers(&reader_aborts_for_wait);
                     let _ = child.kill().await;
                     false
                 }
@@ -318,11 +354,15 @@ impl CommandManager {
             .processes
             .get(handle)
             .ok_or_else(|| format!("unknown command handle: {}", handle))?;
-        {
+        let running = {
             let s = state.lock().unwrap();
-            if s.status != ProcessStatus::Running {
-                return Ok(());
-            }
+            s.status == ProcessStatus::Running
+        };
+        if let Some(aborts) = self.reader_aborts.remove(handle) {
+            abort_readers(&aborts);
+        }
+        if !running {
+            return Ok(());
         }
 
         if let Some(tx) = self.kill_senders.remove(handle) {
@@ -349,6 +389,9 @@ impl CommandManager {
                 let _ = tx.send(());
             }
         }
+        for (_handle, aborts) in self.reader_aborts.drain() {
+            abort_readers(&aborts);
+        }
     }
 }
 
@@ -369,17 +412,25 @@ pub enum ForegroundError {
 
 struct ChildGuard {
     child: Option<Child>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
     owner: Option<RunOwner>,
 }
 
 impl ChildGuard {
     fn disarm(&mut self) {
         self.child = None;
+        self.stdout = None;
+        self.stderr = None;
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
+        // Drop pipe read handles first: a descendant holding the write ends
+        // must not keep cleanup waiting for end-of-file.
+        self.stdout = None;
+        self.stderr = None;
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -404,16 +455,20 @@ pub async fn run_foreground(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd.spawn().map_err(ForegroundError::Spawn)?;
+    let mut child = cmd.spawn().map_err(ForegroundError::Spawn)?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
     let mut guard = ChildGuard {
         child: Some(child),
+        stdout: Some(stdout),
+        stderr: Some(stderr),
         owner: owner.cloned(),
     };
 
     let wait = async {
         let child = guard.child.as_mut().expect("child present");
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
+        let stdout = guard.stdout.as_mut().expect("piped stdout");
+        let stderr = guard.stderr.as_mut().expect("piped stderr");
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
         let (status, stdout_res, stderr_res) = tokio::join!(
@@ -478,6 +533,7 @@ mod tests {
                 stderr_buf: Vec::new(),
                 cmd_display: "test".to_string(),
                 started_at: Instant::now(),
+                stdout_notify: Arc::new(Notify::new()),
             })),
         );
         mgr
@@ -750,5 +806,110 @@ mod tests {
         let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
         assert_eq!(outstanding, 0);
         assert_process_gone(pid);
+    }
+
+    #[cfg(unix)]
+    async fn first_stdout_line(state: &Arc<Mutex<ProcessState>>) -> String {
+        loop {
+            let notify = {
+                let s = state.lock().unwrap();
+                if let Some(line) = s.stdout_buf.first() {
+                    return line.clone();
+                }
+                Arc::clone(&s.stdout_notify)
+            };
+            notify.notified().await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn grandchild_fifo_command(fifo: &std::path::Path) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"sleep 600 </dev/null & echo $!; echo "$$ $!" > "$1"; exec sleep 600"#)
+            .arg("sh")
+            .arg(fifo);
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_manager_does_not_wait_for_grandchild_pipes() {
+        use tokio::sync::RwLock;
+
+        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        let mut mgr = CommandManager::new().with_owner(owner.clone());
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 600 </dev/null & echo $!; exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let direct_pid = child.id().expect("child pid") as i32;
+        let handle = mgr
+            .spawn_background(child, "background with grandchild".to_string(), None, None)
+            .unwrap();
+
+        let state = Arc::clone(&mgr.processes[&handle]);
+        let leftover_pid = first_stdout_line(&state)
+            .await
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        drop(mgr);
+
+        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
+        let stop_result = tokio::time::timeout(
+            Duration::from_secs(10),
+            owner.stop(&registry, None, Duration::from_secs(5)),
+        )
+        .await;
+        let _ = unsafe { libc::kill(leftover_pid, libc::SIGKILL) };
+        let outstanding = stop_result.expect("owner.stop exceeded test timeout");
+        assert_eq!(outstanding, 0);
+        assert_process_gone(direct_pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_run_foreground_future_does_not_wait_for_grandchild_pipes() {
+        use tokio::sync::RwLock;
+
+        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+        use crate::runtime::task_owner::RunOwner;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pid.fifo");
+        mkfifo(&fifo);
+        let cmd = grandchild_fifo_command(&fifo);
+        let owner = RunOwner::new();
+        let mut run = Box::pin(run_foreground(cmd, None, Some(&owner)));
+        let path = fifo.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut pids = text.split_whitespace().map(|s| s.parse::<i32>().unwrap());
+            (pids.next().unwrap(), pids.next().unwrap())
+        });
+        let (direct_pid, leftover_pid) = tokio::select! {
+            pids = started => pids.unwrap(),
+            res = &mut run => panic!("run_foreground returned early: {res:?}"),
+        };
+        drop(run);
+
+        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
+        let stop_result = tokio::time::timeout(
+            Duration::from_secs(10),
+            owner.stop(&registry, None, Duration::from_secs(5)),
+        )
+        .await;
+        let _ = unsafe { libc::kill(leftover_pid, libc::SIGKILL) };
+        let outstanding = stop_result.expect("owner.stop exceeded test timeout");
+        assert_eq!(outstanding, 0);
+        assert_process_gone(direct_pid);
     }
 }
