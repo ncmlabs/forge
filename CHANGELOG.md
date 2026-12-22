@@ -310,7 +310,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of #613). Stopping one run no longer sweeps a registry shared with another
   run. Only the direct child process of `command`/`exec` is killed, on Unix and
   Windows; a shell command's grandchildren can survive, so use the argv form
-  where termination matters. #613 stays open on #643.
+  where termination matters. A background `command` still running when `fn
+  main` completes is ended with the run; a successful run waits for its cleanup
+  (worktree removal, command reaping) before returning, and stop warnings count
+  outstanding tasks and still-owned instances. #613 stays open on #643.
 - A `fn main` run now owns an instance registry, so a budget or retry-limit
   error raised by a descendant spawned from an agent handler fails the run
   instead of being dropped, and a successful run waits for every detached

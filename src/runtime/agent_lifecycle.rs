@@ -83,6 +83,10 @@ pub struct AgentLifecycle {
     /// The owning run's shared cost tracker (#602): a wake-created agent's LLM
     /// calls count against the same budget as the rest of the run.
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    /// Serialises wake admission so only one admission is inside the
+    /// alternating registry/bus lock loop at a time (#650). Never held
+    /// together with an awaited registry or bus lock by any other path.
+    admission: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Removes a wake-created instance from the registry on every task exit,
@@ -138,7 +142,9 @@ impl Drop for InstanceCleanupGuard {
                 // for the stop to unregister.
                 let _ = owner.spawn_cleanup(async move {
                     registry.write().await.unregister(&instance_id);
-                    owner_for_task.forget_instance(&instance_id);
+                    if !owner_for_task.is_stopped() {
+                        owner_for_task.forget_instance(&instance_id);
+                    }
                 });
             }
             None => {
@@ -172,6 +178,7 @@ impl AgentLifecycle {
             terminated: Arc::new(AtomicBool::new(false)),
             run_owner: None,
             cost_tracker: None,
+            admission: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -292,6 +299,7 @@ impl AgentLifecycle {
             let context_ref = process.context().clone();
             let task_registry = self.instance_registry.clone();
             let lifecycle = self.clone();
+            let admission = self.admission.lock().await;
             let (mut registry, mut bus_guard) = loop {
                 let registry = self.instance_registry.write().await;
                 if let Ok(bus_guard) = self.event_bus.try_write() {
@@ -304,6 +312,7 @@ impl AgentLifecycle {
                 }
                 drop(bus_guard);
             };
+            drop(admission);
             if self.is_terminated() {
                 return Err(AgentLifecycleError::Terminated(alias.to_string()));
             }

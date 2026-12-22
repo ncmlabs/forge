@@ -1277,15 +1277,17 @@ impl TaskExecutor {
     /// Normal completion never
     /// calls this — only a terminal exit seals the owner (plan decision 12).
     async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
-        if let Some(ref mgr) = self.command_manager {
-            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
-        }
         // One deadline for the whole stop (#639 decision 3). Sealing first is
         // what makes it reachable: a creator parked in admission holds the
         // registry write guard while it waits for the bus, and only the seal —
         // synchronous, and it aborts the owner's tasks — releases that guard.
+        // It also runs before shutting the command manager down so a background
+        // spawn cannot race the shutdown (#650).
         let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
         owner.seal();
+        if let Some(ref mgr) = self.command_manager {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        }
         let outstanding = owner
             .stop(
                 registry,
@@ -1298,7 +1300,7 @@ impl TaskExecutor {
         // stop is bounded and this is the honest record of what it left.
         if outstanding > 0 {
             eprintln!(
-                "warning: run stopped with {} task(s) still outstanding",
+                "warning: run stopped with {} task(s) or instance(s) still outstanding",
                 outstanding
             );
         }
@@ -1473,10 +1475,21 @@ impl TaskExecutor {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
-                    let mut reg = registry.write().await;
-                    let idle = reg.detached_running() == 0 && !reg.has_finished_detached();
-                    drop(reg);
-                    if idle {
+                    let detached_idle = {
+                        let mut reg = registry.write().await;
+                        reg.detached_running() == 0 && !reg.has_finished_detached()
+                    };
+                    if detached_idle {
+                        // A live background command is an owner cleanup task,
+                        // so normal completion ends it and waits for its
+                        // watcher/reaping instead of waiting for its timeout.
+                        // Descendants share the manager, so this runs only once
+                        // no detached descendant is still running.
+                        if let Some(ref mgr) = self.command_manager {
+                            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+                        }
+                    }
+                    if detached_idle && owner.cleanup_running() == 0 {
                         break;
                     }
                     tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
@@ -3718,22 +3731,11 @@ impl TaskExecutor {
                         // run that stops takes its commands down with it.
                         process.kill_on_drop(true);
 
-                        if let Some(ref tracer) = self.tracer {
-                            tracer.command_call(&cmd_display);
-                        }
-
-                        let child = process.spawn().map_err(|e| {
-                            RuntimeError::FlowError(format!(
-                                "background command failed to spawn: {}",
-                                e
-                            ))
-                        })?;
-
                         let handle_id = mgr
                             .lock()
                             .unwrap()
                             .spawn_background(
-                                child,
+                                process,
                                 cmd_display.clone(),
                                 Some(timeout_dur),
                                 self.tracer.clone(),
@@ -3741,6 +3743,7 @@ impl TaskExecutor {
                             .map_err(RuntimeError::FlowError)?;
 
                         if let Some(ref tracer) = self.tracer {
+                            tracer.command_call(&cmd_display);
                             tracer.command_bg_spawn(&cmd_display, &handle_id);
                         }
 
@@ -4334,6 +4337,7 @@ impl TaskExecutor {
                 // abort caused are not failures. Results are applied in the
                 // wave's declared order, not in completion order.
                 let mut results: Vec<(usize, StageBindings)> = Vec::with_capacity(wave.len());
+                let mut stage_joined: Vec<bool> = vec![false; wave.len()];
                 let mut failure: Option<(usize, RuntimeError)> = None;
                 let mut drain_deadline: Option<tokio::time::Instant> = None;
                 while !set.is_empty() {
@@ -4349,8 +4353,16 @@ impl TaskExecutor {
                     };
                     let mut failed = false;
                     match joined {
-                        Some(Ok((_, (index, Ok(bindings))))) => results.push((index, bindings)),
+                        Some(Ok((_, (index, Ok(bindings))))) => {
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
+                            results.push((index, bindings));
+                        }
                         Some(Ok((_, (index, Err(e))))) => {
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
                             if failure.as_ref().is_none_or(|(first, _)| index < *first) {
                                 failure = Some((index, e));
                             }
@@ -4358,6 +4370,16 @@ impl TaskExecutor {
                         }
                         Some(Err(e)) if e.is_cancelled() => {
                             // The abort this wave asked for; not a failure.
+                            let index = stage_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&e.id())
+                                .copied();
+                            if let Some(index) = index {
+                                if let Some(done) = stage_joined.get_mut(index) {
+                                    *done = true;
+                                }
+                            }
                         }
                         Some(Err(e)) => {
                             let index = stage_ids
@@ -4366,6 +4388,9 @@ impl TaskExecutor {
                                 .get(&e.id())
                                 .copied()
                                 .unwrap_or(usize::MAX);
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
                             if failure.as_ref().is_none_or(|(first, _)| index < *first) {
                                 failure = Some((
                                     index,
@@ -4378,6 +4403,25 @@ impl TaskExecutor {
                     }
                     if failed {
                         set.abort_all();
+                        // A terminal stage error ends the run itself: sealing
+                        // the owner and returning lets the run's own stop be
+                        // the single bounded wait instead of adding a second
+                        // stop deadline for a synchronously held sibling (#650).
+                        // The eager path is only taken once every lower-declared
+                        // stage has been joined, so the declared-order rule
+                        // still holds when an earlier stage can still fail.
+                        if failure.as_ref().is_some_and(|(index, error)| {
+                            detached_terminal(error)
+                                && stage_joined
+                                    .get(..*index)
+                                    .is_some_and(|lower| lower.iter().all(|&done| done))
+                        }) {
+                            if let Some(owner) = self.run_owner() {
+                                owner.seal();
+                                let (_, error) = failure.expect("failure recorded");
+                                return Err(error);
+                            }
+                        }
                         drain_deadline.get_or_insert_with(|| {
                             tokio::time::Instant::now() + DETACHED_STOP_LIMIT
                         });
@@ -4393,6 +4437,15 @@ impl TaskExecutor {
 
                 if let Some((_, error)) = failure {
                     return Err(error);
+                }
+                // A wave whose stages were all cancelled by a stop must not
+                // look like an empty success (#650).
+                if results.len() < wave.len()
+                    && self.run_owner().is_some_and(|owner| owner.is_stopped())
+                {
+                    return Err(RuntimeError::FlowError(
+                        "flow refused: the run is stopping".into(),
+                    ));
                 }
                 results.sort_by_key(|(index, _)| *index);
                 for (index, (bindings, give_val)) in results {

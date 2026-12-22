@@ -251,12 +251,11 @@ async fn background_shutdown_all() {
     child_cmd.arg("60");
     child_cmd.stdout(std::process::Stdio::piped());
     child_cmd.stderr(std::process::Stdio::piped());
-    let child = child_cmd.spawn().unwrap();
 
     let handle = mgr
         .lock()
         .unwrap()
-        .spawn_background(child, "sleep 60".to_string(), None, None)
+        .spawn_background(child_cmd, "sleep 60".to_string(), None, None)
         .unwrap();
 
     // Verify it's running

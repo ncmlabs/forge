@@ -657,6 +657,75 @@ async fn startup_error_traces_one_error_shutdown_and_no_aborted() {
     assert_eq!(shutdown_events(&tracer, "broken"), vec!["error"]);
 }
 
+// ── Buffered events are dropped once the run is stopped ──────────────────────
+
+/// Guards: `drain_event_sink` drops an agent's buffered emits once its owner is
+/// stopped.
+/// Fails without this change: the buffered event is published to a foreign
+/// subscriber after the owner was sealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buffered_events_are_not_published_after_owner_stop() {
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let owner = RunOwner::new();
+    let decl = agent_with_handlers(
+        "emitter",
+        vec![],
+        vec![start_handler(vec![
+            spanned(Stmt::Emit(spanned("Ping".into()), vec![])),
+            retire_self(),
+        ])],
+    );
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_run_owner(owner.clone())
+    .with_event_bus(bus.clone())
+    .await;
+
+    let (foreign_tx, mut foreign_rx) = tokio::sync::mpsc::channel(4);
+    bus.write()
+        .await
+        .subscribe_into("Ping", "foreign", None, foreign_tx);
+    // Hold the bus write guard so the drain blocks after taking the buffered
+    // emit; the test seals the owner while it is blocked.
+    let bus_guard = bus.write().await;
+    let handle = tokio::spawn(async move { agent.run().await });
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        loop {
+            let done = tracer
+                .captured_log()
+                .iter()
+                .any(|(name, value)| name == "HandlerCompleted" && value["agent"] == "emitter");
+            if done {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("start handler must finish");
+    owner.seal();
+    drop(bus_guard);
+
+    let result = tokio::time::timeout(StdDuration::from_secs(5), handle)
+        .await
+        .expect("agent must finish")
+        .expect("agent task join");
+    assert!(result.is_ok(), "agent run failed: {result:?}");
+    assert!(
+        foreign_rx.try_recv().is_err(),
+        "a stopped owner's buffered event was published"
+    );
+}
+
 // ── Correction 2: owner reaches resources; worktree waits for commands ───────
 
 #[tokio::test]

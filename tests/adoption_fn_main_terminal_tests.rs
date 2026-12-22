@@ -23,6 +23,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::command_manager::CommandManager;
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
@@ -1721,6 +1722,54 @@ async fn terminal_stop_leaves_no_instance_or_subscription_for_the_run() {
     );
 }
 
+// ── a background command is refused before its process starts (#650) ─────────
+
+/// Guards: a background command under a stopped owner starts no process and
+/// traces no `command_call`.
+/// Fails without this change: `command_call` is traced and the process is
+/// spawned before the owner is consulted.
+#[tokio::test]
+async fn refused_background_command_starts_no_process_and_traces_no_call() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let marker_for_forge = marker.display().to_string().replace('\\', "/");
+    let src = format!(
+        r#"fn main
+  handle = command ["touch", "{}"] background true timeout 10s
+  say handle
+"#,
+        marker_for_forge
+    );
+    let tracer = Tracer::with_capture();
+    let owner = RunOwner::new();
+    owner.seal();
+    let manager = Arc::new(std::sync::Mutex::new(CommandManager::new()));
+    let executor = TaskExecutor::new(parse_program(&src), pop_providers(), Some(tracer.clone()))
+        .with_stdout_echo(false)
+        .with_command_manager(manager)
+        .with_run_owner(owner);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("a refusal must end the run");
+    let err = outcome.expect_err("a stopped run must refuse the background command");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message == "run stopped"),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "a refused background command still started its process"
+    );
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .all(|(name, _)| name != "command_call"),
+        "a refused background command must not trace command_call"
+    );
+}
+
 // ── (l) a failed startup after worktree creation leaves no worktree ─────────
 
 /// A real git repository entered as the process working directory:
@@ -1906,6 +1955,105 @@ async fn an_option_that_fails_after_worktree_creation_leaves_no_worktree() {
     assert!(
         !lines.iter().any(|line| line == "child-ran"),
         "the failed spawn ran its child: {lines:?}"
+    );
+}
+
+/// Guards: normal completion of a `fn main` waits for the owner's cleanup task
+/// that removes a detached agent's worktree, so `run()` returns with the
+/// directory already gone and no cleanup task still running.
+/// Fails without this change: the idle predicate becomes true while an owner
+/// cleanup task is still running, so `run()` returns and `cleanup_running()` is
+/// non-zero.
+const FN_MAIN_NORMAL_WORKTREE: &str = r#"agent child
+  on start
+    say "child-done"
+
+agent parent
+  on start
+    spawn child as "c"
+      isolate worktree "feature/650-normal-cleanup"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn normal_completion_waits_for_worktree_cleanup() {
+    let repo = TempRepo::new();
+    let branch = "feature/650-normal-cleanup";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(
+        !worktree.exists(),
+        "the worktree must not exist before the run"
+    );
+    let tracer = Tracer::with_capture();
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    let (started_tx, mut started_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let cleanup = owner
+        .spawn_cleanup({
+            let release = release.clone();
+            async move {
+                started_tx.send(()).await.expect("signal cleanup start");
+                release.notified().await;
+            }
+        })
+        .expect("cleanup admitted");
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_NORMAL_WORKTREE),
+        pop_providers(),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry.clone())
+    .with_run_owner(owner.clone());
+    let runner = executor.clone();
+    let run_task = tokio::spawn(async move { runner.run().await });
+
+    started_rx.recv().await.expect("cleanup started");
+    wait_for_say(&tracer, "main-finished").await;
+    wait_for_say(&tracer, "child-done").await;
+    while worktree.exists() {
+        tokio::task::yield_now().await;
+    }
+    loop {
+        let idle = registry.write().await.detached_running() == 0;
+        if idle {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    // All other work is done; advance past the monitor's poll interval. Without
+    // the cleanup check the run returns here while the cleanup task is held.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !run_task.is_finished(),
+        "run() returned while owner cleanup was still running"
+    );
+
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("normal completion timed out")
+        .expect("run task must not panic");
+    assert!(result.is_ok(), "normal fn main run failed: {result:?}");
+    cleanup.await.expect("cleanup task must finish");
+    assert_eq!(
+        owner.cleanup_running(),
+        0,
+        "run() must not return while owner cleanup is still running"
+    );
+    assert!(
+        !worktree.exists(),
+        "run() returned before removing {}",
+        worktree.display()
     );
 }
 
@@ -2129,6 +2277,116 @@ async fn a_foreground_command_dies_with_the_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_foreground_exec_dies_with_the_run() {
     foreground_command_dies_with_the_run(sleeper_exec_program, "exec").await;
+}
+
+// ── a live background command is ended and reaped before fn main returns ────
+
+/// Answers the body's provider call only when the test releases it, so the
+/// background command has time to write its pid before `fn main` finishes.
+struct BodyGateProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for BodyGateProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.release.notified().await;
+        Ok(response(&self.name, "body-answer", 0.0))
+    }
+}
+
+/// Guards: a background command still running when `fn main` completes is ended
+/// with the run, and the run waits for its cleanup before returning `Ok`.
+/// Fails without this change: the run waits for the command's 30 s timeout.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fn_main_ends_a_live_background_command_and_waits_for_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("sleep.pid");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    let _fifo_io = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("open the fifo");
+    let src = format!(
+        r#"use
+  llm.reason
+
+fn main
+  handle = command ["sh", "-c", "echo $$ > {fifo}; exec sleep 600"] background true timeout 30s
+  result = reason "body gate"
+  say result
+"#,
+        fifo = fifo.display()
+    );
+    let release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(BodyGateProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            release: release.clone(),
+        }),
+    );
+    let manager = Arc::new(std::sync::Mutex::new(CommandManager::new()));
+    let executor = TaskExecutor::new(
+        parse_program(&src),
+        Arc::new(providers),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_command_manager(manager);
+
+    let sleep_pid = Arc::new(AtomicUsize::new(0));
+    let _sleep_guard = SleepGuard(sleep_pid.clone());
+    let start = std::time::Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let orchestrate = async {
+            let fifo_read = fifo.clone();
+            let pid_slot = sleep_pid.clone();
+            let pid = tokio::task::spawn_blocking(move || {
+                let pid = read_pid(&fifo_read);
+                if let Some(pid) = pid {
+                    pid_slot.store(pid, Ordering::SeqCst);
+                }
+                pid
+            })
+            .await
+            .expect("fifo read task")
+            .expect("the background command must write its pid");
+            assert!(pid_alive(pid), "the background child must be running");
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("fn main must not wait for the background command timeout");
+    let elapsed = start.elapsed();
+
+    assert!(outcome.is_ok(), "unexpected error: {outcome:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the run waited for the background command timeout: {elapsed:?}"
+    );
+    let pid = sleep_pid.load(Ordering::SeqCst);
+    assert!(
+        !pid_alive(pid),
+        "the background child {pid} still exists after the run returned"
+    );
 }
 
 // ── parallel flow stages run under the owner (#639) ──────────────────────────
@@ -2503,6 +2761,402 @@ async fn the_first_declared_failing_stage_wins(first: &str, second: &str) {
     assert!(
         matches!(err, RuntimeError::LLMError(ref msg) if msg.contains(&format!("{first} failed"))),
         "a {first}-then-{second} wave must return the first declared stage's error: {err:?}"
+    );
+}
+
+/// Two stages in one wave: the first-declared stage fails with an ordinary
+/// error after a short delay, the second-declared stage crosses the budget at
+/// once.
+const FN_FLOW_DECLARED_TERMINAL: &str = r#"use
+  llm.reason
+
+flow declaredfail
+  gives Text
+
+  stage first
+    give reason "first probe"
+
+  stage second
+    give reason "second probe"
+
+fn main
+  say declaredfail()
+"#;
+
+struct DelayedFirstErrorProvider {
+    name: String,
+    caps: ProviderCapabilities,
+}
+
+#[async_trait]
+impl LLMProvider for DelayedFirstErrorProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if req.prompt.contains("first") {
+            // A synchronous wait cannot be interrupted by the wave's abort, so
+            // the lower-declared failure still reaches the wave after the
+            // budget error is joined.
+            let _ = tokio::task::block_in_place(|| {
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            Err(ProviderError::Rejected {
+                provider: self.name.clone(),
+                reason: "first failed".to_string(),
+            })
+        } else {
+            Ok(response(&self.name, "second answer", 2.0))
+        }
+    }
+}
+
+/// Guards: a terminal stage error takes the eager path only when every lower
+/// declared stage has already been joined; otherwise the drain decides by
+/// declared order.
+/// Fails without this change: the second-declared stage's budget error is
+/// joined first and returned instead of the first-declared ordinary error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stage_error_waits_for_lower_declared_stages() {
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(DelayedFirstErrorProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+        }),
+    );
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_DECLARED_TERMINAL),
+        Arc::new(providers),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(RunOwner::new())
+    .with_cost_tracker(CostTracker::new(Some(0.001), 100));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the wave must end");
+    let err = outcome.expect_err("both stages failed");
+    assert!(
+        matches!(err, RuntimeError::LLMError(ref msg) if msg.contains("first failed")),
+        "the first-declared stage's error must win: {err:?}"
+    );
+}
+
+/// Two stages in one wave: `budget` crosses the budget while `held` is inside a
+/// synchronous call that an abort cannot interrupt.
+const FN_FLOW_BUDGET_STAGE: &str = r#"use
+  llm.reason
+
+flow budgetflow
+  gives Text
+
+  stage budget
+    give reason "budget probe"
+
+  stage held
+    give reason "held probe"
+
+fn main
+  say budgetflow()
+"#;
+
+/// Returns a budget-crossing response for `budget` and parks `held` in a
+/// synchronous receive for good.
+struct BudgetAndSyncHoldProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    releases: std::sync::Mutex<HashMap<String, std::sync::mpsc::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LLMProvider for BudgetAndSyncHoldProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let label = if req.prompt.contains("budget") {
+            "budget"
+        } else {
+            "held"
+        };
+        let _ = self.started.send(label.to_string());
+        let release = self
+            .releases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label)
+            .expect("one release per stage");
+        let _ = release.recv();
+        let cost = if label == "budget" { 2.0 } else { 0.0 };
+        Ok(response(&self.name, "stage answer", cost))
+    }
+}
+
+/// Guards: a terminal stage error ends the flow without a second stop deadline;
+/// the run's own stop is the single bounded wait.
+/// Fails without this change: the wave first waits one full stop limit to drain
+/// the synchronously held sibling, then the run's stop waits another, taking
+/// more than 4.5s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stage_error_does_not_add_a_second_deadline() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let (budget_tx, budget_rx) = std::sync::mpsc::channel();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let mut releases = HashMap::new();
+    releases.insert("budget".to_string(), budget_rx);
+    releases.insert("held".to_string(), held_rx);
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(BudgetAndSyncHoldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            releases: std::sync::Mutex::new(releases),
+        }),
+    );
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_BUDGET_STAGE),
+        Arc::new(providers),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone())
+    .with_cost_tracker(tracker);
+
+    let start = std::time::Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach the provider");
+                seen.insert(label);
+            }
+            budget_tx.send(()).expect("release the budget stage");
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the terminal stage error must end the run");
+    let elapsed = start.elapsed();
+
+    let err = outcome.expect_err("the budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(4500),
+        "the terminal stage error took two stop deadlines: {:?}",
+        elapsed
+    );
+    assert_eq!(
+        owner.running(),
+        1,
+        "the synchronously held stage must be reported as one outstanding task"
+    );
+
+    held_tx.send(()).expect("release the held stage");
+    while owner.running() != 0 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Both stages park in their provider call until the owner is sealed.
+const FN_FLOW_STOPPED_WAVE: &str = r#"use
+  llm.reason
+
+flow stopwave
+  gives Text
+
+  stage first
+    give reason "first probe"
+
+  stage second
+    give reason "second probe"
+
+fn main
+  say stopwave()
+"#;
+
+struct BothHeldProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for BothHeldProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let _ = self.started.send(req.prompt);
+        self.release.notified().await;
+        Ok(response(&self.name, "should not complete", 0.0))
+    }
+}
+
+/// Guards: a wave whose stages were all cancelled by the stop is a refusal, not
+/// an empty success.
+/// Fails without this change: no failure is recorded and the flow returns `Ok`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wave_cancelled_by_a_stop_returns_the_refusal() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(BothHeldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            release,
+        }),
+    );
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_STOPPED_WAVE),
+        Arc::new(providers),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach the provider");
+                seen.insert(label);
+            }
+            owner.seal();
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the stopped wave must end the run");
+
+    let err = outcome.expect_err("a stopped wave must be refused, not succeed");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref msg) if msg == "flow refused: the run is stopping"),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        executor.outputs().is_empty(),
+        "the refused wave published a result: {:?}",
+        executor.outputs()
+    );
+}
+
+/// Both stages of the wave return `Ok`; the second stage seals the shared
+/// owner after the first stage has finished and before the wave's final check.
+const FN_FLOW_ALL_OK_STOPPED: &str = r#"use
+  llm.reason
+
+flow allok
+  gives Text
+
+  stage first
+    give reason "first probe"
+
+  stage second
+    give reason "second probe"
+
+fn main
+  say allok()
+"#;
+
+struct SealAfterPeerProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    owner: RunOwner,
+}
+
+#[async_trait]
+impl LLMProvider for SealAfterPeerProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if req.prompt.contains("first") {
+            Ok(response(&self.name, "first answer", 0.0))
+        } else {
+            while self.owner.running() != 1 {
+                tokio::task::yield_now().await;
+            }
+            self.owner.seal();
+            Ok(response(&self.name, "second answer", 0.0))
+        }
+    }
+}
+
+/// Guards: the stop refusal applies only to a wave that lost stages, not to one
+/// whose stages all joined `Ok` before another executor sealed the owner.
+/// Fails without this change: the wave returns `flow refused: the run is stopping`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wave_with_all_stages_ok_returns_ok_after_the_owner_is_sealed() {
+    let owner = RunOwner::new();
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(SealAfterPeerProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            owner: owner.clone(),
+        }),
+    );
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_ALL_OK_STOPPED),
+        Arc::new(providers),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the wave must finish");
+    assert!(
+        outcome.is_ok(),
+        "a wave whose stages all returned Ok must succeed: {outcome:?}"
     );
 }
 

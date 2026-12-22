@@ -677,6 +677,16 @@ impl WardedRuntime {
                                 let _ = self.handle_signal(fs).await;
                                 return Err(runtime_err);
                             }
+                            // A refused spawn under a stopped owner is the stop,
+                            // not a crash: no failure signal, no `ward_action`
+                            // trace and no restart (#650).
+                            if self
+                                .run_owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.is_stopped())
+                            {
+                                continue;
+                            }
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
