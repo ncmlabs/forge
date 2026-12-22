@@ -1236,16 +1236,12 @@ impl TaskExecutor {
             mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
         }
         // Abort every tracked descendant before the owner waits: the handles are
-        // dropped here, so the wait below never depends on the registry lock.
-        let detached = registry.write().await.abort_detached();
+        // dropped here, so the wait below never depends on the registry lock and
+        // the owner's tracked tasks are the single bounded wait.
+        drop(registry.write().await.abort_detached());
         owner
             .stop(registry, self.event_bus.as_ref(), DETACHED_STOP_LIMIT)
             .await;
-        // Until every spawn path is tracked by the owner (next step), an
-        // aborted handle that no task owns still has to be awaited here.
-        for handle in detached {
-            let _ = tokio::time::timeout(DETACHED_STOP_LIMIT, handle).await;
-        }
     }
 
     fn provider_error_to_runtime(error: crate::llm::ProviderError) -> RuntimeError {
@@ -2187,94 +2183,166 @@ impl TaskExecutor {
                         ctx.memory.set(&field, val);
                     }
 
-                    // 8. Wire event bus
-                    if let Some(ref bus) = self.event_bus {
-                        child_process = child_process.with_event_bus(bus.clone()).await;
-                    }
-
-                    // 9. Register in instance registry
+                    // 8. Admission (#639). Under a run owner the child is
+                    // subscribed, registered, owned and started in one section:
+                    // the registry write guard, then the bus write guard, then
+                    // no suspension point at all (plan decision 6). A creator
+                    // cancelled while waiting for either guard leaves nothing
+                    // registered, subscribed or running behind, and everything
+                    // the section admits can be stopped by the owner.
                     let alias = if instance_name != *template_name {
                         Some(instance_name.as_str())
                     } else {
                         None
                     };
 
-                    // 9. Spawn child process.
-                    //
-                    // When called from inside an agent handler (self.agent_context.is_some()),
-                    // the child runs as a background tokio task — the parent agent stays alive
-                    // and continues handling its own events.
-                    //
-                    // When called from `fn main` (self.agent_context.is_none()), there is no
-                    // long-lived parent. Fire-and-forget would tear the child down as soon as
-                    // fn main returns. So in that case we run the child inline and await it,
-                    // letting fn main act as a supervisor that waits for spawned agents to
-                    // retire (issue #273 — composition of fn main + spawn + on start).
-                    let instance_id = if self.agent_context.is_some() {
-                        // Background spawn: still share the output buffer so
-                        // child `say` lines land in the shared record (#437).
-                        // Note: a detached child may print after `forge run`
-                        // checks the buffer — the #437 warning only reflects
-                        // output observed at fn-main completion.
-                        let child_process = child_process
-                            .with_shared_output(self.output.clone())
-                            .with_stdout_echo(self.stdout_echo)
-                            .with_cost_tracker_opt(self.cost_tracker.clone());
-                        // #623 decision 5: registration, spawn and tracking are
-                        // one continuous section under a single registry write
-                        // guard, with no suspension point inside it. A parent
-                        // cancelled while it waits for the guard has registered
-                        // and spawned nothing, so the registry never holds an
-                        // instance without a task that owns it; and a tracked
-                        // handle cannot be lost between spawn and track.
-                        let mut registry = match self.instance_registry {
-                            Some(ref ir) => Some(ir.write().await),
-                            None => None,
-                        };
-                        let instance_id = registry.as_mut().map(|registry| {
-                            registry.register_with_worktree(
-                                template_name,
-                                alias,
-                                isolate_branch.clone(),
-                            )
-                        });
-                        let handle = tokio::spawn(async move {
-                            let mut child_process = child_process;
-                            child_process.run().await
-                        });
-                        // Track the detached child in the shared registry
-                        // (#546) so `System::start` and the `fn main` run wait
-                        // for it. Children spawned from the child share the
-                        // same registry (`AgentProcess::new` is handed
-                        // `self.instance_registry`), so descendants are covered
-                        // too. Without a registry there is nothing to wait on:
-                        // keep today's fire-and-forget behaviour.
-                        if let Some(ref mut registry) = registry {
-                            registry.track_detached(handle);
-                        }
-                        instance_id
-                    } else {
-                        // Run inline so fn main waits for the child to retire.
-                        // Errors are surfaced (unlike background spawn which discards them).
-                        // Share our output buffer so the parent's `outputs()`
-                        // includes child `say` lines (#437 — `forge run`
-                        // must be able to see the whole program's output).
-                        let instance_id = if let Some(ref ir) = self.instance_registry {
-                            let id = ir.write().await.register_with_worktree(
-                                template_name,
-                                alias,
-                                isolate_branch.clone(),
-                            );
-                            Some(id)
-                        } else {
-                            None
-                        };
+                    let instance_id: Option<uuid::Uuid> = if let Some(owner) = owner {
+                        // Every spawn shares the output buffer so child `say`
+                        // lines land in the shared record (#437). Note: a
+                        // detached child may print after `forge run` checks the
+                        // buffer — the #437 warning only reflects output
+                        // observed at fn-main completion.
                         let mut child_process = child_process
                             .with_shared_output(self.output.clone())
                             .with_stdout_echo(self.stdout_echo)
                             .with_cost_tracker_opt(self.cost_tracker.clone());
-                        child_process.run().await?;
-                        instance_id
+
+                        // a. Registry guard first, as the warded path does.
+                        let mut reg = match self.instance_registry {
+                            Some(ref ir) => Some(ir.write().await),
+                            None => None,
+                        };
+                        // b. The stop may have begun while this waited for it.
+                        if owner.is_stopped() {
+                            return Err(spawn_refused());
+                        }
+                        // c. Then the bus guard, and check again: `stop` seals
+                        // the owner before it takes the bus lock.
+                        let mut bus_guard = match self.event_bus {
+                            Some(ref bus) => Some(bus.write().await),
+                            None => None,
+                        };
+                        if owner.is_stopped() {
+                            return Err(spawn_refused());
+                        }
+                        // d. Subscribe with the instance id the registry will
+                        // hold, so a stop can unsubscribe exactly this child.
+                        if let (Some(bus), Some(guard)) =
+                            (self.event_bus.as_ref(), bus_guard.as_mut())
+                        {
+                            child_process = child_process.subscribe_with_guard(bus, guard);
+                        }
+                        // e. Register and claim the child for the run.
+                        if let Some(ref mut reg) = reg {
+                            reg.register_with_id_with_worktree(
+                                instance_id,
+                                template_name,
+                                alias,
+                                isolate_branch.clone(),
+                            );
+                        }
+                        if !owner.own_instance(instance_id) {
+                            if let Some(ref mut reg) = reg {
+                                reg.unregister(&instance_id);
+                            }
+                            if let Some(ref mut guard) = bus_guard {
+                                guard.unsubscribe_instance(&instance_id);
+                            }
+                            return Err(spawn_refused());
+                        }
+                        // ponytail: owned ids of finished children are kept
+                        // until the run ends; forget them on exit if a
+                        // long-lived run spawns unboundedly.
+                        //
+                        // f. Start it. From an agent handler the child runs as
+                        // a background task the owner tracks, so the run can
+                        // stop it and the `fn main` monitor still reads its
+                        // result. From `fn main` there is no long-lived parent,
+                        // so the child runs inline and `fn main` waits for it
+                        // (#273); that instance stays registered on a normal
+                        // return, as before.
+                        child_process.arm_for_run();
+                        if self.agent_context.is_some() {
+                            let handle = match owner.try_spawn(async move {
+                                let mut child_process = child_process;
+                                child_process.run().await
+                            }) {
+                                Some(handle) => handle,
+                                None => {
+                                    if let Some(ref mut reg) = reg {
+                                        reg.unregister(&instance_id);
+                                    }
+                                    if let Some(ref mut guard) = bus_guard {
+                                        guard.unsubscribe_instance(&instance_id);
+                                    }
+                                    return Err(spawn_refused());
+                                }
+                            };
+                            // Track the handle in the shared registry (#546) so
+                            // the `fn main` monitor and `System::start` can read
+                            // its result. Children of this child share the same
+                            // registry and the same owner, so descendants are
+                            // covered too.
+                            if let Some(ref mut reg) = reg {
+                                reg.track_detached(handle);
+                            }
+                        } else {
+                            drop(reg);
+                            drop(bus_guard);
+                            child_process.run().await?;
+                        }
+                        Some(instance_id)
+                    } else {
+                        // No run owner (a direct `exec_stmts` caller): keep the
+                        // previous behaviour exactly.
+                        if let Some(ref bus) = self.event_bus {
+                            child_process = child_process.with_event_bus(bus.clone()).await;
+                        }
+                        if self.agent_context.is_some() {
+                            let child_process = child_process
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                            // #623 decision 5: registration, spawn and tracking
+                            // are one continuous section under a single registry
+                            // write guard, with no suspension point inside it.
+                            let mut registry = match self.instance_registry {
+                                Some(ref ir) => Some(ir.write().await),
+                                None => None,
+                            };
+                            let instance_id = registry.as_mut().map(|registry| {
+                                registry.register_with_worktree(
+                                    template_name,
+                                    alias,
+                                    isolate_branch.clone(),
+                                )
+                            });
+                            let handle = tokio::spawn(async move {
+                                let mut child_process = child_process;
+                                child_process.run().await
+                            });
+                            if let Some(ref mut registry) = registry {
+                                registry.track_detached(handle);
+                            }
+                            instance_id
+                        } else {
+                            let instance_id = if let Some(ref ir) = self.instance_registry {
+                                let id = ir.write().await.register_with_worktree(
+                                    template_name,
+                                    alias,
+                                    isolate_branch.clone(),
+                                );
+                                Some(id)
+                            } else {
+                                None
+                            };
+                            let mut child_process = child_process
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                            child_process.run().await?;
+                            instance_id
+                        }
                     };
 
                     // 10. Bind instance UUID to variable if requested

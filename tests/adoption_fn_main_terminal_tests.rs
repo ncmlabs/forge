@@ -1054,12 +1054,17 @@ async fn a_registered_child_instance_always_has_a_spawned_task() {
         "the leaf and its parent call once each"
     );
     // Registered and ran are the same event: the spawn section registers and
-    // spawns under one lock, so the registry holds no instance of a child that
-    // never ran.
+    // spawns under one lock, so the registry never held an instance of a child
+    // that never ran (checked above while the run was live). After the stop the
+    // run has unregistered the child it owned: that was the leak (#639).
     let leaf_registered = registry.read().await.find_by_alias("l").is_some();
-    assert_eq!(
-        leaf_registered, leaf_started,
-        "an instance of a child that never ran (registered: {leaf_registered}, ran: {leaf_started})"
+    assert!(
+        leaf_started,
+        "the leaf must have reached its provider before the stop"
+    );
+    assert!(
+        !leaf_registered,
+        "the stop must not leave the child it owned registered"
     );
 
     // A child that outlived the run is parked in its provider. Releasing it now
