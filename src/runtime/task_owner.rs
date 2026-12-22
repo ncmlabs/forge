@@ -14,12 +14,20 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::runtime::event_bus::SharedEventBus;
+use crate::runtime::executor::RuntimeError;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     Open,
     Stopped,
+}
+
+/// The refusal every admission path returns once the run is stopping (#653).
+pub(crate) const SPAWN_REFUSED: &str = "spawn refused: the run is stopping";
+
+pub(crate) fn spawn_refused() -> RuntimeError {
+    RuntimeError::FlowError(SPAWN_REFUSED.into())
 }
 
 struct Inner {

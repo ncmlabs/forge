@@ -16,7 +16,7 @@ use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
 use crate::runtime::knowledge_store::{KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
-use crate::runtime::task_owner::RunOwner;
+use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::{TimerEngine, TimerFired};
 use crate::tracer::Tracer;
 
@@ -1300,9 +1300,7 @@ impl AgentProcess {
         {
             self.cleanup_resources();
             self.trace_error_exit();
-            return Err(RuntimeError::FlowError(
-                "spawn refused: the run is stopping".into(),
-            ));
+            return Err(spawn_refused());
         }
 
         // Emit AgentStarted lifecycle event (issue #255)

@@ -17,7 +17,7 @@ use crate::runtime::instance_registry::{
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
 };
-use crate::runtime::task_owner::RunOwner;
+use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{LLMResponseInfo, Tracer};
@@ -166,12 +166,6 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// Bound on awaiting aborted descendants, as `SystemRuntime::stop_system_work`
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// The error a `spawn` returns when the run it would join is already stopping
-/// (#639).
-fn spawn_refused() -> RuntimeError {
-    RuntimeError::FlowError("spawn refused: the run is stopping".into())
-}
 
 /// Removes the worktree of a spawn that never handed it to a child process
 /// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
