@@ -24,37 +24,6 @@ use crate::tracer::Tracer;
 pub type HandleId = String;
 pub type SharedCommandManager = Arc<Mutex<CommandManager>>;
 
-/// A background process input: a configured command (started inside
-/// `spawn_background` after the owner check) or an already spawned child.
-/// The pre-spawned child path keeps older callers compiling; new callers pass
-/// the `tokio::process::Command` so a stopped run never starts a process.
-pub trait BackgroundProcess {
-    /// Start the process. Spawn errors carry the caller's message mapping.
-    fn start(self) -> Result<Child, String>;
-    /// Release the input when the owner refused it without starting anything.
-    fn stop_before_start(self);
-}
-
-impl BackgroundProcess for Command {
-    fn start(mut self) -> Result<Child, String> {
-        self.spawn()
-            .map_err(|e| format!("background command failed to spawn: {}", e))
-    }
-
-    fn stop_before_start(self) {}
-}
-
-impl BackgroundProcess for Child {
-    fn start(self) -> Result<Child, String> {
-        Ok(self)
-    }
-
-    fn stop_before_start(mut self) {
-        let _ = self.start_kill();
-        drop(self);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProcessStatus {
     Running,
@@ -173,19 +142,20 @@ impl CommandManager {
     /// The owner is checked before the process starts, so a stopped run never
     /// launches it. Reader tasks buffer output lines; a watcher task collects
     /// exit status.
-    pub fn spawn_background<C: BackgroundProcess>(
+    pub fn spawn_background(
         &mut self,
-        command: C,
+        mut command: Command,
         cmd_display: String,
         timeout: Option<Duration>,
         tracer: Option<Tracer>,
     ) -> Result<HandleId, String> {
         if self.owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
-            command.stop_before_start();
             return Err("run stopped".to_string());
         }
 
-        let mut child = command.start()?;
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("background command failed to spawn: {}", e))?;
 
         let handle_id = Uuid::new_v4().to_string();
 
