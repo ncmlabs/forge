@@ -255,6 +255,57 @@ agent worker
     say "woke"
 "#;
 
+#[tokio::test(flavor = "current_thread")]
+async fn aborted_wake_cleanup_defers_unregister_and_forget_to_cleanup_task() {
+    let program = parse_program(WAKE_AGENT_SRC);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    let blueprint = blueprint_from(&program, "worker", mock_providers(), &tracer);
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(HashMap::from([("worker".to_string(), blueprint)])),
+            registry.clone(),
+            bus,
+            None,
+            None,
+        )
+        .with_run_owner(owner.clone()),
+    );
+    let handle = lifecycle
+        .rehydrate_or_spawn("worker")
+        .await
+        .expect("wake creates worker");
+    let instance_id = handle.instance_id;
+    assert!(owner.owned_instances().contains(&instance_id));
+
+    let aborted = registry.write().await.abort_detached();
+    assert_eq!(aborted.len(), 1);
+    let guard = registry.read().await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(
+        owner.owned_instances().contains(&instance_id),
+        "the id must stay owned while cleanup is blocked on the registry"
+    );
+    assert_eq!(
+        owner.cleanup_running(),
+        1,
+        "cleanup must be a tracked owner cleanup task"
+    );
+    drop(guard);
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(registry.read().await.get(&instance_id).is_none());
+    assert!(!owner.owned_instances().contains(&instance_id));
+    assert_eq!(owner.cleanup_running(), 0);
+    for handle in aborted {
+        let _ = handle.await;
+    }
+}
+
 async fn late_schedule_fire_publishes_nothing(mode: ScheduleMode) {
     let clock = MockClock::new(0);
     let tracer = Tracer::with_capture();

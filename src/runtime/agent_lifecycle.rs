@@ -114,29 +114,44 @@ impl Drop for InstanceCleanupGuard {
         if self.disarmed {
             return;
         }
-        let owner_stopped = self.owner.as_ref().is_some_and(RunOwner::is_stopped);
-        if !owner_stopped {
-            if let Some(owner) = &self.owner {
-                owner.forget_instance(&self.instance_id);
-            }
-        }
         if let Ok(mut registry) = self.registry.try_write() {
             registry.unregister(&self.instance_id);
+            if let Some(owner) = &self.owner {
+                if !owner.is_stopped() {
+                    owner.forget_instance(&self.instance_id);
+                }
+            }
             return;
         }
-        // Once the owner is stopped its own stop unregisters what it owns, so
-        // starting a cleanup task here would outlive the stop (#641).
-        if owner_stopped {
-            return;
+        match &self.owner {
+            Some(owner) => {
+                // Once the owner is stopped its own stop unregisters what it
+                // owns, so starting a cleanup task here would outlive the
+                // stop (#641).
+                if owner.is_stopped() {
+                    return;
+                }
+                let registry = self.registry.clone();
+                let instance_id = self.instance_id;
+                let owner_for_task = owner.clone();
+                // If the cleanup task cannot be admitted, leave the id owned
+                // for the stop to unregister.
+                let _ = owner.spawn_cleanup(async move {
+                    registry.write().await.unregister(&instance_id);
+                    owner_for_task.forget_instance(&instance_id);
+                });
+            }
+            None => {
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                let registry = self.registry.clone();
+                let instance_id = self.instance_id;
+                handle.spawn(async move {
+                    registry.write().await.unregister(&instance_id);
+                });
+            }
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let registry = self.registry.clone();
-        let instance_id = self.instance_id;
-        handle.spawn(async move {
-            registry.write().await.unregister(&instance_id);
-        });
     }
 }
 
