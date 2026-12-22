@@ -90,14 +90,16 @@ pub struct AgentLifecycle {
 struct InstanceCleanupGuard {
     registry: SharedInstanceRegistry,
     instance_id: Uuid,
+    owner: Option<RunOwner>,
     disarmed: bool,
 }
 
 impl InstanceCleanupGuard {
-    fn new(registry: SharedInstanceRegistry, instance_id: Uuid) -> Self {
+    fn new(registry: SharedInstanceRegistry, instance_id: Uuid, owner: Option<RunOwner>) -> Self {
         Self {
             registry,
             instance_id,
+            owner,
             disarmed: false,
         }
     }
@@ -112,8 +114,19 @@ impl Drop for InstanceCleanupGuard {
         if self.disarmed {
             return;
         }
+        let owner_stopped = self.owner.as_ref().is_some_and(RunOwner::is_stopped);
+        if !owner_stopped {
+            if let Some(owner) = &self.owner {
+                owner.forget_instance(&self.instance_id);
+            }
+        }
         if let Ok(mut registry) = self.registry.try_write() {
             registry.unregister(&self.instance_id);
+            return;
+        }
+        // Once the owner is stopped its own stop unregisters what it owns, so
+        // starting a cleanup task here would outlive the stop (#641).
+        if owner_stopped {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -249,6 +262,95 @@ impl AgentLifecycle {
             return Err(AgentLifecycleError::Storage(err));
         }
 
+        if let Some(owner) = self.run_owner.clone() {
+            // Admission under the run owner (#641 decisions 5 and 6):
+            // identity before subscription, registry write guard then bus
+            // write guard, and no suspension point after the guards are taken.
+            let instance_id = Uuid::new_v4();
+            process = process
+                .with_instance_id(instance_id)
+                .with_run_owner(owner.clone());
+            let context_ref = process.context().clone();
+            let task_registry = self.instance_registry.clone();
+            let lifecycle = self.clone();
+            let (mut registry, mut bus_guard) = loop {
+                let mut registry = self.instance_registry.write().await;
+                if self.is_terminated() {
+                    return Err(AgentLifecycleError::Terminated(alias.to_string()));
+                }
+                match self.event_bus.try_write() {
+                    Ok(bus_guard) => {
+                        if self.is_terminated() {
+                            return Err(AgentLifecycleError::Terminated(alias.to_string()));
+                        }
+                        break (registry, bus_guard);
+                    }
+                    Err(_) => {
+                        // Never hold the registry lock while waiting for the
+                        // bus: a normal system completion needs it to close
+                        // detached tracking and return (#624).
+                        drop(registry);
+                        drop(self.event_bus.write().await);
+                    }
+                }
+            };
+            process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
+            registry.register_with_id_with_context(
+                instance_id,
+                &agent_name,
+                Some(alias),
+                context_ref,
+            );
+            if !owner.own_instance(instance_id) {
+                registry.unregister(&instance_id);
+                bus_guard.unsubscribe_instance(&instance_id);
+                return Err(AgentLifecycleError::Terminated(alias.to_string()));
+            }
+            process.arm_for_run();
+            let cleanup =
+                InstanceCleanupGuard::new(task_registry, instance_id, Some(owner.clone()));
+            let handle = match owner.try_spawn(async move {
+                let mut cleanup = cleanup;
+                let result = process.run().await;
+                drop(process);
+                if let Err(ref err) = result {
+                    if detached_terminal(err) {
+                        lifecycle.terminate();
+                    }
+                }
+                cleanup
+                    .registry
+                    .write()
+                    .await
+                    .unregister(&cleanup.instance_id);
+                cleanup.disarm();
+                if let Some(owner) = cleanup.owner.as_ref() {
+                    if !owner.is_stopped() {
+                        owner.forget_instance(&cleanup.instance_id);
+                    }
+                }
+                result
+            }) {
+                Some(handle) => handle,
+                None => {
+                    owner.forget_instance(&instance_id);
+                    registry.unregister(&instance_id);
+                    bus_guard.unsubscribe_instance(&instance_id);
+                    return Err(AgentLifecycleError::Terminated(alias.to_string()));
+                }
+            };
+            registry.track_detached(handle);
+            drop(bus_guard);
+            drop(registry);
+            return Ok(AgentHandle {
+                alias: alias.to_string(),
+                agent_name,
+                instance_id,
+                memory_keys_restored,
+                was_already_live: false,
+            });
+        }
+
         // Subscribe to the bus BEFORE spawning the run loop. `with_event_bus`
         // holds the bus write lock while inserting subscribers, so once it
         // returns the agent is observable to any future `publish`.
@@ -265,7 +367,7 @@ impl AgentLifecycle {
             return Err(AgentLifecycleError::Terminated(alias.to_string()));
         }
         let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
-        let cleanup = InstanceCleanupGuard::new(task_registry, instance_id);
+        let cleanup = InstanceCleanupGuard::new(task_registry, instance_id, None);
         let handle = tokio::spawn(async move {
             let mut cleanup = cleanup;
             let result = process.run().await;
