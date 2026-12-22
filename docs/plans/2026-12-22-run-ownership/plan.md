@@ -25,7 +25,8 @@ cleaned up on every exit, including abort (#590).
 - #595: the half-open probe it describes no longer exists (`warded.rs` and `warden.rs` have no
   probe code since #579). Close as superseded once slice 5 lands; no test for removed code.
 - External sessions (`session_manager.rs`), #615, #617.
-- Windows process trees: only the direct child is killed there. Documented ceiling.
+- Process trees: only the direct child of a command is killed, on every platform. Shell children
+  are #643. Documented ceiling.
 - No `tokio-util`, no cooperative cancellation protocol, no new parameter on CLI entry points.
 
 ## Decisions
@@ -39,7 +40,7 @@ cleaned up on every exit, including abort (#590).
 | 5 | Instance id before subscription | not seen | in | in | Every spawn path sets the instance id before `with_event_bus` | only `warded.rs:396` calls `with_instance_id`; on the other paths `unsubscribe_instance` matches nothing |
 | 6 | Admission order | hold the registry guard across spawn | acquire locks before registering | round 1: subscribe first; round 2: registry then bus | Take the registry write guard, reject if stopped, then the bus write guard, then subscribe + register + spawn + track with no suspension point. Same order as `warded.rs:390` today. Applies to detached, inline, wake, unsupervised and warded spawns | round 2, both supports: a creator cancelled between subscribing and admission leaves a subscription no owner knows about. Cancelling while waiting for either guard now leaves nothing |
 | 7 | Late-wake publication | lifecycle check only | gate at the publish itself | gate schedule, webhook and correlation paths | All three publishers check the owner's stopped flag **while holding the bus guard**; `stop` sets the flag, then passes the bus write lock. `AgentLifecycle::is_terminated` reads the same flag. A refused webhook returns 503 and traces no `webhook_received` | `executor.rs:783` traces a rehydrate failure and still publishes; a check before the bus await still lets a publish through after stop |
-| 8 | Subprocesses | `kill_on_drop` | kill and wait, process group | `kill_on_drop` + process group on unix | `kill_on_drop(true)` and a process-group kill on unix for foreground `command`, `exec`, skill subprocesses and background commands. **Stop waits, inside the one deadline, for the process and the command manager's reader and watcher tasks to end**; what has not ended is reported as outstanding | round 2, both supports: a signal is a request, not an exit; `command_manager.rs:126-148` starts three tasks nobody awaits **Revised during slice 2:** process-group kill is deferred. `forge run` has no interrupt handler, so a child in its own process group would survive Ctrl-C, which it does not today. Slice 2 kills and awaits the direct child only; a shell's own children can outlive it. Follow-up: interrupt handler plus process groups |
+| 8 | Subprocesses | `kill_on_drop` | kill and wait, process group | `kill_on_drop` + process group on unix | `kill_on_drop(true)` and a process-group kill on unix for foreground `command`, `exec`, skill subprocesses and background commands. **Stop waits, inside the one deadline, for the process and the command manager's reader and watcher tasks to end**; what has not ended is reported as outstanding | round 2, both supports: a signal is a request, not an exit; `command_manager.rs:126-148` starts three tasks nobody awaits **Revised during slice 2, reviewed by both supports:** process-group kill is deferred to #643. `forge run` has no interrupt handler, so a child in its own process group would survive Ctrl-C, which it does not today (both supports confirmed; an `isatty` shortcut is unsafe). Slice 2 kills and awaits the direct child only; cleanup never waits for pipe end-of-file, and output readers are aborted, so a surviving shell child cannot stall the stop. agy: approve. codex: object to closing #613 on the narrowed acceptance, because a shell's backgrounded child survives while the owner reports zero. **Resolution: #613 stays open until #643 lands**, unless the owner narrows it |
 | 9 | #590 | part 1 (cleanup) | in | in, including the shutdown trace | **In, both parts** | #613 cannot hold without it; the trace is in the same `Drop` |
 | 10 | #632 | out | out | out | Out | unanimous |
 | 11 | #595 | fold in if cheap | out, separate | out, obsolete | Out; close as superseded | no probe code remains |
@@ -61,7 +62,7 @@ Order: 1, then 2, then 3 and 5 in parallel, then 4, then 6. Integration branch
 | 3 Pool wiring (#631) | low | 1, 2 | `src/runtime/pool.rs` | Task workers, agent workers and the fallback executor receive the run's registry and owner; decision 15. Winner, timeout, fallback and budget behaviour otherwise unchanged. A pool worker does not subscribe itself to the bus |
 | 4 Executor | high | 1, 2, 3 | `src/runtime/executor.rs`, `tests/adoption_fn_main_terminal_tests.rs` | `run` creates the owner and shuts down its own command manager on a terminal stop. Detached **and inline** spawns follow decisions 5 and 6; an inline instance stays registered on normal exit. Flow stages in a `JoinSet` under the owner, wave order kept, decision 15. `command` and `exec` through the slice-2 helper. Correlation emit follows decision 7, including a stop after a successful rehydrate. Worktree guard from creation. Owner passed at both `PoolExecutor::new` sites |
 | 5 System and wardens | high | 1, 2 | `src/runtime/system.rs`, `src/runtime/warded.rs` | `start` creates the owner. Unsupervised agents, warded runtimes and managed agents follow decisions 5 and 6. Decisions 12 and 16. A cancelled join during stop is not a crash and traces no `ward_action`. Restarts and the `after N` ladder do not seal the run. A warded runtime never stops the owner it runs under |
-| 6 Wakes and acceptance | high | 1, 2, 4, 5 | `src/runtime/agent_lifecycle.rs`, `src/runtime/wake_service.rs`, `src/runtime/http_server.rs`, `tests/adoption_owner_stop_tests.rs` (new), `tests/fixtures/adoption/owner/` (new), `docs/forge-reference.md`, `CHANGELOG.md` | Wake creation follows decisions 5 and 6; decision 7 on schedule (both modes) and webhook (both modes) paths; catch-up part of decision 16; the cleanup guard starts no task once the owner is stopped. Cross-slice acceptance suite below |
+| 6 Wakes and acceptance | high | 1, 2, 4, 5 | `src/runtime/agent_lifecycle.rs`, `src/runtime/wake_service.rs`, `src/runtime/http_server.rs`, `tests/adoption_owner_stop_tests.rs` (new), `tests/fixtures/adoption/owner/` (new), `docs/forge-reference.md`, `CHANGELOG.md` | Wake creation follows decisions 5 and 6; decision 7 on schedule (both modes) and webhook (both modes) paths; catch-up part of decision 16; the cleanup guard starts no task once the owner is stopped. Cross-slice acceptance suite below. The reference documents the direct-child limit on unix and Windows and recommends argv-form `command` where termination matters. #613 stays open on #643 |
 
 One existing assertion changes: `tests/adoption_fn_main_terminal_tests.rs` (near line 1053) expects
 the leaf to stay registered after a terminal stop. That was the leak. It becomes "not registered
@@ -103,7 +104,8 @@ bash scripts/proof-engineering-team.sh
 ```
 
 Real-world validation in `forge-verify` against Bercastle: a system whose detached agent runs
-`command "sleep 60"` beside an agent that crosses the budget. Expect exit 1 and no `sleep` left.
+`command ["sleep", "60"]` (argv form, so `sleep` is the direct child) beside an agent that crosses
+the budget. Expect exit 1 and no `sleep` left.
 
 ## Principles
 
