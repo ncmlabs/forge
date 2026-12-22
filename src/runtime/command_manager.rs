@@ -9,7 +9,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -358,6 +358,91 @@ impl Drop for CommandManager {
     }
 }
 
+// ── Foreground commands ──────────────────────────────────────────────────────
+
+#[derive(Debug)]
+pub enum ForegroundError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+    Timeout,
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    owner: Option<RunOwner>,
+}
+
+impl ChildGuard {
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.spawn_cleanup(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+
+/// Run a foreground command and capture its output. On timeout or cancellation
+/// the direct child is killed and, with an owner, its exit is awaited there.
+// ponytail: direct child only; a shell's own children can outlive it. Process-group kill needs a SIGINT handler in forge run first.
+pub async fn run_foreground(
+    mut cmd: tokio::process::Command,
+    timeout: Option<Duration>,
+    owner: Option<&RunOwner>,
+) -> Result<std::process::Output, ForegroundError> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().map_err(ForegroundError::Spawn)?;
+    let mut guard = ChildGuard {
+        child: Some(child),
+        owner: owner.cloned(),
+    };
+
+    let wait = async {
+        let child = guard.child.as_mut().expect("child present");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let (status, stdout_res, stderr_res) = tokio::join!(
+            child.wait(),
+            stdout.read_to_end(&mut stdout_buf),
+            stderr.read_to_end(&mut stderr_buf),
+        );
+        let status = status.map_err(ForegroundError::Wait)?;
+        stdout_res.map_err(ForegroundError::Wait)?;
+        stderr_res.map_err(ForegroundError::Wait)?;
+        Ok(std::process::Output {
+            status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        })
+    };
+
+    let result = match timeout {
+        Some(dur) => tokio::time::timeout(dur, wait)
+            .await
+            .map_err(|_| ForegroundError::Timeout)?,
+        None => wait.await,
+    };
+    if result.is_ok() {
+        guard.disarm();
+    }
+    result
+}
+
 // ── Tests (issue #507 — confidence follows exit status) ──────────────────────
 
 #[cfg(test)]
@@ -536,5 +621,134 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn pid_fifo_command(fifo: &std::path::Path) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"echo $$ > "$1"; exec sleep 600"#)
+            .arg("sh")
+            .arg(fifo);
+        cmd
+    }
+
+    #[cfg(unix)]
+    fn assert_process_gone(pid: i32) {
+        let result = unsafe { libc::kill(pid, 0) };
+        assert_eq!(result, -1, "child process {pid} still exists");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_foreground_captures_output_and_status() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("printf out; printf err >&2; exit 3");
+        let output = run_foreground(cmd, None, None).await.unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "out");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "err");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn run_foreground_timeout_kills_child() {
+        use tokio::sync::RwLock;
+
+        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+        use crate::runtime::task_owner::RunOwner;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pid.fifo");
+        mkfifo(&fifo);
+        let cmd = pid_fifo_command(&fifo);
+        let owner = RunOwner::new();
+        let mut run = Box::pin(run_foreground(
+            cmd,
+            Some(Duration::from_secs(5)),
+            Some(&owner),
+        ));
+        let path = fifo.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap()
+        });
+        let pid = tokio::select! {
+            pid = started => pid.unwrap(),
+            res = &mut run => panic!("run_foreground returned early: {res:?}"),
+        };
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let err = run.await.expect_err("expected timeout");
+        assert!(matches!(err, ForegroundError::Timeout));
+
+        tokio::time::resume();
+        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
+        let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
+        assert_eq!(outstanding, 0);
+        assert_process_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_run_foreground_future_kills_child() {
+        use tokio::sync::RwLock;
+
+        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+        use crate::runtime::task_owner::RunOwner;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pid.fifo");
+        mkfifo(&fifo);
+        let cmd = pid_fifo_command(&fifo);
+        let owner = RunOwner::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let path = fifo.clone();
+        tokio::spawn(async move {
+            let pid = tokio::task::spawn_blocking(move || {
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .trim()
+                    .parse::<i32>()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let _ = started_tx.send(pid);
+        });
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut run = Box::pin(run_foreground(cmd, None, Some(&owner)));
+        let pid = tokio::select! {
+            pid = started_rx => pid.unwrap(),
+            res = &mut run => panic!("run_foreground returned early: {res:?}"),
+        };
+
+        drop_tx.send(()).unwrap();
+        tokio::select! {
+            _ = &mut run => panic!("run_foreground returned early"),
+            _ = drop_rx => {}
+        }
+        drop(run);
+
+        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
+        let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
+        assert_eq!(outstanding, 0);
+        assert_process_gone(pid);
     }
 }
