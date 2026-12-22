@@ -945,6 +945,185 @@ async fn two_wardens_keep_the_terminal_error(retry_terminal: bool, alpha_first: 
     }
 }
 
+const RUNTIME_REFUSAL_SYSTEM: &str = r#"use
+  llm.reason
+
+event Kill
+  n: Number
+
+event Kick
+  n: Number
+
+agent a_worker
+  subscribe Kill
+  on start
+    result = reason "a boot"
+    say result
+  on Kill(n: Number)
+    result = reason "bomb budget call"
+    say result
+
+agent b_worker
+  subscribe Kick
+  on start
+    result = reason "b boot"
+    say result
+  on Kick(n: Number)
+    result = reason "beta gate call"
+    say result
+    spawn extra as "e"
+    say "spawned"
+
+agent extra
+  on start
+    say "extra"
+
+warden alpha
+  manages [a_worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+warden beta
+  manages [b_worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 1 per 10s then escalate
+
+system refusing
+  use
+    a: a_worker
+    b: b_worker
+"#;
+
+struct RefusalStopProvider {
+    inner: MockProvider,
+    events: mpsc::UnboundedSender<String>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[async_trait]
+impl LLMProvider for RefusalStopProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let prompt = req.prompt.clone();
+        if prompt.contains("a boot") {
+            let _ = self.events.send("a-boot".to_string());
+        } else if prompt.contains("b boot") {
+            let _ = self.events.send("b-boot".to_string());
+        } else if prompt.contains("beta gate call") {
+            let _ = self.events.send("beta-gate-entered".to_string());
+            let _ = tokio::task::block_in_place(|| {
+                self.release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv()
+            });
+        } else if prompt.contains("bomb budget call") {
+            let mut response = self.inner.complete(req).await?;
+            response.cost_usd = 2.0;
+            let _ = self.events.send("bomb-called".to_string());
+            return Ok(response);
+        }
+        self.inner.complete(req).await
+    }
+}
+
+/// Guards: an agent returning `spawn refused` under a stopped owner is the stop,
+/// not a crash.
+/// Fails without this change: the second warden classifies the refusal as a
+/// crash, trips its retry limit and traces a `ward_action`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warden_spawn_refusal_under_a_stopped_owner_is_not_a_crash() {
+    let tracer = Tracer::with_capture();
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(RefusalStopProvider {
+            inner: MockProvider::new("mock").with_default("mock response"),
+            events: events_tx,
+            release: Mutex::new(release_rx),
+        }),
+    );
+    let snapshots: forge::runtime::warded::SharedWardenSnapshots =
+        Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let runtime = build_runtime(
+        RUNTIME_REFUSAL_SYSTEM,
+        Arc::new(providers),
+        Some(tracer.clone()),
+        None,
+        Some(CostTracker::new(Some(0.001), 100)),
+    )
+    .with_shared_warden_snapshots(snapshots.clone());
+    let owner = runtime.run_owner().clone();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    wait_events(&mut events_rx, &["a-boot", "b-boot"]).await;
+    publish(&bus, "Kick").await;
+    wait_event(&mut events_rx, "beta-gate-entered").await;
+    // Hold the snapshot lock so the first warden seals the owner and then
+    // blocks before returning its budget error to the system, leaving the
+    // second warden running while the refusal is handled.
+    let snapshots_guard = snapshots.write().await;
+    publish(&bus, "Kill").await;
+    wait_event(&mut events_rx, "bomb-called").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !owner.is_stopped() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first warden's budget error must seal the owner");
+    release_tx.send(()).expect("release the second agent");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !registry.read().await.find_by_name("b_worker").is_empty() || owner.running() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second agent must end on the refused spawn");
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    drop(snapshots_guard);
+
+    let result = tokio::time::timeout(Duration::from_secs(10), system)
+        .await
+        .expect("the system must return the budget error")
+        .expect("system task join");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    let beta_actions: Vec<_> = tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, value)| name == "ward_action" && value["warden"] == "beta")
+        .collect();
+    assert!(
+        beta_actions.is_empty(),
+        "a refusal under a stopped owner must not trace ward_action: {beta_actions:?}"
+    );
+}
+
 // Guards: a refused restart in another warden is the stop, not a failure, so
 // it cannot replace the terminal typed error from the sealing warden.
 // Fails without this change: in the alpha-first order the finished-beta refusal
