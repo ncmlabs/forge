@@ -1640,3 +1640,416 @@ async fn failed_startup_after_worktree_creation_leaves_no_worktree() {
         worktree.display()
     );
 }
+
+// ── foreground commands die with the run (#639) ──────────────────────────────
+
+/// Kills a `sleep` a failing test would otherwise leave behind.
+struct SleepGuard(Arc<AtomicUsize>);
+
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        let pid = self.0.load(Ordering::SeqCst);
+        if pid != 0 && pid_alive(pid) {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        }
+    }
+}
+
+/// True while the pid exists. A killed child that its parent reaped is gone,
+/// so `kill -0` failing is the ESRCH the test wants.
+fn pid_alive(pid: usize) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Blocks on the fifo the sleeper writes its pid into, then on end-of-file.
+fn read_pid(fifo: &Path) -> usize {
+    let text = std::fs::read_to_string(fifo).expect("the sleeper must write its pid");
+    text.trim().parse().expect("a pid")
+}
+
+/// `fn main` -> boss (inline) -> sleeper + failer (detached). The sleeper runs a
+/// 600 s foreground `command` and writes its pid to the fifo first; the failer
+/// crosses the budget on the test's release. The stop has to kill the running
+/// command and reap it before `run()` returns.
+fn sleeper_command_program(fifo: &Path) -> String {
+    format!(
+        r#"use
+  llm.reason
+
+agent sleeper
+  on start
+    result = command ["sh", "-c", "echo $$ > {fifo}; exec sleep 600"] timeout 600s
+    when result.sure -> say "sleeper-ran"
+    else -> say "sleeper-failed"
+
+agent failer
+  on start
+    result = reason "failer probe"
+    say "failer-finished"
+
+agent boss
+  on start
+    spawn sleeper as "s"
+    spawn failer as "f"
+    say "boss-finished"
+
+fn main
+  spawn boss as "b"
+  say "main-finished"
+"#,
+        fifo = fifo.display()
+    )
+}
+
+/// The same shape with `exec` (fixed 30 s timeout, so the stop is what ends the
+/// sleep long before it could expire).
+fn sleeper_exec_program(fifo: &Path) -> String {
+    format!(
+        r#"use
+  llm.reason
+
+agent sleeper
+  on start
+    result = exec "echo $$ > {fifo}; exec sleep 600"
+    when result.sure -> say "sleeper-ran"
+    else -> say "sleeper-failed"
+
+agent failer
+  on start
+    result = reason "failer probe"
+    say "failer-finished"
+
+agent boss
+  on start
+    spawn sleeper as "s"
+    spawn failer as "f"
+    say "boss-finished"
+
+fn main
+  spawn boss as "b"
+  say "main-finished"
+"#,
+        fifo = fifo.display()
+    )
+}
+
+/// Runs one of the two programs above: the fifo proves the command started, and
+/// the pid must be gone when the budget error ends the run.
+async fn foreground_command_dies_with_the_run(build_program: fn(&Path) -> String, label: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("sleeper.pid");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    let program = build_program(&fifo);
+
+    let tracer = Tracer::with_capture();
+    let (started_tx, _started_rx) = mpsc::unbounded_channel();
+    let failer_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(LabelGatedProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            started: started_tx,
+            worker_release: Arc::new(Notify::new()),
+            failer_release: failer_release.clone(),
+            leaf_release: Arc::new(Notify::new()),
+        }),
+    );
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(parse_program(&program), Arc::new(providers), Some(tracer))
+        .with_stdout_echo(false)
+        .with_cost_tracker(CostTracker::new(Some(0.001), 100))
+        .with_instance_registry(registry)
+        .with_event_bus(bus)
+        .with_run_owner(owner.clone());
+
+    let sleep_guard = SleepGuard(Arc::new(AtomicUsize::new(0)));
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            // The fifo write is the proof that the command is running: read it
+            // on the blocking pool so the run keeps its worker threads.
+            let fifo_read = fifo.clone();
+            let pid = tokio::task::spawn_blocking(move || read_pid(&fifo_read))
+                .await
+                .expect("the fifo read must not be cancelled");
+            sleep_guard.0.store(pid, Ordering::SeqCst);
+            assert!(pid_alive(pid), "the {label} child must be running");
+            // Now cross the budget: the run's stop has to take the command down.
+            failer_release.notify_one();
+            pid
+        };
+        let (result, pid) = tokio::join!(executor.run(), orchestrate);
+        (result, pid)
+    })
+    .await
+    .expect("the descendant's budget error must end the run");
+
+    let (result, pid) = outcome;
+    let err = result.expect_err("the descendant's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !pid_alive(pid),
+        "the run stopped while its {label} child {pid} was still running"
+    );
+    let lines = executor.outputs();
+    assert!(
+        !lines.iter().any(|line| line == "sleeper-ran"),
+        "the killed command reported success: {lines:?}"
+    );
+}
+
+/// A foreground `command` of a detached agent is killed when the run stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreground_command_dies_with_the_run() {
+    foreground_command_dies_with_the_run(sleeper_command_program, "command").await;
+}
+
+/// The same for `exec`, whose timeout is fixed at 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreground_exec_dies_with_the_run() {
+    foreground_command_dies_with_the_run(sleeper_exec_program, "exec").await;
+}
+
+// ── parallel flow stages run under the owner (#639) ──────────────────────────
+
+/// Two stages in one wave: `held` parks in its provider call for good, `bad`
+/// fails on the test's release. The flow's error has to take `held` down.
+const FN_FLOW_HELD_STAGE: &str = r#"use
+  llm.reason
+
+flow heldflow
+  gives Text
+
+  stage held
+    give reason "held probe"
+
+  stage bad
+    give reason "bad probe"
+
+fn main
+  say heldflow()
+"#;
+
+/// Parks the held stage's call until the end of the test and fails the other.
+struct StageGatedProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    held_release: Arc<Notify>,
+    bad_release: Arc<Notify>,
+    held_completed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl LLMProvider for StageGatedProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if req.prompt.contains("held") {
+            let _ = self.started.send("held".to_string());
+            self.held_release.notified().await;
+            self.held_completed.store(true, Ordering::SeqCst);
+            return Ok(response(&self.name, "held answer", 0.0));
+        }
+        let _ = self.started.send("bad".to_string());
+        self.bad_release.notified().await;
+        Err(ProviderError::Rejected {
+            provider: self.name.clone(),
+            reason: "bad stage failed".to_string(),
+        })
+    }
+}
+
+/// A stage that fails must not leave its parked sibling running: the flow
+/// returns the error and the owner holds no stage afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_stage_takes_the_held_stage_down_with_it() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let held_release = Arc::new(Notify::new());
+    let bad_release = Arc::new(Notify::new());
+    let held_completed = Arc::new(AtomicBool::new(false));
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(StageGatedProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            held_release: held_release.clone(),
+            bad_release: bad_release.clone(),
+            held_completed: held_completed.clone(),
+        }),
+    );
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_HELD_STAGE),
+        Arc::new(providers),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            // Both stages call the provider before either can fail: the wave
+            // admits them together and the held one is released by nobody.
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach their provider");
+                seen.insert(label);
+            }
+            bad_release.notify_one();
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the failing stage must end the flow");
+
+    let err = outcome.expect_err("the failing stage must fail the flow");
+    assert!(
+        matches!(err, RuntimeError::LLMError(ref msg) if msg.contains("bad stage failed")),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !held_completed.load(Ordering::SeqCst),
+        "the held stage's provider call was released"
+    );
+    assert_eq!(
+        owner.running(),
+        0,
+        "the held stage is still running after the flow failed"
+    );
+}
+
+/// Two stages in one wave that both give a value: the flow's result is decided
+/// by the wave's declared order, not by which stage finishes first.
+const FN_FLOW_WAVE_ORDER: &str = r#"use
+  llm.reason
+
+flow orderflow
+  gives Text
+
+  stage first
+    give reason "first probe"
+
+  stage second
+    give reason "second probe"
+
+fn main
+  result = orderflow()
+  say result
+"#;
+
+/// Parks the first-declared stage until the test releases it and answers the
+/// second one straight away.
+struct OrderGatedProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    first_release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for OrderGatedProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if req.prompt.contains("first") {
+            let _ = self.started.send("first".to_string());
+            self.first_release.notified().await;
+            return Ok(response(&self.name, "first answer", 0.0));
+        }
+        let _ = self.started.send("second".to_string());
+        Ok(response(&self.name, "second answer", 0.0))
+    }
+}
+
+/// Both stages give a value; the second-declared one finishes first. The flow
+/// must still end on the second-declared value, which only declared-order
+/// application produces (completion order would end on "first answer").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wave_applies_its_stages_in_declared_order() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let first_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(OrderGatedProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            first_release: first_release.clone(),
+        }),
+    );
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_WAVE_ORDER),
+        Arc::new(providers),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach their provider");
+                seen.insert(label);
+            }
+            // `first` is parked in its provider call, so the owner's task count
+            // can only fall to one when `second` has finished: release `first`
+            // after the second-declared stage completed.
+            while owner.running() != 1 {
+                tokio::task::yield_now().await;
+            }
+            first_release.notify_one();
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the wave must finish");
+
+    outcome.expect("the flow must succeed");
+    assert_eq!(
+        executor.outputs(),
+        vec!["second answer"],
+        "the wave must apply its stages in declared order"
+    );
+}

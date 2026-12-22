@@ -4985,6 +4985,78 @@ fn main
         assert!(matches!(result, Err(RuntimeError::FlowError(ref msg)) if msg.contains("cycle")));
     }
 
+    // ── run owner (#639) ─────────────────────────────────────────────
+
+    /// Decision 7: an emit from an executor whose run is stopping, or whose
+    /// lifecycle has terminated, publishes nothing — even though it takes the
+    /// bus lock. A subscriber the run does not own stands in for the run's
+    /// events.
+    #[tokio::test]
+    async fn emit_after_the_stop_publishes_nothing() {
+        use crate::runtime::agent_lifecycle::AgentLifecycle;
+        use crate::runtime::correlation_driver::CorrelationDriver;
+        use crate::runtime::event_bus::EventBus;
+        use crate::runtime::instance_registry::InstanceRegistry;
+        use crate::runtime::storage::ForgeStorage;
+        use crate::runtime::task_owner::RunOwner;
+        use tokio::sync::mpsc;
+
+        let bus = EventBus::new_shared(None);
+        let (tx, mut rx) = mpsc::channel(8);
+        bus.write()
+            .await
+            .subscribe_into("Ping", "outside", None, tx);
+
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register("mock", Arc::new(MockProvider::new("mock")));
+        let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
+
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, Arc::new(providers), None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone());
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a live run must emit");
+        assert!(
+            rx.try_recv().is_ok(),
+            "the live run published nothing, so the check below is vacuous"
+        );
+
+        owner.seal();
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a stopped emit is not an error");
+        assert!(rx.try_recv().is_err(), "a stopped run published an event");
+
+        // The lifecycle operand holds on its own: an unsealed owner with a
+        // terminated lifecycle must not publish either.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage =
+            Arc::new(ForgeStorage::open(&dir.path().join("emit-test.redb")).expect("storage"));
+        let lifecycle = Arc::new(AgentLifecycle::new(
+            Arc::new(HashMap::new()),
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())),
+            bus.clone(),
+            None,
+            None,
+        ));
+        lifecycle.terminate();
+        let executor = executor
+            .with_run_owner(RunOwner::new())
+            .with_correlation(CorrelationDriver::new(storage, Vec::new()), lifecycle);
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a terminated emit is not an error");
+        assert!(
+            rx.try_recv().is_err(),
+            "a terminated lifecycle published an event"
+        );
+    }
+
     // ── split / join tests ──────────────────────────────────────────
 
     #[tokio::test]
