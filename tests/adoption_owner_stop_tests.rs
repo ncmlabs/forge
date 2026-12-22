@@ -774,6 +774,93 @@ async fn unowned_instance_and_subscriber_survive_stop_and_receive_events() {
     assert!(owned_rx.try_recv().is_err());
 }
 
+// ── (4) foreign owner's work survives a system stop on shared infrastructure ─
+
+const SHARED_SYSTEM_SRC: &str = r#"use
+  llm.reason
+
+event Ping
+  n: Number
+
+agent foreign_worker
+  subscribe Ping
+  on Ping(n: Number)
+    say "foreign"
+
+agent bomb
+  on start
+    result = reason "system bomb"
+    say result
+
+system shared_owner_stop
+  use
+    b: bomb
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_budget_stop_spares_foreign_owner_instance_and_subscriber() {
+    let program = parse_program(SHARED_SYSTEM_SRC);
+    let system = system_decl(&program);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let foreign_owner = RunOwner::new();
+    let providers = priced_providers();
+    let foreign_blueprint = blueprint_from(&program, "foreign_worker", providers.clone(), &tracer);
+    let foreign_lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(HashMap::from([(
+                "foreign_worker".to_string(),
+                foreign_blueprint,
+            )])),
+            registry.clone(),
+            bus.clone(),
+            None,
+            None,
+        )
+        .with_run_owner(foreign_owner.clone()),
+    );
+    let foreign_handle = foreign_lifecycle
+        .rehydrate_or_spawn("foreign_worker")
+        .await
+        .expect("foreign instance starts");
+    assert!(foreign_owner
+        .owned_instances()
+        .contains(&foreign_handle.instance_id));
+    assert_eq!(bus.read().await.subscriber_count("Ping"), 1);
+
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let runtime = SystemRuntime::new(&system, &program, providers, Some(tracer), None)
+        .expect("system builds")
+        .with_shared_infrastructure(bus.clone(), registry.clone())
+        .with_run_record(Arc::new(Mutex::new(Vec::new())), false, Some(tracker));
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system returns its budget error")
+        .expect_err("system budget error must fail the run");
+    assert!(matches!(result, RuntimeError::BudgetExceeded { .. }));
+
+    assert!(
+        registry
+            .read()
+            .await
+            .get(&foreign_handle.instance_id)
+            .is_some(),
+        "foreign instance must stay registered"
+    );
+    assert!(foreign_owner
+        .owned_instances()
+        .contains(&foreign_handle.instance_id));
+    assert_eq!(registry.write().await.detached_running(), 1);
+    assert_eq!(
+        publish(&bus, "Ping").await,
+        1,
+        "foreign subscriber must still receive events"
+    );
+    assert_eq!(bus.read().await.subscriber_count("Ping"), 1);
+}
+
 // ── (4) two owners sharing one registry and one run's later spawns ──────────
 
 const RUN1_BOMB_SRC: &str = r#"use
