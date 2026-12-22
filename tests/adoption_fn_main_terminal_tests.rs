@@ -23,6 +23,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::command_manager::CommandManager;
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
@@ -1718,6 +1719,53 @@ async fn terminal_stop_leaves_no_instance_or_subscription_for_the_run() {
     assert!(
         subscriptions.is_empty(),
         "the stopped run left subscriptions: {subscriptions:?}"
+    );
+}
+
+// ── a background command is refused before its process starts (#650) ─────────
+
+/// Guards: a background command under a stopped owner starts no process and
+/// traces no `command_call`.
+/// Fails without this change: `command_call` is traced and the process is
+/// spawned before the owner is consulted.
+#[tokio::test]
+async fn refused_background_command_starts_no_process_and_traces_no_call() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let src = format!(
+        r#"fn main
+  handle = command ["touch", "{}"] background true timeout 10s
+  say handle
+"#,
+        marker.display()
+    );
+    let tracer = Tracer::with_capture();
+    let owner = RunOwner::new();
+    owner.seal();
+    let manager = Arc::new(std::sync::Mutex::new(CommandManager::new()));
+    let executor = TaskExecutor::new(parse_program(&src), pop_providers(), Some(tracer.clone()))
+        .with_stdout_echo(false)
+        .with_command_manager(manager)
+        .with_run_owner(owner);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("a refusal must end the run");
+    let err = outcome.expect_err("a stopped run must refuse the background command");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message == "run stopped"),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "a refused background command still started its process"
+    );
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .all(|(name, _)| name != "command_call"),
+        "a refused background command must not trace command_call"
     );
 }
 

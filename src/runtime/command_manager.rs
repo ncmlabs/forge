@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdout};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{oneshot, Notify};
 use tokio::task::{AbortHandle, JoinHandle};
 use uuid::Uuid;
@@ -23,6 +23,37 @@ use crate::tracer::Tracer;
 
 pub type HandleId = String;
 pub type SharedCommandManager = Arc<Mutex<CommandManager>>;
+
+/// A background process input: a configured command (started inside
+/// `spawn_background` after the owner check) or an already spawned child.
+/// The pre-spawned child path keeps older callers compiling; new callers pass
+/// the `tokio::process::Command` so a stopped run never starts a process.
+pub trait BackgroundProcess {
+    /// Start the process. Spawn errors carry the caller's message mapping.
+    fn start(self) -> Result<Child, String>;
+    /// Release the input when the owner refused it without starting anything.
+    fn stop_before_start(self);
+}
+
+impl BackgroundProcess for Command {
+    fn start(mut self) -> Result<Child, String> {
+        self.spawn()
+            .map_err(|e| format!("background command failed to spawn: {}", e))
+    }
+
+    fn stop_before_start(self) {}
+}
+
+impl BackgroundProcess for Child {
+    fn start(self) -> Result<Child, String> {
+        Ok(self)
+    }
+
+    fn stop_before_start(mut self) {
+        let _ = self.start_kill();
+        drop(self);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProcessStatus {
@@ -138,20 +169,23 @@ impl CommandManager {
 
     /// Spawn a background process. Returns a UUID handle immediately.
     ///
-    /// The child must have stdout/stderr set to `Stdio::piped()` before calling.
-    /// Reader tasks buffer output lines; a watcher task collects exit status.
-    pub fn spawn_background(
+    /// The command must have stdout/stderr set to `Stdio::piped()` before calling.
+    /// The owner is checked before the process starts, so a stopped run never
+    /// launches it. Reader tasks buffer output lines; a watcher task collects
+    /// exit status.
+    pub fn spawn_background<C: BackgroundProcess>(
         &mut self,
-        mut child: Child,
+        command: C,
         cmd_display: String,
         timeout: Option<Duration>,
         tracer: Option<Tracer>,
     ) -> Result<HandleId, String> {
         if self.owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
-            let _ = child.start_kill();
-            drop(child);
+            command.stop_before_start();
             return Err("run stopped".to_string());
         }
+
+        let mut child = command.start()?;
 
         let handle_id = Uuid::new_v4().to_string();
 
@@ -569,9 +603,8 @@ mod tests {
         command.arg("-c").arg(cmd);
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
         let handle = mgr
-            .spawn_background(child, cmd.to_string(), None, None)
+            .spawn_background(command, cmd.to_string(), None, None)
             .unwrap();
 
         for _ in 0..500 {
@@ -683,6 +716,8 @@ mod tests {
             .arg(r#"echo $$ > "$1"; exec sleep 600"#)
             .arg("sh")
             .arg(fifo);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
         cmd
     }
 
@@ -694,7 +729,23 @@ mod tests {
             .arg(r#"sleep 600 </dev/null & echo $!; echo "$$ $!" > "$1"; exec sleep 600"#)
             .arg("sh")
             .arg(fifo);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
         cmd
+    }
+
+    #[cfg(unix)]
+    async fn read_fifo_pids(fifo: &std::path::Path) -> Vec<i32> {
+        let path = fifo.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            std::fs::read_to_string(&path)
+                .expect("read pid fifo")
+                .split_whitespace()
+                .map(|s| s.parse::<i32>().unwrap())
+                .collect()
+        })
+        .await
+        .expect("pid fifo reader")
     }
 
     #[cfg(unix)]
@@ -752,17 +803,14 @@ mod tests {
 
         let owner = RunOwner::new();
         let mut mgr = CommandManager::new().with_owner(owner.clone());
-
-        let mut command = tokio::process::Command::new("sh");
-        command.kill_on_drop(true);
-        command.arg("-c").arg("exec sleep 600");
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
-        let pid = child.id().expect("child pid") as i32;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pid.fifo");
+        mkfifo(&fifo);
+        let command = pid_fifo_command(&fifo);
         let _handle = mgr
-            .spawn_background(child, "sh -c 'exec sleep 600'".to_string(), None, None)
+            .spawn_background(command, "sh -c 'exec sleep 600'".to_string(), None, None)
             .unwrap();
+        let pid = read_fifo_pids(&fifo).await[0];
         assert_eq!(owner.running(), 3);
 
         drop(mgr);
@@ -787,16 +835,45 @@ mod tests {
         command.arg("-c").arg("exec sleep 600");
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
 
         let err = mgr
-            .spawn_background(child, "stopped".to_string(), None, None)
+            .spawn_background(command, "stopped".to_string(), None, None)
             .unwrap_err();
         assert_eq!(err, "run stopped");
         assert!(mgr.processes.is_empty());
         assert!(mgr.kill_senders.is_empty());
         assert!(mgr.watchers.is_empty());
         assert_eq!(owner.running(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_background_refuses_before_process_starts() {
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        owner.seal();
+        let mut mgr = CommandManager::new().with_owner(owner);
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(r#"touch "$1""#)
+            .arg("sh")
+            .arg(&marker);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        let err = mgr
+            .spawn_background(command, "touch marker".to_string(), None, None)
+            .unwrap_err();
+        assert_eq!(err, "run stopped");
+        assert!(
+            !marker.exists(),
+            "a refused background command still started its process"
+        );
     }
 
     #[cfg(unix)]
@@ -825,24 +902,29 @@ mod tests {
         mkfifo(&fifo);
         let mut mgr = CommandManager::new();
 
+        let pid_path = tmp.path().join("pid");
         let mut command = tokio::process::Command::new("sh");
         command.kill_on_drop(true);
         command
             .arg("-c")
-            .arg(r#"echo ready; echo > "$1"; exec sleep 600"#)
+            .arg(r#"echo $$ > "$2"; echo ready; echo > "$1"; exec sleep 600"#)
             .arg("sh")
-            .arg(&fifo);
+            .arg(&fifo)
+            .arg(&pid_path);
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
-        let direct_pid = child.id().expect("child pid") as i32;
         let handle = mgr
-            .spawn_background(child, "echo ready; sleep".to_string(), None, None)
+            .spawn_background(command, "echo ready; sleep".to_string(), None, None)
             .unwrap();
 
         // Block the only runtime thread until the shell has written "ready" to
         // the pipe, so the reader tasks cannot consume it before cancel.
         let _ = std::fs::read_to_string(&fifo).unwrap();
+        let direct_pid = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
         mgr.cancel(&handle).unwrap();
         let watchers = mgr.take_watchers();
         for watcher in watchers {
@@ -866,16 +948,14 @@ mod tests {
     #[tokio::test]
     async fn shutdown_all_then_awaiting_taken_watchers_reaps_child() {
         let mut mgr = CommandManager::new();
-        let mut command = tokio::process::Command::new("sh");
-        command.kill_on_drop(true);
-        command.arg("-c").arg("exec sleep 600");
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
-        let pid = child.id().expect("child pid") as i32;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pid.fifo");
+        mkfifo(&fifo);
+        let command = pid_fifo_command(&fifo);
         let _handle = mgr
-            .spawn_background(child, "sleep".to_string(), None, None)
+            .spawn_background(command, "sleep".to_string(), None, None)
             .unwrap();
+        let pid = read_fifo_pids(&fifo).await[0];
 
         mgr.shutdown_all();
         let watchers = mgr.take_watchers();
@@ -894,32 +974,26 @@ mod tests {
 
         let owner = RunOwner::new();
         let mut mgr = CommandManager::new();
-
-        let mut command = tokio::process::Command::new("sh");
-        command.kill_on_drop(true);
-        command.arg("-c").arg("exec sleep 600");
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        let before_child = command.spawn().unwrap();
-        let before_pid = before_child.id().expect("child pid") as i32;
+        let tmp = tempfile::tempdir().unwrap();
+        let before_fifo = tmp.path().join("before.fifo");
+        mkfifo(&before_fifo);
+        let command = pid_fifo_command(&before_fifo);
         let before_handle = mgr
-            .spawn_background(before_child, "before owner".to_string(), None, None)
+            .spawn_background(command, "before owner".to_string(), None, None)
             .unwrap();
+        let before_pid = read_fifo_pids(&before_fifo).await[0];
         assert_eq!(owner.running(), 0);
 
         mgr.set_owner(owner.clone());
         assert_eq!(owner.running(), 0);
 
-        let mut command = tokio::process::Command::new("sh");
-        command.kill_on_drop(true);
-        command.arg("-c").arg("exec sleep 600");
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        let after_child = command.spawn().unwrap();
-        let after_pid = after_child.id().expect("child pid") as i32;
+        let after_fifo = tmp.path().join("after.fifo");
+        mkfifo(&after_fifo);
+        let command = pid_fifo_command(&after_fifo);
         let after_handle = mgr
-            .spawn_background(after_child, "after owner".to_string(), None, None)
+            .spawn_background(command, "after owner".to_string(), None, None)
             .unwrap();
+        let after_pid = read_fifo_pids(&after_fifo).await[0];
         assert_eq!(owner.running(), 3);
 
         mgr.cancel(&before_handle).unwrap();
@@ -1051,19 +1125,19 @@ mod tests {
 
         let owner = RunOwner::new();
         let mut mgr = CommandManager::new().with_owner(owner.clone());
-
-        let mut command = tokio::process::Command::new("sh");
-        command.kill_on_drop(true);
-        command
-            .arg("-c")
-            .arg("sleep 600 </dev/null & echo $!; exec sleep 600");
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
-        let direct_pid = child.id().expect("child pid") as i32;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pids.fifo");
+        mkfifo(&fifo);
+        let command = grandchild_fifo_command(&fifo);
         let handle = mgr
-            .spawn_background(child, "background with grandchild".to_string(), None, None)
+            .spawn_background(
+                command,
+                "background with grandchild".to_string(),
+                None,
+                None,
+            )
             .unwrap();
+        let direct_pid = read_fifo_pids(&fifo).await[0];
 
         let state = Arc::clone(&mgr.processes[&handle]);
         let leftover_pid = first_stdout_line(&state)
@@ -1092,19 +1166,19 @@ mod tests {
     #[tokio::test]
     async fn dropping_unowned_manager_ends_readers_with_grandchild_pipes() {
         let mut mgr = CommandManager::new();
-
-        let mut command = tokio::process::Command::new("sh");
-        command.kill_on_drop(true);
-        command
-            .arg("-c")
-            .arg("sleep 600 </dev/null & echo $!; exec sleep 600");
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
-        let direct_pid = child.id().expect("child pid") as i32;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pids.fifo");
+        mkfifo(&fifo);
+        let command = grandchild_fifo_command(&fifo);
         let handle = mgr
-            .spawn_background(child, "background with grandchild".to_string(), None, None)
+            .spawn_background(
+                command,
+                "background with grandchild".to_string(),
+                None,
+                None,
+            )
             .unwrap();
+        let direct_pid = read_fifo_pids(&fifo).await[0];
 
         let state = Arc::clone(&mgr.processes[&handle]);
         let leftover_pid = first_stdout_line(&state)

@@ -1277,15 +1277,17 @@ impl TaskExecutor {
     /// Normal completion never
     /// calls this — only a terminal exit seals the owner (plan decision 12).
     async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
-        if let Some(ref mgr) = self.command_manager {
-            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
-        }
         // One deadline for the whole stop (#639 decision 3). Sealing first is
         // what makes it reachable: a creator parked in admission holds the
         // registry write guard while it waits for the bus, and only the seal —
         // synchronous, and it aborts the owner's tasks — releases that guard.
+        // It also runs before shutting the command manager down so a background
+        // spawn cannot race the shutdown (#650).
         let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
         owner.seal();
+        if let Some(ref mgr) = self.command_manager {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        }
         let outstanding = owner
             .stop(
                 registry,
@@ -3718,22 +3720,11 @@ impl TaskExecutor {
                         // run that stops takes its commands down with it.
                         process.kill_on_drop(true);
 
-                        if let Some(ref tracer) = self.tracer {
-                            tracer.command_call(&cmd_display);
-                        }
-
-                        let child = process.spawn().map_err(|e| {
-                            RuntimeError::FlowError(format!(
-                                "background command failed to spawn: {}",
-                                e
-                            ))
-                        })?;
-
                         let handle_id = mgr
                             .lock()
                             .unwrap()
                             .spawn_background(
-                                child,
+                                process,
                                 cmd_display.clone(),
                                 Some(timeout_dur),
                                 self.tracer.clone(),
@@ -3741,6 +3732,7 @@ impl TaskExecutor {
                             .map_err(RuntimeError::FlowError)?;
 
                         if let Some(ref tracer) = self.tracer {
+                            tracer.command_call(&cmd_display);
                             tracer.command_bg_spawn(&cmd_display, &handle_id);
                         }
 
