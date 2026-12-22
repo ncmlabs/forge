@@ -4252,6 +4252,14 @@ impl TaskExecutor {
                 tracer.wave_start(wave_idx, wave);
             }
 
+            // #639 decision 15: work that arrives after the stop is refused
+            // before the wave starts anything — a one-stage wave included.
+            if self.run_owner().is_some_and(|owner| owner.is_stopped()) {
+                return Err(RuntimeError::FlowError(
+                    "flow refused: the run is stopping".into(),
+                ));
+            }
+
             if wave.len() == 1 {
                 // Single stage — no spawn overhead
                 let stage_name = &wave[0];
@@ -4267,19 +4275,28 @@ impl TaskExecutor {
                 // Multiple stages — run concurrently under the run owner (#639),
                 // so a stop aborts the whole wave and a refused stage leaves no
                 // sibling running behind it.
-                type StageResult = (
-                    String,
-                    Result<(HashMap<String, ConfidentValue>, Option<ConfidentValue>), RuntimeError>,
-                );
+                type StageBindings = (HashMap<String, ConfidentValue>, Option<ConfidentValue>);
+                type StageResult = (usize, Result<StageBindings, RuntimeError>);
                 let mut set: tokio::task::JoinSet<StageResult> = tokio::task::JoinSet::new();
-                for stage_name in wave {
+                // A stage's declared index travels in its result, and a panic
+                // ends the task before it can return one: every stage records
+                // its own task id and index on entry, so a join error is still
+                // attributed to the stage it belongs to.
+                let stage_ids: Arc<std::sync::Mutex<HashMap<tokio::task::Id, usize>>> =
+                    Arc::new(std::sync::Mutex::new(HashMap::new()));
+                for (index, stage_name) in wave.iter().enumerate() {
                     let stage_decl = stage_map[stage_name].clone();
                     let flow_args_clone = flow_args.clone();
                     let stage_outputs_clone = stage_outputs.clone();
                     let executor_clone = self.clone();
                     let name = stage_name.clone();
+                    let stage_ids_for_task = stage_ids.clone();
 
                     let stage = async move {
+                        stage_ids_for_task
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(tokio::task::id(), index);
                         let result = executor_clone
                             .execute_stage(
                                 &name,
@@ -4288,7 +4305,7 @@ impl TaskExecutor {
                                 &stage_outputs_clone,
                             )
                             .await;
-                        (name, result)
+                        (index, result)
                     };
                     let refused = match self.run_owner() {
                         Some(owner) => !owner.try_spawn_in_set(&mut set, stage),
@@ -4298,42 +4315,84 @@ impl TaskExecutor {
                         }
                     };
                     if refused {
-                        set.shutdown().await;
+                        // The wave never started: refuse it. A sibling parked in
+                        // a synchronous call cannot be aborted, so the drain is
+                        // bounded and the owner counts what is left.
+                        Self::abort_and_drain(&mut set).await;
                         return Err(RuntimeError::FlowError(
                             "flow refused: the run is stopping".into(),
                         ));
                     }
                 }
 
-                // A failing or panicking stage takes its siblings down with it,
-                // then the error surfaces. Results are applied in the wave's
-                // declared order, not in completion order.
-                let mut results = Vec::with_capacity(wave.len());
-                while let Some(joined) = set.join_next().await {
+                // A failing or panicking stage takes its siblings down with it.
+                // The drain that follows is bounded (#639): a stage inside a
+                // synchronous call does not end, and the flow must not wait for
+                // it. It keeps collecting while it drains, so the error that
+                // surfaces is the one of the lowest declared failing stage,
+                // whatever the completion order was, and the cancellations the
+                // abort caused are not failures. Results are applied in the
+                // wave's declared order, not in completion order.
+                let mut results: Vec<(usize, StageBindings)> = Vec::with_capacity(wave.len());
+                let mut failure: Option<(usize, RuntimeError)> = None;
+                let mut drain_deadline: Option<tokio::time::Instant> = None;
+                while !set.is_empty() {
+                    let joined = match drain_deadline {
+                        Some(deadline) => {
+                            match tokio::time::timeout_at(deadline, set.join_next_with_id()).await {
+                                Ok(joined) => joined,
+                                // A stage is still in a synchronous call.
+                                Err(_) => break,
+                            }
+                        }
+                        None => set.join_next_with_id().await,
+                    };
+                    let mut failed = false;
                     match joined {
-                        Ok((name, Ok(stage_result))) => results.push((name, stage_result)),
-                        Ok((_, Err(e))) => {
-                            set.shutdown().await;
-                            return Err(e);
+                        Some(Ok((_, (index, Ok(bindings))))) => results.push((index, bindings)),
+                        Some(Ok((_, (index, Err(e))))) => {
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                                failure = Some((index, e));
+                            }
+                            failed = true;
                         }
-                        Err(e) => {
-                            set.shutdown().await;
-                            return Err(RuntimeError::FlowError(format!(
-                                "stage join error: {}",
-                                e
-                            )));
+                        Some(Err(e)) if e.is_cancelled() => {
+                            // The abort this wave asked for; not a failure.
                         }
+                        Some(Err(e)) => {
+                            let index = stage_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&e.id())
+                                .copied()
+                                .unwrap_or(usize::MAX);
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                                failure = Some((
+                                    index,
+                                    RuntimeError::FlowError(format!("stage join error: {}", e)),
+                                ));
+                            }
+                            failed = true;
+                        }
+                        None => break,
+                    }
+                    if failed {
+                        set.abort_all();
+                        drain_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + DETACHED_STOP_LIMIT
+                        });
                     }
                 }
-                let declared: HashMap<&String, usize> =
-                    wave.iter().enumerate().map(|(i, n)| (n, i)).collect();
-                results.sort_by_key(|(name, _)| declared.get(name).copied().unwrap_or(usize::MAX));
 
-                for (name, (bindings, give_val)) in results {
+                if let Some((_, error)) = failure {
+                    return Err(error);
+                }
+                results.sort_by_key(|(index, _)| *index);
+                for (index, (bindings, give_val)) in results {
                     if let Some(gv) = give_val {
                         last_result = gv;
                     }
-                    stage_outputs.insert(name, bindings);
+                    stage_outputs.insert(wave[index].clone(), bindings);
                 }
             }
 
@@ -4347,6 +4406,23 @@ impl TaskExecutor {
         }
 
         Ok(last_result)
+    }
+
+    /// Abort a wave's remaining stages and wait for the ones that can still
+    /// end, inside one deadline (#639): a task inside a synchronous call does
+    /// not end when it is aborted, and the flow must not wait for it. Whatever
+    /// is left stays tracked by the run owner and is counted at the stop.
+    async fn abort_and_drain<T: Send + 'static>(set: &mut tokio::task::JoinSet<T>) {
+        set.abort_all();
+        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
+        while !set.is_empty() {
+            if tokio::time::timeout_at(deadline, set.join_next())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     async fn execute_stage(

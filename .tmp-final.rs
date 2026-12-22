@@ -1,0 +1,5385 @@
+// FORGE task executor
+// Walks the AST, evaluates expressions, dispatches on confidence predicates,
+// calls LLM providers. See issue #9.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::ast::*;
+use crate::llm::registry::ProviderRegistry;
+use crate::llm::CompletionRequest;
+use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
+use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
+use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::instance_registry::{
+    detached_terminal, InstanceInfo, InstanceStatus, SharedInstanceRegistry,
+};
+use crate::runtime::session_manager::{
+    SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
+};
+use crate::runtime::task_owner::RunOwner;
+use crate::runtime::timer_engine::TimerEngine;
+use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
+use crate::tracer::{LLMResponseInfo, Tracer};
+// ── Errors ────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error("undefined variable: {name}")]
+    UndefinedVariable { name: String },
+
+    #[error("type error: expected {expected}, got {got}")]
+    TypeError { expected: String, got: String },
+
+    #[error("no fn main entry point — add a fn main block")]
+    NoMainFunction,
+
+    #[error("not callable: {name}")]
+    NotCallable { name: String },
+
+    #[error("division by zero")]
+    DivisionByZero,
+
+    #[error("index out of bounds: {index} (length {len})")]
+    IndexOutOfBounds { index: usize, len: usize },
+
+    #[error("LLM error: {0}")]
+    LLMError(String),
+
+    #[error("not yet implemented: {0}")]
+    Unsupported(String),
+
+    #[error("flow error: {0}")]
+    FlowError(String),
+
+    #[error("pool error: {0}")]
+    PoolError(String),
+
+    #[error(
+        "warden '{warden}': agent '{agent}' failed {retries} times within {window}; escalated"
+    )]
+    RetryLimitExceeded {
+        warden: String,
+        agent: String,
+        retries: u64,
+        window: String,
+    },
+
+    #[error(
+        "budget exceeded: spent ${} of ${}",
+        crate::llm::cost_tracker::format_usd(*spent),
+        crate::llm::cost_tracker::format_usd(*budget)
+    )]
+    BudgetExceeded { spent: f32, budget: f32 },
+
+    #[error("storage error for key '{key}': {message}")]
+    Storage { key: String, message: String },
+
+    #[error("agent '{agent}': a second live instance cannot share stored state")]
+    DuplicateAgentState { agent: String },
+
+    // Control flow — not a real error, used to propagate `give` values
+    #[error("give signal (internal)")]
+    GiveSignal(ConfidentValue, Option<u16>, Option<String>),
+
+    // Control flow — not a real error, used to signal graceful agent retirement
+    #[error("retire signal (internal)")]
+    RetireSignal,
+
+    // Control flow — raised by the `exit(code)` capability in one-shot CLI clients
+    // to propagate a process exit code. See issue #258 (part of epic #249).
+    // The generated CLI dispatch (src/build.rs) catches this and calls
+    // std::process::exit(code) without printing — the handler has already
+    // emitted any user-facing message via `say`.
+    #[error("")]
+    Exit(i32),
+}
+
+/// Result from executing an endpoint, including optional response metadata.
+#[derive(Debug, Clone)]
+pub struct EndpointResult {
+    pub value: ConfidentValue,
+    pub status: Option<u16>,
+    pub content_type: Option<String>,
+    /// Content-type inferred from the endpoint's return type annotation.
+    pub default_content_type: Option<String>,
+}
+
+// ── Environment (scope stack) ─────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub(crate) struct Env {
+    scopes: Vec<HashMap<String, ConfidentValue>>,
+}
+
+impl Env {
+    pub(crate) fn new() -> Self {
+        Self {
+            scopes: vec![HashMap::new()],
+        }
+    }
+
+    pub(crate) fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub(crate) fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    pub(crate) fn bind(&mut self, name: &str, value: ConfidentValue) {
+        // If the variable already exists in an outer scope, update it there
+        // (reassignment semantics). Otherwise, create in the current scope.
+        for scope in self.scopes.iter_mut().rev() {
+            if scope.contains_key(name) {
+                scope.insert(name.to_string(), value);
+                return;
+            }
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), value);
+        }
+    }
+
+    pub(crate) fn lookup(&self, name: &str) -> Result<&ConfidentValue, RuntimeError> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(val) = scope.get(name) {
+                return Ok(val);
+            }
+        }
+        Err(RuntimeError::UndefinedVariable {
+            name: name.to_string(),
+        })
+    }
+
+    fn top_scope_bindings(&self) -> HashMap<String, ConfidentValue> {
+        self.scopes.last().cloned().unwrap_or_default()
+    }
+}
+
+// ── Task Executor ─────────────────────────────────────────────────────────────
+
+/// How long a `fn main` run waits between checks of the detached registry
+/// (#623), the same order as the system monitor's poll.
+const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Bound on awaiting aborted descendants, as `SystemRuntime::stop_system_work`
+/// uses when it stops a system's detached children.
+const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The error a `spawn` returns when the run it would join is already stopping
+/// (#639).
+fn spawn_refused() -> RuntimeError {
+    RuntimeError::FlowError("spawn refused: the run is stopping".into())
+}
+
+/// Removes the worktree of a spawn that never handed it to a child process
+/// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
+/// whose `Drop` then owns the removal.
+struct WorktreeGuard {
+    branch: Option<String>,
+    owner: Option<RunOwner>,
+}
+
+impl WorktreeGuard {
+    fn new(owner: Option<&RunOwner>) -> Self {
+        Self {
+            branch: None,
+            owner: owner.cloned(),
+        }
+    }
+
+    fn arm(&mut self, branch: String) {
+        self.branch = Some(branch);
+    }
+
+    fn disarm(&mut self) {
+        self.branch = None;
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        let Some(branch) = self.branch.take() else {
+            return;
+        };
+        // Decision 13: a stalled `git worktree remove` inside a `Drop` would
+        // block whoever drops this, so with an owner the removal is a blocking
+        // task the owner tracks and its stop waits for. Without one — a direct
+        // `exec_stmts` caller — there is nothing to track it, and the call that
+        // cannot take the task drops the closure without running it, so both
+        // fall back to removing inline, as before.
+        if let Some(owner) = self.owner.take() {
+            let for_task = branch.clone();
+            let admitted = owner
+                .spawn_cleanup_blocking(move || {
+                    let _ = crate::runtime::sandbox::remove_worktree(&for_task);
+                })
+                .is_some();
+            if admitted {
+                return;
+            }
+        }
+        let _ = crate::runtime::sandbox::remove_worktree(&branch);
+    }
+}
+
+/// The observable record of one `forge run` (#550): the shared `say` buffer,
+/// the stdout echo flag and the run's cost tracker. `TaskExecutor::run` hands
+/// it to a system's runtime so its agents write into the same record as
+/// `fn main` and spawned children instead of private buffers.
+#[derive(Clone)]
+pub struct RunRecord {
+    pub output: Arc<Mutex<Vec<String>>>,
+    pub stdout_echo: bool,
+    pub cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+}
+
+/// Create and resume the default session manager only when its directory
+/// already exists on disk (#601). Returns `None` without creating anything
+/// when the directory is absent.
+pub async fn resume_default_sessions_if_present(
+    tracer: Option<Tracer>,
+) -> Option<SharedSessionManager> {
+    let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
+    if !sessions_dir.exists() {
+        return None;
+    }
+    let manager = crate::runtime::session_manager::new_shared_default_session_manager(tracer);
+    let _ = manager.resume_all().await;
+    Some(manager)
+}
+
+pub struct TaskExecutor {
+    program: Program,
+    providers: Arc<ProviderRegistry>,
+    tracer: Option<Tracer>,
+    task_map: HashMap<String, TaskDecl>,
+    pure_map: HashMap<String, PureDecl>,
+    flow_map: HashMap<String, FlowDecl>,
+    pool_map: HashMap<String, PoolDecl>,
+    endpoint_map: HashMap<String, EndpointDecl>,
+    output: Arc<Mutex<Vec<String>>>,
+    /// Echo `say` lines to stdout (default true). `forge run --json` turns this
+    /// off so the JSON envelope is the only thing on stdout (#475).
+    stdout_echo: bool,
+    /// Accumulates LLM cost for a single `forge run` (#475). Shared with
+    /// spawned children so the envelope's `cost` covers the whole run.
+    cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    agent_context: Option<Arc<Mutex<AgentContext>>>,
+    timer_engine: Option<Arc<Mutex<TimerEngine>>>,
+    storage: Option<crate::runtime::storage::SharedStorage>,
+    instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
+    event_bus: Option<crate::runtime::event_bus::SharedEventBus>,
+    agent_name: Option<String>,
+    memory_persistent: bool,
+    config: Option<crate::config::ForgeConfig>,
+    /// Standalone knowledge store for endpoint/webhook context (no agent required).
+    knowledge_store: Option<Arc<Mutex<crate::runtime::knowledge_store::KnowledgeStore>>>,
+    /// Skill executor for LLM-mediated skill bridge (issue #40).
+    skill_executor: Option<Arc<crate::runtime::skill_executor::SkillExecutor>>,
+    /// Embedding provider for data.embed/data.search (issue #50).
+    embedding_provider: Option<crate::llm::BoxedEmbeddingProvider>,
+    /// Vector index for semantic search (issue #50).
+    vector_index: Option<crate::runtime::vector_index::SharedVectorIndex>,
+    /// Command manager for background process lifecycle (issue #162).
+    command_manager: Option<SharedCommandManager>,
+    /// Session manager for long-running external agent sessions (issue #190).
+    session_manager: Option<SharedSessionManager>,
+    /// Lazily built default session manager (#601): constructing it eagerly
+    /// created `.forge-data/sessions` even when a run never used sessions.
+    lazy_session_manager: Arc<OnceLock<SharedSessionManager>>,
+    /// Warden signal to attach when the lazy session manager is created.
+    session_warden_signal: Option<tokio::sync::mpsc::Sender<AgentSignal>>,
+    /// Owner of this run's work (#639): every spawn the executor admits is
+    /// registered, owned and tracked through it.
+    run_owner: Option<RunOwner>,
+    /// Working directory override for sandbox isolation (issue #194).
+    working_dir: Option<std::path::PathBuf>,
+    /// Correlation driver for inbound event routing (issue #334).
+    correlation_driver: Option<crate::runtime::correlation_driver::CorrelationDriver>,
+    /// Agent lifecycle helper for rehydrate-before-publish (issues #333/#334).
+    agent_lifecycle: Option<Arc<crate::runtime::agent_lifecycle::AgentLifecycle>>,
+    /// Type registry built from the program's `type` declarations, used by
+    /// structured-data intrinsics like `toml.parse` / `json.parse` (#380).
+    /// Behind an Arc because TaskExecutor is cloned into every async future
+    /// that dispatches work; keeping the field pointer-sized matters for
+    /// the combined state-machine footprint on small-stack platforms.
+    type_registry: Arc<crate::runtime::type_registry::TypeRegistry>,
+}
+
+impl Clone for TaskExecutor {
+    fn clone(&self) -> Self {
+        Self {
+            program: self.program.clone(),
+            providers: self.providers.clone(),
+            tracer: self.tracer.clone(),
+            task_map: self.task_map.clone(),
+            pure_map: self.pure_map.clone(),
+            flow_map: self.flow_map.clone(),
+            pool_map: self.pool_map.clone(),
+            endpoint_map: self.endpoint_map.clone(),
+            output: self.output.clone(),
+            stdout_echo: self.stdout_echo,
+            cost_tracker: self.cost_tracker.clone(),
+            agent_context: self.agent_context.clone(),
+            timer_engine: self.timer_engine.clone(),
+            storage: self.storage.clone(),
+            instance_registry: self.instance_registry.clone(),
+            event_bus: self.event_bus.clone(),
+            agent_name: self.agent_name.clone(),
+            memory_persistent: self.memory_persistent,
+            config: self.config.clone(),
+            knowledge_store: self.knowledge_store.clone(),
+            skill_executor: self.skill_executor.clone(),
+            embedding_provider: self.embedding_provider.clone(),
+            vector_index: self.vector_index.clone(),
+            command_manager: self.command_manager.clone(),
+            session_manager: self.session_manager.clone(),
+            lazy_session_manager: self.lazy_session_manager.clone(),
+            session_warden_signal: self.session_warden_signal.clone(),
+            run_owner: self.run_owner.clone(),
+            working_dir: self.working_dir.clone(),
+            correlation_driver: self.correlation_driver.clone(),
+            agent_lifecycle: self.agent_lifecycle.clone(),
+            type_registry: self.type_registry.clone(),
+        }
+    }
+}
+
+impl TaskExecutor {
+    pub fn new(program: Program, providers: Arc<ProviderRegistry>, tracer: Option<Tracer>) -> Self {
+        let mut task_map = HashMap::new();
+        let mut pure_map = HashMap::new();
+        let mut flow_map = HashMap::new();
+        let mut pool_map = HashMap::new();
+        let mut endpoint_map = HashMap::new();
+
+        for item in &program.items {
+            match &item.node {
+                TopLevel::Task(t) => {
+                    task_map.insert(t.name.node.clone(), t.clone());
+                }
+                TopLevel::Pure(p) => {
+                    pure_map.insert(p.name.node.clone(), p.clone());
+                }
+                TopLevel::Flow(f) => {
+                    flow_map.insert(f.name.node.clone(), f.clone());
+                }
+                TopLevel::Pool(pl) => {
+                    pool_map.insert(pl.name.node.clone(), pl.clone());
+                }
+                TopLevel::Endpoint(e) => {
+                    endpoint_map.insert(e.name.node.clone(), e.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let type_registry = Arc::new(crate::runtime::type_registry::TypeRegistry::from_program(
+            &program,
+        ));
+
+        Self {
+            program,
+            providers,
+            tracer: tracer.clone(),
+            task_map,
+            pure_map,
+            flow_map,
+            pool_map,
+            endpoint_map,
+            output: Arc::new(Mutex::new(Vec::new())),
+            stdout_echo: true,
+            cost_tracker: None,
+            agent_context: None,
+            timer_engine: None,
+            storage: None,
+            instance_registry: None,
+            event_bus: None,
+            agent_name: None,
+            memory_persistent: false,
+            config: None,
+            knowledge_store: None,
+            skill_executor: None,
+            embedding_provider: None,
+            vector_index: None,
+            command_manager: None,
+            session_manager: None,
+            lazy_session_manager: Arc::new(OnceLock::new()),
+            session_warden_signal: None,
+            run_owner: None,
+            working_dir: None,
+            correlation_driver: None,
+            agent_lifecycle: None,
+            type_registry,
+        }
+    }
+
+    /// Dispatch the three structured-data intrinsics (`file.read`,
+    /// `toml.parse`, `json.parse` — #380). Called via `Box::pin` from
+    /// `eval_expr`, so this helper's async state machine (including the
+    /// arg-eval loop) lives on the heap and contributes only a fat
+    /// pointer's worth of state to eval_expr's combined state machine.
+    /// The separation is load-bearing — inlining the arg-eval loop and
+    /// dispatch back into eval_expr overflowed the Windows 1 MiB default
+    /// stack on the wiki docgen flow.
+    #[inline(never)]
+    async fn dispatch_structured_intrinsic(
+        &self,
+        ns: String,
+        method: String,
+        args: &[Spanned<CallArg>],
+        env: &mut Env,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for arg in args {
+            arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+        }
+        let text_arg = |i: usize| {
+            arg_vals
+                .get(i)
+                .map(|v| format!("{}", v.value))
+                .unwrap_or_default()
+        };
+        Ok(match (ns.as_str(), method.as_str()) {
+            ("file", "read") => {
+                let path_s = text_arg(0);
+                match std::fs::read_to_string(&path_s) {
+                    Ok(content) => ConfidentValue::deterministic(Value::Text(content)),
+                    Err(e) => ConfidentValue::from_io_error(format!("file.read('{path_s}'): {e}")),
+                }
+            }
+            // file.write(path, content) -> Text — write UTF-8 content to a
+            // file at `path` (#438). Creates parent directories
+            // automatically. Returns deterministic "ok" on success so
+            // callers can verify with `when x == "ok"`; on failure returns
+            // zero-confidence Text carrying the OS error, mirroring the
+            // `file.read` / `skill.*` contract so `when sure / else` routes
+            // the failure. Server-only (see boundary_checker.rs).
+            ("file", "write") => {
+                let path_s = text_arg(0);
+                let content = text_arg(1);
+                if path_s.is_empty() {
+                    ConfidentValue::from_io_error("file.write: empty path argument".to_string())
+                } else {
+                    let path = std::path::Path::new(&path_s);
+                    match path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(std::fs::create_dir_all)
+                    {
+                        Some(Err(e)) => ConfidentValue::from_io_error(format!(
+                            "file.write('{path_s}'): cannot create parent dir: {e}"
+                        )),
+                        _ => match std::fs::write(path, &content) {
+                            Ok(()) => ConfidentValue::deterministic(Value::Text("ok".to_string())),
+                            Err(e) => ConfidentValue::from_io_error(format!(
+                                "file.write('{path_s}'): {e}"
+                            )),
+                        },
+                    }
+                }
+            }
+            ("toml", "parse") => {
+                let text = text_arg(0);
+                let type_name = text_arg(1);
+                let Some(schema) = self.type_registry.lookup(&type_name) else {
+                    return Ok(ConfidentValue::from_parse_error(format!(
+                        "toml.parse: unknown type '{type_name}'"
+                    )));
+                };
+                match crate::runtime::structured_parse::toml_to_record(
+                    &text,
+                    schema,
+                    &self.type_registry,
+                ) {
+                    Ok(v) => ConfidentValue::deterministic(v),
+                    Err(e) => ConfidentValue::from_parse_error(e),
+                }
+            }
+            ("json", "parse") => {
+                let text = text_arg(0);
+                let type_name = text_arg(1);
+                let Some(schema) = self.type_registry.lookup(&type_name) else {
+                    return Ok(ConfidentValue::from_parse_error(format!(
+                        "json.parse: unknown type '{type_name}'"
+                    )));
+                };
+                match crate::runtime::structured_parse::json_to_record(
+                    &text,
+                    schema,
+                    &self.type_registry,
+                ) {
+                    Ok(v) => ConfidentValue::deterministic(v),
+                    Err(e) => ConfidentValue::from_parse_error(e),
+                }
+            }
+            _ => ConfidentValue::deterministic(Value::Unit),
+        })
+    }
+
+    /// Wire the correlation driver + lifecycle helper for inbound event
+    /// routing. When both are present, `emit_precomputed` will consult the
+    /// driver before publishing and rehydrate the target session on a hit
+    /// (issue #334).
+    pub fn with_correlation(
+        mut self,
+        driver: crate::runtime::correlation_driver::CorrelationDriver,
+        lifecycle: Arc<crate::runtime::agent_lifecycle::AgentLifecycle>,
+    ) -> Self {
+        self.correlation_driver = Some(driver);
+        self.agent_lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// Set working directory for sandbox isolation (issue #194).
+    pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.working_dir = Some(dir);
+        self
+    }
+
+    /// Attach a ForgeConfig for system runtime configuration.
+    pub fn with_config(mut self, config: crate::config::ForgeConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Share the caller's `say` output buffer (#437).
+    ///
+    /// Spawned agents normally get a fresh output buffer, so a `forge run`
+    /// parent that spawns agents and says nothing itself looks like a silent
+    /// no-op to `outputs()` even though the children printed to stdout.
+    /// Passing the parent's Arc here makes `run_program`'s observable-output
+    /// check see the whole tree's output.
+    pub fn with_shared_output(mut self, output: Arc<Mutex<Vec<String>>>) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// Echo `say` output to stdout (default `true`). `forge run --json` sets
+    /// `false` so the program's `say` lines stay out of stdout and appear only
+    /// in the envelope's `data.output` (#475). Spawned children inherit it.
+    pub fn with_stdout_echo(mut self, echo: bool) -> Self {
+        self.stdout_echo = echo;
+        self
+    }
+
+    /// Accumulate LLM cost for the run (#475). The tracker is shared with
+    /// spawned children and pool workers so the envelope reports the whole run.
+    pub fn with_cost_tracker(mut self, tracker: crate::llm::cost_tracker::CostTracker) -> Self {
+        self.cost_tracker = Some(tracker);
+        self
+    }
+
+    /// Inherit a parent run's cost tracker, if it has one (#475). `None` leaves
+    /// the executor untracked rather than clearing an existing tracker, so a
+    /// child built before the tracker was attached keeps working.
+    pub fn with_cost_tracker_opt(
+        mut self,
+        tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    ) -> Self {
+        if let Some(tracker) = tracker {
+            self.cost_tracker = Some(tracker);
+        }
+        self
+    }
+
+    /// Attach a skill executor for LLM-mediated skill bridge (issue #40).
+    pub fn with_skill_executor(
+        mut self,
+        executor: Arc<crate::runtime::skill_executor::SkillExecutor>,
+    ) -> Self {
+        self.skill_executor = Some(executor);
+        self
+    }
+
+    /// Attach embedding provider and vector index for data.embed/data.search (issue #50).
+    pub fn with_embeddings(
+        mut self,
+        provider: crate::llm::BoxedEmbeddingProvider,
+        index: crate::runtime::vector_index::SharedVectorIndex,
+    ) -> Self {
+        self.embedding_provider = Some(provider);
+        self.vector_index = Some(index);
+        self
+    }
+
+    /// Attach an agent context for agent statement execution.
+    pub fn with_agent_context(mut self, ctx: Arc<Mutex<AgentContext>>) -> Self {
+        self.agent_context = Some(ctx);
+        self
+    }
+
+    /// Attach an async timer engine for timer operations (issue #20).
+    pub fn with_timer_engine(mut self, engine: Arc<Mutex<TimerEngine>>) -> Self {
+        self.timer_engine = Some(engine);
+        self
+    }
+
+    /// Attach the instance registry for runtime agent discovery (issue #82).
+    pub fn with_instance_registry(
+        mut self,
+        registry: crate::runtime::instance_registry::SharedInstanceRegistry,
+    ) -> Self {
+        self.instance_registry = Some(registry);
+        self
+    }
+
+    /// Attach the run owner that admits and tracks this run's spawns (#639).
+    pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.run_owner = Some(owner);
+        self
+    }
+
+    /// The run owner this executor spawns under, if any.
+    pub fn run_owner(&self) -> Option<&RunOwner> {
+        self.run_owner.as_ref()
+    }
+
+    /// Attach the event bus for inter-agent communication (issue #83).
+    pub fn with_event_bus(mut self, bus: crate::runtime::event_bus::SharedEventBus) -> Self {
+        if let Some(ref mgr) = self.session_manager {
+            mgr.set_event_bus(bus.clone());
+        }
+        if let Some(mgr) = self.lazy_session_manager.get() {
+            mgr.set_event_bus(bus.clone());
+        }
+        self.event_bus = Some(bus);
+        self
+    }
+
+    /// Attach storage for `data.store`/`data.get`/`data.list`/`data.delete` capabilities.
+    pub fn with_storage(mut self, storage: crate::runtime::storage::SharedStorage) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Get a clone of the storage handle (used to preserve storage across hot-reloads).
+    pub fn storage_handle(&self) -> Option<crate::runtime::storage::SharedStorage> {
+        self.storage.clone()
+    }
+
+    /// Attach a command manager for background process lifecycle (issue #162).
+    pub fn with_command_manager(mut self, mgr: SharedCommandManager) -> Self {
+        self.command_manager = Some(mgr);
+        self
+    }
+
+    /// Get a reference to the command manager.
+    pub fn command_manager(&self) -> Option<&SharedCommandManager> {
+        self.command_manager.as_ref()
+    }
+
+    /// Attach a session manager for long-running external agent sessions (issue #190).
+    pub fn with_session_manager(mut self, mgr: SharedSessionManager) -> Self {
+        if let Some(ref bus) = self.event_bus {
+            mgr.set_event_bus(bus.clone());
+        }
+        self.session_manager = Some(mgr);
+        self
+    }
+
+    /// Get a reference to the session manager.
+    pub fn session_manager(&self) -> Option<&SharedSessionManager> {
+        self.session_manager.as_ref()
+    }
+
+    /// Attach a warden signal (used by agents) to sessions, lazily if the
+    /// default session manager has not been built yet.
+    pub fn set_session_warden_signal(&mut self, tx: tokio::sync::mpsc::Sender<AgentSignal>) {
+        if let Some(ref mgr) = self.session_manager {
+            mgr.set_warden_signal(tx.clone());
+        }
+        if let Some(mgr) = self.lazy_session_manager.get() {
+            mgr.set_warden_signal(tx.clone());
+        }
+        self.session_warden_signal = Some(tx);
+    }
+
+    /// Return the configured session manager or build the default one on first
+    /// use (#601). Recovery is done once at CLI startup; merely running a
+    /// program never creates `.forge-data` or resumes sessions from here.
+    fn session_manager_or_default(&self) -> SharedSessionManager {
+        if let Some(mgr) = self.session_manager.as_ref() {
+            return mgr.clone();
+        }
+        self.lazy_session_manager
+            .get_or_init(|| {
+                let mgr = crate::runtime::session_manager::new_shared_default_session_manager(
+                    self.tracer.clone(),
+                );
+                if let Some(ref bus) = self.event_bus {
+                    mgr.set_event_bus(bus.clone());
+                }
+                if let Some(ref tx) = self.session_warden_signal {
+                    mgr.set_warden_signal(tx.clone());
+                }
+                mgr
+            })
+            .clone()
+    }
+
+    /// Configure persistent memory storage (issue #57).
+    pub fn with_persistent_memory(
+        mut self,
+        storage: crate::runtime::storage::SharedStorage,
+        agent_name: String,
+    ) -> Self {
+        self.storage = Some(storage);
+        self.agent_name = Some(agent_name);
+        self.memory_persistent = true;
+        self
+    }
+
+    /// Get a reference to the agent context, if set.
+    pub fn agent_context(&self) -> Option<&Arc<Mutex<AgentContext>>> {
+        self.agent_context.as_ref()
+    }
+
+    /// Get collected `say` output (for testing)
+    pub fn outputs(&self) -> Vec<String> {
+        self.output.lock().unwrap().clone()
+    }
+
+    /// Get the tracer, if enabled.
+    pub fn tracer(&self) -> Option<&Tracer> {
+        self.tracer.as_ref()
+    }
+
+    /// Get registered endpoints (for HTTP server).
+    pub fn endpoints(&self) -> &HashMap<String, EndpointDecl> {
+        &self.endpoint_map
+    }
+
+    /// Get the parsed program backing this executor.
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// Get the event bus reference (for webhook wiring).
+    pub fn event_bus(&self) -> Option<&crate::runtime::event_bus::SharedEventBus> {
+        self.event_bus.as_ref()
+    }
+
+    /// Attach a standalone knowledge store for endpoint/webhook context.
+    /// Allows `recall` and `learn` to work outside agent handlers.
+    pub fn with_knowledge_store(
+        mut self,
+        ks: crate::runtime::knowledge_store::KnowledgeStore,
+    ) -> Self {
+        self.knowledge_store = Some(Arc::new(Mutex::new(ks)));
+        self
+    }
+
+    /// Attach a pre-existing shared knowledge store (already wrapped in Arc<Mutex>).
+    /// Used to share the same KS between the executor and agent context (#309).
+    pub fn with_shared_knowledge_store_arc(
+        mut self,
+        ks: crate::runtime::knowledge_store::SharedKnowledgeStore,
+    ) -> Self {
+        self.knowledge_store = Some(ks);
+        self
+    }
+
+    /// Get a clone of the shared knowledge store handle, if any.
+    pub fn knowledge_store_handle(
+        &self,
+    ) -> Option<crate::runtime::knowledge_store::SharedKnowledgeStore> {
+        self.knowledge_store.clone()
+    }
+
+    async fn emit_named_args(
+        &self,
+        event_name: &str,
+        args: &[Spanned<CallArg>],
+        env: &mut Env,
+    ) -> Result<(), RuntimeError> {
+        let mut arg_vals = Vec::new();
+        let mut fields = std::collections::HashMap::new();
+        for arg in args {
+            let val = self.eval_expr(&arg.node.value, env).await?;
+            if let Some(ref label) = arg.node.label {
+                fields.insert(label.node.clone(), val.clone());
+            }
+            arg_vals.push(val);
+        }
+        self.emit_precomputed(event_name, arg_vals, fields).await
+    }
+
+    async fn emit_precomputed(
+        &self,
+        event_name: &str,
+        arg_vals: Vec<ConfidentValue>,
+        fields: HashMap<String, ConfidentValue>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(ref ctx_arc) = self.agent_context {
+            ctx_arc
+                .lock()
+                .unwrap()
+                .event_sink
+                .emitted
+                .push(EmittedEvent {
+                    name: event_name.to_string(),
+                    args: arg_vals,
+                    fields,
+                });
+        } else if let Some(ref bus) = self.event_bus {
+            let source = self
+                .agent_name
+                .clone()
+                .unwrap_or_else(|| "endpoint".to_string());
+            let payload = crate::runtime::event_bus::EventPayload {
+                event_name: event_name.to_string(),
+                args: arg_vals,
+                source_agent: source,
+                fields,
+            };
+
+            // Correlation routing (issue #334): an inbound event matching a
+            // persisted key rehydrates the owning specialist BEFORE publish so
+            // the rehydrated session is subscribed when the event fans out.
+            // Principle I: handlers never see empty state.
+            if let (Some(driver), Some(lifecycle)) =
+                (&self.correlation_driver, &self.agent_lifecycle)
+            {
+                match driver.match_event(&payload) {
+                    Ok(Some(hit)) => {
+                        if let Some(t) = &self.tracer {
+                            t.correlation_hit(
+                                &hit.event_type,
+                                &hit.field_name,
+                                &hit.field_value,
+                                &hit.target_alias,
+                            );
+                        }
+                        if let Err(e) = lifecycle.rehydrate_or_spawn(&hit.target_alias).await {
+                            if let Some(t) = &self.tracer {
+                                t.session_rehydrate_failed(
+                                    &hit.target_alias,
+                                    "correlation",
+                                    &e.to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // Trace a miss only if at least one registered agent
+                        // correlates on this event+field (otherwise every
+                        // unrelated event emits a miss, which is noise).
+                        if let Some(t) = &self.tracer {
+                            if let Some((field, value)) = driver.first_registered_field(&payload) {
+                                t.correlation_miss(&payload.event_name, &field, &value);
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            // #639 decision 7: the emit is dropped, under the bus read guard, if
+            // the run is stopping or this executor's lifecycle has terminated —
+            // a stop that begins after a correlation rehydrate must not publish
+            // into a run that is being torn down.
+            let bus_guard = bus.read().await;
+            if self.run_owner().is_some_and(|owner| owner.is_stopped())
+                || self
+                    .agent_lifecycle
+                    .as_ref()
+                    .is_some_and(|lifecycle| lifecycle.is_terminated())
+            {
+                return Ok(());
+            }
+            // EventBus::publish traces event_emit internally (#325); don't double-trace here.
+            bus_guard.publish(&payload);
+        } else {
+            return Err(RuntimeError::Unsupported("emit outside agent".into()));
+        }
+        Ok(())
+    }
+
+    async fn emit_session_hook(
+        &self,
+        hook: &SessionHook,
+        payload: ConfidentValue,
+        env: &Env,
+    ) -> Result<(), RuntimeError> {
+        let mut hook_env = env.clone();
+        hook_env.push_scope();
+        hook_env.bind("it", payload);
+        self.emit_named_args(&hook.event.node, &hook.args, &mut hook_env)
+            .await
+    }
+
+    fn type_name_to_string(type_name: &TypeName) -> String {
+        match type_name {
+            TypeName::Text => "Text".to_string(),
+            TypeName::Number => "Number".to_string(),
+            TypeName::Bool => "Bool".to_string(),
+            TypeName::Results => "Results".to_string(),
+            TypeName::Report => "Report".to_string(),
+            TypeName::Intent => "Intent".to_string(),
+            TypeName::Summary => "Summary".to_string(),
+            TypeName::Failure => "Failure".to_string(),
+            TypeName::Classification => "Classification".to_string(),
+            TypeName::Conversation => "Conversation".to_string(),
+            TypeName::Profile => "Profile".to_string(),
+            TypeName::SearchResults => "SearchResults".to_string(),
+            TypeName::Request => "Request".to_string(),
+            TypeName::Response => "Response".to_string(),
+            TypeName::Headers => "Headers".to_string(),
+            TypeName::AgentResult => "AgentResult".to_string(),
+            TypeName::Custom(name) => name.clone(),
+            TypeName::Array(inner, Some(size)) => {
+                format!("{}[{}]", Self::type_name_to_string(inner), size)
+            }
+            TypeName::Array(inner, None) => format!("{}[]", Self::type_name_to_string(inner)),
+        }
+    }
+
+    async fn eval_session_expr(
+        &self,
+        session: &SessionExpr,
+        env: &mut Env,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        let manager = self.session_manager_or_default();
+
+        let name = format!("{}", self.eval_expr(&session.name, env).await?.value);
+        let agent = match &session.agent {
+            Some(agent_expr) => format!("{}", self.eval_expr(agent_expr, env).await?.value),
+            None => "default".to_string(),
+        };
+        let prompt = match &session.prompt {
+            Some(prompt_expr) => Some(format!("{}", self.eval_expr(prompt_expr, env).await?.value)),
+            None => None,
+        };
+        let tools = match &session.tools {
+            Some(tools_expr) => match self.eval_expr(tools_expr, env).await?.value {
+                Value::Array(items) | Value::List(items) => items
+                    .into_iter()
+                    .map(|item| format!("{}", item.value))
+                    .collect(),
+                other => {
+                    return Err(RuntimeError::TypeError {
+                        expected: "Array".to_string(),
+                        got: format!("{}", other),
+                    })
+                }
+            },
+            None => Vec::new(),
+        };
+        let budget_usd = match &session.budget {
+            Some(budget_expr) => {
+                let budget = self.eval_expr(budget_expr, env).await?;
+                match budget.value {
+                    Value::Number(n) => Some(n as f32),
+                    other => {
+                        return Err(RuntimeError::TypeError {
+                            expected: "Number".to_string(),
+                            got: format!("{}", other),
+                        })
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let mut config = SessionConfig::new(name, agent);
+        config.prompt = prompt;
+        config.tools = tools;
+        config.timeout_secs = session
+            .timeout
+            .as_ref()
+            .map(|dur| dur.node.to_std().as_secs());
+        config.budget_usd = budget_usd;
+        config.gives = session
+            .gives
+            .as_ref()
+            .map(|gives| Self::type_name_to_string(&gives.node));
+
+        // Evaluate isolate modifier — create worktree for session (issue #194)
+        let mut worktree_branch: Option<String> = None;
+        if let Some(ref iso) = session.isolate {
+            let branch_val = self.eval_expr(&iso.branch, env).await?;
+            let branch = format!("{}", branch_val.value);
+            let dir = crate::runtime::sandbox::create_worktree(&branch)
+                .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
+            config.working_dir = Some(dir.to_string_lossy().to_string());
+            worktree_branch = Some(branch);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let listener: SessionListener = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+
+        let run_fut = manager.run_to_completion(config, vec![listener]);
+        tokio::pin!(run_fut);
+
+        let result = loop {
+            tokio::select! {
+                state = &mut run_fut => {
+                    let state = state.map_err(RuntimeError::FlowError)?;
+                    let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
+                    while let Ok(event) = rx.try_recv() {
+                        if let SessionEvent::Progress { payload, .. } = event {
+                            if let Some(ref hook) = session.on_progress {
+                                self.emit_session_hook(&hook.node, payload, env).await?;
+                            }
+                        }
+                    }
+                    if let Some(ref hook) = session.on_complete {
+                        self.emit_session_hook(&hook.node, output.clone(), env).await?;
+                    }
+                    break if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
+                        self.coerce_session_result_to_agent_result(output, state.cost_usd)
+                    } else {
+                        self.coerce_session_result_to_text(output)
+                    };
+                }
+                event = rx.recv() => {
+                    let Some(event) = event else {
+                        continue;
+                    };
+                    if let SessionEvent::Progress { payload, .. } = event {
+                        if let Some(ref hook) = session.on_progress {
+                            self.emit_session_hook(&hook.node, payload, env).await?;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Cleanup worktree after session completes (issue #194)
+        if let Some(branch) = worktree_branch {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
+
+        Ok(result)
+    }
+
+    /// Check if a session result passes the verification gate for the given risk level.
+    /// Returns Ok(()) if the action is allowed, or an error describing why it's blocked.
+    /// Backward-compatible: allows everything when no verification engine is configured
+    /// or when verification hasn't run yet (Pending status). Issue #205.
+    pub fn check_verification_gate(
+        result: &ConfidentValue,
+        max_risk: RiskClass,
+    ) -> Result<(), RuntimeError> {
+        let vr = match Self::extract_verification_from_result(result) {
+            Some(vr) => vr,
+            None => return Ok(()), // No verification metadata — allow (backward compat)
+        };
+
+        match vr.status {
+            VerificationStatus::Pending => Ok(()), // Not yet checked — allow
+            VerificationStatus::Verified => {
+                if vr.is_actionable(max_risk) {
+                    Ok(())
+                } else {
+                    Err(RuntimeError::FlowError(format!(
+                        "verification gate: result verified but risk class {:?} exceeds allowed {:?}",
+                        vr.risk_class, max_risk
+                    )))
+                }
+            }
+            VerificationStatus::Contradicted => Err(RuntimeError::FlowError(format!(
+                "verification gate: {} contradiction(s) detected — blocking {:?} action",
+                vr.contradictions.len(),
+                max_risk
+            ))),
+            VerificationStatus::Insufficient => {
+                if max_risk >= RiskClass::ExternalSideEffect {
+                    Err(RuntimeError::FlowError(
+                        "verification gate: insufficient evidence for external side-effect action"
+                            .to_string(),
+                    ))
+                } else {
+                    Ok(()) // Allow lower-risk actions with insufficient evidence
+                }
+            }
+            VerificationStatus::Error => Err(RuntimeError::FlowError(
+                "verification gate: verification engine error — cannot authorize action"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Extract a VerificationResult from an AgentResult's metadata.verification field.
+    fn extract_verification_from_result(result: &ConfidentValue) -> Option<VerificationResult> {
+        let fields = match &result.value {
+            Value::Record(f) => f,
+            _ => return None,
+        };
+        let cv = fields.get("metadata")?;
+        let meta = match &cv.value {
+            Value::Record(m) => m,
+            _ => return None,
+        };
+        meta.get("verification")
+            .and_then(|cv| VerificationResult::from_value(&cv.value))
+    }
+
+    fn coerce_session_result_to_text(&self, result: ConfidentValue) -> ConfidentValue {
+        match result.value {
+            Value::Text(_) => result,
+            other => {
+                ConfidentValue::from_skill(Value::Text(format!("{}", other)), result.confidence)
+            }
+        }
+    }
+
+    fn coerce_session_result_to_agent_result(
+        &self,
+        result: ConfidentValue,
+        total_cost_usd: f32,
+    ) -> ConfidentValue {
+        match result.value {
+            Value::Record(mut fields) => {
+                if fields.contains_key("cost_usd") {
+                    fields.insert(
+                        "cost_usd".to_string(),
+                        ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
+                    );
+                    if !fields.contains_key("confidence") {
+                        fields.insert(
+                            "confidence".to_string(),
+                            ConfidentValue::deterministic(Value::Number(result.confidence as f64)),
+                        );
+                    }
+                    ConfidentValue::from_agent_result(fields)
+                } else {
+                    let record_text = format!("{}", Value::Record(fields));
+                    let mut defaults = ConfidentValue::default_agent_result_fields();
+                    defaults.insert(
+                        "plan".to_string(),
+                        ConfidentValue::from_skill(
+                            Value::Text(record_text.clone()),
+                            result.confidence,
+                        ),
+                    );
+                    defaults.insert(
+                        "patch_summary".to_string(),
+                        ConfidentValue::from_skill(Value::Text(record_text), result.confidence),
+                    );
+                    defaults.insert(
+                        "cost_usd".to_string(),
+                        ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
+                    );
+                    defaults.insert(
+                        "confidence".to_string(),
+                        ConfidentValue::deterministic(Value::Number(result.confidence as f64)),
+                    );
+                    ConfidentValue::from_agent_result(defaults)
+                }
+            }
+            other => {
+                let text = format!("{}", other);
+                let mut fields = ConfidentValue::default_agent_result_fields();
+                fields.insert(
+                    "plan".to_string(),
+                    ConfidentValue::from_skill(Value::Text(text.clone()), result.confidence),
+                );
+                fields.insert(
+                    "patch_summary".to_string(),
+                    ConfidentValue::from_skill(Value::Text(text), result.confidence),
+                );
+                fields.insert(
+                    "cost_usd".to_string(),
+                    ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
+                );
+                fields.insert(
+                    "confidence".to_string(),
+                    ConfidentValue::deterministic(Value::Number(result.confidence as f64)),
+                );
+                ConfidentValue::from_agent_result(fields)
+            }
+        }
+    }
+
+    /// Execute an endpoint body with the given arguments and optional request context.
+    pub async fn exec_endpoint(
+        &self,
+        name: &str,
+        args: HashMap<String, ConfidentValue>,
+        request: Option<ConfidentValue>,
+    ) -> Result<EndpointResult, RuntimeError> {
+        let endpoint = self
+            .endpoint_map
+            .get(name)
+            .ok_or_else(|| RuntimeError::NotCallable {
+                name: name.to_string(),
+            })?;
+
+        // Derive default content-type from return type annotation
+        let default_ct = endpoint.return_type.as_ref().and_then(|ot| {
+            ot.node.types.first().and_then(|tn| match &tn.node {
+                crate::ast::TypeName::Text => Some("text/plain".to_string()),
+                _ => None,
+            })
+        });
+
+        let mut env = Env::new();
+        if let Some(req) = request {
+            env.bind("request", req);
+        }
+        for (k, v) in args {
+            env.bind(&k, v);
+        }
+
+        match self.exec_stmts(&endpoint.body, &mut env).await {
+            Ok(val) => Ok(EndpointResult {
+                value: val,
+                status: None,
+                content_type: None,
+                default_content_type: default_ct,
+            }),
+            Err(RuntimeError::GiveSignal(val, status, content_type)) => Ok(EndpointResult {
+                value: val,
+                status,
+                content_type,
+                default_content_type: default_ct,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Run the program starting from `fn main`, or from a `system` declaration
+    /// if no `fn main` is present.
+    fn budget_runtime_error(tracker: &crate::llm::cost_tracker::CostTracker) -> RuntimeError {
+        Self::runtime_budget_error_from(tracker.budget_error())
+    }
+
+    fn runtime_budget_error_from(error: crate::llm::cost_tracker::BudgetError) -> RuntimeError {
+        match error {
+            crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget } => {
+                RuntimeError::BudgetExceeded { spent, budget }
+            }
+        }
+    }
+
+    /// Consume the detached registry while a `fn main` body runs (#623
+    /// decision 2): take the finished handles, await them *outside* the
+    /// registry lock, record their results and return the first terminal child
+    /// error (budget or retry limit).
+    async fn drain_detached(registry: &SharedInstanceRegistry) -> Option<RuntimeError> {
+        let finished = registry.write().await.take_detached_finished();
+        for handle in finished {
+            let result = handle.await;
+            registry.write().await.record_detached_result(result);
+        }
+        registry.write().await.take_detached_terminal_error()
+    }
+
+    /// Stop everything a `fn main` run owns (#639): this executor's background
+    /// commands, the registry's tracked detached handles and then the owner's
+    /// instances and tasks, all inside one deadline. Normal completion never
+    /// calls this — only a terminal exit seals the owner (plan decision 12).
+    async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
+        if let Some(ref mgr) = self.command_manager {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        }
+        // One deadline for the whole stop (#639 decision 3). Sealing first is
+        // what makes it reachable: a creator parked in admission holds the
+        // registry write guard while it waits for the bus, and only the seal —
+        // synchronous, and it aborts the owner's tasks — releases that guard.
+        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
+        owner.seal();
+        // Abort every tracked descendant before the owner waits: the handles are
+        // dropped here, so the wait below never depends on the registry lock and
+        // the owner's tracked tasks are the single bounded wait. The registry is
+        // only swept if it can be taken inside the deadline; the owner's wait
+        // below covers what is left either way.
+        if let Ok(mut registry) = tokio::time::timeout_at(deadline, registry.write()).await {
+            drop(registry.abort_detached());
+        }
+        let outstanding = owner
+            .stop(
+                registry,
+                self.event_bus.as_ref(),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        // Decision 3: work that has not ended is reported, never presented as
+        // stopped. A task inside a synchronous call cannot be aborted, so the
+        // stop is bounded and this is the honest record of what it left.
+        if outstanding > 0 {
+            eprintln!(
+                "warning: run stopped with {} task(s) still outstanding",
+                outstanding
+            );
+        }
+    }
+
+    fn provider_error_to_runtime(error: crate::llm::ProviderError) -> RuntimeError {
+        match error {
+            crate::llm::ProviderError::Budget(e) => Self::runtime_budget_error_from(e),
+            other => RuntimeError::LLMError(other.to_string()),
+        }
+    }
+
+    /// Admission hook for provider attempts: only pass the tracker when this
+    /// call can charge, so a free call under a zero limit still runs. The
+    /// registry checks it before every attempt in the chain/fallback walk.
+    fn llm_admission(
+        &self,
+        hint: Option<&crate::llm::CapabilityHint>,
+    ) -> Option<&crate::llm::cost_tracker::CostTracker> {
+        let tracker = self.cost_tracker.as_ref()?;
+        if !tracker.has_limit() {
+            return None;
+        }
+        if !crate::llm::cost_tracker::providers_may_charge(&self.providers, hint) {
+            return None;
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Some(tracker)
+    }
+
+    /// Refuse an exhausted run's embedding call before dispatch unless the
+    /// embedding provider reports a zero price (e.g. the mock provider).
+    fn ensure_embedding_budget(&self) -> Result<(), RuntimeError> {
+        let Some(ref tracker) = self.cost_tracker else {
+            return Ok(());
+        };
+        if !tracker.is_exhausted() {
+            return Ok(());
+        }
+        let may_charge = self.embedding_provider.as_ref().is_some_and(|provider| {
+            let cost = provider.cost_per_1k_tokens();
+            !cost.is_finite() || cost > 0.0
+        });
+        if !may_charge {
+            return Ok(());
+        }
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        Err(Self::budget_runtime_error(tracker))
+    }
+
+    /// Accumulate an LLM call's tokens and cost into the run tracker (#475),
+    /// returning the typed budget error when the record crosses the limit
+    /// (#602). Callers trace the response first, then propagate this result.
+    fn track_usage(
+        &self,
+        tokens_in: u32,
+        tokens_out: u32,
+        cost_usd: f32,
+    ) -> Result<(), RuntimeError> {
+        if let Some(ref tracker) = self.cost_tracker {
+            if let Some(ref tracer) = self.tracer {
+                tracker.attach_tracer(tracer.clone());
+            }
+            match tracker.record_usage(tokens_in, tokens_out, cost_usd) {
+                Ok(()) => {}
+                Err(_) => {
+                    return Err(Self::budget_runtime_error(tracker));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn run(&self) -> Result<ConfidentValue, RuntimeError> {
+        if self.storage.is_none() {
+            let mut warned = std::collections::HashSet::new();
+            for item in &self.program.items {
+                if let TopLevel::Agent(agent) = &item.node {
+                    if agent.memory_persistent && warned.insert(agent.name.node.clone()) {
+                        eprintln!(
+                            "warning: agent '{}' declares persistent memory but no storage is configured; set FORGE_STORAGE_ROOT or [storage] root",
+                            agent.name.node
+                        );
+                    }
+                }
+            }
+        }
+
+        // Try fn main first
+        let main_decl = self.program.items.iter().find_map(|item| match &item.node {
+            TopLevel::FnMain(m) => Some(m),
+            _ => None,
+        });
+
+        if let Some(main_decl) = main_decl {
+            let mut env = Env::new();
+            // #623 decision 1: a `fn main` run owns an instance registry, so a
+            // descendant spawned from an inline agent handler is tracked. A
+            // caller-supplied registry is reused; otherwise this run gets one.
+            let registry = self.instance_registry.clone().unwrap_or_else(|| {
+                Arc::new(tokio::sync::RwLock::new(
+                    crate::runtime::instance_registry::InstanceRegistry::new(),
+                ))
+            });
+            // #639: the run owns its spawns. A caller-supplied owner is used
+            // (so a test or a supervisor can observe the stop); otherwise this
+            // run gets one. Background commands go under the same owner.
+            let owner = self.run_owner.clone().unwrap_or_default();
+            if let Some(ref mgr) = self.command_manager {
+                mgr.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_owner(owner.clone());
+            }
+            let exec = self
+                .clone()
+                .with_instance_registry(registry.clone())
+                .with_run_owner(owner.clone());
+            let mut body = exec.exec_stmts(&main_decl.body, &mut env);
+
+            // Decision 2: keep reading detached results while the body runs. An
+            // inline parent can stay alive after its child failed, so reading
+            // only after the body ends would never return.
+            let body_result = loop {
+                tokio::select! {
+                    // The body's own result wins over a detached error when both
+                    // are ready in the same poll (#623 decision 4).
+                    biased;
+                    result = &mut body => break result,
+                    _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
+                }
+                // Never wait for the registry lock here: the body is not polled
+                // while this runs, and a body queued on that lock is the only
+                // future that can release the guard it waits for. The lock is
+                // FIFO, so a waiting monitor would be handed the lock only after
+                // the unpolled body released its own, and the run would never
+                // return. A contended tick is skipped; finished results are read
+                // on the next one.
+                let finished = match registry.try_write() {
+                    Ok(mut registry) => registry.take_detached_finished(),
+                    Err(_) => continue,
+                };
+                for handle in finished {
+                    // Finished handles: awaiting one does not suspend.
+                    if let Ok(Err(e)) = handle.await {
+                        if detached_terminal(&e) {
+                            drop(body);
+                            self.stop_run(&owner, &registry).await;
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+
+            // Decision 4: an error raised by the body itself wins over a
+            // detached one; either way the descendants are stopped.
+            let body_failed = matches!(
+                &body_result,
+                Err(e) if !matches!(e, RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal)
+            );
+            if body_failed {
+                self.stop_run(&owner, &registry).await;
+            } else {
+                // Decision 3: wait for every detached descendant, with or
+                // without a budget. Children can spawn children, so re-check
+                // until nothing is running and nothing finished is unconsumed.
+                loop {
+                    if let Some(e) = Self::drain_detached(&registry).await {
+                        self.stop_run(&owner, &registry).await;
+                        return Err(e);
+                    }
+                    let mut reg = registry.write().await;
+                    let idle = reg.detached_running() == 0 && !reg.has_finished_detached();
+                    drop(reg);
+                    if idle {
+                        break;
+                    }
+                    tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
+                }
+            }
+
+            return match body_result {
+                Ok(val) => Ok(val),
+                Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
+                Err(RuntimeError::RetireSignal) => Ok(ConfidentValue::deterministic(Value::Unit)),
+                Err(e) => Err(e),
+            };
+        }
+
+        // Fall back to system declaration
+        let system_decl = self.program.items.iter().find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s),
+            _ => None,
+        });
+
+        if let Some(system_decl) = system_decl {
+            let system_config = self.config.as_ref().and_then(|c| c.system.as_ref());
+            // System agents write into this run's record (#550): same `say`
+            // buffer, stdout echo and cost tracker as `fn main` and children.
+            let mut system_runtime = crate::runtime::system::SystemRuntime::new(
+                system_decl,
+                &self.program,
+                self.providers.clone(),
+                self.tracer.clone(),
+                system_config,
+            )?
+            .with_run_record(
+                self.output.clone(),
+                self.stdout_echo,
+                self.cost_tracker.clone(),
+            );
+            if let Some(ref storage) = self.storage {
+                system_runtime = system_runtime.with_shared_storage(storage.clone());
+            }
+            system_runtime.start().await?;
+            return Ok(ConfidentValue::deterministic(Value::Unit));
+        }
+
+        Err(RuntimeError::NoMainFunction)
+    }
+
+    /// Extract a static topology snapshot from the compiled system declaration
+    /// without starting the system runtime. Returns `None` if no system is declared.
+    pub fn extract_topology(&self) -> Option<crate::runtime::system::TopologySnapshot> {
+        self.build_system_runtime()
+            .ok()
+            .flatten()
+            .map(|rt| rt.topology_snapshot())
+    }
+
+    /// Build a SystemRuntime from the program's system declaration without
+    /// starting it. Returns `None` if no system is declared.
+    pub fn build_system_runtime(
+        &self,
+    ) -> Result<Option<crate::runtime::system::SystemRuntime>, RuntimeError> {
+        let system_decl = self.program.items.iter().find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s),
+            _ => None,
+        });
+        match system_decl {
+            Some(decl) => {
+                let system_config = self.config.as_ref().and_then(|c| c.system.as_ref());
+                let mut runtime = crate::runtime::system::SystemRuntime::new_with_skills(
+                    decl,
+                    &self.program,
+                    self.providers.clone(),
+                    self.tracer.clone(),
+                    system_config,
+                    self.skill_executor.clone(),
+                )?;
+                // Share the executor's knowledge store with the system runtime so
+                // agents use the same instance as endpoint recall (#309).
+                if let Some(ref ks) = self.knowledge_store {
+                    runtime = runtime.with_shared_knowledge_store(ks.clone());
+                }
+                if let Some(ref storage) = self.storage {
+                    runtime = runtime.with_shared_storage(storage.clone());
+                }
+                if self.cost_tracker.is_some() {
+                    runtime = runtime.with_run_record(
+                        self.output.clone(),
+                        self.stdout_echo,
+                        self.cost_tracker.clone(),
+                    );
+                }
+                Ok(Some(runtime))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // ── Statement execution ───────────────────────────────────────────────────
+
+    /// Execute a list of statements. `give` propagates as `GiveSignal` error
+    /// so it can cross if/else/match/for boundaries. Callers at function
+    /// boundaries (call_task, call_pure, call_flow, run) must catch it.
+    pub(crate) fn exec_stmts<'a>(
+        &'a self,
+        stmts: &'a [Spanned<Stmt>],
+        env: &'a mut Env,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            for stmt in stmts {
+                self.exec_stmt(stmt, env).await?;
+            }
+            Ok(ConfidentValue::deterministic(Value::Unit))
+        })
+    }
+
+    fn exec_stmt<'a>(
+        &'a self,
+        stmt: &'a Spanned<Stmt>,
+        env: &'a mut Env,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RuntimeError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match &stmt.node {
+                Stmt::Bind(name, expr) => {
+                    let val = self.eval_expr(expr, env).await?;
+                    env.bind(&name.node, val);
+                }
+
+                Stmt::Say(expr) => {
+                    let val = self.eval_expr(expr, env).await?;
+                    let text = format!("{}", val.value);
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.say(&text);
+                    }
+                    if self.stdout_echo {
+                        println!("{}", text);
+                    }
+                    self.output.lock().unwrap().push(text);
+                }
+
+                Stmt::Give(expr, metas) => {
+                    let val = self.eval_expr(expr, env).await?;
+                    let mut status: Option<u16> = None;
+                    let mut content_type: Option<String> = None;
+                    for meta in metas {
+                        let meta_val = self.eval_expr(&meta.node.value, env).await?;
+                        match meta.node.key.node.as_str() {
+                            "status" => {
+                                if let Value::Number(n) = &meta_val.value {
+                                    status = Some(*n as u16);
+                                }
+                            }
+                            "content_type" => {
+                                if let Value::Text(s) = &meta_val.value {
+                                    content_type = Some(s.clone());
+                                }
+                            }
+                            _ => {} // ignore unknown keys
+                        }
+                    }
+                    return Err(RuntimeError::GiveSignal(val, status, content_type));
+                }
+
+                Stmt::ExprStmt(expr) => {
+                    self.eval_expr(expr, env).await?;
+                }
+
+                // ── Control flow ──────────────────────────────────────────────
+                Stmt::When(when_block) => {
+                    for clause in &when_block.clauses {
+                        let pred = &clause.node.predicate.node;
+                        let subject_val = env.lookup(&pred.subject.node)?;
+                        let matches = match &pred.level.node {
+                            ConfLevel::Sure(None) => subject_val.sure(),
+                            ConfLevel::Sure(Some(t)) => subject_val.sure_above(*t as f32),
+                            ConfLevel::Unsure => subject_val.unsure(),
+                            ConfLevel::Unreliable => subject_val.unreliable(),
+                            ConfLevel::Conflicted => subject_val.conflicted(),
+                        };
+
+                        if let Some(ref tracer) = self.tracer {
+                            tracer.when_dispatch(
+                                &pred.subject.node,
+                                &format!("{:?}", pred.level.node),
+                                matches,
+                            );
+                        }
+
+                        if matches {
+                            self.exec_stmt(&clause.node.body, env).await?;
+                            return Ok(());
+                        }
+                    }
+                    if let Some(else_clause) = &when_block.else_body {
+                        if let Some(ref tracer) = self.tracer {
+                            tracer.when_dispatch("_", "else", true);
+                        }
+                        self.exec_stmt(&else_clause.node.body, env).await?;
+                    }
+                }
+
+                Stmt::IfElse(block) => {
+                    let cond = self.eval_expr(&block.condition, env).await?;
+                    if truthy(&cond) {
+                        self.exec_stmts(&block.then_body, env).await?;
+                    } else {
+                        let mut handled = false;
+                        for (cond_expr, body) in &block.else_ifs {
+                            let c = self.eval_expr(cond_expr, env).await?;
+                            if truthy(&c) {
+                                self.exec_stmts(body, env).await?;
+                                handled = true;
+                                break;
+                            }
+                        }
+                        if !handled {
+                            if let Some(body) = &block.else_body {
+                                self.exec_stmts(body, env).await?;
+                            }
+                        }
+                    }
+                }
+
+                Stmt::Match(block) => {
+                    let subject = self.eval_expr(&block.subject, env).await?;
+                    for arm in &block.arms {
+                        if let Some(bindings) = match_pattern(&arm.node.pattern, &subject) {
+                            env.push_scope();
+                            for (name, val) in bindings {
+                                env.bind(&name, val);
+                            }
+                            self.exec_stmt(&arm.node.body, env).await?;
+                            env.pop_scope();
+                            return Ok(());
+                        }
+                    }
+                }
+
+                Stmt::For(for_loop) => {
+                    let iterable = self.eval_expr(&for_loop.iterable, env).await?;
+                    let items = match &iterable.value {
+                        Value::Array(v) | Value::List(v) => v.clone(),
+                        other => {
+                            return Err(RuntimeError::TypeError {
+                                expected: "Array or List".to_string(),
+                                got: format!("{}", other),
+                            })
+                        }
+                    };
+                    for item in items {
+                        env.push_scope();
+                        env.bind(&for_loop.binding.node, item);
+                        match self.exec_stmts(&for_loop.body, env).await {
+                            Ok(_) => {
+                                env.pop_scope();
+                            }
+                            Err(e) => {
+                                env.pop_scope();
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+
+                // ── Agent features (issue #11) ─────────────────────────────
+                Stmt::Emit(name, args) => {
+                    self.emit_named_args(&name.node, args, env).await?;
+                }
+                Stmt::TransitionTo(state) => {
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        let mut ctx = ctx_arc.lock().unwrap();
+                        if let Some(ref mut sm) = ctx.state_machine {
+                            sm.transition(&state.node)
+                                .map_err(|e| RuntimeError::FlowError(e.to_string()))?;
+                        } else {
+                            return Err(RuntimeError::Unsupported(
+                                "transition without lifecycle".into(),
+                            ));
+                        }
+                    } else {
+                        return Err(RuntimeError::Unsupported("transition outside agent".into()));
+                    }
+                }
+                Stmt::StartTimer { name, context } => {
+                    let ctx_val = match context {
+                        Some(expr) => Some(self.eval_expr(expr, env).await?),
+                        None => None,
+                    };
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        ctx_arc.lock().unwrap().timer_manager.start(&name.node)?;
+                    } else {
+                        return Err(RuntimeError::Unsupported(
+                            "start timer outside agent".into(),
+                        ));
+                    }
+                    if let Some(ref engine) = self.timer_engine {
+                        engine
+                            .lock()
+                            .unwrap()
+                            .start(&name.node, ctx_val)
+                            .map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
+                    }
+                }
+                Stmt::CancelTimer { name, context } => {
+                    let ctx_val = match context {
+                        Some(expr) => Some(self.eval_expr(expr, env).await?),
+                        None => None,
+                    };
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        ctx_arc.lock().unwrap().timer_manager.cancel(&name.node)?;
+                    } else {
+                        return Err(RuntimeError::Unsupported(
+                            "cancel timer outside agent".into(),
+                        ));
+                    }
+                    if let Some(ref engine) = self.timer_engine {
+                        engine
+                            .lock()
+                            .unwrap()
+                            .cancel(&name.node, &ctx_val)
+                            .map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
+                    }
+                }
+                Stmt::ResetTimer(name) => {
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        ctx_arc.lock().unwrap().timer_manager.reset(&name.node)?;
+                    } else {
+                        return Err(RuntimeError::Unsupported(
+                            "reset timer outside agent".into(),
+                        ));
+                    }
+                    if let Some(ref engine) = self.timer_engine {
+                        engine
+                            .lock()
+                            .unwrap()
+                            .reset(&name.node, None)
+                            .map_err(|e| RuntimeError::Unsupported(e.to_string()))?;
+                    }
+                }
+                Stmt::Forward(expr, target) => {
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        let val = self.eval_expr(expr, env).await?;
+                        let tgt = self.eval_expr(target, env).await?;
+                        ctx_arc.lock().unwrap().event_sink.forwards.push((val, tgt));
+                    } else {
+                        return Err(RuntimeError::Unsupported("forward outside agent".into()));
+                    }
+                }
+                Stmt::MemoryUpdate(field, idx, expr) => {
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        let val = self.eval_expr(expr, env).await?;
+                        if let Some(idx_expr) = idx {
+                            // Array index update: memory.field[idx] = val
+                            let idx_val = self.eval_expr(idx_expr, env).await?;
+                            let i = match &idx_val.value {
+                                Value::Number(n) => *n as usize,
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Number".into(),
+                                        got: format!("{}", idx_val.value),
+                                    })
+                                }
+                            };
+                            let mut ctx = ctx_arc.lock().unwrap();
+                            if let Some(arr_val) = ctx.memory.get(&field.node).cloned() {
+                                match arr_val.value {
+                                    Value::Array(mut items) => {
+                                        if i >= items.len() {
+                                            return Err(RuntimeError::IndexOutOfBounds {
+                                                index: i,
+                                                len: items.len(),
+                                            });
+                                        }
+                                        items[i] = val;
+                                        ctx.memory.set(
+                                            &field.node,
+                                            ConfidentValue::deterministic(Value::Array(items)),
+                                        );
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::TypeError {
+                                            expected: "Array".into(),
+                                            got: format!("{}", arr_val.value),
+                                        })
+                                    }
+                                }
+                            }
+                        } else {
+                            ctx_arc.lock().unwrap().memory.set(&field.node, val);
+                        }
+                        // Re-bind memory in env so subsequent reads see the update
+                        let ctx = ctx_arc.lock().unwrap();
+                        env.bind(
+                            "memory",
+                            ConfidentValue::deterministic(ctx.memory.to_record()),
+                        );
+                        // Write-through for persistent memory (issue #57)
+                        if self.memory_persistent {
+                            if let (Some(ref storage), Some(ref name)) =
+                                (&self.storage, &self.agent_name)
+                            {
+                                let key = format!("agent:{}:memory", name);
+                                let json =
+                                    ctx.memory.to_json().map_err(|e| RuntimeError::Storage {
+                                        key: key.clone(),
+                                        message: e.to_string(),
+                                    })?;
+                                if let Err(e) = storage.store(&key, &json) {
+                                    let err = RuntimeError::Storage {
+                                        key: key.clone(),
+                                        message: e.to_string(),
+                                    };
+                                    if let Some(t) = self.tracer.as_ref() {
+                                        t.storage_error(name, &key, &err.to_string());
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    } else {
+                        return Err(RuntimeError::Unsupported(
+                            "memory update outside agent".into(),
+                        ));
+                    }
+                }
+                Stmt::Escalate(target) => {
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        ctx_arc
+                            .lock()
+                            .unwrap()
+                            .event_sink
+                            .escalations
+                            .push(target.node.clone());
+                    } else {
+                        return Err(RuntimeError::Unsupported("escalate outside agent".into()));
+                    }
+                }
+                Stmt::Learn(source, category_expr) => {
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        // Get shared knowledge store handle (clone Arc, release ctx lock)
+                        let ks_arc = {
+                            let ctx = ctx_arc.lock().unwrap();
+                            ctx.knowledge_store.clone()
+                        };
+                        let ks_arc = ks_arc.ok_or_else(|| {
+                            RuntimeError::Unsupported(
+                                "learn requires agent with knowledge store".into(),
+                            )
+                        })?;
+
+                        // Evaluate optional category expression
+                        let category = if let Some(cat_expr) = category_expr {
+                            let val = self.eval_expr(cat_expr, env).await?;
+                            Some(format!("{}", val.value))
+                        } else {
+                            None
+                        };
+
+                        match &source.node {
+                            LearnSource::Direct(expr) => {
+                                let val = self.eval_expr(expr, env).await?;
+                                let text = format!("{}", val.value);
+                                let mut ks = ks_arc.lock().unwrap();
+                                if let Some(ref cat) = category {
+                                    ks.learn_direct_categorized(&text, cat);
+                                } else {
+                                    ks.learn_direct(&text);
+                                }
+                            }
+                            LearnSource::FromInteraction(args) => {
+                                let mut arg_vals = Vec::new();
+                                for arg in args {
+                                    let val = self.eval_expr(&arg.node.value, env).await?;
+                                    arg_vals.push(val);
+                                }
+                                let question = arg_vals
+                                    .first()
+                                    .map(|v| format!("{}", v.value))
+                                    .unwrap_or_default();
+                                let answer = arg_vals
+                                    .get(1)
+                                    .map(|v| format!("{}", v.value))
+                                    .unwrap_or_default();
+                                let confidence = arg_vals
+                                    .get(2)
+                                    .and_then(|v| match &v.value {
+                                        Value::Number(n) => Some(*n as f32),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0.5);
+                                let mut ks = ks_arc.lock().unwrap();
+                                if let Some(ref cat) = category {
+                                    ks.learn_from_interaction_categorized(
+                                        &question, &answer, confidence, cat,
+                                    );
+                                } else {
+                                    ks.learn_from_interaction(&question, &answer, confidence);
+                                }
+                            }
+                            LearnSource::FromDocument(expr) => {
+                                let val = self.eval_expr(expr, env).await?;
+                                let path = format!("{}", val.value);
+                                let mut ks = ks_arc.lock().unwrap();
+                                if let Some(ref cat) = category {
+                                    ks.learn_from_document_categorized(&path, cat)
+                                        .map_err(RuntimeError::Unsupported)?;
+                                } else {
+                                    ks.learn_from_document(&path)
+                                        .map_err(RuntimeError::Unsupported)?;
+                                }
+                            }
+                        }
+                    } else {
+                        return Err(RuntimeError::Unsupported("learn outside agent".into()));
+                    }
+                }
+
+                Stmt::Spawn(spawn) => {
+                    // The run may already be stopping: refuse before any side
+                    // effect — no worktree, no state claim, no registration (#639).
+                    let owner = self.run_owner.clone();
+                    if owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
+                        return Err(spawn_refused());
+                    }
+
+                    // 1. Find agent declaration by template name
+                    let template_name = &spawn.template.node;
+                    let mut agent_decl: Option<AgentDecl> = None;
+                    let mut states_decl: Option<StatesDecl> = None;
+
+                    for item in &self.program.items {
+                        match &item.node {
+                            TopLevel::Agent(a) if a.name.node == *template_name => {
+                                agent_decl = Some(a.as_ref().clone());
+                            }
+                            TopLevel::States(s) if states_decl.is_none() => {
+                                // Collect states decls for lifecycle lookup
+                                if let Some(ref ad) = agent_decl {
+                                    if ad.lifecycle.as_ref().map(|l| &l.node) == Some(&s.name.node)
+                                    {
+                                        states_decl = Some(s.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let agent_decl = agent_decl.ok_or_else(|| {
+                        RuntimeError::Unsupported(format!(
+                            "spawn: no agent declaration found for '{}'",
+                            template_name
+                        ))
+                    })?;
+
+                    // Re-scan for states if we found the agent after states were processed
+                    if states_decl.is_none() {
+                        if let Some(ref lc) = agent_decl.lifecycle {
+                            for item in &self.program.items {
+                                if let TopLevel::States(s) = &item.node {
+                                    if s.name.node == lc.node {
+                                        states_decl = Some(s.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Identity (#601): state is keyed by declaration name, so a
+                    // second live instance of a declaration that declares
+                    // memory/states (or already has stored state) is rejected
+                    // before it can restore or write anything.
+                    let live_claim = if let Some(ref storage) = self.storage {
+                        if crate::runtime::agent::declaration_has_shared_state(
+                            storage,
+                            &agent_decl,
+                        )? {
+                            Some(
+                                crate::runtime::agent::LiveStateClaim::acquire(
+                                    storage.clone(),
+                                    &agent_decl.name.node,
+                                )
+                                .ok_or_else(|| {
+                                    RuntimeError::DuplicateAgentState {
+                                        agent: agent_decl.name.node.clone(),
+                                    }
+                                })?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // 2. Evaluate alias (for registry name)
+                    let instance_name = if let Some(ref alias_expr) = spawn.alias {
+                        let val = self.eval_expr(alias_expr, env).await?;
+                        format!("{}", val.value)
+                    } else {
+                        template_name.clone()
+                    };
+
+                    // 3. Process spawn options
+                    let mut knowledge_category: Option<String> = None;
+                    let mut confidence_cap: Option<f32> = None;
+                    let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
+                    let mut isolate_branch: Option<String> = None;
+                    let mut isolate_dir: Option<std::path::PathBuf> = None;
+                    let mut worktree_guard = WorktreeGuard::new(owner.as_ref());
+
+                    for opt in &spawn.options {
+                        match &opt.node {
+                            SpawnOption::KnowledgeFilter(expr) => {
+                                let val = self.eval_expr(expr, env).await?;
+                                match &val.value {
+                                    Value::Text(s) => {
+                                        knowledge_category = Some(s.clone());
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::TypeError {
+                                            expected: "Text".to_string(),
+                                            got: format!("{:?}", val.value),
+                                        });
+                                    }
+                                }
+                            }
+                            SpawnOption::ConfidenceCap(expr) => {
+                                let val = self.eval_expr(expr, env).await?;
+                                match &val.value {
+                                    Value::Number(n) => {
+                                        confidence_cap = Some(*n as f32);
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::TypeError {
+                                            expected: "Number".to_string(),
+                                            got: format!("{:?}", val.value),
+                                        });
+                                    }
+                                }
+                            }
+                            SpawnOption::MemoryInit(field, expr) => {
+                                let val = self.eval_expr(expr, env).await?;
+                                memory_inits.push((field.node.clone(), val));
+                            }
+                            SpawnOption::Isolate(iso) => {
+                                let branch_val = self.eval_expr(&iso.branch, env).await?;
+                                let branch = format!("{}", branch_val.value);
+                                let dir = crate::runtime::sandbox::create_worktree(&branch)
+                                    .map_err(|e| {
+                                        RuntimeError::FlowError(format!("isolate: {}", e))
+                                    })?;
+                                worktree_guard.arm(branch.clone());
+                                isolate_branch = Some(branch);
+                                isolate_dir = Some(dir);
+                            }
+                        }
+                    }
+
+                    // 4. Create the child agent process.
+                    //
+                    // When the child declares `knowledge` AND no filter-transfer
+                    // (`with knowledge where category == X`) is requested, the
+                    // child inherits the program's shared knowledge store — so
+                    // `learn` calls across spawned children land in the same
+                    // store instead of each child overwriting a separate file
+                    // at the same declared path.
+                    //
+                    // When a filter-transfer clause IS present (toolkit_demo
+                    // pattern), fall back to a fresh per-child store so the
+                    // filtered subset can be imported into it. This preserves
+                    // the Agent Toolkit knowledge-transfer semantics (#167).
+                    let inherited_ks =
+                        if agent_decl.knowledge.is_some() && knowledge_category.is_none() {
+                            // Prefer the current agent context's store (when spawning
+                            // from inside a handler); otherwise fall back to the
+                            // executor-level shared store (when spawning from an
+                            // endpoint or pre-agent context).
+                            self.agent_context
+                                .as_ref()
+                                .and_then(|ctx| ctx.lock().unwrap().knowledge_store.clone())
+                                .or_else(|| self.knowledge_store.clone())
+                        } else {
+                            None
+                        };
+                    let mut child_process = crate::runtime::agent::AgentProcess::new(
+                        agent_decl,
+                        states_decl.as_ref(),
+                        self.providers.clone(),
+                        self.tracer.clone(),
+                        self.program.clone(),
+                        self.storage.clone(),
+                        self.instance_registry.clone(),
+                        inherited_ks,
+                    );
+                    // The worktree reaches the child before its startup error is
+                    // read, so a process that fails startup still owns it and
+                    // removes it on drop (#639).
+                    if let Some(dir) = isolate_dir {
+                        child_process = child_process.with_working_dir(dir);
+                    }
+                    if let Some(ref branch) = isolate_branch {
+                        child_process = child_process.with_worktree_branch(branch.clone());
+                    }
+                    worktree_guard.disarm();
+                    // Identity before subscription (plan decision 5): the child
+                    // is admitted under the id the run owner and the bus both
+                    // know (#639).
+                    let instance_id = uuid::Uuid::new_v4();
+                    if let Some(ref owner) = owner {
+                        child_process = child_process
+                            .with_instance_id(instance_id)
+                            .with_run_owner(owner.clone());
+                    }
+                    if let Some(claim) = live_claim {
+                        child_process = child_process.with_live_claim(claim);
+                    }
+                    if let Some(err) = child_process.take_startup_error() {
+                        return Err(err);
+                    }
+
+                    // 5. Transfer knowledge from parent to child
+                    if let Some(ref cat) = knowledge_category {
+                        // Get filtered entries from parent's knowledge store
+                        let mut transferred_entries = Vec::new();
+                        if let Some(ref ctx_arc) = self.agent_context {
+                            let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
+                            if let Some(ref ks_arc) = ks_arc {
+                                let ks = ks_arc.lock().unwrap();
+                                transferred_entries = ks.export_by_category(cat);
+                            }
+                        }
+
+                        // Apply confidence cap (Principle I — Honesty)
+                        let cap = confidence_cap.unwrap_or(1.0);
+                        for entry in &mut transferred_entries {
+                            entry.confidence = entry.confidence.min(cap);
+                            entry.source =
+                                crate::runtime::knowledge_store::KnowledgeSource::AgentTransfer {
+                                    source_agent: self
+                                        .agent_name
+                                        .clone()
+                                        .unwrap_or_else(|| "unknown".to_string()),
+                                };
+                        }
+
+                        // Merge into child's knowledge store
+                        if !transferred_entries.is_empty() {
+                            let child_ctx = child_process.context();
+                            let child_ks = child_ctx.lock().unwrap().knowledge_store.clone();
+                            if let Some(ref ks_arc) = child_ks {
+                                let mut ks = ks_arc.lock().unwrap();
+                                ks.merge_imported(transferred_entries);
+                            }
+                        }
+                    }
+
+                    // 6. Set initial memory values
+                    for (field, val) in memory_inits {
+                        let child_ctx = child_process.context();
+                        let mut ctx = child_ctx.lock().unwrap();
+                        ctx.memory.set(&field, val);
+                    }
+
+                    // 8. Admission (#639). Under a run owner the child is
+                    // subscribed, registered, owned and started in one section:
+                    // the registry write guard, then the bus write guard, then
+                    // no suspension point at all (plan decision 6). A creator
+                    // cancelled while waiting for either guard leaves nothing
+                    // registered, subscribed or running behind, and everything
+                    // the section admits can be stopped by the owner.
+                    let alias = if instance_name != *template_name {
+                        Some(instance_name.as_str())
+                    } else {
+                        None
+                    };
+
+                    let instance_id: Option<uuid::Uuid> = if let Some(owner) = owner {
+                        // Every spawn shares the output buffer so child `say`
+                        // lines land in the shared record (#437). Note: a
+                        // detached child may print after `forge run` checks the
+                        // buffer — the #437 warning only reflects output
+                        // observed at fn-main completion.
+                        let mut child_process = child_process
+                            .with_shared_output(self.output.clone())
+                            .with_stdout_echo(self.stdout_echo)
+                            .with_cost_tracker_opt(self.cost_tracker.clone());
+
+                        // a. Registry guard first, as the warded path does.
+                        let mut reg = match self.instance_registry {
+                            Some(ref ir) => Some(ir.write().await),
+                            None => None,
+                        };
+                        // b. The stop may have begun while this waited for it.
+                        if owner.is_stopped() {
+                            return Err(spawn_refused());
+                        }
+                        // c. Then the bus guard, and check again: `stop` seals
+                        // the owner before it takes the bus lock.
+                        let mut bus_guard = match self.event_bus {
+                            Some(ref bus) => Some(bus.write().await),
+                            None => None,
+                        };
+                        if owner.is_stopped() {
+                            return Err(spawn_refused());
+                        }
+                        // d. Subscribe with the instance id the registry will
+                        // hold, so a stop can unsubscribe exactly this child.
+                        if let (Some(bus), Some(guard)) =
+                            (self.event_bus.as_ref(), bus_guard.as_mut())
+                        {
+                            child_process = child_process.subscribe_with_guard(bus, guard);
+                        }
+                        // e. Register and claim the child for the run.
+                        if let Some(ref mut reg) = reg {
+                            reg.register_with_id_with_worktree(
+                                instance_id,
+                                template_name,
+                                alias,
+                                isolate_branch.clone(),
+                            );
+                        }
+                        if !owner.own_instance(instance_id) {
+                            if let Some(ref mut reg) = reg {
+                                reg.unregister(&instance_id);
+                            }
+                            if let Some(ref mut guard) = bus_guard {
+                                guard.unsubscribe_instance(&instance_id);
+                            }
+                            return Err(spawn_refused());
+                        }
+                        // ponytail: owned ids of finished children are kept
+                        // until the run ends; forget them on exit if a
+                        // long-lived run spawns unboundedly.
+                        //
+                        // f. Start it. From an agent handler the child runs as
+                        // a background task the owner tracks, so the run can
+                        // stop it and the `fn main` monitor still reads its
+                        // result. From `fn main` there is no long-lived parent,
+                        // so the child runs inline and `fn main` waits for it
+                        // (#273); that instance stays registered on a normal
+                        // return, as before.
+                        child_process.arm_for_run();
+                        if self.agent_context.is_some() {
+                            let handle = match owner.try_spawn(async move {
+                                let mut child_process = child_process;
+                                child_process.run().await
+                            }) {
+                                Some(handle) => handle,
+                                None => {
+                                    // A refused spawn keeps no claim on the id.
+                                    if let Some(owner) = self.run_owner() {
+                                        owner.forget_instance(&instance_id);
+                                    }
+                                    if let Some(ref mut reg) = reg {
+                                        reg.unregister(&instance_id);
+                                    }
+                                    if let Some(ref mut guard) = bus_guard {
+                                        guard.unsubscribe_instance(&instance_id);
+                                    }
+                                    return Err(spawn_refused());
+                                }
+                            };
+                            // Track the handle in the shared registry (#546) so
+                            // the `fn main` monitor and `System::start` can read
+                            // its result. Children of this child share the same
+                            // registry and the same owner, so descendants are
+                            // covered too.
+                            if let Some(ref mut reg) = reg {
+                                reg.track_detached(handle);
+                            }
+                        } else {
+                            drop(reg);
+                            drop(bus_guard);
+                            child_process.run().await?;
+                        }
+                        Some(instance_id)
+                    } else {
+                        // No run owner (a direct `exec_stmts` caller): keep the
+                        // previous behaviour exactly.
+                        if let Some(ref bus) = self.event_bus {
+                            child_process = child_process.with_event_bus(bus.clone()).await;
+                        }
+                        if self.agent_context.is_some() {
+                            let child_process = child_process
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                            // #623 decision 5: registration, spawn and tracking
+                            // are one continuous section under a single registry
+                            // write guard, with no suspension point inside it.
+                            let mut registry = match self.instance_registry {
+                                Some(ref ir) => Some(ir.write().await),
+                                None => None,
+                            };
+                            let instance_id = registry.as_mut().map(|registry| {
+                                registry.register_with_worktree(
+                                    template_name,
+                                    alias,
+                                    isolate_branch.clone(),
+                                )
+                            });
+                            let handle = tokio::spawn(async move {
+                                let mut child_process = child_process;
+                                child_process.run().await
+                            });
+                            if let Some(ref mut registry) = registry {
+                                registry.track_detached(handle);
+                            }
+                            instance_id
+                        } else {
+                            let instance_id = if let Some(ref ir) = self.instance_registry {
+                                let id = ir.write().await.register_with_worktree(
+                                    template_name,
+                                    alias,
+                                    isolate_branch.clone(),
+                                );
+                                Some(id)
+                            } else {
+                                None
+                            };
+                            let mut child_process = child_process
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                            child_process.run().await?;
+                            instance_id
+                        }
+                    };
+
+                    // 10. Bind instance UUID to variable if requested
+                    if let Some(ref binding) = spawn.binding {
+                        let uuid_str = instance_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| "no-registry".to_string());
+                        env.bind(
+                            &binding.node,
+                            ConfidentValue::deterministic(Value::Text(uuid_str)),
+                        );
+                    }
+                }
+
+                Stmt::Retire(retire) => {
+                    // 1. Resolve target
+                    let target_alias = if let Some(ref target_expr) = retire.target {
+                        let val = self.eval_expr(target_expr, env).await?;
+                        Some(format!("{}", val.value))
+                    } else {
+                        None
+                    };
+
+                    // 2. Export knowledge if requested (Principle VIII — Accountability)
+                    if let Some(ref export_path_expr) = retire.knowledge_export {
+                        let path_val = self.eval_expr(export_path_expr, env).await?;
+                        let export_path = format!("{}", path_val.value);
+
+                        if let Some(ref ctx_arc) = self.agent_context {
+                            let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
+                            if let Some(ref ks_arc) = ks_arc {
+                                let entries = ks_arc.lock().unwrap().export_entries();
+                                let agent_name = self
+                                    .agent_name
+                                    .clone()
+                                    .unwrap_or_else(|| "unknown".to_string());
+
+                                let schema = crate::portability::AgentSchema {
+                                    fields: Vec::new(),
+                                    knowledge_config: None,
+                                };
+
+                                let pkg = crate::portability::build_package(
+                                    &agent_name,
+                                    &agent_name,
+                                    None,
+                                    schema,
+                                    entries,
+                                );
+
+                                let json = serde_json::to_string_pretty(&pkg).map_err(|e| {
+                                    RuntimeError::FlowError(format!(
+                                        "retire: failed to serialize knowledge: {}",
+                                        e
+                                    ))
+                                })?;
+
+                                std::fs::write(&export_path, json).map_err(|e| {
+                                    RuntimeError::FlowError(format!(
+                                        "retire: failed to write {}: {}",
+                                        export_path, e
+                                    ))
+                                })?;
+                            }
+                        }
+                    }
+
+                    // 3. Cleanup worktree + unregister from instance registry
+                    if let Some(ref ir) = self.instance_registry {
+                        let mut registry = ir.write().await;
+                        if let Some(ref alias) = target_alias {
+                            // Retire a specific instance by alias
+                            if let Some(info) = registry.find_by_alias(alias) {
+                                // Clean up worktree before unregister (issue #194)
+                                if let Some(ref branch) = info.worktree_branch {
+                                    let _ = crate::runtime::sandbox::remove_worktree(branch);
+                                }
+                                registry.unregister(&info.instance_id);
+                            }
+                        }
+                        // If no target, self-retirement — unregister happens via
+                        // the RetireSignal propagation in the agent event loop.
+                        // Worktree cleanup for self-retire happens in AgentProcess::run() exit.
+                    }
+
+                    // 4. Signal termination
+                    return Err(RuntimeError::RetireSignal);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // ── Expression evaluation ─────────────────────────────────────────────────
+
+    pub(crate) fn eval_expr<'a>(
+        &'a self,
+        expr: &'a Spanned<Expr>,
+        env: &'a mut Env,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            match &expr.node {
+                Expr::NumberLit(n) => Ok(ConfidentValue::deterministic(Value::Number(*n))),
+
+                Expr::BoolLit(b) => Ok(ConfidentValue::deterministic(Value::Bool(*b))),
+
+                Expr::Ident(name) => {
+                    match env.lookup(name) {
+                        Ok(val) => Ok(val.clone()),
+                        Err(_) if name.starts_with(|c: char| c.is_uppercase()) => {
+                            // Uppercase unbound identifiers are type variants (e.g., Continue, Draw)
+                            Ok(ConfidentValue::deterministic(Value::Text(name.clone())))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+
+                Expr::Template(parts) => {
+                    let mut result = String::new();
+                    let mut min_conf: f32 = 1.0;
+                    for part in parts {
+                        match &part.node {
+                            TemplatePart::Text(s) => result.push_str(s),
+                            TemplatePart::Interp(inner_expr) => {
+                                let val = self.eval_expr(inner_expr, env).await?;
+                                min_conf = min_conf.min(val.confidence);
+                                result.push_str(&format!("{}", val.value));
+                            }
+                            TemplatePart::RawInterp(_) => {
+                                // `{!expr}` is removed (#485); the checker rejects
+                                // it, so the executor should never see one.
+                                return Err(RuntimeError::Unsupported(
+                                    "`{!expr}` raw interpolation was removed in v0.3; use `{expr}` (see CHANGELOG, #485)".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    let value = Value::Text(result);
+                    if min_conf >= 1.0 {
+                        Ok(ConfidentValue::deterministic(value))
+                    } else {
+                        Ok(ConfidentValue::derived(value, min_conf))
+                    }
+                }
+
+                Expr::ArrayLit(elems) => {
+                    let mut items = Vec::new();
+                    let mut min_conf: f32 = 1.0;
+                    for elem in elems {
+                        let val = self.eval_expr(elem, env).await?;
+                        min_conf = min_conf.min(val.confidence);
+                        items.push(val);
+                    }
+                    if min_conf >= 1.0 {
+                        Ok(ConfidentValue::deterministic(Value::Array(items)))
+                    } else {
+                        Ok(ConfidentValue::derived(Value::Array(items), min_conf))
+                    }
+                }
+
+                Expr::Paren(inner) => self.eval_expr(inner, env).await,
+
+                Expr::BinOp(left, op, right) => {
+                    let lval = self.eval_expr(left, env).await?;
+                    let rval = self.eval_expr(right, env).await?;
+                    let min_conf = lval.confidence.min(rval.confidence);
+                    let result = eval_binop(&lval.value, &op.node, &rval.value)?;
+                    if min_conf >= 1.0 {
+                        Ok(ConfidentValue::deterministic(result))
+                    } else {
+                        Ok(ConfidentValue::derived(result, min_conf))
+                    }
+                }
+
+                Expr::UnaryOp(op, inner) => {
+                    let val = self.eval_expr(inner, env).await?;
+                    let result = match (&op.node, &val.value) {
+                        (UnaryOp::Neg, Value::Number(n)) => Value::Number(-n),
+                        (UnaryOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                        (UnaryOp::Not, other) => Value::Bool(!truthy_val(other)),
+                        (UnaryOp::Neg, other) => {
+                            return Err(RuntimeError::TypeError {
+                                expected: "Number".to_string(),
+                                got: format!("{}", other),
+                            })
+                        }
+                    };
+                    if val.confidence >= 1.0 {
+                        Ok(ConfidentValue::deterministic(result))
+                    } else {
+                        Ok(ConfidentValue::derived(result, val.confidence))
+                    }
+                }
+
+                // ── Access expressions ────────────────────────────────────────
+                Expr::FieldAccess(obj_expr, field) => {
+                    let obj = self.eval_expr(obj_expr, env).await?;
+                    match (&obj.value, field.node.as_str()) {
+                        // Array/List property accessors (no-arg methods as properties)
+                        (Value::Array(v) | Value::List(v), "first") => Ok(v
+                            .first()
+                            .cloned()
+                            .unwrap_or(ConfidentValue::deterministic(Value::Unit))),
+                        (Value::Array(v) | Value::List(v), "all_same") => {
+                            let same = if v.is_empty() {
+                                true
+                            } else {
+                                let first = &v[0].value;
+                                v.iter().all(|item| values_equal(&item.value, first))
+                            };
+                            Ok(ConfidentValue::deterministic(Value::Bool(same)))
+                        }
+                        (Value::Array(v) | Value::List(v), "len" | "length" | "count") => {
+                            Ok(ConfidentValue::deterministic(Value::Number(v.len() as f64)))
+                        }
+                        (Value::Text(s), "len" | "length") => {
+                            Ok(ConfidentValue::deterministic(Value::Number(s.len() as f64)))
+                        }
+                        // Record field access — transparently unwrap _type/_value wrapper
+                        (Value::Record(fields), _) => {
+                            // Direct field access
+                            if let Some(val) = fields.get(&field.node) {
+                                return Ok(val.clone());
+                            }
+                            // Check for wrapped custom type: { _type: "Name", _value: { fields... } }
+                            if let Some(inner) = fields.get("_value") {
+                                if let Value::Record(inner_fields) = &inner.value {
+                                    if let Some(val) = inner_fields.get(&field.node) {
+                                        return Ok(val.clone());
+                                    }
+                                }
+                            }
+                            Ok(ConfidentValue::deterministic(Value::Unit))
+                        }
+                        _ => Err(RuntimeError::TypeError {
+                            expected: "Record".to_string(),
+                            got: format!("{}", obj.value),
+                        }),
+                    }
+                }
+
+                Expr::Index(obj_expr, idx_expr) => {
+                    let obj = self.eval_expr(obj_expr, env).await?;
+                    let idx = self.eval_expr(idx_expr, env).await?;
+                    match (&obj.value, &idx.value) {
+                        (Value::Array(items) | Value::List(items), Value::Number(n)) => {
+                            let i = *n as usize;
+                            items.get(i).cloned().ok_or(RuntimeError::IndexOutOfBounds {
+                                index: i,
+                                len: items.len(),
+                            })
+                        }
+                        (Value::Record(fields), Value::Text(key)) => {
+                            Ok(fields.get(key).cloned().unwrap_or_else(|| {
+                                ConfidentValue::deterministic(Value::Text(String::new()))
+                            }))
+                        }
+                        _ => Err(RuntimeError::TypeError {
+                            expected: "Array[Number] or Record[Text]".to_string(),
+                            got: format!("{}[{}]", obj.value, idx.value),
+                        }),
+                    }
+                }
+
+                Expr::MethodCall(obj_expr, method, args) => {
+                    // env.get(name, default) — read an environment variable with fallback.
+                    // See issue #251 (part of epic #249).
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "env" && method.node == "get" {
+                            let mut arg_vals = Vec::new();
+                            for arg in args {
+                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                            }
+                            let name = arg_vals
+                                .first()
+                                .map(|v| format!("{}", v.value))
+                                .unwrap_or_default();
+                            let default = arg_vals
+                                .get(1)
+                                .map(|v| format!("{}", v.value))
+                                .unwrap_or_default();
+                            let value = std::env::var(&name).unwrap_or_else(|_| default.clone());
+                            return Ok(ConfidentValue::deterministic(Value::Text(value)));
+                        }
+                    }
+
+                    // file.read / toml.parse / json.parse — structured-data
+                    // intrinsics (#380). Dispatch goes through a Box::pin'd
+                    // helper so the arg-eval loop's future is heap-allocated
+                    // rather than merged into eval_expr's combined state
+                    // machine. Inlining bloated the state machine enough to
+                    // overflow the Windows 1 MiB default stack on the wiki
+                    // docgen flow (six parallel reason() stages).
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if matches!(
+                            (ns.as_str(), method.node.as_str()),
+                            ("file", "read")
+                                | ("file", "write")
+                                | ("toml", "parse")
+                                | ("json", "parse")
+                        ) {
+                            let ns = ns.clone();
+                            let method_name = method.node.clone();
+                            return Box::pin(self.dispatch_structured_intrinsic(
+                                ns,
+                                method_name,
+                                args,
+                                env,
+                            ))
+                            .await;
+                        }
+                    }
+
+                    // text.to_number(s) — parse a text string to a number.
+                    // Returns 0.0 if the text cannot be parsed.
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "text" && method.node == "to_number" {
+                            let mut arg_vals = Vec::new();
+                            for arg in args {
+                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                            }
+                            let s = arg_vals
+                                .first()
+                                .map(|v| format!("{}", v.value))
+                                .unwrap_or_default();
+                            let n: f64 = s.trim().parse().unwrap_or(0.0);
+                            return Ok(ConfidentValue::deterministic(Value::Number(n)));
+                        }
+                    }
+
+                    // text.replace(s, find, replacement) — substitute every
+                    // occurrence of `find` in `s` with `replacement`. Added
+                    // for T8.5 (#360): templates loaded from TOML are inert
+                    // text (parse-time `{var}` interpolation doesn't apply
+                    // to runtime-loaded strings), so dev-cycle uses chained
+                    // text.replace calls to render commit messages with
+                    // {issue_id}/{title}/{body} substitutions. Empty `find`
+                    // is a no-op (matches Rust's str::replace semantics:
+                    // empty needles otherwise insert between every char).
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "text" && method.node == "replace" {
+                            let mut arg_vals = Vec::new();
+                            for arg in args {
+                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                            }
+                            let s = arg_vals
+                                .first()
+                                .map(|v| format!("{}", v.value))
+                                .unwrap_or_default();
+                            let find = arg_vals
+                                .get(1)
+                                .map(|v| format!("{}", v.value))
+                                .unwrap_or_default();
+                            let replacement = arg_vals
+                                .get(2)
+                                .map(|v| format!("{}", v.value))
+                                .unwrap_or_default();
+                            let out = if find.is_empty() {
+                                s
+                            } else {
+                                s.replace(&find, &replacement)
+                            };
+                            return Ok(ConfidentValue::deterministic(Value::Text(out)));
+                        }
+                    }
+
+                    // text.short_id() — 8-char lowercase hex prefix of a v4
+                    // UUID. Added for T8.5 (#360): used to suffix dev-cycle
+                    // workdirs so two concurrent invocations with the same
+                    // {repo_slug}/{issue_id} can't collide on disk. ~16M
+                    // distinct values per (repo, issue) pair — adequate for
+                    // a single-host swarm; never load-bearing for security.
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "text" && method.node == "short_id" {
+                            let id = uuid::Uuid::new_v4().simple().to_string();
+                            let short = id[..8].to_string();
+                            return Ok(ConfidentValue::deterministic(Value::Text(short)));
+                        }
+                    }
+
+                    // proc.exit(code) — signal process exit. See issue #258.
+                    // Raises RuntimeError::Exit, which the generated CLI dispatch
+                    // (src/build.rs) translates to std::process::exit(code). Non-CLI
+                    // contexts propagate the error like any other uncaught signal.
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "proc" && method.node == "exit" {
+                            let mut arg_vals = Vec::new();
+                            for arg in args {
+                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                            }
+                            let code = match arg_vals.first().map(|v| &v.value) {
+                                Some(Value::Number(n)) => {
+                                    // Clamp to conventional Unix exit-code range.
+                                    (n.trunc() as i64).clamp(0, 255) as i32
+                                }
+                                _ => 1,
+                            };
+                            return Err(RuntimeError::Exit(code));
+                        }
+                    }
+
+                    // web.fetch() / web.post() — built-in HTTP client capabilities
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "web" {
+                            let mut arg_vals = Vec::new();
+                            for arg in args {
+                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                            }
+                            let web_config = self.config.as_ref().and_then(|c| c.web.as_ref());
+                            let client =
+                                crate::runtime::http_client::ForgeHttpClient::new(web_config);
+                            match method.node.as_str() {
+                                "fetch" => {
+                                    let url = arg_vals
+                                        .first()
+                                        .map(|v| format!("{}", v.value))
+                                        .unwrap_or_default();
+                                    match client.fetch(&url).await {
+                                        Ok(body) => {
+                                            return Ok(ConfidentValue::deterministic(Value::Text(
+                                                body,
+                                            )));
+                                        }
+                                        Err(e) => {
+                                            return Err(RuntimeError::FlowError(e));
+                                        }
+                                    }
+                                }
+                                "post" => {
+                                    let url = arg_vals
+                                        .first()
+                                        .map(|v| format!("{}", v.value))
+                                        .unwrap_or_default();
+                                    let body = arg_vals
+                                        .get(1)
+                                        .map(|v| format!("{}", v.value))
+                                        .unwrap_or_default();
+                                    match client.post(&url, &body).await {
+                                        Ok(resp) => {
+                                            return Ok(ConfidentValue::deterministic(Value::Text(
+                                                resp,
+                                            )));
+                                        }
+                                        Err(e) => {
+                                            return Err(RuntimeError::FlowError(e));
+                                        }
+                                    }
+                                }
+                                other => {
+                                    return Err(RuntimeError::Unsupported(format!(
+                                        "web.{}()",
+                                        other
+                                    )));
+                                }
+                            }
+                        }
+                    }
+
+                    // data.store() / data.get() / data.list() / data.delete() — KV persistence
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "data" {
+                            let mut arg_vals = Vec::new();
+                            for arg in args {
+                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                            }
+                            // When no storage is attached (e.g., lightweight server
+                            // setups or tests without an attached redb), data.* degrades
+                            // gracefully: get/list return empty, store/delete are no-ops.
+                            // This lets endpoints like /api/status that fall back on
+                            // `if raw == ""` keep working in any runtime configuration.
+                            let storage = self.storage.as_ref();
+                            match method.node.as_str() {
+                                "store" => {
+                                    if let Some(storage) = storage {
+                                        let key = arg_vals
+                                            .first()
+                                            .map(|v| format!("{}", v.value))
+                                            .unwrap_or_default();
+                                        let value = arg_vals
+                                            .get(1)
+                                            .map(|v| format!("{}", v.value))
+                                            .unwrap_or_default();
+                                        storage.store(&key, &value).map_err(|e| {
+                                            RuntimeError::FlowError(format!("data.store: {e}"))
+                                        })?;
+                                    }
+                                    return Ok(ConfidentValue::deterministic(Value::Unit));
+                                }
+                                "get" => {
+                                    let key = arg_vals
+                                        .first()
+                                        .map(|v| format!("{}", v.value))
+                                        .unwrap_or_default();
+                                    match storage {
+                                        Some(storage) => match storage.get(&key) {
+                                            Ok(Some(val)) => {
+                                                return Ok(ConfidentValue::deterministic(
+                                                    Value::Text(val),
+                                                ));
+                                            }
+                                            // Missing key → empty string so callers can
+                                            // use `if raw == ""` to detect absence.
+                                            Ok(None) => {
+                                                return Ok(ConfidentValue::deterministic(
+                                                    Value::Text(String::new()),
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                return Err(RuntimeError::FlowError(format!(
+                                                    "data.get: {e}"
+                                                )));
+                                            }
+                                        },
+                                        // No storage attached → same semantics as missing key.
+                                        None => {
+                                            return Ok(ConfidentValue::deterministic(Value::Text(
+                                                String::new(),
+                                            )));
+                                        }
+                                    }
+                                }
+                                "list" => {
+                                    let prefix = arg_vals
+                                        .first()
+                                        .map(|v| format!("{}", v.value))
+                                        .unwrap_or_default();
+                                    match storage {
+                                        Some(storage) => match storage.list(&prefix) {
+                                            Ok(keys) => {
+                                                let items = keys
+                                                    .into_iter()
+                                                    .map(|k| {
+                                                        ConfidentValue::deterministic(Value::Text(
+                                                            k,
+                                                        ))
+                                                    })
+                                                    .collect();
+                                                return Ok(ConfidentValue::deterministic(
+                                                    Value::Array(items),
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                return Err(RuntimeError::FlowError(format!(
+                                                    "data.list: {e}"
+                                                )));
+                                            }
+                                        },
+                                        None => {
+                                            return Ok(ConfidentValue::deterministic(
+                                                Value::Array(Vec::new()),
+                                            ));
+                                        }
+                                    }
+                                }
+                                "delete" => {
+                                    if let Some(storage) = storage {
+                                        let key = arg_vals
+                                            .first()
+                                            .map(|v| format!("{}", v.value))
+                                            .unwrap_or_default();
+                                        storage.delete(&key).map_err(|e| {
+                                            RuntimeError::FlowError(format!("data.delete: {e}"))
+                                        })?;
+                                    }
+                                    return Ok(ConfidentValue::deterministic(Value::Unit));
+                                }
+                                "embed" => {
+                                    let content = arg_vals
+                                        .first()
+                                        .map(|v| format!("{}", v.value))
+                                        .unwrap_or_default();
+                                    let provider = self.embedding_provider.as_ref().ok_or_else(|| {
+                                        RuntimeError::Unsupported(
+                                            "data.embed requires [embeddings] configuration in forge.config.toml".to_string(),
+                                        )
+                                    })?;
+                                    let vi = self.vector_index.as_ref().ok_or_else(|| {
+                                        RuntimeError::Unsupported(
+                                            "data.embed requires [embeddings] configuration"
+                                                .to_string(),
+                                        )
+                                    })?;
+
+                                    let req = crate::llm::EmbeddingRequest {
+                                        texts: vec![content.clone()],
+                                        model: None,
+                                    };
+                                    self.ensure_embedding_budget()?;
+                                    let resp = provider.embed(req).await.map_err(|e| {
+                                        RuntimeError::FlowError(format!("data.embed: {e}"))
+                                    })?;
+                                    // Trace the response first, then record usage so a
+                                    // crossing budget event follows it (#602).
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_response(&LLMResponseInfo {
+                                            operation: "embed",
+                                            provider: provider.name(),
+                                            model: &resp.model_used,
+                                            tokens_in: resp.tokens_used,
+                                            tokens_out: 0,
+                                            cost_usd: resp.cost_usd,
+                                            confidence: 1.0,
+                                            agent_name: self.agent_name.as_deref(),
+                                            phase: None,
+                                        });
+                                    }
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    usage?;
+                                    let embedding =
+                                        resp.embeddings.into_iter().next().ok_or_else(|| {
+                                            RuntimeError::FlowError(
+                                                "data.embed: no embedding returned".to_string(),
+                                            )
+                                        })?;
+
+                                    // Generate a unique ID
+                                    let id = format!("emb_{:x}", {
+                                        use std::collections::hash_map::DefaultHasher;
+                                        use std::hash::{Hash, Hasher};
+                                        let mut h = DefaultHasher::new();
+                                        content.hash(&mut h);
+                                        std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_nanos()
+                                            .hash(&mut h);
+                                        h.finish()
+                                    });
+
+                                    vi.lock()
+                                        .await
+                                        .insert(
+                                            &id,
+                                            &content,
+                                            embedding,
+                                            std::collections::HashMap::new(),
+                                        )
+                                        .map_err(|e| {
+                                            RuntimeError::FlowError(format!("data.embed: {e}"))
+                                        })?;
+
+                                    return Ok(ConfidentValue::deterministic(Value::Text(id)));
+                                }
+                                "search" => {
+                                    let query = arg_vals
+                                        .first()
+                                        .map(|v| format!("{}", v.value))
+                                        .unwrap_or_default();
+                                    let top_k = arg_vals
+                                        .get(1)
+                                        .and_then(|v| match &v.value {
+                                            Value::Number(n) => Some(*n as usize),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(5);
+
+                                    let provider = self.embedding_provider.as_ref().ok_or_else(|| {
+                                        RuntimeError::Unsupported(
+                                            "data.search requires [embeddings] configuration in forge.config.toml".to_string(),
+                                        )
+                                    })?;
+                                    let vi = self.vector_index.as_ref().ok_or_else(|| {
+                                        RuntimeError::Unsupported(
+                                            "data.search requires [embeddings] configuration"
+                                                .to_string(),
+                                        )
+                                    })?;
+
+                                    // Embed the query
+                                    let req = crate::llm::EmbeddingRequest {
+                                        texts: vec![query.clone()],
+                                        model: None,
+                                    };
+                                    self.ensure_embedding_budget()?;
+                                    let resp = provider.embed(req).await.map_err(|e| {
+                                        RuntimeError::FlowError(format!("data.search: {e}"))
+                                    })?;
+                                    let query_embedding = resp.embeddings.into_iter().next();
+                                    let has_embedding = query_embedding.is_some();
+                                    let (results, best_score) =
+                                        if let Some(query_embedding) = query_embedding {
+                                            let results =
+                                                vi.lock().await.search(&query_embedding, top_k);
+                                            let best_score =
+                                                results.first().map(|r| r.score).unwrap_or(0.0);
+                                            (results, best_score)
+                                        } else {
+                                            (Vec::new(), 0.0)
+                                        };
+
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_response(&LLMResponseInfo {
+                                            operation: "search",
+                                            provider: provider.name(),
+                                            model: &resp.model_used,
+                                            tokens_in: resp.tokens_used,
+                                            tokens_out: 0,
+                                            cost_usd: resp.cost_usd,
+                                            confidence: best_score,
+                                            agent_name: self.agent_name.as_deref(),
+                                            phase: None,
+                                        });
+                                    }
+                                    let usage =
+                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
+                                    usage?;
+                                    if !has_embedding {
+                                        return Err(RuntimeError::FlowError(
+                                            "data.search: no embedding returned".to_string(),
+                                        ));
+                                    }
+
+                                    let items: Vec<ConfidentValue> = results
+                                        .into_iter()
+                                        .map(|r| {
+                                            let mut fields = HashMap::new();
+                                            fields.insert(
+                                                "id".into(),
+                                                ConfidentValue::deterministic(Value::Text(r.id)),
+                                            );
+                                            fields.insert(
+                                                "content".into(),
+                                                ConfidentValue::deterministic(Value::Text(
+                                                    r.content,
+                                                )),
+                                            );
+                                            fields.insert(
+                                                "score".into(),
+                                                ConfidentValue::deterministic(Value::Number(
+                                                    r.score as f64,
+                                                )),
+                                            );
+                                            ConfidentValue::deterministic(Value::Record(fields))
+                                        })
+                                        .collect();
+
+                                    // Confidence derived from best cosine similarity score
+                                    return Ok(ConfidentValue::derived(
+                                        Value::List(items),
+                                        best_score,
+                                    ));
+                                }
+                                other => {
+                                    return Err(RuntimeError::Unsupported(format!(
+                                        "data.{}()",
+                                        other
+                                    )));
+                                }
+                            }
+                        }
+                    }
+
+                    // skill.namespace.method() dispatch — issue #40
+                    if let Expr::FieldAccess(inner, namespace) = &obj_expr.node {
+                        if let Expr::Ident(ref prefix) = inner.node {
+                            if prefix == "skill" {
+                                if let Some(ref skill_executor) = self.skill_executor {
+                                    let skill_name = namespace.node.clone();
+                                    let method_name = method.node.clone();
+                                    let mut arg_map = std::collections::HashMap::new();
+                                    for arg in args {
+                                        let val = self.eval_expr(&arg.node.value, env).await?;
+                                        let key = arg
+                                            .node
+                                            .label
+                                            .as_ref()
+                                            .map(|l| l.node.clone())
+                                            .unwrap_or_else(|| format!("_{}", arg_map.len()));
+                                        arg_map.insert(key, val);
+                                    }
+                                    // #375: a failing skill must not crash the handler. Demote
+                                    // SkillError to a zero-confidence ConfidentValue so that
+                                    // `when sure / else` dispatch routes failure through
+                                    // `else`, mirroring `reason`/`classify` semantics. A budget
+                                    // error is never demoted into application failure (#602).
+                                    let result = skill_executor
+                                        .execute(&skill_name, &method_name, &arg_map)
+                                        .await;
+                                    return match result {
+                                        Ok(val) => Ok(val),
+                                        Err(crate::runtime::skill::SkillError::Budget(e)) => {
+                                            let Some(ref tracker) = self.cost_tracker else {
+                                                return match e {
+                                                    crate::llm::cost_tracker::BudgetError::Exceeded {
+                                                        spent,
+                                                        budget,
+                                                    } => Err(RuntimeError::BudgetExceeded {
+                                                        spent,
+                                                        budget,
+                                                    }),
+                                                };
+                                            };
+                                            Err(Self::budget_runtime_error(tracker))
+                                        }
+                                        Err(e) => Ok(ConfidentValue::from_skill_error(format!(
+                                            "skill.{}.{}: {}",
+                                            skill_name, method_name, e
+                                        ))),
+                                    };
+                                } else {
+                                    return Err(RuntimeError::Unsupported(
+                                        "skill calls require a skill executor — configure [skills] in forge.config.toml".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    // Pool .send() interception — pools are declarations, not runtime values
+                    if method.node == "send" {
+                        if let Expr::Ident(ref name) = obj_expr.node {
+                            if let Some(pool_decl) = self.pool_map.get(name).cloned() {
+                                let mut arg_vals = Vec::new();
+                                for arg in args {
+                                    arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                                }
+                                let event = arg_vals
+                                    .first()
+                                    .map(|v| format!("{}", v.value))
+                                    .unwrap_or_else(|| "default".to_string());
+                                let payload: Vec<ConfidentValue> =
+                                    arg_vals.into_iter().skip(1).collect();
+
+                                let pool = crate::runtime::pool::PoolExecutor::new(
+                                    pool_decl,
+                                    &self.program,
+                                    self.providers.clone(),
+                                    self.tracer.clone(),
+                                )?
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                                return pool.send(&event, payload).await;
+                            }
+                        }
+                    }
+
+                    let obj = self.eval_expr(obj_expr, env).await?;
+                    match method.node.as_str() {
+                        "len" | "count" => {
+                            let len = match &obj.value {
+                                Value::Array(v) | Value::List(v) => v.len(),
+                                Value::Text(s) => s.len(),
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Array, List, or Text".to_string(),
+                                        got: format!("{}", obj.value),
+                                    })
+                                }
+                            };
+                            Ok(ConfidentValue::deterministic(Value::Number(len as f64)))
+                        }
+                        "contains" | "any" => {
+                            if args.is_empty() {
+                                return Err(RuntimeError::TypeError {
+                                    expected: "1 argument".to_string(),
+                                    got: "0 arguments".to_string(),
+                                });
+                            }
+                            let needle = self.eval_expr(&args[0].node.value, env).await?;
+                            let found = match &obj.value {
+                                Value::Array(v) | Value::List(v) => v
+                                    .iter()
+                                    .any(|item| values_equal(&item.value, &needle.value)),
+                                Value::Text(s) => {
+                                    if let Value::Text(needle_s) = &needle.value {
+                                        s.contains(needle_s.as_str())
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
+                            Ok(ConfidentValue::deterministic(Value::Bool(found)))
+                        }
+                        "all_same" => {
+                            let same = match &obj.value {
+                                Value::Array(v) | Value::List(v) => {
+                                    if v.is_empty() {
+                                        true
+                                    } else {
+                                        let first = &v[0].value;
+                                        v.iter().all(|item| values_equal(&item.value, first))
+                                    }
+                                }
+                                _ => false,
+                            };
+                            Ok(ConfidentValue::deterministic(Value::Bool(same)))
+                        }
+                        "first" => match &obj.value {
+                            Value::Array(v) | Value::List(v) => Ok(v
+                                .first()
+                                .cloned()
+                                .unwrap_or(ConfidentValue::deterministic(Value::Unit))),
+                            _ => Err(RuntimeError::TypeError {
+                                expected: "Array or List".to_string(),
+                                got: format!("{}", obj.value),
+                            }),
+                        },
+                        "none" => {
+                            if args.is_empty() {
+                                return Err(RuntimeError::TypeError {
+                                    expected: "1 argument".to_string(),
+                                    got: "0 arguments".to_string(),
+                                });
+                            }
+                            let needle = self.eval_expr(&args[0].node.value, env).await?;
+                            let none = match &obj.value {
+                                Value::Array(v) | Value::List(v) => !v
+                                    .iter()
+                                    .any(|item| values_equal(&item.value, &needle.value)),
+                                _ => true,
+                            };
+                            Ok(ConfidentValue::deterministic(Value::Bool(none)))
+                        }
+                        "lower" => {
+                            let text = match &obj.value {
+                                Value::Text(s) => s.to_lowercase(),
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Text".to_string(),
+                                        got: format!("{}", obj.value),
+                                    })
+                                }
+                            };
+                            Ok(ConfidentValue::derived(Value::Text(text), obj.confidence))
+                        }
+                        "upper" => {
+                            let text = match &obj.value {
+                                Value::Text(s) => s.to_uppercase(),
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Text".to_string(),
+                                        got: format!("{}", obj.value),
+                                    })
+                                }
+                            };
+                            Ok(ConfidentValue::derived(Value::Text(text), obj.confidence))
+                        }
+                        "trim" => {
+                            let text = match &obj.value {
+                                Value::Text(s) => s.trim().to_string(),
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Text".to_string(),
+                                        got: format!("{}", obj.value),
+                                    })
+                                }
+                            };
+                            Ok(ConfidentValue::derived(Value::Text(text), obj.confidence))
+                        }
+                        "split" => {
+                            if args.len() != 1 {
+                                return Err(RuntimeError::TypeError {
+                                    expected: "1 argument".to_string(),
+                                    got: format!("{} arguments", args.len()),
+                                });
+                            }
+                            let delim_val = self.eval_expr(&args[0].node.value, env).await?;
+                            let delimiter = match &delim_val.value {
+                                Value::Text(s) => s.clone(),
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Text delimiter".to_string(),
+                                        got: format!("{:?}", delim_val.value),
+                                    })
+                                }
+                            };
+                            let text = match &obj.value {
+                                Value::Text(s) => s.as_str(),
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Text".to_string(),
+                                        got: format!("{}", obj.value),
+                                    })
+                                }
+                            };
+                            let parts: Vec<ConfidentValue> = text
+                                .split(&delimiter)
+                                .map(|part| {
+                                    ConfidentValue::deterministic(Value::Text(part.to_string()))
+                                })
+                                .collect();
+                            Ok(ConfidentValue::deterministic(Value::Array(parts)))
+                        }
+                        "join" => {
+                            if args.len() != 1 {
+                                return Err(RuntimeError::TypeError {
+                                    expected: "1 argument".to_string(),
+                                    got: format!("{} arguments", args.len()),
+                                });
+                            }
+                            let delim_val = self.eval_expr(&args[0].node.value, env).await?;
+                            let delimiter = match &delim_val.value {
+                                Value::Text(s) => s.clone(),
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Text delimiter".to_string(),
+                                        got: format!("{:?}", delim_val.value),
+                                    })
+                                }
+                            };
+                            let items = match &obj.value {
+                                Value::Array(v) | Value::List(v) => v,
+                                _ => {
+                                    return Err(RuntimeError::TypeError {
+                                        expected: "Array or List".to_string(),
+                                        got: format!("{}", obj.value),
+                                    })
+                                }
+                            };
+                            let joined: String = items
+                                .iter()
+                                .map(|item| format!("{}", item.value))
+                                .collect::<Vec<_>>()
+                                .join(&delimiter);
+                            Ok(ConfidentValue::deterministic(Value::Text(joined)))
+                        }
+                        other => Err(RuntimeError::Unsupported(format!("method .{}()", other))),
+                    }
+                }
+
+                Expr::TypeAccess(type_name, variant) => {
+                    if matches!(type_name.node, TypeName::AgentResult) && variant.node == "default"
+                    {
+                        return Ok(ConfidentValue::default_agent_result());
+                    }
+                    Ok(ConfidentValue::deterministic(Value::Text(
+                        variant.node.clone(),
+                    )))
+                }
+
+                Expr::GlobAccess(inner) => self.eval_expr(inner, env).await,
+
+                // ── Calls ─────────────────────────────────────────────────────
+                Expr::Call(call) => {
+                    let name = &call.name.node;
+                    let mut arg_vals = Vec::new();
+                    for arg in &call.args {
+                        arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                    }
+
+                    if let Some(task_decl) = self.task_map.get(name).cloned() {
+                        if let Some(ref tracer) = self.tracer {
+                            tracer.task_call(name);
+                        }
+                        let result = self.call_task(&task_decl, arg_vals).await;
+                        if let Some(ref tracer) = self.tracer {
+                            tracer.task_return(name, result.is_ok());
+                        }
+                        result
+                    } else if let Some(pure_decl) = self.pure_map.get(name).cloned() {
+                        self.call_pure(&pure_decl, arg_vals).await
+                    } else if let Some(flow_decl) = self.flow_map.get(name).cloned() {
+                        self.call_flow(&flow_decl, arg_vals).await
+                    } else if let Some(pool_decl) = self.pool_map.get(name).cloned() {
+                        let pool = crate::runtime::pool::PoolExecutor::new(
+                            pool_decl,
+                            &self.program,
+                            self.providers.clone(),
+                            self.tracer.clone(),
+                        )?
+                        .with_shared_output(self.output.clone())
+                        .with_stdout_echo(self.stdout_echo)
+                        .with_cost_tracker_opt(self.cost_tracker.clone());
+                        let event = arg_vals
+                            .first()
+                            .map(|v| format!("{}", v.value))
+                            .unwrap_or_else(|| "default".to_string());
+                        let payload: Vec<ConfidentValue> = arg_vals.into_iter().skip(1).collect();
+                        pool.send(&event, payload).await
+                    } else if name.starts_with(|c: char| c.is_uppercase()) {
+                        // Uppercase names not in task/pure/flow/pool maps are type constructors
+                        let mut fields = HashMap::new();
+                        for (i, arg) in call.args.iter().enumerate() {
+                            let val = self.eval_expr(&arg.node.value, env).await?;
+                            let key = arg
+                                .node
+                                .label
+                                .as_ref()
+                                .map(|l| l.node.clone())
+                                .unwrap_or_else(|| format!("_{}", i));
+                            fields.insert(key, val);
+                        }
+                        if fields.is_empty() {
+                            // No-arg variant: just a tag
+                            Ok(ConfidentValue::deterministic(Value::Text(name.clone())))
+                        } else {
+                            // With args: Record tagged by position or label
+                            // Wrap in an outer record with the type name for match dispatch
+                            let inner = ConfidentValue::deterministic(Value::Record(fields));
+                            let mut wrapper = HashMap::new();
+                            wrapper.insert(
+                                "_type".to_string(),
+                                ConfidentValue::deterministic(Value::Text(name.clone())),
+                            );
+                            wrapper.insert("_value".to_string(), inner);
+                            Ok(ConfidentValue::deterministic(Value::Record(wrapper)))
+                        }
+                    } else if name == "winning_lines" {
+                        // Built-in: returns the 8 triplets for tic-tac-toe win detection
+                        let board = arg_vals
+                            .into_iter()
+                            .next()
+                            .unwrap_or(ConfidentValue::deterministic(Value::Unit));
+                        let cells = match &board.value {
+                            Value::Array(v) | Value::List(v) => v.clone(),
+                            _ => {
+                                return Err(RuntimeError::TypeError {
+                                    expected: "Array[9]".to_string(),
+                                    got: format!("{}", board.value),
+                                })
+                            }
+                        };
+                        let indices: &[&[usize]] = &[
+                            &[0, 1, 2],
+                            &[3, 4, 5],
+                            &[6, 7, 8], // rows
+                            &[0, 3, 6],
+                            &[1, 4, 7],
+                            &[2, 5, 8], // cols
+                            &[0, 4, 8],
+                            &[2, 4, 6], // diags
+                        ];
+                        let lines: Vec<ConfidentValue> = indices
+                            .iter()
+                            .map(|idx| {
+                                let line: Vec<ConfidentValue> = idx
+                                    .iter()
+                                    .map(|&i| {
+                                        cells.get(i).cloned().unwrap_or(
+                                            ConfidentValue::deterministic(Value::Text(
+                                                "_".to_string(),
+                                            )),
+                                        )
+                                    })
+                                    .collect();
+                                ConfidentValue::deterministic(Value::Array(line))
+                            })
+                            .collect();
+                        Ok(ConfidentValue::deterministic(Value::Array(lines)))
+                    } else {
+                        Err(RuntimeError::NotCallable { name: name.clone() })
+                    }
+                }
+
+                Expr::Constructor(ctor) => {
+                    let mut fields = HashMap::new();
+                    for (i, arg) in ctor.args.iter().enumerate() {
+                        let val = self.eval_expr(&arg.node.value, env).await?;
+                        let key = arg
+                            .node
+                            .label
+                            .as_ref()
+                            .map(|l| l.node.clone())
+                            .unwrap_or_else(|| format!("_{}", i));
+                        fields.insert(key, val);
+                    }
+                    // AgentResult: merge with defaults and sync confidence
+                    if matches!(ctor.type_name.node, TypeName::AgentResult) {
+                        let mut defaults = ConfidentValue::default_agent_result_fields();
+                        for (k, v) in fields {
+                            defaults.insert(k, v);
+                        }
+                        let wrapper_conf = defaults
+                            .get("confidence")
+                            .and_then(|cv| match &cv.value {
+                                Value::Number(n) => Some(*n as f32),
+                                _ => None,
+                            })
+                            .unwrap_or(0.0);
+                        let conf = wrapper_conf.clamp(0.0, 1.0);
+                        return Ok(ConfidentValue {
+                            value: Value::Record(defaults),
+                            confidence: conf,
+                            source: crate::types::ConfidenceSource::Derived(conf),
+                        });
+                    }
+                    Ok(ConfidentValue::deterministic(Value::Record(fields)))
+                }
+
+                // ── CLI execution (issue #40) ────────────────────────────────
+                Expr::Exec(command_expr) => {
+                    let command = self.eval_expr(command_expr, env).await?;
+                    let cmd_str = format!("{}", command.value);
+
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.exec_call(&cmd_str);
+                    }
+
+                    let start = std::time::Instant::now();
+
+                    // #639: a foreground command runs under the run owner, which
+                    // kills it on timeout or cancellation and waits for the exit
+                    // before the run can stop.
+                    let mut cmd = tokio::process::Command::new("sh");
+                    cmd.arg("-c").arg(&cmd_str);
+                    let result = run_foreground(
+                        cmd,
+                        Some(std::time::Duration::from_secs(30)),
+                        self.run_owner(),
+                    )
+                    .await;
+
+                    let elapsed = start.elapsed();
+
+                    match result {
+                        Ok(output) => {
+                            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                            let success = output.status.success();
+                            let confidence = if success { 0.9 } else { 0.3 };
+                            let text = if stdout.is_empty() { stderr } else { stdout };
+
+                            if let Some(ref tracer) = self.tracer {
+                                tracer.exec_return(&cmd_str, success, elapsed.as_millis() as u64);
+                            }
+
+                            Ok(ConfidentValue::from_exec(Value::Text(text), confidence))
+                        }
+                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => {
+                            Err(RuntimeError::FlowError(format!("exec failed: {}", e)))
+                        }
+                        Err(ForegroundError::Timeout) => Err(RuntimeError::FlowError(format!(
+                            "exec timed out after 30s: {}",
+                            cmd_str
+                        ))),
+                        Err(ForegroundError::Stopped) => Err(RuntimeError::FlowError(
+                            "exec refused: the run is stopping".into(),
+                        )),
+                    }
+                }
+
+                // ── command expression (issue #160, runtime in #161) ─────────
+                Expr::Command(cmd_expr) => {
+                    // 1. Evaluate the command argument
+                    let cmd_val = self.eval_expr(&cmd_expr.cmd, env).await?;
+
+                    // 2. Build process based on argv vs string mode
+                    let (mut process, cmd_display) = match &cmd_val.value {
+                        Value::Array(items) | Value::List(items) => {
+                            let argv: Vec<String> =
+                                items.iter().map(|item| format!("{}", item.value)).collect();
+                            if argv.is_empty() {
+                                return Err(RuntimeError::FlowError(
+                                    "command requires at least one element in argv array"
+                                        .to_string(),
+                                ));
+                            }
+                            let mut cmd = tokio::process::Command::new(&argv[0]);
+                            cmd.args(&argv[1..]);
+                            let display = argv.join(" ");
+                            (cmd, display)
+                        }
+                        Value::Text(s) => {
+                            let mut cmd = tokio::process::Command::new("sh");
+                            cmd.arg("-c").arg(s);
+                            (cmd, s.clone())
+                        }
+                        other => {
+                            return Err(RuntimeError::TypeError {
+                                expected: "Text or Array".to_string(),
+                                got: format!("{}", other),
+                            });
+                        }
+                    };
+
+                    // 3. Apply working directory (explicit `in` overrides agent-level sandbox dir)
+                    if let Some(ref wd_expr) = cmd_expr.working_dir {
+                        let wd = self.eval_expr(wd_expr, env).await?;
+                        process.current_dir(format!("{}", wd.value));
+                    } else if let Some(ref default_wd) = self.working_dir {
+                        process.current_dir(default_wd);
+                    }
+
+                    // 4. Apply environment variables
+                    if let Some(ref entries) = cmd_expr.env {
+                        for entry in entries {
+                            let val = self.eval_expr(&entry.node.value, env).await?;
+                            process.env(&entry.node.key.node, format!("{}", val.value));
+                        }
+                    }
+
+                    // 5. Determine timeout (default 30s)
+                    let timeout_dur = cmd_expr
+                        .timeout
+                        .as_ref()
+                        .map(|t| t.node.to_std())
+                        .unwrap_or(std::time::Duration::from_secs(30));
+
+                    // 6. Background mode — spawn and return handle (issue #162)
+                    if matches!(cmd_expr.background, Some(ref s) if s.node) {
+                        let mgr = self.command_manager.as_ref().ok_or_else(|| {
+                            RuntimeError::Unsupported(
+                                "background commands require a command manager".to_string(),
+                            )
+                        })?;
+
+                        process.stdout(std::process::Stdio::piped());
+                        process.stderr(std::process::Stdio::piped());
+                        // #639: a background child dies with its handle, so a
+                        // run that stops takes its commands down with it.
+                        process.kill_on_drop(true);
+
+                        if let Some(ref tracer) = self.tracer {
+                            tracer.command_call(&cmd_display);
+                        }
+
+                        let child = process.spawn().map_err(|e| {
+                            RuntimeError::FlowError(format!(
+                                "background command failed to spawn: {}",
+                                e
+                            ))
+                        })?;
+
+                        let handle_id = mgr
+                            .lock()
+                            .unwrap()
+                            .spawn_background(
+                                child,
+                                cmd_display.clone(),
+                                Some(timeout_dur),
+                                self.tracer.clone(),
+                            )
+                            .map_err(RuntimeError::FlowError)?;
+
+                        if let Some(ref tracer) = self.tracer {
+                            tracer.command_bg_spawn(&cmd_display, &handle_id);
+                        }
+
+                        return Ok(ConfidentValue::deterministic(Value::Text(handle_id)));
+                    }
+
+                    // 7. Trace and spawn (synchronous)
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.command_call(&cmd_display);
+                    }
+
+                    let start = std::time::Instant::now();
+                    // #639: a foreground command runs under the run owner, which
+                    // refuses it once the run is stopping, kills it on timeout
+                    // and waits for its exit before the run can finish.
+                    let result = run_foreground(process, Some(timeout_dur), self.run_owner()).await;
+                    let elapsed = start.elapsed();
+
+                    // 8. Build structured result
+                    match result {
+                        Ok(output) => {
+                            let stdout = String::from_utf8_lossy(&output.stdout)
+                                .trim_end()
+                                .to_string();
+                            let stderr = String::from_utf8_lossy(&output.stderr)
+                                .trim_end()
+                                .to_string();
+                            let success = output.status.success();
+                            let exit_code = output.status.code().unwrap_or(-1) as f64;
+                            let confidence = if success { 0.9 } else { 0.3 };
+
+                            let mut fields = HashMap::new();
+                            fields.insert(
+                                "stdout".to_string(),
+                                ConfidentValue::from_exec(Value::Text(stdout), confidence),
+                            );
+                            fields.insert(
+                                "stderr".to_string(),
+                                ConfidentValue::from_exec(Value::Text(stderr), confidence),
+                            );
+                            fields.insert(
+                                "exit_code".to_string(),
+                                ConfidentValue::from_exec(Value::Number(exit_code), confidence),
+                            );
+                            fields.insert(
+                                "success".to_string(),
+                                ConfidentValue::from_exec(Value::Bool(success), confidence),
+                            );
+
+                            if let Some(ref tracer) = self.tracer {
+                                tracer.command_return(
+                                    &cmd_display,
+                                    success,
+                                    elapsed.as_millis() as u64,
+                                );
+                            }
+
+                            Ok(ConfidentValue::from_exec(Value::Record(fields), confidence))
+                        }
+                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => Err(
+                            RuntimeError::FlowError(format!("command failed to spawn: {}", e)),
+                        ),
+                        Err(ForegroundError::Timeout) => Err(RuntimeError::FlowError(format!(
+                            "command timed out after {:?}: {}",
+                            timeout_dur, cmd_display
+                        ))),
+                        Err(ForegroundError::Stopped) => Err(RuntimeError::FlowError(
+                            "command refused: the run is stopping".into(),
+                        )),
+                    }
+                }
+
+                Expr::Session(session) => self.eval_session_expr(session, env).await,
+
+                // ── command.method() expressions (issue #162) ────────────────
+                Expr::CommandMethod(method, args) => {
+                    let mut arg_vals = Vec::new();
+                    for arg in args {
+                        arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                    }
+                    let mgr = self.command_manager.as_ref().ok_or_else(|| {
+                        RuntimeError::Unsupported(
+                            "command.* requires a command manager".to_string(),
+                        )
+                    })?;
+                    let handle = arg_vals
+                        .first()
+                        .map(|v| format!("{}", v.value))
+                        .unwrap_or_default();
+                    match method.node.as_str() {
+                        "status" => mgr
+                            .lock()
+                            .unwrap()
+                            .status(&handle)
+                            .map_err(RuntimeError::FlowError),
+                        "output" => mgr
+                            .lock()
+                            .unwrap()
+                            .output(&handle)
+                            .map_err(RuntimeError::FlowError),
+                        "cancel" => {
+                            mgr.lock()
+                                .unwrap()
+                                .cancel(&handle)
+                                .map_err(RuntimeError::FlowError)?;
+                            Ok(ConfidentValue::deterministic(Value::Unit))
+                        }
+                        other => Err(RuntimeError::Unsupported(format!("command.{}()", other))),
+                    }
+                }
+
+                // ── session.method() expressions (issue #192) ────────────────
+                Expr::SessionMethod(method, args) => {
+                    let mut arg_vals = Vec::new();
+                    for arg in args {
+                        arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
+                    }
+                    let manager = self.session_manager_or_default();
+                    let id = arg_vals
+                        .first()
+                        .map(|v| format!("{}", v.value))
+                        .unwrap_or_default();
+                    match method.node.as_str() {
+                        "status" => match manager.session_state(&id) {
+                            Some(state) => {
+                                let text = |s: &str| {
+                                    ConfidentValue::deterministic(Value::Text(s.to_string()))
+                                };
+                                let num = |n: f64| ConfidentValue::deterministic(Value::Number(n));
+                                let mut fields = std::collections::HashMap::new();
+                                fields.insert("status".to_string(), text(state.status.as_str()));
+                                fields.insert("cost_usd".to_string(), num(state.cost_usd as f64));
+                                fields.insert(
+                                    "started_at".to_string(),
+                                    text(&state.started_at.to_rfc3339()),
+                                );
+                                fields.insert(
+                                    "updated_at".to_string(),
+                                    text(&state.updated_at.to_rfc3339()),
+                                );
+                                if let Some(err) = &state.error {
+                                    fields.insert("error".to_string(), text(err));
+                                }
+                                Ok(ConfidentValue::deterministic(Value::Record(fields)))
+                            }
+                            None => Ok(ConfidentValue::deterministic(Value::Text(format!(
+                                "unknown session: {}",
+                                id
+                            )))),
+                        },
+                        other => Err(RuntimeError::Unsupported(format!("session.{}()", other))),
+                    }
+                }
+
+                // ── LLM expressions ───────────────────────────────────────────
+                Expr::Reason(reason) => {
+                    let prompt = self.eval_expr(&reason.prompt, env).await?;
+                    let prompt_text = format!("{}", prompt.value);
+                    let phase = reason.phase.as_ref().map(|s| s.node.clone());
+
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.llm_request("reason", &prompt_text);
+                    }
+
+                    let request = CompletionRequest::simple(&prompt_text);
+                    let hint = crate::llm::CapabilityHint {
+                        // When a phase is declared, it overrides the historical
+                        // QualityTier hint — the runtime consults [llm.routing]
+                        // to pick a provider chain. Bare `reason` calls keep
+                        // the legacy Balanced tier so existing programs are
+                        // unaffected.
+                        quality: if phase.is_some() {
+                            None
+                        } else {
+                            Some(crate::llm::QualityTier::Balanced)
+                        },
+                        phase: phase.clone(),
+                        ..Default::default()
+                    };
+                    let response = self
+                        .providers
+                        .resolve_and_complete_admitted(
+                            request,
+                            Some(&hint),
+                            self.llm_admission(Some(&hint)),
+                        )
+                        .await
+                        .map_err(Self::provider_error_to_runtime)?;
+                    let confidence = response.estimate_confidence();
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.llm_response(&LLMResponseInfo {
+                            operation: "reason",
+                            provider: &response.provider_name,
+                            model: &response.model_used,
+                            tokens_in: response.tokens_in,
+                            tokens_out: response.tokens_out,
+                            cost_usd: response.cost_usd,
+                            confidence,
+                            agent_name: self.agent_name.as_deref(),
+                            phase: phase.as_deref(),
+                        });
+                    }
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
+                    usage?;
+
+                    Ok(ConfidentValue::from_llm(
+                        Value::Text(response.content),
+                        confidence,
+                    ))
+                }
+
+                Expr::Classify(classify) => {
+                    let input = self.eval_expr(&classify.input, env).await?;
+                    let labels: Vec<String> =
+                        classify.labels.iter().map(|l| l.node.clone()).collect();
+                    let prompt = format!(
+                    "Classify the following into exactly one of these categories: {}\n\nInput: {}\n\nRespond with just the category name.",
+                    labels.join(", "),
+                    input.value,
+                );
+                    let phase = classify.phase.as_ref().map(|s| s.node.clone());
+
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.llm_request("classify", &prompt);
+                    }
+
+                    let request = CompletionRequest::simple(&prompt).with_temperature(0.0);
+                    let hint = crate::llm::CapabilityHint {
+                        quality: if phase.is_some() {
+                            None
+                        } else {
+                            Some(crate::llm::QualityTier::Fast)
+                        },
+                        phase: phase.clone(),
+                        ..Default::default()
+                    };
+                    let response = self
+                        .providers
+                        .resolve_and_complete_admitted(
+                            request,
+                            Some(&hint),
+                            self.llm_admission(Some(&hint)),
+                        )
+                        .await
+                        .map_err(Self::provider_error_to_runtime)?;
+                    let confidence = response.estimate_confidence();
+                    if let Some(ref tracer) = self.tracer {
+                        tracer.llm_response(&LLMResponseInfo {
+                            operation: "classify",
+                            provider: &response.provider_name,
+                            model: &response.model_used,
+                            tokens_in: response.tokens_in,
+                            tokens_out: response.tokens_out,
+                            cost_usd: response.cost_usd,
+                            confidence,
+                            agent_name: self.agent_name.as_deref(),
+                            phase: phase.as_deref(),
+                        });
+                    }
+                    let usage = self.track_usage(
+                        response.tokens_in,
+                        response.tokens_out,
+                        response.cost_usd,
+                    );
+                    usage?;
+
+                    Ok(ConfidentValue::from_llm(
+                        Value::Text(response.content.trim().to_string()),
+                        confidence,
+                    ))
+                }
+
+                Expr::Search(query_expr) => {
+                    let query_val = self.eval_expr(query_expr, env).await?;
+                    let query_text = format!("{}", query_val.value);
+                    let web_config = self.config.as_ref().and_then(|c| c.web.as_ref());
+                    let client = crate::runtime::http_client::ForgeHttpClient::new(web_config);
+                    match crate::runtime::http_client::search(&client, &query_text, web_config)
+                        .await
+                    {
+                        Ok(results) => {
+                            let items: Vec<ConfidentValue> = results
+                                .into_iter()
+                                .map(|r| {
+                                    let mut fields = HashMap::new();
+                                    fields.insert(
+                                        "title".into(),
+                                        ConfidentValue::deterministic(Value::Text(r.title)),
+                                    );
+                                    fields.insert(
+                                        "url".into(),
+                                        ConfidentValue::deterministic(Value::Text(r.url)),
+                                    );
+                                    fields.insert(
+                                        "snippet".into(),
+                                        ConfidentValue::deterministic(Value::Text(r.snippet)),
+                                    );
+                                    ConfidentValue::deterministic(Value::Record(fields))
+                                })
+                                .collect();
+                            Ok(ConfidentValue::deterministic(Value::List(items)))
+                        }
+                        Err(e) => Err(RuntimeError::FlowError(e)),
+                    }
+                }
+
+                Expr::Recall(query_expr) => {
+                    let query_val = self.eval_expr(query_expr, env).await?;
+                    let query_text = format!("{}", query_val.value);
+
+                    if let Some(ref ctx_arc) = self.agent_context {
+                        let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
+                        if let Some(ref ks_arc) = ks_arc {
+                            // Default token budget for recall: 2000 tokens
+                            let mut ks = ks_arc.lock().unwrap();
+                            let result = ks.recall(&query_text, 2000);
+                            Ok(result)
+                        } else {
+                            Err(RuntimeError::Unsupported(
+                                "recall requires agent with knowledge store".into(),
+                            ))
+                        }
+                    } else if let Some(ref ks_arc) = self.knowledge_store {
+                        // Standalone knowledge store (endpoint/webhook context)
+                        let mut ks = ks_arc.lock().unwrap();
+                        let result = ks.recall(&query_text, 2000);
+                        Ok(result)
+                    } else {
+                        // No knowledge store — return empty with low confidence
+                        Ok(ConfidentValue {
+                            value: Value::Text(String::new()),
+                            confidence: 0.0,
+                            source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
+                        })
+                    }
+                }
+
+                // ── Find (instance discovery, issue #84) ─────────────────────
+                Expr::Find(find) => {
+                    let ir = self.instance_registry.as_ref().ok_or_else(|| {
+                        RuntimeError::Unsupported("find requires instance registry".into())
+                    })?;
+                    // No registry guard is held across an `.await` (#623
+                    // follow-up): the alias expression can call a provider, and
+                    // a `fn main` run stops polling the body every 50 ms to
+                    // drain detached results under the write lock, so a body
+                    // parked here on an await while holding the read guard
+                    // would never be polled again.
+                    match &find.kind {
+                        FindKind::ByAlias(alias_expr) => {
+                            let alias_val = self.eval_expr(alias_expr, env).await?;
+                            let alias_str = format!("{}", alias_val.value);
+                            let registry = ir.read().await;
+                            match registry.find_by_alias(&alias_str) {
+                                Some(info) => Ok(instance_info_to_record(&info)),
+                                None => Err(RuntimeError::FlowError(format!(
+                                    "no agent instance found with alias \"{}\"",
+                                    alias_str
+                                ))),
+                            }
+                        }
+                        FindKind::AllByTemplate(template) => {
+                            let registry = ir.read().await;
+                            let instances = registry.find_by_name(&template.node);
+                            let records: Vec<ConfidentValue> =
+                                instances.iter().map(instance_info_to_record).collect();
+                            Ok(ConfidentValue::deterministic(Value::Array(records)))
+                        }
+                        FindKind::AllByTemplateFiltered(template, state) => {
+                            let registry = ir.read().await;
+                            let instances = registry.find_by_name(&template.node);
+                            let records: Vec<ConfidentValue> = instances
+                                .iter()
+                                .filter(|info| {
+                                    info.lifecycle_state.as_deref() == Some(state.node.as_str())
+                                })
+                                .map(instance_info_to_record)
+                                .collect();
+                            Ok(ConfidentValue::deterministic(Value::Array(records)))
+                        }
+                    }
+                }
+
+                // ── Composition ───────────────────────────────────────────────
+                Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
+                    Ok(val) => Ok(val),
+                    Err(e @ RuntimeError::BudgetExceeded { .. }) => Err(e),
+                    Err(_) => self.eval_expr(fallback, env).await,
+                },
+
+                Expr::Compose(parts) => {
+                    if parts.is_empty() {
+                        return Ok(ConfidentValue::deterministic(Value::Unit));
+                    }
+                    let mut current = self.eval_expr(&parts[0], env).await?;
+                    for part in &parts[1..] {
+                        env.push_scope();
+                        env.bind("_pipe", current);
+                        current = self.eval_expr(part, env).await?;
+                        env.pop_scope();
+                    }
+                    Ok(current)
+                }
+
+                Expr::FanOut(parts) => {
+                    let mut results = Vec::new();
+                    for part in parts {
+                        results.push(self.eval_expr(part, env).await?);
+                    }
+                    let min_conf = results.iter().map(|r| r.confidence).fold(1.0_f32, f32::min);
+                    Ok(ConfidentValue::derived(Value::Array(results), min_conf))
+                }
+            }
+        })
+    }
+
+    // ── Task/Pure call helpers ─────────────────────────────────────────────────
+
+    pub(crate) async fn call_task(
+        &self,
+        decl: &TaskDecl,
+        args: Vec<ConfidentValue>,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        let mut env = Env::new();
+        for (i, param) in decl.needs.iter().enumerate() {
+            let val = args
+                .get(i)
+                .cloned()
+                .unwrap_or(ConfidentValue::deterministic(Value::Unit));
+            env.bind(&param.node.name, val);
+        }
+
+        match &decl.body.node {
+            TaskBody::Do(stmts) => match self.exec_stmts(stmts, &mut env).await {
+                Ok(val) => Ok(val),
+                Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
+                Err(e) => Err(e),
+            },
+            TaskBody::Is(expr) => self.eval_expr(expr, &mut env).await,
+        }
+    }
+
+    async fn call_pure(
+        &self,
+        decl: &PureDecl,
+        args: Vec<ConfidentValue>,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        let mut env = Env::new();
+        for (i, param) in decl.needs.iter().enumerate() {
+            let val = args
+                .get(i)
+                .cloned()
+                .unwrap_or(ConfidentValue::deterministic(Value::Unit));
+            env.bind(&param.node.name, val);
+        }
+        let result = match self.exec_stmts(&decl.body, &mut env).await {
+            Ok(val) => val,
+            Err(RuntimeError::GiveSignal(val, ..)) => val,
+            Err(e) => return Err(e),
+        };
+        // Pure functions always return deterministic confidence
+        Ok(ConfidentValue::deterministic(result.value))
+    }
+
+    // ── Flow execution ────────────────────────────────────────────────────────
+
+    async fn call_flow(
+        &self,
+        decl: &FlowDecl,
+        args: Vec<ConfidentValue>,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        use crate::planner::FlowPlanner;
+
+        let graph = FlowPlanner::dependency_graph(decl)
+            .map_err(|e| RuntimeError::FlowError(e.to_string()))?;
+        let waves = FlowPlanner::execution_waves(&graph)
+            .map_err(|e| RuntimeError::FlowError(e.to_string()))?;
+
+        // Build stage lookup
+        let stage_map: HashMap<String, StageDecl> = decl
+            .stages
+            .iter()
+            .map(|s| (s.node.name.node.clone(), s.node.clone()))
+            .collect();
+
+        // Bind flow parameters
+        let mut flow_args: HashMap<String, ConfidentValue> = HashMap::new();
+        for (i, param) in decl.needs.iter().enumerate() {
+            let val = args
+                .get(i)
+                .cloned()
+                .unwrap_or(ConfidentValue::deterministic(Value::Unit));
+            flow_args.insert(param.node.name.clone(), val);
+        }
+
+        let mut stage_outputs: HashMap<String, HashMap<String, ConfidentValue>> = HashMap::new();
+        let mut last_result = ConfidentValue::deterministic(Value::Unit);
+
+        if let Some(ref tracer) = self.tracer {
+            tracer.flow_start(&decl.name.node, waves.len());
+        }
+
+        for (wave_idx, wave) in waves.iter().enumerate() {
+            if let Some(ref tracer) = self.tracer {
+                tracer.wave_start(wave_idx, wave);
+            }
+
+            // #639 decision 15: work that arrives after the stop is refused
+            // before the wave starts anything — a one-stage wave included.
+            if self.run_owner().is_some_and(|owner| owner.is_stopped()) {
+                return Err(RuntimeError::FlowError(
+                    "flow refused: the run is stopping".into(),
+                ));
+            }
+
+            if wave.len() == 1 {
+                // Single stage — no spawn overhead
+                let stage_name = &wave[0];
+                let stage_decl = &stage_map[stage_name];
+                let (bindings, give_val) = self
+                    .execute_stage(stage_name, stage_decl, &flow_args, &stage_outputs)
+                    .await?;
+                if let Some(gv) = give_val {
+                    last_result = gv;
+                }
+                stage_outputs.insert(stage_name.clone(), bindings);
+            } else {
+                // Multiple stages — run concurrently under the run owner (#639),
+                // so a stop aborts the whole wave and a refused stage leaves no
+                // sibling running behind it.
+                type StageBindings = (HashMap<String, ConfidentValue>, Option<ConfidentValue>);
+                type StageResult = (usize, Result<StageBindings, RuntimeError>);
+                let mut set: tokio::task::JoinSet<StageResult> = tokio::task::JoinSet::new();
+                // A stage's declared index travels in its result, and a panic
+                // ends the task before it can return one: every stage records
+                // its own task id and index on entry, so a join error is still
+                // attributed to the stage it belongs to.
+                let stage_ids: Arc<std::sync::Mutex<HashMap<tokio::task::Id, usize>>> =
+                    Arc::new(std::sync::Mutex::new(HashMap::new()));
+                for (index, stage_name) in wave.iter().enumerate() {
+                    let stage_decl = stage_map[stage_name].clone();
+                    let flow_args_clone = flow_args.clone();
+                    let stage_outputs_clone = stage_outputs.clone();
+                    let executor_clone = self.clone();
+                    let name = stage_name.clone();
+                    let stage_ids_for_task = stage_ids.clone();
+
+                    let stage = async move {
+                        stage_ids_for_task
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(tokio::task::id(), index);
+                        let result = executor_clone
+                            .execute_stage(
+                                &name,
+                                &stage_decl,
+                                &flow_args_clone,
+                                &stage_outputs_clone,
+                            )
+                            .await;
+                        (index, result)
+                    };
+                    let refused = match self.run_owner() {
+                        Some(owner) => !owner.try_spawn_in_set(&mut set, stage),
+                        None => {
+                            set.spawn(stage);
+                            false
+                        }
+                    };
+                    if refused {
+                        // The wave never started: refuse it. A sibling parked in
+                        // a synchronous call cannot be aborted, so the drain is
+                        // bounded and the owner counts what is left.
+                        Self::abort_and_drain(&mut set).await;
+                        return Err(RuntimeError::FlowError(
+                            "flow refused: the run is stopping".into(),
+                        ));
+                    }
+                }
+
+                // A failing or panicking stage takes its siblings down with it.
+                // The drain that follows is bounded (#639): a stage inside a
+                // synchronous call does not end, and the flow must not wait for
+                // it. It keeps collecting while it drains, so the error that
+                // surfaces is the one of the lowest declared failing stage,
+                // whatever the completion order was, and the cancellations the
+                // abort caused are not failures. Results are applied in the
+                // wave's declared order, not in completion order.
+                let mut results: Vec<(usize, StageBindings)> = Vec::with_capacity(wave.len());
+                let mut failure: Option<(usize, RuntimeError)> = None;
+                let mut drain_deadline: Option<tokio::time::Instant> = None;
+                while !set.is_empty() {
+                    let joined = match drain_deadline {
+                        Some(deadline) => {
+                            match tokio::time::timeout_at(deadline, set.join_next_with_id()).await {
+                                Ok(joined) => joined,
+                                // A stage is still in a synchronous call.
+                                Err(_) => break,
+                            }
+                        }
+                        None => set.join_next_with_id().await,
+                    };
+                    let mut failed = false;
+                    match joined {
+                        Some(Ok((_, (index, Ok(bindings))))) => results.push((index, bindings)),
+                        Some(Ok((_, (index, Err(e))))) => {
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                                failure = Some((index, e));
+                            }
+                            failed = true;
+                        }
+                        Some(Err(e)) if e.is_cancelled() => {
+                            // The abort this wave asked for; not a failure.
+                        }
+                        Some(Err(e)) => {
+                            let index = stage_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&e.id())
+                                .copied()
+                                .unwrap_or(usize::MAX);
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                                failure = Some((
+                                    index,
+                                    RuntimeError::FlowError(format!("stage join error: {}", e)),
+                                ));
+                            }
+                            failed = true;
+                        }
+                        None => break,
+                    }
+                    if failed {
+                        set.abort_all();
+                        drain_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + DETACHED_STOP_LIMIT
+                        });
+                    }
+                }
+
+                if let Some((_, error)) = failure {
+                    return Err(error);
+                }
+                results.sort_by_key(|(index, _)| *index);
+                for (index, (bindings, give_val)) in results {
+                    if let Some(gv) = give_val {
+                        last_result = gv;
+                    }
+                    stage_outputs.insert(wave[index].clone(), bindings);
+                }
+            }
+
+            if let Some(ref tracer) = self.tracer {
+                tracer.wave_complete(wave_idx);
+            }
+        }
+
+        if let Some(ref tracer) = self.tracer {
+            tracer.flow_complete(&decl.name.node);
+        }
+
+        Ok(last_result)
+    }
+
+    /// Abort a wave's remaining stages and wait for the ones that can still
+    /// end, inside one deadline (#639): a task inside a synchronous call does
+    /// not end when it is aborted, and the flow must not wait for it. Whatever
+    /// is left stays tracked by the run owner and is counted at the stop.
+    async fn abort_and_drain<T: Send + 'static>(set: &mut tokio::task::JoinSet<T>) {
+        set.abort_all();
+        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
+        while !set.is_empty() {
+            if tokio::time::timeout_at(deadline, set.join_next())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    async fn execute_stage(
+        &self,
+        stage_name: &str,
+        stage_decl: &StageDecl,
+        flow_args: &HashMap<String, ConfidentValue>,
+        stage_outputs: &HashMap<String, HashMap<String, ConfidentValue>>,
+    ) -> Result<(HashMap<String, ConfidentValue>, Option<ConfidentValue>), RuntimeError> {
+        if let Some(ref tracer) = self.tracer {
+            tracer.stage_start(stage_name);
+        }
+
+        let mut env = Env::new();
+
+        // Bind flow arguments
+        for (name, val) in flow_args {
+            env.bind(name, val.clone());
+        }
+
+        // Bind stage dependencies as Records
+        let mut needed_stages: HashMap<String, Option<Vec<String>>> = HashMap::new();
+        for needs_ref in &stage_decl.needs {
+            let stage = &needs_ref.node.stage;
+            match &needs_ref.node.field {
+                NeedsRefField::Glob => {
+                    needed_stages.insert(stage.clone(), None);
+                }
+                NeedsRefField::Named(field) => {
+                    needed_stages
+                        .entry(stage.clone())
+                        .and_modify(|v| {
+                            if let Some(fields) = v {
+                                fields.push(field.clone());
+                            }
+                        })
+                        .or_insert(Some(vec![field.clone()]));
+                }
+            }
+        }
+
+        for (dep_stage, fields_opt) in &needed_stages {
+            let dep_bindings = stage_outputs.get(dep_stage).ok_or_else(|| {
+                RuntimeError::FlowError(format!(
+                    "stage '{}' output not available for stage '{}'",
+                    dep_stage, stage_name
+                ))
+            })?;
+
+            let record: HashMap<String, ConfidentValue> = match fields_opt {
+                None => dep_bindings.clone(),
+                Some(fields) => fields
+                    .iter()
+                    .filter_map(|f| dep_bindings.get(f).map(|v| (f.clone(), v.clone())))
+                    .collect(),
+            };
+
+            env.bind(
+                dep_stage,
+                ConfidentValue::deterministic(Value::Record(record)),
+            );
+        }
+
+        // Push scope so we can extract stage-produced bindings
+        env.push_scope();
+
+        // exec_stmts propagates GiveSignal as Err — catch it here at the
+        // stage boundary so give values are captured correctly.
+        let result = match self.exec_stmts(&stage_decl.body, &mut env).await {
+            Ok(val) => val,
+            Err(RuntimeError::GiveSignal(val, ..)) => val,
+            Err(e) => return Err(e),
+        };
+        let give_value = match &result.value {
+            Value::Unit => None,
+            _ => Some(result),
+        };
+
+        let stage_bindings = env.top_scope_bindings();
+
+        if let Some(ref tracer) = self.tracer {
+            tracer.stage_complete(stage_name, give_value.is_some());
+        }
+
+        Ok((stage_bindings, give_value))
+    }
+}
+
+// ── Helper functions ──────────────────────────────────────────────────────────
+
+/// Convert an `InstanceInfo` into a deterministic `Value::Record` for the `find` expression.
+fn instance_info_to_record(info: &InstanceInfo) -> ConfidentValue {
+    let mut fields = HashMap::new();
+    fields.insert(
+        "id".to_string(),
+        ConfidentValue::deterministic(Value::Text(info.instance_id.to_string())),
+    );
+    fields.insert(
+        "name".to_string(),
+        ConfidentValue::deterministic(Value::Text(info.agent_name.clone())),
+    );
+    fields.insert(
+        "alias".to_string(),
+        match &info.alias {
+            Some(a) => ConfidentValue::deterministic(Value::Text(a.clone())),
+            None => ConfidentValue::deterministic(Value::Unit),
+        },
+    );
+    fields.insert(
+        "status".to_string(),
+        ConfidentValue::deterministic(Value::Text(match info.status {
+            InstanceStatus::Running => "running".to_string(),
+            InstanceStatus::Stopping => "stopping".to_string(),
+        })),
+    );
+    fields.insert(
+        "lifecycle".to_string(),
+        match &info.lifecycle_state {
+            Some(s) => ConfidentValue::deterministic(Value::Text(s.clone())),
+            None => ConfidentValue::deterministic(Value::Unit),
+        },
+    );
+    ConfidentValue::deterministic(Value::Record(fields))
+}
+
+fn truthy(cv: &ConfidentValue) -> bool {
+    truthy_val(&cv.value)
+}
+
+fn truthy_val(val: &Value) -> bool {
+    match val {
+        Value::Bool(b) => *b,
+        Value::Text(s) => !s.is_empty(),
+        Value::Number(n) => *n != 0.0,
+        Value::Unit => false,
+        Value::List(v) | Value::Array(v) => !v.is_empty(),
+        Value::Record(m) => !m.is_empty(),
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => (a - b).abs() < f64::EPSILON,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Unit, Value::Unit) => true,
+        _ => false,
+    }
+}
+
+fn eval_binop(left: &Value, op: &BinOp, right: &Value) -> Result<Value, RuntimeError> {
+    match (left, op, right) {
+        // Arithmetic
+        (Value::Number(a), BinOp::Add, Value::Number(b)) => Ok(Value::Number(a + b)),
+        (Value::Number(a), BinOp::Sub, Value::Number(b)) => Ok(Value::Number(a - b)),
+        (Value::Number(a), BinOp::Mul, Value::Number(b)) => Ok(Value::Number(a * b)),
+        (Value::Number(a), BinOp::Div, Value::Number(b)) => {
+            if *b == 0.0 {
+                return Err(RuntimeError::DivisionByZero);
+            }
+            Ok(Value::Number(a / b))
+        }
+        // String concatenation (Text + Text → Text)
+        (Value::Text(a), BinOp::Add, Value::Text(b)) => Ok(Value::Text(format!("{}{}", a, b))),
+        // Array concatenation (Array + Array → Array, List variants too)
+        (Value::Array(a), BinOp::Add, Value::Array(b)) => {
+            let mut result = a.clone();
+            result.extend(b.iter().cloned());
+            Ok(Value::Array(result))
+        }
+        (Value::List(a), BinOp::Add, Value::List(b)) => {
+            let mut result = a.clone();
+            result.extend(b.iter().cloned());
+            Ok(Value::List(result))
+        }
+        (Value::Array(a), BinOp::Add, Value::List(b))
+        | (Value::List(a), BinOp::Add, Value::Array(b)) => {
+            let mut result = a.clone();
+            result.extend(b.iter().cloned());
+            Ok(Value::Array(result))
+        }
+        // Numeric comparison
+        (Value::Number(a), BinOp::Lt, Value::Number(b)) => Ok(Value::Bool(a < b)),
+        (Value::Number(a), BinOp::Gt, Value::Number(b)) => Ok(Value::Bool(a > b)),
+        (Value::Number(a), BinOp::Le, Value::Number(b)) => Ok(Value::Bool(a <= b)),
+        (Value::Number(a), BinOp::Ge, Value::Number(b)) => Ok(Value::Bool(a >= b)),
+        // Equality — works on all types
+        (_, BinOp::Eq, _) => Ok(Value::Bool(values_equal(left, right))),
+        (_, BinOp::Ne, _) => Ok(Value::Bool(!values_equal(left, right))),
+        // Boolean logic
+        (Value::Bool(a), BinOp::And, Value::Bool(b)) => Ok(Value::Bool(*a && *b)),
+        (Value::Bool(a), BinOp::Or, Value::Bool(b)) => Ok(Value::Bool(*a || *b)),
+        (_, BinOp::And, _) => Ok(Value::Bool(truthy_val(left) && truthy_val(right))),
+        (_, BinOp::Or, _) => Ok(Value::Bool(truthy_val(left) || truthy_val(right))),
+        _ => Err(RuntimeError::TypeError {
+            expected: format!("compatible types for {:?}", op),
+            got: format!("{} and {}", left, right),
+        }),
+    }
+}
+
+fn match_pattern(
+    pattern: &Spanned<Pattern>,
+    subject: &ConfidentValue,
+) -> Option<Vec<(String, ConfidentValue)>> {
+    match &pattern.node {
+        Pattern::Wildcard => Some(vec![]),
+        Pattern::Binding(name) => Some(vec![(name.clone(), subject.clone())]),
+        Pattern::Constructor(name, sub_pats) => {
+            match &subject.value {
+                // Tagged record: { _type: "Winner", _value: { _0: val } }
+                Value::Record(fields) => {
+                    let type_match = fields
+                        .get("_type")
+                        .and_then(|t| match &t.value {
+                            Value::Text(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .map(|s| s == name)
+                        .unwrap_or(false);
+                    if !type_match {
+                        return None;
+                    }
+                    let mut bindings = vec![];
+                    if let Some(inner) = fields.get("_value") {
+                        if let Value::Record(inner_fields) = &inner.value {
+                            for (i, sub_pat) in sub_pats.iter().enumerate() {
+                                let key = format!("_{}", i);
+                                if let Some(val) = inner_fields.get(&key) {
+                                    let mut sub_bindings = match_pattern(sub_pat, val)?;
+                                    bindings.append(&mut sub_bindings);
+                                }
+                            }
+                        }
+                    }
+                    Some(bindings)
+                }
+                // Simple tag: Value::Text("Continue") matches Constructor("Continue")
+                Value::Text(s) if s == name => Some(vec![]),
+                _ => None,
+            }
+        }
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::providers::mock::MockProvider;
+    use crate::llm::registry::ProviderRegistry;
+    use crate::parser;
+    use crate::types::ConfidenceSource;
+
+    async fn run_forge(source: &str) -> (Result<ConfidentValue, RuntimeError>, Vec<String>) {
+        run_forge_with_mock(
+            source,
+            MockProvider::new("mock").with_default("mock response"),
+        )
+        .await
+    }
+
+    async fn run_forge_with_mock(
+        source: &str,
+        mock: MockProvider,
+    ) -> (Result<ConfidentValue, RuntimeError>, Vec<String>) {
+        let program = parser::parse(source).expect("parse failed");
+        let mut registry = ProviderRegistry::new("mock");
+        registry.register("mock", Arc::new(mock));
+        let executor = TaskExecutor::new(program, Arc::new(registry), None);
+        let result = executor.run().await;
+        let outputs = executor.outputs();
+        (result, outputs)
+    }
+
+    #[tokio::test]
+    async fn test_say_template() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  say "hello world"
+"#,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(outputs, vec!["hello world"]);
+    }
+
+    #[tokio::test]
+    async fn test_bind_and_say() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  name = "FORGE"
+  say "Hello, {name}!"
+"#,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(outputs, vec!["Hello, FORGE!"]);
+    }
+
+    #[tokio::test]
+    async fn test_template_escapes_render_as_control_characters() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  language = "rust"
+  say "Line 1\nLanguage: {language}\tend\\"
+"#,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(outputs, vec!["Line 1\nLanguage: rust\tend\\"]);
+    }
+
+    #[tokio::test]
+    async fn test_give_returns_value() {
+        let (result, _) = run_forge("fn main\n  give 42\n").await;
+        let val = result.unwrap();
+        assert!(matches!(val.value, Value::Number(n) if (n - 42.0).abs() < f64::EPSILON));
+    }
+
+    #[tokio::test]
+    async fn test_binop_arithmetic() {
+        let (result, _) = run_forge(
+            r#"
+fn main
+  x = 10 + 5
+  y = x * 2
+  give y
+"#,
+        )
+        .await;
+        let val = result.unwrap();
+        assert!(matches!(val.value, Value::Number(n) if (n - 30.0).abs() < f64::EPSILON));
+    }
+
+    #[tokio::test]
+    async fn test_binop_comparison() {
+        let (result, _) = run_forge("fn main\n  give 5 > 3\n").await;
+        assert!(matches!(result.unwrap().value, Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn test_unary_neg() {
+        let (result, _) = run_forge("fn main\n  give -42\n").await;
+        let val = result.unwrap();
+        assert!(matches!(val.value, Value::Number(n) if (n - -42.0).abs() < f64::EPSILON));
+    }
+
+    #[tokio::test]
+    async fn test_unary_not() {
+        let (result, _) = run_forge("fn main\n  give not true\n").await;
+        assert!(matches!(result.unwrap().value, Value::Bool(false)));
+    }
+
+    #[tokio::test]
+    async fn test_undefined_variable_error() {
+        let (result, _) = run_forge("fn main\n  say foo\n").await;
+        assert!(matches!(
+            result,
+            Err(RuntimeError::UndefinedVariable { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_no_main_error() {
+        let (result, _) = run_forge(
+            r#"
+task greet
+  needs name: Text
+  gives Text
+  do
+    say "hello"
+"#,
+        )
+        .await;
+        assert!(matches!(result, Err(RuntimeError::NoMainFunction)));
+    }
+
+    #[tokio::test]
+    async fn test_array_literal() {
+        let (result, _) = run_forge("fn main\n  give [1, 2, 3]\n").await;
+        assert!(matches!(result.unwrap().value, Value::Array(ref v) if v.len() == 3));
+    }
+
+    #[tokio::test]
+    async fn test_if_else_true_branch() {
+        // fn main: i1=2sp for stmts, if body at i3=6sp, else at i2=4sp
+        let src =
+            "fn main\n  x = 10\n  if x > 5\n      say \"big\"\n    else\n      say \"small\"\n";
+        let (_, outputs) = run_forge(src).await;
+        assert_eq!(outputs, vec!["big"]);
+    }
+
+    #[tokio::test]
+    async fn test_if_else_false_branch() {
+        let src =
+            "fn main\n  x = 2\n  if x > 5\n      say \"big\"\n    else\n      say \"small\"\n";
+        let (_, outputs) = run_forge(src).await;
+        assert_eq!(outputs, vec!["small"]);
+    }
+
+    #[tokio::test]
+    async fn test_for_loop() {
+        // for body at i3=6sp
+        let src = "fn main\n  items = [1, 2, 3]\n  for item in items\n      say \"{item}\"\n";
+        let (_, outputs) = run_forge(src).await;
+        assert_eq!(outputs, vec!["1", "2", "3"]);
+    }
+
+    #[tokio::test]
+    async fn test_match_wildcard() {
+        // match arms at i3=6sp
+        let src = "fn main\n  x = \"hello\"\n  match x\n      _ -> say \"matched\"\n";
+        let (_, outputs) = run_forge(src).await;
+        assert_eq!(outputs, vec!["matched"]);
+    }
+
+    #[tokio::test]
+    async fn test_match_binding() {
+        let src = "fn main\n  x = \"hello\"\n  match x\n      val -> say val\n";
+        let (_, outputs) = run_forge(src).await;
+        assert_eq!(outputs, vec!["hello"]);
+    }
+
+    #[tokio::test]
+    async fn test_task_call() {
+        let (_, outputs) = run_forge(
+            r#"
+task greet
+  needs name: Text
+  gives Text
+  do
+    give "Hello, {name}!"
+
+fn main
+  result = greet("World")
+  say result
+"#,
+        )
+        .await;
+        assert_eq!(outputs, vec!["Hello, World!"]);
+    }
+
+    #[tokio::test]
+    async fn test_pure_call_deterministic() {
+        let src = "pure add\n  needs a: Number, b: Number\n  gives Number\n  do\n    give a + b\n\nfn main\n  give add(3, 4)\n";
+        let (result, _) = run_forge(src).await;
+        let val = result.unwrap();
+        assert!(matches!(val.value, Value::Number(n) if (n - 7.0).abs() < f64::EPSILON));
+        assert_eq!(val.confidence, 1.0);
+        assert!(matches!(val.source, ConfidenceSource::Deterministic));
+    }
+
+    #[tokio::test]
+    async fn test_reason_mock() {
+        let mock = MockProvider::new("mock").with_default("The answer is 42.");
+        let (result, _) = run_forge_with_mock(
+            r#"
+fn main
+  give reason "What is the meaning of life?"
+"#,
+            mock,
+        )
+        .await;
+        let val = result.unwrap();
+        assert!(matches!(val.value, Value::Text(ref s) if s == "The answer is 42."));
+        assert!(val.confidence > 0.0);
+        assert!(matches!(val.source, ConfidenceSource::LLMDirect(_)));
+    }
+
+    #[tokio::test]
+    async fn test_when_sure_branch() {
+        let mock = MockProvider::new("mock").with_default("support");
+        let (_, outputs) = run_forge_with_mock(
+            r#"
+use
+  llm.classify
+
+task classify_intent
+  needs message: Text
+  gives Text
+  do
+    result = classify message into ["buy", "support", "cancel"]
+    when result.sure -> give result
+    when result.unsure -> give "unclear"
+    else -> give "unknown"
+
+fn main
+  out = classify_intent("help me")
+  say out
+"#,
+            mock,
+        )
+        .await;
+        assert_eq!(outputs, vec!["support"]);
+    }
+
+    #[tokio::test]
+    async fn test_when_else_branch() {
+        let mock = MockProvider::new("mock")
+            .with_default("I'm not sure, I think it might be possibly something, I don't know, it depends, unclear");
+        let (_, outputs) = run_forge_with_mock(
+            r#"
+use
+  llm.classify
+
+task classify_intent
+  needs message: Text
+  gives Text
+  do
+    result = classify message into ["buy", "support", "cancel"]
+    when result.sure -> give result
+    else -> give "unknown"
+
+fn main
+  out = classify_intent("help")
+  say out
+"#,
+            mock,
+        )
+        .await;
+        assert_eq!(outputs, vec!["unknown"]);
+    }
+
+    #[tokio::test]
+    async fn test_string_equality() {
+        let src = "fn main\n  x = \"hello\"\n  if x == \"hello\"\n      say \"yes\"\n    else\n      say \"no\"\n";
+        let (_, outputs) = run_forge(src).await;
+        assert_eq!(outputs, vec!["yes"]);
+    }
+
+    #[tokio::test]
+    async fn test_boolean_logic() {
+        let (result, _) = run_forge("fn main\n  give true and false\n").await;
+        assert!(matches!(result.unwrap().value, Value::Bool(false)));
+    }
+
+    #[tokio::test]
+    async fn test_division_by_zero() {
+        let (result, _) = run_forge("fn main\n  give 1 / 0\n").await;
+        assert!(matches!(result, Err(RuntimeError::DivisionByZero)));
+    }
+
+    #[tokio::test]
+    async fn test_text_concat() {
+        let (result, _) = run_forge(
+            r#"fn main
+  give "hello" + " " + "world"
+"#,
+        )
+        .await;
+        assert!(matches!(result.unwrap().value, Value::Text(ref s) if s == "hello world"));
+    }
+
+    #[tokio::test]
+    async fn test_try_or() {
+        let (result, _) = run_forge("fn main\n  give try undefined_var or 42\n").await;
+        let val = result.unwrap();
+        assert!(matches!(val.value, Value::Number(n) if (n - 42.0).abs() < f64::EPSILON));
+    }
+
+    // ── Flow tests ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_flow_single_stage() {
+        let (result, outputs) = run_forge(
+            r#"
+flow greetflow
+  needs name: Text
+  gives Text
+
+  stage greet
+    give "Hello, {name}!"
+
+fn main
+  result = greetflow("World")
+  say result
+"#,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(outputs, vec!["Hello, World!"]);
+    }
+
+    #[tokio::test]
+    async fn test_flow_multi_wave_with_deps() {
+        let (result, outputs) = run_forge(
+            r#"
+flow pipeline
+  needs input: Text
+  gives Text
+
+  stage first
+    msg = "{input} processed"
+
+  stage second
+    needs first.*
+    give "{first.msg} and refined"
+
+fn main
+  result = pipeline("data")
+  say result
+"#,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(outputs, vec!["data processed and refined"]);
+    }
+
+    #[tokio::test]
+    async fn test_flow_parallel_independent_stages() {
+        let (result, _) = run_forge(
+            r#"
+flow parallel
+  needs x: Text
+  gives Text
+
+  stage a
+    val = "A:{x}"
+
+  stage b
+    val = "B:{x}"
+
+  stage combine
+    needs a.val, b.val
+    give "{a.val}+{b.val}"
+
+fn main
+  give parallel("test")
+"#,
+        )
+        .await;
+        let val = result.unwrap();
+        assert!(matches!(val.value, Value::Text(ref s) if s == "A:test+B:test"));
+    }
+
+    #[tokio::test]
+    async fn test_flow_with_llm_reason() {
+        let mock = MockProvider::new("mock")
+            .with_response("synthesize", "synthesis result")
+            .with_default("other response");
+        let (result, outputs) = run_forge_with_mock(
+            r#"
+flow analyze
+  needs topic: Text
+  gives Text
+
+  stage gather
+    info = "facts about {topic}"
+
+  stage synthesize
+    needs gather.*
+    give reason "synthesize {gather.info}"
+
+fn main
+  result = analyze("AI")
+  say result
+"#,
+            mock,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(outputs, vec!["synthesis result"]);
+    }
+
+    #[tokio::test]
+    async fn test_flow_cycle_detection() {
+        let (result, _) = run_forge(
+            r#"
+flow cyclic
+  needs x: Text
+  gives Text
+
+  stage a
+    needs b.*
+    val = "a"
+
+  stage b
+    needs a.*
+    val = "b"
+
+fn main
+  give cyclic("test")
+"#,
+        )
+        .await;
+        assert!(matches!(result, Err(RuntimeError::FlowError(ref msg)) if msg.contains("cycle")));
+    }
+
+    // ── run owner (#639) ─────────────────────────────────────────────
+
+    /// Decision 7: an emit from an executor whose run is stopping, or whose
+    /// lifecycle has terminated, publishes nothing — even though it takes the
+    /// bus lock. A subscriber the run does not own stands in for the run's
+    /// events.
+    #[tokio::test]
+    async fn emit_after_the_stop_publishes_nothing() {
+        use crate::runtime::agent_lifecycle::AgentLifecycle;
+        use crate::runtime::correlation_driver::CorrelationDriver;
+        use crate::runtime::event_bus::EventBus;
+        use crate::runtime::instance_registry::InstanceRegistry;
+        use crate::runtime::storage::ForgeStorage;
+        use crate::runtime::task_owner::RunOwner;
+        use tokio::sync::mpsc;
+
+        let bus = EventBus::new_shared(None);
+        let (tx, mut rx) = mpsc::channel(8);
+        bus.write()
+            .await
+            .subscribe_into("Ping", "outside", None, tx);
+
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register("mock", Arc::new(MockProvider::new("mock")));
+        let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
+
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, Arc::new(providers), None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone());
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a live run must emit");
+        assert!(
+            rx.try_recv().is_ok(),
+            "the live run published nothing, so the check below is vacuous"
+        );
+
+        owner.seal();
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a stopped emit is not an error");
+        assert!(rx.try_recv().is_err(), "a stopped run published an event");
+
+        // The lifecycle operand holds on its own: an unsealed owner with a
+        // terminated lifecycle must not publish either.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage =
+            Arc::new(ForgeStorage::open(&dir.path().join("emit-test.redb")).expect("storage"));
+        let lifecycle = Arc::new(AgentLifecycle::new(
+            Arc::new(HashMap::new()),
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())),
+            bus.clone(),
+            None,
+            None,
+        ));
+        lifecycle.terminate();
+        let executor = executor
+            .with_run_owner(RunOwner::new())
+            .with_correlation(CorrelationDriver::new(storage, Vec::new()), lifecycle);
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a terminated emit is not an error");
+        assert!(
+            rx.try_recv().is_err(),
+            "a terminated lifecycle published an event"
+        );
+    }
+
+    // ── split / join tests ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_split_basic() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  text = "a,b,c"
+  parts = text.split(",")
+  say parts.length
+  for p in parts
+      say p
+"#,
+        )
+        .await;
+        assert!(result.is_ok(), "split failed: {:?}", result.err());
+        assert_eq!(outputs, vec!["3", "a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn test_split_newline() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  text = "line one
+line two
+line three"
+  parts = text.split("\n")
+  say parts.length
+"#,
+        )
+        .await;
+        assert!(result.is_ok(), "split newline failed: {:?}", result.err());
+        assert_eq!(outputs, vec!["3"]);
+    }
+
+    #[tokio::test]
+    async fn test_split_no_match() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  text = "no delimiter here"
+  parts = text.split(",")
+  say parts.length
+"#,
+        )
+        .await;
+        assert!(result.is_ok(), "split no match failed: {:?}", result.err());
+        assert_eq!(outputs, vec!["1"]);
+    }
+
+    #[tokio::test]
+    async fn test_join_basic() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  text = "a,b,c"
+  parts = text.split(",")
+  joined = parts.join(" | ")
+  say joined
+"#,
+        )
+        .await;
+        assert!(result.is_ok(), "join failed: {:?}", result.err());
+        assert_eq!(outputs, vec!["a | b | c"]);
+    }
+
+    #[tokio::test]
+    async fn test_split_join_roundtrip() {
+        let (result, outputs) = run_forge(
+            r#"
+fn main
+  original = "hello world foo"
+  parts = original.split(" ")
+  back = parts.join(" ")
+  say back
+"#,
+        )
+        .await;
+        assert!(result.is_ok(), "roundtrip failed: {:?}", result.err());
+        assert_eq!(outputs, vec!["hello world foo"]);
+    }
+
+    // ── #479: run-summary counters ───────────────────────────────────────────
+
+    /// Run `source` with a counting tracer and return the run counters.
+    async fn counting_run(source: &str) -> Arc<crate::tracer::RunStats> {
+        let program = parser::parse(source).expect("parse failed");
+        let mut registry = ProviderRegistry::new("mock");
+        registry.register(
+            "mock",
+            Arc::new(MockProvider::new("mock").with_default("mock response")),
+        );
+        let tracer = Tracer::counting();
+        let stats = tracer.stats();
+        let executor = TaskExecutor::new(program, Arc::new(registry), Some(tracer));
+        executor.run().await.expect("program should run");
+        stats
+    }
+
+    /// The run summary reports tokens, so an LLM call must record its tokens
+    /// alongside its cost, not its cost alone (#479).
+    #[tokio::test]
+    async fn llm_call_tokens_land_in_the_run_cost_tracker() {
+        let program = parser::parse(
+            r#"
+use
+  llm.reason
+
+fn main
+  answer = reason "Echo"
+  say "{answer}"
+"#,
+        )
+        .expect("parse failed");
+        let mut registry = ProviderRegistry::new("mock");
+        registry.register(
+            "mock",
+            Arc::new(MockProvider::new("mock").with_default("mock response")),
+        );
+        let tracker = crate::llm::cost_tracker::CostTracker::new(None, 100);
+        let executor =
+            TaskExecutor::new(program, Arc::new(registry), None).with_cost_tracker(tracker.clone());
+        executor.run().await.expect("program should run");
+
+        let summary = tracker.summary();
+        assert!(summary.total_tokens_in > 0, "input tokens must be recorded");
+        assert!(
+            summary.total_tokens_out > 0,
+            "output tokens must be recorded"
+        );
+    }
+
+    /// Pool workers build their own executors from the parent's tracer, so
+    /// their LLM calls must land in the run counters (#479).
+    #[tokio::test]
+    async fn pool_worker_llm_calls_land_in_run_stats() {
+        let stats = counting_run(
+            r#"
+use
+  llm.reason
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    answer = reason "Echo: {input}"
+    give "done"
+
+pool workers
+  workers: Worker * 2
+  strategy: all
+
+fn main
+  result = workers.send("go", "x")
+  say "pool done"
+"#,
+        )
+        .await;
+        assert_eq!(stats.llm_calls(), 2, "both pool workers must be counted");
+    }
+
+    /// A spawned child builds its own executor from the parent's tracer, so its
+    /// LLM calls must land in the run counters (#479).
+    #[tokio::test]
+    async fn spawned_child_llm_calls_land_in_run_stats() {
+        let stats = counting_run(
+            r#"
+use
+  llm.reason
+
+agent talker
+  on start
+    answer = reason "Echo"
+    say "child {answer}"
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn talker as "t"
+"#,
+        )
+        .await;
+        assert_eq!(
+            stats.llm_calls(),
+            1,
+            "the spawned child's LLM call must be counted"
+        );
+    }
+}
