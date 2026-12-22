@@ -2653,6 +2653,139 @@ async fn the_first_declared_failing_stage_wins(first: &str, second: &str) {
     );
 }
 
+/// Two stages in one wave: `budget` crosses the budget while `held` is inside a
+/// synchronous call that an abort cannot interrupt.
+const FN_FLOW_BUDGET_STAGE: &str = r#"use
+  llm.reason
+
+flow budgetflow
+  gives Text
+
+  stage budget
+    give reason "budget probe"
+
+  stage held
+    give reason "held probe"
+
+fn main
+  say budgetflow()
+"#;
+
+/// Returns a budget-crossing response for `budget` and parks `held` in a
+/// synchronous receive for good.
+struct BudgetAndSyncHoldProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    releases: std::sync::Mutex<HashMap<String, std::sync::mpsc::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LLMProvider for BudgetAndSyncHoldProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let label = if req.prompt.contains("budget") {
+            "budget"
+        } else {
+            "held"
+        };
+        let _ = self.started.send(label.to_string());
+        let release = self
+            .releases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label)
+            .expect("one release per stage");
+        let _ = release.recv();
+        let cost = if label == "budget" { 2.0 } else { 0.0 };
+        Ok(response(&self.name, "stage answer", cost))
+    }
+}
+
+/// Guards: a terminal stage error ends the flow without a second stop deadline;
+/// the run's own stop is the single bounded wait.
+/// Fails without this change: the wave first waits one full stop limit to drain
+/// the synchronously held sibling, then the run's stop waits another, taking
+/// more than 4.5s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stage_error_does_not_add_a_second_deadline() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let (budget_tx, budget_rx) = std::sync::mpsc::channel();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let mut releases = HashMap::new();
+    releases.insert("budget".to_string(), budget_rx);
+    releases.insert("held".to_string(), held_rx);
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(BudgetAndSyncHoldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            releases: std::sync::Mutex::new(releases),
+        }),
+    );
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_BUDGET_STAGE),
+        Arc::new(providers),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone())
+    .with_cost_tracker(tracker);
+
+    let start = std::time::Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach the provider");
+                seen.insert(label);
+            }
+            budget_tx.send(()).expect("release the budget stage");
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the terminal stage error must end the run");
+    let elapsed = start.elapsed();
+
+    let err = outcome.expect_err("the budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(4500),
+        "the terminal stage error took two stop deadlines: {:?}",
+        elapsed
+    );
+    assert_eq!(
+        owner.running(),
+        1,
+        "the synchronously held stage must be reported as one outstanding task"
+    );
+
+    held_tx.send(()).expect("release the held stage");
+    while owner.running() != 0 {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// A one-stage wave checks the owner too: after the stop, the flow refuses and
 /// the stage's provider is never called.
 const FN_FLOW_ONE_STAGE: &str = r#"use

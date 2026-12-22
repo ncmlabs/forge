@@ -4372,6 +4372,20 @@ impl TaskExecutor {
                     }
                     if failed {
                         set.abort_all();
+                        // A terminal stage error ends the run itself: sealing
+                        // the owner and returning lets the run's own stop be
+                        // the single bounded wait instead of adding a second
+                        // stop deadline for a synchronously held sibling (#650).
+                        if failure
+                            .as_ref()
+                            .is_some_and(|(_, error)| detached_terminal(error))
+                        {
+                            if let Some(owner) = self.run_owner() {
+                                owner.seal();
+                                let (_, error) = failure.expect("failure recorded");
+                                return Err(error);
+                            }
+                        }
                         drain_deadline.get_or_insert_with(|| {
                             tokio::time::Instant::now() + DETACHED_STOP_LIMIT
                         });
