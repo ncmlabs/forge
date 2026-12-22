@@ -1104,6 +1104,7 @@ event Never
 agent child
   subscribe Never
   on start
+    result = reason "child probe"
     say "child-ran"
 
 agent failer
@@ -1112,6 +1113,7 @@ agent failer
     say "failer-finished"
 
 agent parent
+  subscribe Never
   on start
     result = reason "parent probe"
     spawn child as "c"
@@ -1264,6 +1266,182 @@ async fn child_spawned_after_the_terminal_stop_began_is_refused() {
     assert!(
         parent_failed,
         "the parent's handler must end at the refused spawn"
+    );
+}
+
+/// `fn main` -> `boss` (inline) -> `parent` (detached). The parent parks in its
+/// provider call, then is cancelled inside its own spawn statement. No sibling
+/// can fail, so the run's own completion is the second observable that the
+/// cancellation left nothing behind.
+const FN_MAIN_CANCELLED_CREATOR: &str = r#"use
+  llm.reason
+
+event Never
+  n: Number
+
+agent child
+  subscribe Never
+  on start
+    result = reason "child probe"
+    say "child-ran"
+
+agent parent
+  subscribe Never
+  on start
+    result = reason "parent probe"
+    spawn child as "c"
+    say "parent-spawned"
+
+agent boss
+  on start
+    spawn parent as "p"
+    say "boss-finished"
+
+fn main
+  spawn boss as "b"
+  say "main-finished"
+"#;
+
+// ── (j2) a creator cancelled inside admission leaves nothing ────────────────
+
+/// The same program as (j), released at a different point: the test holds the
+/// bus write guard, so the parent reaches admission, takes the registry guard
+/// and queues on the bus guard. The run is sealed *there*, which is the
+/// cancellation a stop performs first (`RunOwner::stop` seals before it takes
+/// any lock). The abort lands on that await, before the parent could subscribe
+/// or register anything, so the child it was about to create has no instance,
+/// no subscription, and never reaches its provider.
+///
+/// Sealing directly is the only way to land the cancellation inside the
+/// section: a stop reaches `seal` only after it has taken the registry write
+/// guard, which the waiting creator itself holds until it is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creator_cancelled_while_waiting_for_admission_leaves_no_subscription() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let (park_tx, park_rx) = std::sync::mpsc::channel();
+    let failer_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(PollHeldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            park: std::sync::Mutex::new(park_rx),
+            failer_release: failer_release.clone(),
+        }),
+    );
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_CANCELLED_CREATOR),
+        Arc::new(providers),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry.clone())
+    .with_event_bus(bus.clone())
+    .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            loop {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("the parent must reach its provider");
+                if label == "parent" {
+                    break;
+                }
+            }
+            // Hold the bus: the parent's admission queues on it, keeping the
+            // registry guard it took first.
+            let bus_guard = bus.write().await;
+            park_tx.send(()).expect("the parent is parked");
+            // The registry guard is held for as long as the parent is queued:
+            // the monitor takes it only inside one synchronous poll, so a run
+            // of consecutive holds can only be the parent's.
+            let mut held = 0;
+            while held < 10 {
+                held = if registry.try_write().is_err() {
+                    held + 1
+                } else {
+                    0
+                };
+                tokio::task::yield_now().await;
+            }
+            // The parent subscribed to `Never` at its own admission while the
+            // child, still queued, has not: a second subscriber would be the
+            // leak this test is about.
+            assert_eq!(
+                bus_guard.subscriber_count("Never"),
+                1,
+                "the parent's own subscription must be on the bus"
+            );
+            // Seal while the parent waits: the abort cancels its task at the
+            // bus guard, before it subscribes or registers.
+            owner.seal();
+            drop(bus_guard);
+            // The registry guard is free again only once the cancelled task was
+            // dropped, so nothing of the child's admission survives.
+            let mut released = 0;
+            while released < 10 {
+                released = if registry.try_write().is_ok() {
+                    released + 1
+                } else {
+                    0
+                };
+                tokio::task::yield_now().await;
+            }
+            let instances = registry.read().await.find_all();
+            assert!(
+                !instances
+                    .iter()
+                    .any(|info| info.alias.as_deref() == Some("c")),
+                "the cancelled admission left an instance: {instances:?}"
+            );
+            // The child declares the same `subscribe Never` as the parent: a
+            // leaked admission would show up here under the child's name.
+            let subscriptions = bus.read().await.subscription_info();
+            assert!(
+                !subscriptions.iter().any(|info| info.agent_id == "child"),
+                "the cancelled admission left a subscription: {subscriptions:?}"
+            );
+            // Only the parent's call reached the provider (read above); a child
+            // that got as far as its own provider call would show up here.
+            assert!(
+                started_rx.try_recv().is_err(),
+                "the child whose spawn was cancelled reached its provider"
+            );
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the run must end once the cancelled descendant is gone");
+
+    // A cancelled descendant is not an error: the body and the run finish.
+    assert!(
+        outcome.is_ok(),
+        "the run must still complete: {:?}",
+        outcome.err()
+    );
+    let lines = executor.outputs();
+    assert!(
+        !lines.iter().any(|line| line == "child-ran"),
+        "the child whose spawn was cancelled ran: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "main-finished"),
+        "the body must finish: {lines:?}"
+    );
+    let subscriptions = bus.read().await.subscription_info();
+    assert!(
+        !subscriptions.iter().any(|info| info.agent_id == "child"),
+        "the cancelled admission left a subscription: {subscriptions:?}"
     );
 }
 
