@@ -749,6 +749,7 @@ impl SystemRuntime {
                         .write()
                         .await
                         .unregister(&agent.instance_id);
+                    self.run_owner.forget_instance(&agent.instance_id);
                     match agent.handle.await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => match e {
@@ -768,10 +769,12 @@ impl SystemRuntime {
                             }
                         },
                         Err(e) => {
-                            eprintln!(
-                                "system '{}': unsupervised agent '{}' panicked: {}",
-                                self.name, alias, e
-                            );
+                            if !(e.is_cancelled() && self.run_owner.is_stopped()) {
+                                eprintln!(
+                                    "system '{}': unsupervised agent '{}' panicked: {}",
+                                    self.name, alias, e
+                                );
+                            }
                         }
                     }
                 }
@@ -901,11 +904,6 @@ impl SystemRuntime {
     async fn stop_partial_startup(&mut self) {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
         self.run_owner.seal();
-        if let Ok(mut registry) =
-            tokio::time::timeout_at(deadline, self.instance_registry.write()).await
-        {
-            drop(registry.abort_detached());
-        }
         let outstanding = self
             .run_owner
             .stop(
