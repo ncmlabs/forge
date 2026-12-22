@@ -3080,6 +3080,85 @@ async fn a_wave_cancelled_by_a_stop_returns_the_refusal() {
     );
 }
 
+/// Both stages of the wave return `Ok`; the second stage seals the shared
+/// owner after the first stage has finished and before the wave's final check.
+const FN_FLOW_ALL_OK_STOPPED: &str = r#"use
+  llm.reason
+
+flow allok
+  gives Text
+
+  stage first
+    give reason "first probe"
+
+  stage second
+    give reason "second probe"
+
+fn main
+  say allok()
+"#;
+
+struct SealAfterPeerProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    owner: RunOwner,
+}
+
+#[async_trait]
+impl LLMProvider for SealAfterPeerProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if req.prompt.contains("first") {
+            Ok(response(&self.name, "first answer", 0.0))
+        } else {
+            while self.owner.running() != 1 {
+                tokio::task::yield_now().await;
+            }
+            self.owner.seal();
+            Ok(response(&self.name, "second answer", 0.0))
+        }
+    }
+}
+
+/// Guards: the stop refusal applies only to a wave that lost stages, not to one
+/// whose stages all joined `Ok` before another executor sealed the owner.
+/// Fails without this change: the wave returns `flow refused: the run is stopping`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wave_with_all_stages_ok_returns_ok_after_the_owner_is_sealed() {
+    let owner = RunOwner::new();
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(SealAfterPeerProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            owner: owner.clone(),
+        }),
+    );
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_ALL_OK_STOPPED),
+        Arc::new(providers),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the wave must finish");
+    assert!(
+        outcome.is_ok(),
+        "a wave whose stages all returned Ok must succeed: {outcome:?}"
+    );
+}
+
 /// A one-stage wave checks the owner too: after the stop, the flow refuses and
 /// the stage's provider is never called.
 const FN_FLOW_ONE_STAGE: &str = r#"use
