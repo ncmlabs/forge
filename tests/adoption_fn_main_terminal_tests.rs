@@ -1644,8 +1644,10 @@ async fn failed_startup_after_worktree_creation_leaves_no_worktree() {
 // ── foreground commands die with the run (#639) ──────────────────────────────
 
 /// Kills a `sleep` a failing test would otherwise leave behind.
+#[cfg(unix)]
 struct SleepGuard(Arc<AtomicUsize>);
 
+#[cfg(unix)]
 impl Drop for SleepGuard {
     fn drop(&mut self) {
         let pid = self.0.load(Ordering::SeqCst);
@@ -1655,8 +1657,10 @@ impl Drop for SleepGuard {
     }
 }
 
-/// True while the pid exists. A killed child that its parent reaped is gone,
+/// True while the pid exists.
+/// A killed child that its parent reaped is gone,
 /// so `kill -0` failing is the ESRCH the test wants.
+#[cfg(unix)]
 fn pid_alive(pid: usize) -> bool {
     Command::new("kill")
         .arg("-0")
@@ -1667,6 +1671,7 @@ fn pid_alive(pid: usize) -> bool {
 }
 
 /// Blocks on the fifo the sleeper writes its pid into, then on end-of-file.
+#[cfg(unix)]
 fn read_pid(fifo: &Path) -> usize {
     let text = std::fs::read_to_string(fifo).expect("the sleeper must write its pid");
     text.trim().parse().expect("a pid")
@@ -1676,6 +1681,7 @@ fn read_pid(fifo: &Path) -> usize {
 /// 600 s foreground `command` and writes its pid to the fifo first; the failer
 /// crosses the budget on the test's release. The stop has to kill the running
 /// command and reap it before `run()` returns.
+#[cfg(unix)]
 fn sleeper_command_program(fifo: &Path) -> String {
     format!(
         r#"use
@@ -1708,6 +1714,7 @@ fn main
 
 /// The same shape with `exec` (fixed 30 s timeout, so the stop is what ends the
 /// sleep long before it could expire).
+#[cfg(unix)]
 fn sleeper_exec_program(fifo: &Path) -> String {
     format!(
         r#"use
@@ -1740,6 +1747,7 @@ fn main
 
 /// Runs one of the two programs above: the fifo proves the command started, and
 /// the pid must be gone when the budget error ends the run.
+#[cfg(unix)]
 async fn foreground_command_dies_with_the_run(build_program: fn(&Path) -> String, label: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let fifo = dir.path().join("sleeper.pid");
@@ -1813,12 +1821,14 @@ async fn foreground_command_dies_with_the_run(build_program: fn(&Path) -> String
 }
 
 /// A foreground `command` of a detached agent is killed when the run stops.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_foreground_command_dies_with_the_run() {
     foreground_command_dies_with_the_run(sleeper_command_program, "command").await;
 }
 
 /// The same for `exec`, whose timeout is fixed at 30 s.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_foreground_exec_dies_with_the_run() {
     foreground_command_dies_with_the_run(sleeper_exec_program, "exec").await;
