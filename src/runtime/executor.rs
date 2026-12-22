@@ -846,8 +846,21 @@ impl TaskExecutor {
                 }
             }
 
+            // #639 decision 7: the emit is dropped, under the bus read guard, if
+            // the run is stopping or this executor's lifecycle has terminated —
+            // a stop that begins after a correlation rehydrate must not publish
+            // into a run that is being torn down.
+            let bus_guard = bus.read().await;
+            if self.run_owner().is_some_and(|owner| owner.is_stopped())
+                || self
+                    .agent_lifecycle
+                    .as_ref()
+                    .is_some_and(|lifecycle| lifecycle.is_terminated())
+            {
+                return Ok(());
+            }
             // EventBus::publish traces event_emit internally (#325); don't double-trace here.
-            bus.read().await.publish(&payload);
+            bus_guard.publish(&payload);
         } else {
             return Err(RuntimeError::Unsupported("emit outside agent".into()));
         }
