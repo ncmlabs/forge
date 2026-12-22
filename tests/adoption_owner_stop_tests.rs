@@ -614,7 +614,7 @@ struct GatedMock {
 #[async_trait]
 impl LLMProvider for GatedMock {
     fn name(&self) -> &str {
-        &self.inner.name()
+        self.inner.name()
     }
 
     fn capabilities(&self) -> &ProviderCapabilities {
