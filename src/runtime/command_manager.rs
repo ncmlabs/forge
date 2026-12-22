@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout};
 use tokio::sync::{oneshot, Notify};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use uuid::Uuid;
 
 use crate::runtime::confidence::{ConfidentValue, Value};
@@ -72,6 +72,7 @@ pub struct CommandManager {
     /// Senders to request kill from the watcher task.
     kill_senders: HashMap<HandleId, oneshot::Sender<()>>,
     reader_aborts: HashMap<HandleId, Arc<Mutex<Vec<AbortHandle>>>>,
+    watchers: HashMap<HandleId, JoinHandle<()>>,
     owner: Option<RunOwner>,
 }
 
@@ -93,20 +94,35 @@ impl CommandManager {
             processes: HashMap::new(),
             kill_senders: HashMap::new(),
             reader_aborts: HashMap::new(),
+            watchers: HashMap::new(),
             owner: None,
         }
     }
 
-    pub fn with_owner(mut self, owner: RunOwner) -> Self {
+    pub fn set_owner(&mut self, owner: RunOwner) {
         self.owner = Some(owner);
+    }
+
+    pub fn with_owner(mut self, owner: RunOwner) -> Self {
+        self.set_owner(owner);
         self
     }
 
-    fn spawn_task<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static) {
+    pub fn take_watchers(&mut self) -> Vec<JoinHandle<()>> {
+        self.watchers
+            .drain()
+            .map(|(_handle, watcher)| watcher)
+            .collect()
+    }
+
+    fn spawn_task<T: Send + 'static>(
+        &self,
+        fut: impl Future<Output = T> + Send + 'static,
+    ) -> Option<JoinHandle<T>> {
         if let Some(ref owner) = self.owner {
-            let _ = owner.spawn_cleanup(fut);
+            owner.spawn_cleanup(fut)
         } else {
-            tokio::spawn(fut);
+            Some(tokio::spawn(fut))
         }
     }
 
@@ -131,6 +147,12 @@ impl CommandManager {
         timeout: Option<Duration>,
         tracer: Option<Tracer>,
     ) -> Result<HandleId, String> {
+        if self.owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
+            let _ = child.start_kill();
+            drop(child);
+            return Err("run stopped".to_string());
+        }
+
         let handle_id = Uuid::new_v4().to_string();
 
         // Take piped streams from the child
@@ -196,7 +218,7 @@ impl CommandManager {
         let timeout_dur = timeout;
         let handle_for_trace = handle_id.clone();
         let reader_aborts_for_wait = Arc::clone(&reader_aborts);
-        self.spawn_task(async move {
+        if let Some(watcher) = self.spawn_task(async move {
             let start = std::time::Instant::now();
 
             // Create a future that sleeps for the timeout duration, or never
@@ -242,8 +264,8 @@ impl CommandManager {
                         }
                         s.status = ProcessStatus::Cancelled;
                     }
-                    abort_readers(&reader_aborts_for_wait);
                     let _ = child.kill().await;
+                    abort_readers(&reader_aborts_for_wait);
                     false
                 }
                 _ = timeout_fut => {
@@ -255,8 +277,8 @@ impl CommandManager {
                         }
                         s.status = ProcessStatus::TimedOut;
                     }
-                    abort_readers(&reader_aborts_for_wait);
                     let _ = child.kill().await;
+                    abort_readers(&reader_aborts_for_wait);
                     false
                 }
             };
@@ -269,7 +291,9 @@ impl CommandManager {
                     start.elapsed().as_millis() as u64,
                 );
             }
-        });
+        }) {
+            self.watchers.insert(handle_id.clone(), watcher);
+        }
 
         Ok(handle_id)
     }
@@ -354,15 +378,11 @@ impl CommandManager {
             .processes
             .get(handle)
             .ok_or_else(|| format!("unknown command handle: {}", handle))?;
-        let running = {
+        {
             let s = state.lock().unwrap();
-            s.status == ProcessStatus::Running
-        };
-        if let Some(aborts) = self.reader_aborts.remove(handle) {
-            abort_readers(&aborts);
-        }
-        if !running {
-            return Ok(());
+            if s.status != ProcessStatus::Running {
+                return Ok(());
+            }
         }
 
         if let Some(tx) = self.kill_senders.remove(handle) {
@@ -389,9 +409,6 @@ impl CommandManager {
                 let _ = tx.send(());
             }
         }
-        for (_handle, aborts) in self.reader_aborts.drain() {
-            abort_readers(&aborts);
-        }
     }
 }
 
@@ -408,6 +425,7 @@ pub enum ForegroundError {
     Spawn(std::io::Error),
     Wait(std::io::Error),
     Timeout,
+    Stopped,
 }
 
 struct ChildGuard {
@@ -451,6 +469,9 @@ pub async fn run_foreground(
     timeout: Option<Duration>,
     owner: Option<&RunOwner>,
 ) -> Result<std::process::Output, ForegroundError> {
+    if owner.is_some_and(RunOwner::is_stopped) {
+        return Err(ForegroundError::Stopped);
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -544,6 +565,7 @@ mod tests {
     async fn spawn_and_wait(cmd: &str) -> (CommandManager, HandleId) {
         let mut mgr = CommandManager::new();
         let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
         command.arg("-c").arg(cmd);
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
@@ -645,41 +667,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn dropping_manager_kills_child_before_owner_stop_returns() {
-        use tokio::sync::RwLock;
-
-        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
-        use crate::runtime::task_owner::RunOwner;
-
-        let owner = RunOwner::new();
-        let mut mgr = CommandManager::new().with_owner(owner.clone());
-
-        let mut command = tokio::process::Command::new("sh");
-        command.arg("-c").arg("exec sleep 600");
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
-        let pid = child.id().expect("child pid") as i32;
-        let _handle = mgr
-            .spawn_background(child, "sh -c 'exec sleep 600'".to_string(), None, None)
-            .unwrap();
-        assert_eq!(owner.running(), 3);
-
-        drop(mgr);
-
-        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
-        let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
-        assert_eq!(outstanding, 0);
-        let result = unsafe { libc::kill(pid, 0) };
-        assert_eq!(result, -1, "child process {pid} still exists");
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
-
-    #[cfg(unix)]
     fn mkfifo(path: &std::path::Path) {
         let status = std::process::Command::new("mkfifo")
             .arg(path)
@@ -691,8 +678,20 @@ mod tests {
     #[cfg(unix)]
     fn pid_fifo_command(fifo: &std::path::Path) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("sh");
+        cmd.kill_on_drop(true);
         cmd.arg("-c")
             .arg(r#"echo $$ > "$1"; exec sleep 600"#)
+            .arg("sh")
+            .arg(fifo);
+        cmd
+    }
+
+    #[cfg(unix)]
+    fn grandchild_fifo_command(fifo: &std::path::Path) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.kill_on_drop(true);
+        cmd.arg("-c")
+            .arg(r#"sleep 600 </dev/null & echo $!; echo "$$ $!" > "$1"; exec sleep 600"#)
             .arg("sh")
             .arg(fifo);
         cmd
@@ -709,9 +708,242 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct KillPid(i32);
+
+    #[cfg(unix)]
+    impl Drop for KillPid {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    #[cfg(unix)]
+    async fn first_stdout_line(state: &Arc<Mutex<ProcessState>>) -> String {
+        loop {
+            let notify = {
+                let s = state.lock().unwrap();
+                if let Some(line) = s.stdout_buf.first() {
+                    return line.clone();
+                }
+                Arc::clone(&s.stdout_notify)
+            };
+            notify.notified().await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn yield_until(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..128 {
+            if done() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        done()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_manager_kills_child_before_owner_stop_returns() {
+        use tokio::sync::RwLock;
+
+        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        let mut mgr = CommandManager::new().with_owner(owner.clone());
+
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command.arg("-c").arg("exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("child pid") as i32;
+        let _handle = mgr
+            .spawn_background(child, "sh -c 'exec sleep 600'".to_string(), None, None)
+            .unwrap();
+        assert_eq!(owner.running(), 3);
+
+        drop(mgr);
+
+        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
+        let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
+        assert_eq!(outstanding, 0);
+        assert_process_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_background_refuses_after_owner_stopped() {
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        owner.seal();
+        let mut mgr = CommandManager::new().with_owner(owner.clone());
+
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command.arg("-c").arg("exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+
+        let err = mgr
+            .spawn_background(child, "stopped".to_string(), None, None)
+            .unwrap_err();
+        assert_eq!(err, "run stopped");
+        assert!(mgr.processes.is_empty());
+        assert!(mgr.kill_senders.is_empty());
+        assert!(mgr.watchers.is_empty());
+        assert_eq!(owner.running(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_foreground_refuses_after_owner_stopped() {
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        owner.seal();
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.kill_on_drop(true);
+        cmd.arg("-c").arg(r#"touch "$1""#).arg("sh").arg(&marker);
+
+        let err = run_foreground(cmd, None, Some(&owner)).await.unwrap_err();
+        assert!(matches!(err, ForegroundError::Stopped));
+        assert!(!marker.exists(), "stopped owner still spawned the command");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_command_keeps_last_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("wrote.fifo");
+        mkfifo(&fifo);
+        let mut mgr = CommandManager::new();
+
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(r#"echo ready; echo > "$1"; exec sleep 600"#)
+            .arg("sh")
+            .arg(&fifo);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let direct_pid = child.id().expect("child pid") as i32;
+        let handle = mgr
+            .spawn_background(child, "echo ready; sleep".to_string(), None, None)
+            .unwrap();
+
+        // Block the only runtime thread until the shell has written "ready" to
+        // the pipe, so the reader tasks cannot consume it before cancel.
+        let _ = std::fs::read_to_string(&fifo).unwrap();
+        mgr.cancel(&handle).unwrap();
+        let watchers = mgr.take_watchers();
+        for watcher in watchers {
+            watcher.await.expect("watcher should finish cleanly");
+        }
+
+        let output = mgr.output(&handle).unwrap();
+        let stdout = match &record_fields(&output)["stdout"].value {
+            Value::Text(stdout) => stdout.clone(),
+            other => panic!("expected stdout text, got {other:?}"),
+        };
+        assert!(
+            stdout.contains("ready"),
+            "cancelled command lost its last output: {stdout:?}"
+        );
+        assert_process_gone(direct_pid);
+        drop(mgr);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_all_then_awaiting_taken_watchers_reaps_child() {
+        let mut mgr = CommandManager::new();
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command.arg("-c").arg("exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("child pid") as i32;
+        let _handle = mgr
+            .spawn_background(child, "sleep".to_string(), None, None)
+            .unwrap();
+
+        mgr.shutdown_all();
+        let watchers = mgr.take_watchers();
+        assert_eq!(watchers.len(), 1);
+        for watcher in watchers {
+            watcher.await.expect("watcher should finish cleanly");
+        }
+        assert_process_gone(pid);
+        drop(mgr);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_owner_does_not_adopt_existing_tasks() {
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        let mut mgr = CommandManager::new();
+
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command.arg("-c").arg("exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let before_child = command.spawn().unwrap();
+        let before_pid = before_child.id().expect("child pid") as i32;
+        let before_handle = mgr
+            .spawn_background(before_child, "before owner".to_string(), None, None)
+            .unwrap();
+        assert_eq!(owner.running(), 0);
+
+        mgr.set_owner(owner.clone());
+        assert_eq!(owner.running(), 0);
+
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command.arg("-c").arg("exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let after_child = command.spawn().unwrap();
+        let after_pid = after_child.id().expect("child pid") as i32;
+        let after_handle = mgr
+            .spawn_background(after_child, "after owner".to_string(), None, None)
+            .unwrap();
+        assert_eq!(owner.running(), 3);
+
+        mgr.cancel(&before_handle).unwrap();
+        mgr.cancel(&after_handle).unwrap();
+        let watchers = mgr.take_watchers();
+        assert_eq!(watchers.len(), 2);
+        for watcher in watchers {
+            watcher.await.expect("watcher should finish cleanly");
+        }
+        assert!(
+            yield_until(|| owner.running() == 0).await,
+            "owner still has {} task(s)",
+            owner.running()
+        );
+        assert_process_gone(before_pid);
+        assert_process_gone(after_pid);
+        drop(mgr);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn run_foreground_captures_output_and_status() {
         let mut cmd = tokio::process::Command::new("sh");
+        cmd.kill_on_drop(true);
         cmd.arg("-c").arg("printf out; printf err >&2; exit 3");
         let output = run_foreground(cmd, None, None).await.unwrap();
         assert_eq!(output.status.code(), Some(3));
@@ -758,12 +990,15 @@ mod tests {
         let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
         let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
         assert_eq!(outstanding, 0);
+        assert_eq!(owner.running(), 0);
         assert_process_gone(pid);
     }
 
+    // Dropping the future kills and reaps the direct child, and the owner has
+    // no outstanding tasks after stop.
     #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_run_foreground_future_kills_child() {
+    async fn dropping_run_foreground_future_kills_and_reaps_direct_child() {
         use tokio::sync::RwLock;
 
         use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
@@ -805,45 +1040,20 @@ mod tests {
         let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
         let outstanding = owner.stop(&registry, None, Duration::from_secs(5)).await;
         assert_eq!(outstanding, 0);
+        assert_eq!(owner.running(), 0);
         assert_process_gone(pid);
     }
 
     #[cfg(unix)]
-    async fn first_stdout_line(state: &Arc<Mutex<ProcessState>>) -> String {
-        loop {
-            let notify = {
-                let s = state.lock().unwrap();
-                if let Some(line) = s.stdout_buf.first() {
-                    return line.clone();
-                }
-                Arc::clone(&s.stdout_notify)
-            };
-            notify.notified().await;
-        }
-    }
-
-    #[cfg(unix)]
-    fn grandchild_fifo_command(fifo: &std::path::Path) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(r#"sleep 600 </dev/null & echo $!; echo "$$ $!" > "$1"; exec sleep 600"#)
-            .arg("sh")
-            .arg(fifo);
-        cmd
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_manager_does_not_wait_for_grandchild_pipes() {
-        use tokio::sync::RwLock;
-
-        use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+    async fn dropping_manager_ends_readers_with_grandchild_pipes() {
         use crate::runtime::task_owner::RunOwner;
 
         let owner = RunOwner::new();
         let mut mgr = CommandManager::new().with_owner(owner.clone());
 
         let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
         command
             .arg("-c")
             .arg("sleep 600 </dev/null & echo $!; exec sleep 600");
@@ -861,17 +1071,61 @@ mod tests {
             .trim()
             .parse::<i32>()
             .unwrap();
+        let _leftover = KillPid(leftover_pid);
+        let watchers = mgr.take_watchers();
+        assert_eq!(watchers.len(), 1);
         drop(mgr);
 
-        let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
-        let stop_result = tokio::time::timeout(
-            Duration::from_secs(10),
-            owner.stop(&registry, None, Duration::from_secs(5)),
-        )
-        .await;
-        let _ = unsafe { libc::kill(leftover_pid, libc::SIGKILL) };
-        let outstanding = stop_result.expect("owner.stop exceeded test timeout");
-        assert_eq!(outstanding, 0);
+        for watcher in watchers {
+            watcher.await.expect("watcher should finish cleanly");
+        }
+        assert!(!owner.is_stopped());
+        assert!(
+            yield_until(|| owner.running() == 0).await,
+            "owner still has {} task(s)",
+            owner.running()
+        );
+        assert_process_gone(direct_pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_unowned_manager_ends_readers_with_grandchild_pipes() {
+        let mut mgr = CommandManager::new();
+
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg("sleep 600 </dev/null & echo $!; exec sleep 600");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let direct_pid = child.id().expect("child pid") as i32;
+        let handle = mgr
+            .spawn_background(child, "background with grandchild".to_string(), None, None)
+            .unwrap();
+
+        let state = Arc::clone(&mgr.processes[&handle]);
+        let leftover_pid = first_stdout_line(&state)
+            .await
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        let _leftover = KillPid(leftover_pid);
+        let reader_handles: Vec<AbortHandle> = mgr.reader_aborts[&handle].lock().unwrap().clone();
+        assert_eq!(reader_handles.len(), 2);
+        let watchers = mgr.take_watchers();
+        assert_eq!(watchers.len(), 1);
+        drop(mgr);
+
+        for watcher in watchers {
+            watcher.await.expect("watcher should finish cleanly");
+        }
+        assert!(
+            yield_until(|| reader_handles.iter().all(|handle| handle.is_finished())).await,
+            "reader tasks did not end after manager drop"
+        );
         assert_process_gone(direct_pid);
     }
 
@@ -899,6 +1153,7 @@ mod tests {
             pids = started => pids.unwrap(),
             res = &mut run => panic!("run_foreground returned early: {res:?}"),
         };
+        let _leftover = KillPid(leftover_pid);
         drop(run);
 
         let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
@@ -907,9 +1162,9 @@ mod tests {
             owner.stop(&registry, None, Duration::from_secs(5)),
         )
         .await;
-        let _ = unsafe { libc::kill(leftover_pid, libc::SIGKILL) };
         let outstanding = stop_result.expect("owner.stop exceeded test timeout");
         assert_eq!(outstanding, 0);
+        assert_eq!(owner.running(), 0);
         assert_process_gone(direct_pid);
     }
 }

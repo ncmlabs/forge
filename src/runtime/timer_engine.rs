@@ -79,8 +79,12 @@ impl TimerEngine {
         }
     }
 
-    pub fn with_owner(mut self, owner: RunOwner) -> Self {
+    pub fn set_owner(&mut self, owner: RunOwner) {
         self.owner = Some(owner);
+    }
+
+    pub fn with_owner(mut self, owner: RunOwner) -> Self {
+        self.set_owner(owner);
         self
     }
 
@@ -149,14 +153,12 @@ impl TimerEngine {
             return Err(TimerError::UnknownTimer(name.to_string()));
         }
 
-        if let Some(ref tracer) = self.tracer {
-            tracer.timer_cancelled(&self.agent_id, name);
-        }
-
+        let mut cancelled = false;
         if let Some(instances) = self.active.remove(name) {
             match context {
                 None => {
                     // Cancel all instances
+                    cancelled = !instances.is_empty();
                     for inst in instances {
                         let _ = inst.cancel_tx.send(());
                         inst.abort.abort();
@@ -166,6 +168,7 @@ impl TimerEngine {
                     let mut remaining = Vec::new();
                     for inst in instances {
                         if context_matches(&inst.context, ctx) {
+                            cancelled = true;
                             let _ = inst.cancel_tx.send(());
                             inst.abort.abort();
                         } else {
@@ -176,6 +179,11 @@ impl TimerEngine {
                         self.active.insert(name.to_string(), remaining);
                     }
                 }
+            }
+        }
+        if cancelled {
+            if let Some(ref tracer) = self.tracer {
+                tracer.timer_cancelled(&self.agent_id, name);
             }
         }
         Ok(())
@@ -294,14 +302,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn start_after_owner_stopped_starts_nothing() {
+    async fn start_after_owner_stopped_starts_and_cancels_nothing() {
         let owner = RunOwner::new();
         owner.seal();
+        let tracer = crate::tracer::Tracer::with_capture();
         let (fire_tx, mut fire_rx) = mpsc::channel::<TimerFired>(4);
-        let mut engine = TimerEngine::new("agent1", &[timer_field("timeout", 5)], fire_tx, None)
-            .with_owner(owner.clone());
+        let mut engine = TimerEngine::new(
+            "agent1",
+            &[timer_field("timeout", 5)],
+            fire_tx,
+            Some(tracer.clone()),
+        )
+        .with_owner(owner.clone());
 
         engine.start("timeout", None).unwrap();
+        engine.cancel("timeout", &None).unwrap();
+        assert_eq!(owner.running(), 0);
+        let events = tracer.captured_events();
+        assert!(
+            !events.iter().any(|event| event == "timer_started"),
+            "unexpected trace events: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| event == "timer_cancelled"),
+            "unexpected trace events: {events:?}"
+        );
+        tokio::time::advance(StdDuration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(fire_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_owner_tracks_only_new_timers() {
+        let owner = RunOwner::new();
+        let (fire_tx, mut fire_rx) = mpsc::channel::<TimerFired>(4);
+        let mut engine = TimerEngine::new("agent1", &[timer_field("timeout", 5)], fire_tx, None);
+
+        engine.start("timeout", None).unwrap();
+        assert_eq!(owner.running(), 0);
+
+        engine.set_owner(owner.clone());
+        assert_eq!(owner.running(), 0);
+
+        engine.start("timeout", None).unwrap();
+        assert_eq!(owner.running(), 1);
+
+        drop(engine);
+        for _ in 0..16 {
+            if owner.running() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         assert_eq!(owner.running(), 0);
         tokio::time::advance(StdDuration::from_secs(10)).await;
         tokio::task::yield_now().await;

@@ -260,6 +260,10 @@ impl SkillExecutor {
                             reason: e.to_string(),
                         }
                     }
+                    ForegroundError::Stopped => SkillError::ExecutionFailed {
+                        name: format!("{}.{}", skill.manifest.name, method),
+                        reason: "run stopped".to_string(),
+                    },
                 })?;
 
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -426,6 +430,7 @@ impl SkillExecutor {
                                 err.to_string()
                             }
                             ForegroundError::Timeout => "command timed out".to_string(),
+                            ForegroundError::Stopped => "run stopped".to_string(),
                         },
                     }
                 })?;
