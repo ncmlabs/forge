@@ -2,7 +2,8 @@
 // run owner. Every test uses MockProvider and explicit synchronisation only.
 //
 // Each test states whether it fails without the change it guards: see the
-// `// Guards:` line above each test.
+// `// Guards:` line above each test, which also states whether it fails without
+// the change it guards.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -266,6 +267,9 @@ system budgeted
 
 // Guards: budget stop through the system owner (owner.stop unregisters and
 // unsubscribes warded, unsupervised and detached agents).
+// Fails without this change: the system has no owner admission for warded,
+// unsupervised and detached work, so the owner state and bus-cleanup
+// assertions cannot hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn budget_stop_clears_warded_unsupervised_and_detached_work() {
     let (providers, mut events, release) = gated_providers();
@@ -343,6 +347,9 @@ system retrying
 
 // Guards: retry-limit stop through the system owner clears all owned work and
 // subscriptions.
+// Fails without this change: the warden's terminal path runs outside the
+// system owner and leaves the run's instances/subscriptions to separate waits
+// instead of the one owner stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_limit_stop_clears_warded_unsupervised_and_detached_work() {
     let (providers, mut events, release) = gated_providers();
@@ -378,6 +385,8 @@ async fn retry_limit_stop_clears_warded_unsupervised_and_detached_work() {
 
 // Guards: the start gate stays closed while the owner stops already-started
 // agents, so the first agent's `on start` handler never runs.
+// Fails without this change: the gate is dropped before the error returns, so
+// it reads as open and the first agent runs its handler (provider called).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_startup_stops_the_first_agent_before_it_runs_on_start() {
     let src = r#"use
@@ -464,6 +473,8 @@ system restarting
 
 // Guards: `on crash: restart` does not seal the owner and forgets the old
 // instance id; the restarted instance is owned and the old one is not.
+// Fails without this change: `stop_agents` leaves the old id owned, or the
+// restarted instance is never owned by the owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warden_restart_does_not_seal_the_owner() {
     let (providers, mut events, _release) = gated_providers();
@@ -509,6 +520,8 @@ async fn warden_restart_does_not_seal_the_owner() {
 }
 
 // Guards: normal completion leaves the owner open instead of sealing it.
+// Fails without this change: normal completion called the error teardown,
+// which seals the owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_completion_leaves_the_owner_not_stopped() {
     let src = r#"agent alpha
@@ -581,6 +594,8 @@ system blocked
 // Guards: a warden terminal path under a system seals and returns at once; the
 // system's single wait reports the synchronously blocked agent as outstanding
 // instead of adding a second STOP_JOIN_LIMIT wait.
+// Fails without this change: the warden waits STOP_JOIN_LIMIT first, so the
+// stop exceeds the system's single deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn terminal_warden_path_returns_at_once_and_reports_outstanding_task() {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
@@ -698,6 +713,8 @@ system cancelling
 
 // Guards: a cancelled join while the owner is stopped is not a crash; the
 // warden writes no `ward_action` trace and does not restart.
+// Fails without this change: the cancelled join is classified as Crash and
+// writes a `ward_action` trace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_join_during_stop_writes_no_ward_action_trace() {
     let (providers, mut events, _release) = gated_providers();
