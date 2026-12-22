@@ -176,19 +176,51 @@ fn spawn_refused() -> RuntimeError {
 /// Removes the worktree of a spawn that never handed it to a child process
 /// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
 /// whose `Drop` then owns the removal.
-struct WorktreeGuard(Option<String>);
+struct WorktreeGuard {
+    branch: Option<String>,
+    owner: Option<RunOwner>,
+}
 
 impl WorktreeGuard {
+    fn new(owner: Option<&RunOwner>) -> Self {
+        Self {
+            branch: None,
+            owner: owner.cloned(),
+        }
+    }
+
+    fn arm(&mut self, branch: String) {
+        self.branch = Some(branch);
+    }
+
     fn disarm(&mut self) {
-        self.0 = None;
+        self.branch = None;
     }
 }
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        if let Some(branch) = self.0.take() {
-            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        let Some(branch) = self.branch.take() else {
+            return;
+        };
+        // Decision 13: a stalled `git worktree remove` inside a `Drop` would
+        // block whoever drops this, so with an owner the removal is a blocking
+        // task the owner tracks and its stop waits for. Without one — a direct
+        // `exec_stmts` caller — there is nothing to track it, and the call that
+        // cannot take the task drops the closure without running it, so both
+        // fall back to removing inline, as before.
+        if let Some(owner) = self.owner.take() {
+            let for_task = branch.clone();
+            let admitted = owner
+                .spawn_cleanup_blocking(move || {
+                    let _ = crate::runtime::sandbox::remove_worktree(&for_task);
+                })
+                .is_some();
+            if admitted {
+                return;
+            }
         }
+        let _ = crate::runtime::sandbox::remove_worktree(&branch);
     }
 }
 
@@ -2064,7 +2096,7 @@ impl TaskExecutor {
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
                     let mut isolate_branch: Option<String> = None;
                     let mut isolate_dir: Option<std::path::PathBuf> = None;
-                    let mut worktree_guard = WorktreeGuard(None);
+                    let mut worktree_guard = WorktreeGuard::new(owner.as_ref());
 
                     for opt in &spawn.options {
                         match &opt.node {
@@ -2107,7 +2139,7 @@ impl TaskExecutor {
                                     .map_err(|e| {
                                         RuntimeError::FlowError(format!("isolate: {}", e))
                                     })?;
-                                worktree_guard = WorktreeGuard(Some(branch.clone()));
+                                worktree_guard.arm(branch.clone());
                                 isolate_branch = Some(branch);
                                 isolate_dir = Some(dir);
                             }
