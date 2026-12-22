@@ -19,7 +19,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
-use forge::runtime::executor::TaskExecutor;
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use forge::runtime::task_owner::RunOwner;
 use forge::tracer::Tracer;
@@ -170,6 +170,33 @@ fn main
 
 // ── #631: the run waits for a pool worker's child ────────────────────────────
 
+/// An agent pool with a fallback: a refused call must run neither.
+const AGENT_POOL_WITH_FALLBACK: &str = r#"use
+  llm.reason
+
+agent Worker
+  on run
+    result = reason "worker probe"
+    say "worker-ran"
+    give "worker answer"
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    say "fallback-ran"
+    give "fallback"
+
+pool workers
+  workers: Worker * 1
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = workers.send("run", "probe")
+  say result
+"#;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pool_worker_child_is_registered_and_the_run_waits_for_it() {
     let Harness {
@@ -222,4 +249,48 @@ async fn pool_worker_child_is_registered_and_the_run_waits_for_it() {
         "the body must have finished: {lines:?}"
     );
     assert_eq!(owner.running(), 0, "nothing the run owned is still running");
+}
+
+// ── Decision 15: a stopped run runs no worker and no fallback ────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sealed_owner_refuses_a_pool_call_before_any_worker_or_fallback() {
+    let Harness {
+        executor,
+        registry: _,
+        owner,
+        tracer: _,
+        calls,
+        entered: _,
+        release: _,
+    } = Harness::new(AGENT_POOL_WITH_FALLBACK, false, None);
+    owner.seal();
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a sealed owner must refuse the pool call");
+    assert!(
+        matches!(err, RuntimeError::PoolError(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("pool 'workers': refused, the run is stopping"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no worker may reach the provider"
+    );
+    let lines = executor.outputs();
+    assert!(
+        !lines.iter().any(|line| line == "worker-ran"),
+        "no worker may run: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == "fallback-ran"),
+        "the fallback must not run after a refusal: {lines:?}"
+    );
 }

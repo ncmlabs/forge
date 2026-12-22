@@ -159,6 +159,15 @@ impl PoolExecutor {
         event: &str,
         args: Vec<ConfidentValue>,
     ) -> Result<ConfidentValue, RuntimeError> {
+        // Decision 15: work arriving after the stop is refused on entry. The
+        // refusal is not a worker failure, so no fallback follows it.
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            return Err(self.refused());
+        }
         self.check_budget()?;
         let strategy_name = strategy_label(&self.decl.strategy.node);
         let start = tokio::time::Instant::now();
@@ -619,6 +628,14 @@ impl PoolExecutor {
         &self,
         args: &[ConfidentValue],
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        // Decision 15: a stopped run builds and runs no fallback either.
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            return Err(self.refused());
+        }
         self.check_budget()?;
         let Some(fallback_name) = self.decl.fallback.as_ref() else {
             return Ok(None);
