@@ -2896,7 +2896,7 @@ task watch_once
     else -> give "no output"
 ```
 
-Background `status()` and `output()` confidence follow the process outcome, like foreground `command`, at both record and field level: 0.9 when the process completed successfully, 0.3 when it failed, was cancelled or timed out, and 0.5 while it is still running.
+Background `status()` and `output()` confidence follow the process outcome, like foreground `command`, at both record and field level: 0.9 when the process completed successfully, 0.3 when it failed, was cancelled or timed out, and 0.5 while it is still running. A background `command` still running when `fn main` completes is ended with the run; a successful run waits for its cleanup (worktree removal, command reaping) before returning, and stop warnings count outstanding tasks and still-owned instances.
 
 ### Deterministic Gate (E150)
 
