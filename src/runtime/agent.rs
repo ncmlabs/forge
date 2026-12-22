@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::event_bus::{EventPayload, SharedEventBus};
+use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
 use crate::runtime::knowledge_store::{KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -1097,7 +1097,15 @@ impl AgentProcess {
     /// "schedules arrive as normal bus events" contract honest without
     /// forcing every agent author to write an explicit `subscribe` line
     /// alongside each `schedule` block (issue #332).
-    pub async fn with_event_bus(mut self, bus: SharedEventBus) -> Self {
+    pub async fn with_event_bus(self, bus: SharedEventBus) -> Self {
+        let mut bus_guard = bus.write().await;
+        self.subscribe_with_guard(&bus, &mut bus_guard)
+    }
+
+    /// Synchronous subscription body for callers already holding the bus write
+    /// guard (#613, #637). Registers the same subscriptions and inbox as
+    /// [`AgentProcess::with_event_bus`].
+    pub fn subscribe_with_guard(mut self, bus: &SharedEventBus, bus_guard: &mut EventBus) -> Self {
         let mut filters: HashMap<String, Vec<Option<Spanned<Expr>>>> = HashMap::new();
         for sub in &self.decl.subscriptions {
             filters
@@ -1139,31 +1147,28 @@ impl AgentProcess {
 
         let capacity = crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY;
         let (tx, rx) = mpsc::channel(capacity);
-        {
-            let mut bus_guard = bus.write().await;
-            // A previous instance of this agent may have died without running
-            // its shutdown path (warden abort, panic): forget its dead
-            // subscriptions before this instance registers (#576).
-            bus_guard.prune_closed();
-            for (event_name, name_filters) in &filters {
-                // The bus never evaluates filters — that is agent-side — so
-                // the registered one only feeds subscription introspection.
-                let bus_filter = name_filters.iter().flatten().next().cloned();
-                match self.instance_id {
-                    Some(instance_id) => bus_guard.subscribe_instance_into(
-                        event_name,
-                        &self.decl.name.node,
-                        instance_id,
-                        bus_filter,
-                        tx.clone(),
-                    ),
-                    None => bus_guard.subscribe_into(
-                        event_name,
-                        &self.decl.name.node,
-                        bus_filter,
-                        tx.clone(),
-                    ),
-                }
+        // A previous instance of this agent may have died without running
+        // its shutdown path (warden abort, panic): forget its dead
+        // subscriptions before this instance registers (#576).
+        bus_guard.prune_closed();
+        for (event_name, name_filters) in &filters {
+            // The bus never evaluates filters — that is agent-side — so
+            // the registered one only feeds subscription introspection.
+            let bus_filter = name_filters.iter().flatten().next().cloned();
+            match self.instance_id {
+                Some(instance_id) => bus_guard.subscribe_instance_into(
+                    event_name,
+                    &self.decl.name.node,
+                    instance_id,
+                    bus_filter,
+                    tx.clone(),
+                ),
+                None => bus_guard.subscribe_into(
+                    event_name,
+                    &self.decl.name.node,
+                    bus_filter,
+                    tx.clone(),
+                ),
             }
         }
         // Every live sender belongs to the bus now: dropping ours lets the
@@ -1171,7 +1176,7 @@ impl AgentProcess {
         drop(tx);
 
         self.event_bus = Some(bus.clone());
-        self.executor = self.executor.clone().with_event_bus(bus);
+        self.executor = self.executor.clone().with_event_bus(bus.clone());
         self.event_inbox = Some(rx);
         self.event_filters = filters;
         self
