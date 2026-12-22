@@ -16,6 +16,7 @@ use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
 use crate::runtime::knowledge_store::{KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::timer_engine::{TimerEngine, TimerFired};
 use crate::tracer::Tracer;
 
@@ -429,6 +430,14 @@ pub struct AgentProcess {
     startup_error: Option<RuntimeError>,
     /// Live identity held in shared storage while this agent is alive (#601).
     live_claim: Option<LiveStateClaim>,
+    /// Run owner that tracks blocking cleanup work for this agent (#613, #637).
+    run_owner: Option<RunOwner>,
+}
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        self.cleanup_resources();
+    }
 }
 
 impl AgentProcess {
@@ -648,6 +657,7 @@ impl AgentProcess {
             start_gate: None,
             startup_error,
             live_claim: None,
+            run_owner: None,
         }
     }
 
@@ -735,14 +745,14 @@ impl AgentProcess {
     /// observable.
     pub fn with_shared_output(mut self, output: Arc<Mutex<Vec<String>>>) -> Self {
         self.shared_output = Some(output.clone());
-        self.executor = self.executor.with_shared_output(output);
+        self.executor = self.executor.clone().with_shared_output(output);
         self
     }
 
     /// Inherit the spawning parent's `say` echo setting (#475) so a child
     /// agent never writes to stdout under `forge run --json`.
     pub fn with_stdout_echo(mut self, echo: bool) -> Self {
-        self.executor = self.executor.with_stdout_echo(echo);
+        self.executor = self.executor.clone().with_stdout_echo(echo);
         self
     }
 
@@ -751,13 +761,13 @@ impl AgentProcess {
         mut self,
         tracker: Option<crate::llm::cost_tracker::CostTracker>,
     ) -> Self {
-        self.executor = self.executor.with_cost_tracker_opt(tracker);
+        self.executor = self.executor.clone().with_cost_tracker_opt(tracker);
         self
     }
 
     /// Set working directory for sandbox isolation (issue #194).
     pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
-        self.executor = self.executor.with_working_dir(dir);
+        self.executor = self.executor.clone().with_working_dir(dir);
         self
     }
 
@@ -766,13 +776,19 @@ impl AgentProcess {
         mut self,
         skill_exec: std::sync::Arc<crate::runtime::skill_executor::SkillExecutor>,
     ) -> Self {
-        self.executor = self.executor.with_skill_executor(skill_exec);
+        self.executor = self.executor.clone().with_skill_executor(skill_exec);
         self
     }
 
     /// Set worktree branch name for cleanup on agent exit (issue #194).
     pub fn with_worktree_branch(mut self, branch: String) -> Self {
         self.worktree_branch = Some(branch);
+        self
+    }
+
+    /// Attach the run owner that tracks blocking cleanup tasks (#613, #637).
+    pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.run_owner = Some(owner);
         self
     }
 
@@ -1133,7 +1149,7 @@ impl AgentProcess {
         drop(tx);
 
         self.event_bus = Some(bus.clone());
-        self.executor = self.executor.with_event_bus(bus);
+        self.executor = self.executor.clone().with_event_bus(bus);
         self.event_inbox = Some(rx);
         self.event_filters = filters;
         self
@@ -1150,7 +1166,18 @@ impl AgentProcess {
             mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
         }
         if let Some(branch) = self.worktree_branch.take() {
-            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+            let mut scheduled = false;
+            if let Some(owner) = self.run_owner.as_ref() {
+                let branch_for_task = branch.clone();
+                scheduled = owner
+                    .spawn_cleanup_blocking(move || {
+                        let _ = crate::runtime::sandbox::remove_worktree(&branch_for_task);
+                    })
+                    .is_some();
+            }
+            if !scheduled {
+                let _ = crate::runtime::sandbox::remove_worktree(&branch);
+            }
         }
     }
 

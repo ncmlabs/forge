@@ -3,13 +3,23 @@
 // Verifies that timers, background commands, worktrees and shutdown traces are
 // cleaned up on every agent exit path.
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration as StdDuration;
 
+use async_trait::async_trait;
 use forge::ast::*;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+};
 use forge::runtime::agent::AgentProcess;
+use forge::runtime::event_bus::EventBus;
+use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::task_owner::RunOwner;
 use forge::tracer::Tracer;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -171,4 +181,227 @@ async fn error_in_on_start_cancels_timers() {
     );
 
     assert_no_timer_fired(&mut agent).await;
+}
+
+// ── Step 2: Drop cleanup and RunOwner integration ────────────────────────────
+
+struct GatedProvider {
+    inner: MockProvider,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LLMProvider for GatedProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let release = self.release.lock().await.take();
+        if let Some(rx) = release {
+            let _ = rx.await;
+        }
+        self.inner.complete(request).await
+    }
+}
+
+fn gated_registry() -> (
+    Arc<ProviderRegistry>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let provider = GatedProvider {
+        inner: MockProvider::new("mock").with_default("released"),
+        entered: Mutex::new(Some(entered_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    };
+    (
+        mock_registry_with(Arc::new(provider)),
+        entered_rx,
+        release_tx,
+    )
+}
+
+fn reason_say(text: &str) -> Spanned<Stmt> {
+    spanned(Stmt::Say(spanned(Expr::Reason(ReasonExpr {
+        prompt: Box::new(spanned(Expr::Template(vec![spanned(TemplatePart::Text(
+            text.to_string(),
+        ))]))),
+        phase: None,
+    }))))
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_mid_handler_cancels_timers() {
+    let (registry, entered_rx, _release_tx) = gated_registry();
+    let tracer = Tracer::with_capture();
+    let decl = agent_with_handlers(
+        "blocked",
+        vec![timer_field("timeout", 5)],
+        vec![start_handler(vec![
+            start_timer("timeout"),
+            reason_say("hold"),
+        ])],
+    );
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        registry,
+        Some(tracer.clone()),
+        empty_program(),
+        None,
+        None,
+        None,
+    );
+
+    let handle = tokio::spawn(async move { agent.run().await });
+    entered_rx
+        .await
+        .expect("handler never reached the gated provider");
+    assert!(
+        timer_started(&tracer, "blocked", "timeout"),
+        "the timer never started before the abort"
+    );
+
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    for _ in 0..100 {
+        if metrics.num_alive_tasks() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        metrics.num_alive_tasks(),
+        0,
+        "timer task survived the agent abort"
+    );
+}
+
+static CWD_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+struct TempRepo {
+    path: PathBuf,
+    old_cwd: PathBuf,
+    _lock: MutexGuard<'static, ()>,
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+impl TempRepo {
+    fn new() -> Self {
+        let lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_cwd = std::env::current_dir().expect("current directory");
+        let id = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
+        let raw =
+            std::env::temp_dir().join(format!("forge-agent-cleanup-{}-{}", std::process::id(), id));
+        std::fs::create_dir_all(&raw).expect("create temp repo dir");
+        let path = std::fs::canonicalize(&raw).expect("canonicalize temp repo dir");
+        std::env::set_current_dir(&path).expect("enter temp repo dir");
+        let repo = Self {
+            path,
+            old_cwd,
+            _lock: lock,
+        };
+        run_git(&repo.path, &["init", "-q"]);
+        run_git(
+            &repo.path,
+            &["config", "user.email", "forge-test@example.invalid"],
+        );
+        run_git(&repo.path, &["config", "user.name", "forge test"]);
+        std::fs::write(repo.path.join("seed.txt"), "seed\n").expect("write seed file");
+        run_git(&repo.path, &["add", "seed.txt"]);
+        run_git(&repo.path, &["commit", "-q", "-m", "seed"]);
+        repo
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.old_cwd);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
+    let repo = TempRepo::new();
+    let branch = format!("feature/cleanup-{}", std::process::id());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch).expect("create worktree");
+    assert!(worktree.exists());
+
+    let (registry, entered_rx, _release_tx) = gated_registry();
+    let owner = RunOwner::new();
+    let mut decl = agent_with_handlers(
+        "worker",
+        vec![],
+        vec![start_handler(vec![reason_say("hold")])],
+    );
+    decl.subscriptions = vec![spanned(SubscribeDecl {
+        event_name: spanned("Ping".into()),
+        filter: None,
+    })];
+    let bus = EventBus::new_shared(None);
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        registry,
+        None,
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_worktree_branch(branch)
+    .with_run_owner(owner.clone())
+    .with_event_bus(bus.clone())
+    .await;
+
+    let instance_registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let handle = owner
+        .try_spawn(async move { agent.run().await })
+        .expect("agent task admitted");
+    entered_rx
+        .await
+        .expect("handler never reached the gated provider");
+
+    let outstanding = owner
+        .stop(&instance_registry, None, StdDuration::from_secs(5))
+        .await;
+    assert_eq!(outstanding, 0, "owner reported outstanding tasks");
+    assert!(
+        !worktree.exists(),
+        "worktree survived owner.stop() returning 0"
+    );
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    drop(repo);
 }
