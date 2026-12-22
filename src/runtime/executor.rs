@@ -1248,13 +1248,36 @@ impl TaskExecutor {
         if let Some(ref mgr) = self.command_manager {
             mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
         }
+        // One deadline for the whole stop (#639 decision 3). Sealing first is
+        // what makes it reachable: a creator parked in admission holds the
+        // registry write guard while it waits for the bus, and only the seal —
+        // synchronous, and it aborts the owner's tasks — releases that guard.
+        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
+        owner.seal();
         // Abort every tracked descendant before the owner waits: the handles are
         // dropped here, so the wait below never depends on the registry lock and
-        // the owner's tracked tasks are the single bounded wait.
-        drop(registry.write().await.abort_detached());
-        owner
-            .stop(registry, self.event_bus.as_ref(), DETACHED_STOP_LIMIT)
+        // the owner's tracked tasks are the single bounded wait. The registry is
+        // only swept if it can be taken inside the deadline; the owner's wait
+        // below covers what is left either way.
+        if let Ok(mut registry) = tokio::time::timeout_at(deadline, registry.write()).await {
+            drop(registry.abort_detached());
+        }
+        let outstanding = owner
+            .stop(
+                registry,
+                self.event_bus.as_ref(),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
             .await;
+        // Decision 3: work that has not ended is reported, never presented as
+        // stopped. A task inside a synchronous call cannot be aborted, so the
+        // stop is bounded and this is the honest record of what it left.
+        if outstanding > 0 {
+            eprintln!(
+                "warning: run stopped with {} task(s) still outstanding",
+                outstanding
+            );
+        }
     }
 
     fn provider_error_to_runtime(error: crate::llm::ProviderError) -> RuntimeError {
