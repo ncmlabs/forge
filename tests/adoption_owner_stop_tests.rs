@@ -244,6 +244,160 @@ async fn wake_created_budget_error_stops_run_with_no_owned_instance_or_subscript
     );
 }
 
+// ── (3) a wake-created handler is cancelled by an outside terminal error ────
+
+const WAKE_CANCELLED_SRC: &str = r#"use
+  llm.reason
+
+event Wake
+  n: Number
+
+agent worker
+  subscribe Wake
+  on Wake(n: Number)
+    result = reason "wake gated call"
+    say "wake-result"
+    retire
+
+agent bomb
+  on start
+    result = reason "bomb start gate"
+    say result
+
+system wake_cancel_owner
+  use
+    b: bomb
+"#;
+
+struct DropSignal {
+    tx: mpsc::UnboundedSender<()>,
+    armed: bool,
+}
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.tx.send(());
+        }
+    }
+}
+
+struct WakeDropProvider {
+    inner: MockProvider,
+    entered: mpsc::UnboundedSender<String>,
+    dropped: mpsc::UnboundedSender<()>,
+    bomb_gate: Arc<Notify>,
+    wake_release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for WakeDropProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let prompt = req.prompt.clone();
+        let _ = self.entered.send(prompt.clone());
+        if prompt.contains("wake gated call") {
+            let mut signal = DropSignal {
+                tx: self.dropped.clone(),
+                armed: true,
+            };
+            self.wake_release.notified().await;
+            signal.armed = false;
+        } else {
+            assert!(
+                prompt.contains("bomb start gate"),
+                "unexpected prompt: {prompt}"
+            );
+            self.bomb_gate.notified().await;
+        }
+        self.inner.complete(req).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_terminal_error_drops_held_wake_handler_before_run_returns() {
+    let program = parse_program(WAKE_CANCELLED_SRC);
+    let system = system_decl(&program);
+    let tracer = Tracer::with_capture();
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel();
+    let bomb_gate = Arc::new(Notify::new());
+    let wake_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(WakeDropProvider {
+            inner: MockProvider::new("mock").with_cost(Some(2.0), Some(2.0)),
+            entered: entered_tx,
+            dropped: dropped_tx,
+            bomb_gate: bomb_gate.clone(),
+            wake_release: wake_release.clone(),
+        }),
+    );
+    let providers = Arc::new(providers);
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let runtime = SystemRuntime::new(
+        &system,
+        &program,
+        providers.clone(),
+        Some(tracer.clone()),
+        None,
+    )
+    .expect("system builds")
+    .with_run_record(
+        Arc::new(Mutex::new(Vec::new())),
+        false,
+        Some(tracker.clone()),
+    );
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let owner = runtime.run_owner().clone();
+    let blueprint = blueprint_from(&program, "worker", providers, &tracer);
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(HashMap::from([("w".to_string(), blueprint)])),
+            registry.clone(),
+            bus.clone(),
+            None,
+            None,
+        )
+        .with_run_owner(owner.clone())
+        .with_cost_tracker(tracker),
+    );
+
+    let system_task = tokio::spawn(async move { runtime.start().await });
+    recv_prompt(&mut entered_rx, "bomb start gate").await;
+
+    let handle = lifecycle
+        .rehydrate_or_spawn("w")
+        .await
+        .expect("wake creates worker");
+    assert_eq!(publish(&bus, "Wake").await, 1);
+    recv_prompt(&mut entered_rx, "wake gated call").await;
+
+    bomb_gate.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), system_task)
+        .await
+        .expect("system returns after the outside terminal error")
+        .expect("system join")
+        .expect_err("bomb budget error must fail the run");
+    assert!(matches!(result, RuntimeError::BudgetExceeded { .. }));
+    assert!(
+        dropped_rx.try_recv().is_ok(),
+        "the held wake handler future must be dropped before the run returns"
+    );
+    assert!(registry.read().await.get(&handle.instance_id).is_none());
+    assert_eq!(bus.read().await.subscriber_count("Wake"), 0);
+    drop(wake_release);
+}
+
 // ── (3) late schedule fires publish nothing ─────────────────────────────────
 
 const WAKE_AGENT_SRC: &str = r#"event WakeDue
