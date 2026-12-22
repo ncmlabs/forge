@@ -32,7 +32,7 @@ use crate::runtime::wake_service::{
 use crate::runtime::warded::{AgentBlueprint, SharedWardenSnapshots, WardedRuntime};
 use crate::tracer::Tracer;
 
-/// Bound for each join while stopping remaining system work on a terminal error.
+/// Bound for the whole stop of remaining system work on a terminal error.
 const SHUTDOWN_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 type WardedHandle = (
