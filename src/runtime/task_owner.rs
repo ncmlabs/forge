@@ -248,17 +248,18 @@ impl RunOwner {
         self.spawn_async(fut, false)
     }
 
+    /// Spawn `fut` into `set` under this owner's admission. `None` means the
+    /// owner refused it; `Some` carries the spawned task's id, so the caller
+    /// can attribute a join error to the work it spawned.
     pub fn try_spawn_in_set<T: Send + 'static>(
         &self,
         set: &mut JoinSet<T>,
         fut: impl Future<Output = T> + Send + 'static,
-    ) -> bool {
-        let Some(id) = self.reserve_task(false) else {
-            return false;
-        };
+    ) -> Option<tokio::task::Id> {
+        let id = self.reserve_task(false)?;
         if tokio::runtime::Handle::try_current().is_err() {
             self.cancel_reservation(id);
-            return false;
+            return None;
         }
         let guard = TaskGuard {
             inner: Arc::clone(&self.inner),
@@ -269,8 +270,9 @@ impl RunOwner {
             _guard: guard,
         };
         let abort = set.spawn(tracked);
+        let task_id = abort.id();
         self.finish_spawn(id, abort, true);
-        true
+        Some(task_id)
     }
 
     pub fn spawn_cleanup<T: Send + 'static>(
@@ -420,7 +422,7 @@ mod tests {
     async fn set_task_completes_and_leaves_owner_empty() {
         let owner = RunOwner::new();
         let mut set = JoinSet::new();
-        assert!(owner.try_spawn_in_set(&mut set, async { 11 }));
+        assert!(owner.try_spawn_in_set(&mut set, async { 11 }).is_some());
         assert_eq!(owner.running(), 1);
         assert_eq!(set.join_next().await.unwrap().unwrap(), 11);
         assert_eq!(owner.running(), 0);
@@ -433,9 +435,11 @@ mod tests {
         let polled = Arc::new(AtomicBool::new(false));
         let polled_in_task = polled.clone();
         let mut set = JoinSet::new();
-        let admitted = owner.try_spawn_in_set(&mut set, async move {
-            polled_in_task.store(true, Ordering::SeqCst);
-        });
+        let admitted = owner
+            .try_spawn_in_set(&mut set, async move {
+                polled_in_task.store(true, Ordering::SeqCst);
+            })
+            .is_some();
         assert!(!admitted);
         tokio::task::yield_now().await;
         assert!(!polled.load(Ordering::SeqCst));
@@ -656,9 +660,11 @@ mod tests {
                 })
                 .is_none();
             let mut set = JoinSet::new();
-            let set_refused = !owner.try_spawn_in_set(&mut set, async move {
-                ran_set.store(true, Ordering::SeqCst);
-            });
+            let set_refused = owner
+                .try_spawn_in_set(&mut set, async move {
+                    ran_set.store(true, Ordering::SeqCst);
+                })
+                .is_none();
             let cleanup_refused = owner
                 .spawn_cleanup(async move {
                     ran_cleanup.store(true, Ordering::SeqCst);

@@ -382,7 +382,7 @@ impl PoolExecutor {
         fut: impl std::future::Future<Output = T> + Send + 'static,
     ) -> bool {
         match self.run_owner.as_ref() {
-            Some(owner) => owner.try_spawn_in_set(join_set, fut),
+            Some(owner) => owner.try_spawn_in_set(join_set, fut).is_some(),
             None => {
                 join_set.spawn(fut);
                 true
