@@ -2786,6 +2786,104 @@ async fn terminal_stage_error_does_not_add_a_second_deadline() {
     }
 }
 
+/// Both stages park in their provider call until the owner is sealed.
+const FN_FLOW_STOPPED_WAVE: &str = r#"use
+  llm.reason
+
+flow stopwave
+  gives Text
+
+  stage first
+    give reason "first probe"
+
+  stage second
+    give reason "second probe"
+
+fn main
+  say stopwave()
+"#;
+
+struct BothHeldProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for BothHeldProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let _ = self.started.send(req.prompt);
+        self.release.notified().await;
+        Ok(response(&self.name, "should not complete", 0.0))
+    }
+}
+
+/// Guards: a wave whose stages were all cancelled by the stop is a refusal, not
+/// an empty success.
+/// Fails without this change: no failure is recorded and the flow returns `Ok`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wave_cancelled_by_a_stop_returns_the_refusal() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(BothHeldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            release,
+        }),
+    );
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_FLOW_STOPPED_WAVE),
+        Arc::new(providers),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach the provider");
+                seen.insert(label);
+            }
+            owner.seal();
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the stopped wave must end the run");
+
+    let err = outcome.expect_err("a stopped wave must be refused, not succeed");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref msg) if msg == "flow refused: the run is stopping"),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        executor.outputs().is_empty(),
+        "the refused wave published a result: {:?}",
+        executor.outputs()
+    );
+}
+
 /// A one-stage wave checks the owner too: after the stop, the flow refuses and
 /// the stage's provider is never called.
 const FN_FLOW_ONE_STAGE: &str = r#"use

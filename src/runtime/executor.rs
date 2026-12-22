@@ -4402,6 +4402,13 @@ impl TaskExecutor {
                 if let Some((_, error)) = failure {
                     return Err(error);
                 }
+                // A wave whose stages were all cancelled by a stop must not
+                // look like an empty success (#650).
+                if self.run_owner().is_some_and(|owner| owner.is_stopped()) {
+                    return Err(RuntimeError::FlowError(
+                        "flow refused: the run is stopping".into(),
+                    ));
+                }
                 results.sort_by_key(|(index, _)| *index);
                 for (index, (bindings, give_val)) in results {
                     if let Some(gv) = give_val {
