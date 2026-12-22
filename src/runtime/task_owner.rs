@@ -298,6 +298,11 @@ impl RunOwner {
         lock_inner(&self.inner).tasks.len()
     }
 
+    /// Number of tracked cleanup tasks still running.
+    pub fn cleanup_running(&self) -> usize {
+        lock_inner(&self.inner).cleanup_ids.len()
+    }
+
     pub async fn stop(
         &self,
         registry: &SharedInstanceRegistry,
@@ -995,6 +1000,29 @@ mod tests {
         let _ = release_tx.send(());
         assert_eq!(stop_fut.await, 0);
         assert_eq!(tokio::time::Instant::now(), start);
+    }
+
+    #[tokio::test]
+    async fn cleanup_running_counts_only_cleanup_tasks() {
+        let owner = RunOwner::new();
+        let normal = owner.try_spawn(async { 1 }).expect("admitted");
+        assert_eq!(owner.cleanup_running(), 0);
+        assert_eq!(normal.await.unwrap(), 1);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let cleanup = owner
+            .spawn_cleanup(async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+            })
+            .expect("cleanup admitted");
+        started_rx.await.unwrap();
+        assert_eq!(owner.cleanup_running(), 1);
+
+        let _ = release_tx.send(());
+        cleanup.await.unwrap();
+        assert_eq!(owner.cleanup_running(), 0);
     }
 
     #[test]
