@@ -313,18 +313,7 @@ impl PoolExecutor {
         for _ in 0..self.worker_count {
             match &self.worker_kind {
                 WorkerKind::Task(task_decl) => {
-                    let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
-                        crate::runtime::command_manager::CommandManager::new(),
-                    ));
-                    let executor = TaskExecutor::new(
-                        self.program.clone(),
-                        self.providers.clone(),
-                        self.tracer.clone(),
-                    )
-                    .with_command_manager(cmd_mgr)
-                    .with_shared_output(self.output.clone())
-                    .with_stdout_echo(self.stdout_echo)
-                    .with_cost_tracker_opt(self.cost_tracker.clone());
+                    let executor = self.task_executor();
                     let decl = task_decl.clone();
                     let args = args.to_vec();
                     join_set.spawn(async move { executor.call_task(&decl, args).await });
@@ -358,6 +347,35 @@ impl PoolExecutor {
                 }
             }
         }
+    }
+
+    /// The executor a pool task runs under: the run's registry and owner when
+    /// the pool inherited them, with a command manager that stops with the run
+    /// (#631). The worker and the fallback share it unchanged.
+    fn task_executor(&self) -> TaskExecutor {
+        let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::runtime::command_manager::CommandManager::new(),
+        ));
+        let mut executor = TaskExecutor::new(
+            self.program.clone(),
+            self.providers.clone(),
+            self.tracer.clone(),
+        )
+        .with_command_manager(cmd_mgr.clone())
+        .with_shared_output(self.output.clone())
+        .with_stdout_echo(self.stdout_echo)
+        .with_cost_tracker_opt(self.cost_tracker.clone());
+        if let Some(ref registry) = self.instance_registry {
+            executor = executor.with_instance_registry(registry.clone());
+        }
+        if let Some(ref owner) = self.run_owner {
+            cmd_mgr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_owner(owner.clone());
+            executor = executor.with_run_owner(owner.clone());
+        }
+        executor
     }
 
     // ── Strategy dispatch ────────────────────────────────────────────────────
@@ -559,18 +577,7 @@ impl PoolExecutor {
         let Some(fallback_name) = self.decl.fallback.as_ref() else {
             return Ok(None);
         };
-        let cmd_mgr = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::runtime::command_manager::CommandManager::new(),
-        ));
-        let executor = TaskExecutor::new(
-            self.program.clone(),
-            self.providers.clone(),
-            self.tracer.clone(),
-        )
-        .with_command_manager(cmd_mgr)
-        .with_shared_output(self.output.clone())
-        .with_stdout_echo(self.stdout_echo)
-        .with_cost_tracker_opt(self.cost_tracker.clone());
+        let executor = self.task_executor();
 
         // Look up the fallback as a task
         let Some(task) = self.program.items.iter().find_map(|item| match &item.node {
