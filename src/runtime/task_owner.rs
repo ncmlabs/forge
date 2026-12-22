@@ -479,4 +479,75 @@ mod tests {
         let _ = release_tx.send(());
         let _ = handle.await;
     }
+
+    #[tokio::test]
+    async fn stopping_one_owner_leaves_another_owner_running() {
+        use crate::runtime::event_bus::{EventBus, EventPayload};
+        use crate::runtime::instance_registry::InstanceRegistry;
+
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let bus = EventBus::new_shared(None);
+        let first = RunOwner::new();
+        let second = RunOwner::new();
+
+        let first_id = registry.write().await.register("first_agent", None);
+        let second_id = registry.write().await.register("second_agent", None);
+        assert!(first.own_instance(first_id));
+        assert!(second.own_instance(second_id));
+
+        let (second_sub_tx, mut second_sub_rx) = tokio::sync::mpsc::channel(4);
+        bus.write().await.subscribe_instance_into(
+            "Ping",
+            "second_agent",
+            second_id,
+            None,
+            second_sub_tx,
+        );
+
+        let _first_task = first
+            .try_spawn(std::future::pending::<()>())
+            .expect("admitted");
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let second_task = second
+            .try_spawn(async move {
+                let _ = release_rx.await;
+                5
+            })
+            .expect("admitted");
+        assert_eq!(second.running(), 1);
+
+        let outstanding = first
+            .stop(&registry, Some(&bus), Duration::from_secs(1))
+            .await;
+        assert_eq!(outstanding, 0);
+
+        assert_eq!(second.admission(), Admission::Open);
+        assert!(!second.is_stopped());
+        {
+            let reg = registry.read().await;
+            assert!(reg.get(&first_id).is_none());
+            assert!(reg.get(&second_id).is_some());
+        }
+        assert_eq!(second.running(), 1);
+        assert!(!second_task.is_finished());
+
+        let extra = second
+            .try_spawn(async { 9 })
+            .expect("second owner can still spawn");
+        assert_eq!(extra.await.unwrap(), 9);
+
+        let payload = EventPayload {
+            event_name: "Ping".to_string(),
+            args: vec![],
+            source_agent: "source".to_string(),
+            fields: HashMap::new(),
+        };
+        assert_eq!(bus.read().await.publish(&payload), 1);
+        assert!(second_sub_rx.recv().await.is_some());
+
+        let _ = release_tx.send(());
+        assert_eq!(second_task.await.unwrap(), 5);
+        assert_eq!(second.running(), 0);
+    }
 }
