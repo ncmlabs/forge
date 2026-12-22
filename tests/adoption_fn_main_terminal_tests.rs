@@ -1957,6 +1957,105 @@ async fn an_option_that_fails_after_worktree_creation_leaves_no_worktree() {
     );
 }
 
+/// Guards: normal completion of a `fn main` waits for the owner's cleanup task
+/// that removes a detached agent's worktree, so `run()` returns with the
+/// directory already gone and no cleanup task still running.
+/// Fails without this change: the idle predicate becomes true while an owner
+/// cleanup task is still running, so `run()` returns and `cleanup_running()` is
+/// non-zero.
+const FN_MAIN_NORMAL_WORKTREE: &str = r#"agent child
+  on start
+    say "child-done"
+
+agent parent
+  on start
+    spawn child as "c"
+      isolate worktree "feature/650-normal-cleanup"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn normal_completion_waits_for_worktree_cleanup() {
+    let repo = TempRepo::new();
+    let branch = "feature/650-normal-cleanup";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(
+        !worktree.exists(),
+        "the worktree must not exist before the run"
+    );
+    let tracer = Tracer::with_capture();
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    let (started_tx, mut started_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let cleanup = owner
+        .spawn_cleanup({
+            let release = release.clone();
+            async move {
+                started_tx.send(()).await.expect("signal cleanup start");
+                release.notified().await;
+            }
+        })
+        .expect("cleanup admitted");
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_NORMAL_WORKTREE),
+        pop_providers(),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry.clone())
+    .with_run_owner(owner.clone());
+    let runner = executor.clone();
+    let run_task = tokio::spawn(async move { runner.run().await });
+
+    started_rx.recv().await.expect("cleanup started");
+    wait_for_say(&tracer, "main-finished").await;
+    wait_for_say(&tracer, "child-done").await;
+    while worktree.exists() {
+        tokio::task::yield_now().await;
+    }
+    loop {
+        let idle = registry.write().await.detached_running() == 0;
+        if idle {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    // All other work is done; advance past the monitor's poll interval. Without
+    // the cleanup check the run returns here while the cleanup task is held.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !run_task.is_finished(),
+        "run() returned while owner cleanup was still running"
+    );
+
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("normal completion timed out")
+        .expect("run task must not panic");
+    assert!(result.is_ok(), "normal fn main run failed: {result:?}");
+    cleanup.await.expect("cleanup task must finish");
+    assert_eq!(
+        owner.cleanup_running(),
+        0,
+        "run() must not return while owner cleanup is still running"
+    );
+    assert!(
+        !worktree.exists(),
+        "run() returned before removing {}",
+        worktree.display()
+    );
+}
+
 // ── foreground commands die with the run (#639) ──────────────────────────────
 
 /// Kills a `sleep` a failing test would otherwise leave behind.

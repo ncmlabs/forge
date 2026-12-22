@@ -1476,7 +1476,9 @@ impl TaskExecutor {
                         return Err(e);
                     }
                     let mut reg = registry.write().await;
-                    let idle = reg.detached_running() == 0 && !reg.has_finished_detached();
+                    let idle = reg.detached_running() == 0
+                        && !reg.has_finished_detached()
+                        && owner.cleanup_running() == 0;
                     drop(reg);
                     if idle {
                         break;
