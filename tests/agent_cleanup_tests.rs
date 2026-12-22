@@ -808,11 +808,14 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
     .expect("fifo read task");
     let pid: i32 = pid_text.trim().parse().expect("sleep pid");
     let _kill_guard = KillPid(pid);
-    assert_eq!(
-        std::fs::read_link(format!("/proc/{pid}/cwd")).expect("read sleep cwd"),
-        worktree,
-        "background command did not run in the worktree"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{pid}/cwd")).expect("read sleep cwd"),
+            worktree,
+            "background command did not run in the worktree"
+        );
+    }
     assert_eq!(
         unsafe { libc::kill(pid, 0) },
         0,
