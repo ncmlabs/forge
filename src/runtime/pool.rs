@@ -13,6 +13,8 @@ use crate::llm::registry::ProviderRegistry;
 use crate::runtime::agent::{jaccard_similarity, AgentProcess};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::executor::{RuntimeError, TaskExecutor};
+use crate::runtime::instance_registry::SharedInstanceRegistry;
+use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
 
 /// Terminal errors end the pool call instead of being treated as a failed
@@ -51,6 +53,12 @@ pub struct PoolExecutor {
     output: Arc<std::sync::Mutex<Vec<String>>>,
     stdout_echo: bool,
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    /// The run's registry and owner, inherited from the executor that owns the
+    /// pool (#631): a worker's descendants are then the run's, so `forge run`
+    /// waits for them and reads their terminal errors. `None` keeps the old
+    /// fire-and-forget wiring for a directly built pool.
+    instance_registry: Option<SharedInstanceRegistry>,
+    run_owner: Option<RunOwner>,
 }
 
 impl PoolExecutor {
@@ -94,6 +102,8 @@ impl PoolExecutor {
             output: Arc::new(std::sync::Mutex::new(Vec::new())),
             stdout_echo: true,
             cost_tracker: None,
+            instance_registry: None,
+            run_owner: None,
         })
     }
 
@@ -120,6 +130,25 @@ impl PoolExecutor {
     ) -> Self {
         if let Some(tracker) = tracker {
             self.cost_tracker = Some(tracker);
+        }
+        self
+    }
+
+    /// Let workers inherit the run's instance registry (#631). `None` leaves
+    /// the workers unregistered, matching a standalone pool.
+    pub fn with_instance_registry_opt(mut self, registry: Option<SharedInstanceRegistry>) -> Self {
+        if let Some(registry) = registry {
+            self.instance_registry = Some(registry);
+        }
+        self
+    }
+
+    /// Let workers spawn under the run's owner, so their descendants are
+    /// admitted and tracked by the run (#631, #639). `None` spawns workers on
+    /// the runtime directly.
+    pub fn with_run_owner_opt(mut self, owner: Option<RunOwner>) -> Self {
+        if let Some(owner) = owner {
+            self.run_owner = Some(owner);
         }
         self
     }
