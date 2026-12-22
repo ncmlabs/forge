@@ -1139,25 +1139,50 @@ impl AgentProcess {
         self
     }
 
+    /// Stop this agent's timers and background commands and remove its
+    /// worktree. Idempotent: safe to call on every exit and again from `Drop`.
+    fn cleanup_resources(&mut self) {
+        self.timer_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_all();
+        if let Some(mgr) = self.executor.command_manager() {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        }
+        if let Some(branch) = self.worktree_branch.take() {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
+    }
+
     /// Run the agent event loop: receive events from the bus and timer expiry
     /// events, dispatch to handlers, and drain emitted events back through the bus.
     /// Returns when all event channels are closed.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
         if let Some(err) = self.startup_error.take() {
+            self.cleanup_resources();
             return Err(err);
         }
         // Reserve the declaration's live identity before any handler can write
         // shared state (#601).
         if self.live_claim.is_none() {
             if let Some(ref storage) = self.storage {
-                if declaration_has_shared_state(storage, &self.decl)? {
-                    self.live_claim = Some(
-                        LiveStateClaim::acquire(storage.clone(), &self.decl.name.node).ok_or_else(
-                            || RuntimeError::DuplicateAgentState {
+                let has_shared_state = match declaration_has_shared_state(storage, &self.decl) {
+                    Ok(has) => has,
+                    Err(err) => {
+                        self.cleanup_resources();
+                        return Err(err);
+                    }
+                };
+                if has_shared_state {
+                    match LiveStateClaim::acquire(storage.clone(), &self.decl.name.node) {
+                        Some(claim) => self.live_claim = Some(claim),
+                        None => {
+                            self.cleanup_resources();
+                            return Err(RuntimeError::DuplicateAgentState {
                                 agent: self.decl.name.node.clone(),
-                            },
-                        )?,
-                    );
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1190,15 +1215,20 @@ impl AgentProcess {
             match self.dispatch("start", HashMap::new()).await {
                 Ok(_) => {
                     // Drain any events the start handler emitted into the bus.
-                    self.drain_event_sink().await?;
+                    if let Err(err) = self.drain_event_sink().await {
+                        self.cleanup_resources();
+                        return Err(err);
+                    }
                 }
                 Err(RuntimeError::RetireSignal) => {
                     // Agent retired during start: publish what it emitted
                     // before retiring, then shut down.
+                    self.cleanup_resources();
                     self.shutdown("retire").await?;
                     return Ok(());
                 }
                 Err(e) => {
+                    self.cleanup_resources();
                     self.shutdown("error").await?;
                     return Err(e);
                 }
@@ -1251,24 +1281,14 @@ impl AgentProcess {
                     // (#576).
                     self.event_inbox = Some(inbox);
                     // Publish what the failing handler emitted before giving up.
+                    self.cleanup_resources();
                     self.shutdown("error").await?;
                     return Err(e);
                 }
             }
         }
 
-        // Shutdown: cancel all active timers
-        self.timer_engine.lock().unwrap().cancel_all();
-
-        // Shutdown: cancel all background commands (issue #162)
-        if let Some(mgr) = self.executor.command_manager() {
-            mgr.lock().unwrap().shutdown_all();
-        }
-
-        // Cleanup worktree on agent exit (issue #194)
-        if let Some(ref branch) = self.worktree_branch {
-            let _ = crate::runtime::sandbox::remove_worktree(branch);
-        }
+        self.cleanup_resources();
 
         // Publish what the last handler emitted, close the inbox, let the bus
         // forget this agent, then trace AgentShutdown (issue #255). The inbox
