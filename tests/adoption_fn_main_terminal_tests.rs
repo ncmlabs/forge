@@ -1732,12 +1732,13 @@ async fn terminal_stop_leaves_no_instance_or_subscription_for_the_run() {
 async fn refused_background_command_starts_no_process_and_traces_no_call() {
     let dir = tempfile::tempdir().expect("tempdir");
     let marker = dir.path().join("ran");
+    let marker_for_forge = marker.display().to_string().replace('\\', "/");
     let src = format!(
         r#"fn main
   handle = command ["touch", "{}"] background true timeout 10s
   say handle
 "#,
-        marker.display()
+        marker_for_forge
     );
     let tracer = Tracer::with_capture();
     let owner = RunOwner::new();
