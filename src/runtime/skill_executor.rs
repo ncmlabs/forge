@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::llm::cost_tracker::CostTracker;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::{CompletionRequest, ToolDefinition};
+use crate::runtime::command_manager::{run_foreground, ForegroundError};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::skill::{
     LoadedSkill, SkillCapabilityExecutor, SkillError, SkillExecutorKind, SkillExecutorResult,
@@ -240,20 +241,29 @@ impl SkillExecutor {
                             reason: "executor argv must not be empty".to_string(),
                         })?;
 
-                let output = tokio::time::timeout(
-                    Duration::from_secs(skill.manifest.timeout_secs),
-                    tokio::process::Command::new(program)
-                        .args(program_args)
-                        .output(),
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.args(program_args);
+                let output = run_foreground(
+                    cmd,
+                    Some(Duration::from_secs(skill.manifest.timeout_secs)),
+                    None,
                 )
                 .await
-                .map_err(|_| SkillError::Timeout {
-                    name: skill.manifest.name.clone(),
-                    timeout_secs: skill.manifest.timeout_secs,
-                })?
-                .map_err(|e| SkillError::ExecutionFailed {
-                    name: format!("{}.{}", skill.manifest.name, method),
-                    reason: e.to_string(),
+                .map_err(|err| match err {
+                    ForegroundError::Timeout => SkillError::Timeout {
+                        name: skill.manifest.name.clone(),
+                        timeout_secs: skill.manifest.timeout_secs,
+                    },
+                    ForegroundError::Spawn(e) | ForegroundError::Wait(e) => {
+                        SkillError::ExecutionFailed {
+                            name: format!("{}.{}", skill.manifest.name, method),
+                            reason: e.to_string(),
+                        }
+                    }
+                    ForegroundError::Stopped => SkillError::ExecutionFailed {
+                        name: format!("{}.{}", skill.manifest.name, method),
+                        reason: "run stopped".to_string(),
+                    },
                 })?;
 
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -410,15 +420,20 @@ impl SkillExecutor {
                         reason: "missing 'command' argument".to_string(),
                     })?;
 
-                let output = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(command)
-                    .output()
-                    .await
-                    .map_err(|e| SkillError::ExecutionFailed {
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c").arg(command);
+                let output = run_foreground(cmd, None, None).await.map_err(|e| {
+                    SkillError::ExecutionFailed {
                         name: "bash_exec".to_string(),
-                        reason: e.to_string(),
-                    })?;
+                        reason: match e {
+                            ForegroundError::Spawn(err) | ForegroundError::Wait(err) => {
+                                err.to_string()
+                            }
+                            ForegroundError::Timeout => "command timed out".to_string(),
+                            ForegroundError::Stopped => "run stopped".to_string(),
+                        },
+                    }
+                })?;
 
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();
