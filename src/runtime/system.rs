@@ -681,13 +681,22 @@ impl SystemRuntime {
         for warded in &mut self.warded_runtimes {
             warded.set_run_owner(self.run_owner.clone());
             warded.set_start_gate(start_gate_rx.clone());
-            warded.spawn_all().await?;
+            if let Err(e) = warded.spawn_all().await {
+                // Stop the already-started agents while the gate is still held
+                // closed: dropping it first would read as open and let them run
+                // `on start` (#640 decision 16).
+                self.stop_partial_startup().await;
+                return Err(e);
+            }
         }
 
         // Spawn unsupervised agents
         let unsupervised_aliases: Vec<String> = self.unsupervised_blueprints.clone();
         for alias in &unsupervised_aliases {
-            self.spawn_unsupervised(alias, &start_gate_rx).await?;
+            if let Err(e) = self.spawn_unsupervised(alias, &start_gate_rx).await {
+                self.stop_partial_startup().await;
+                return Err(e);
+            }
         }
 
         // All subscriptions exist: open the gate. The sender lives until
@@ -885,6 +894,33 @@ impl SystemRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Stop a partially started system on an error path. The caller keeps the
+    /// start gate sender alive and `false` until this returns (#640 decision 16).
+    async fn stop_partial_startup(&mut self) {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
+        self.run_owner.seal();
+        if let Ok(mut registry) =
+            tokio::time::timeout_at(deadline, self.instance_registry.write()).await
+        {
+            drop(registry.abort_detached());
+        }
+        let outstanding = self
+            .run_owner
+            .stop(
+                &self.instance_registry,
+                Some(&self.event_bus),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        self.unsupervised_agents.clear();
+        if outstanding > 0 {
+            eprintln!(
+                "system '{}': stopped with {} task(s) still outstanding",
+                self.name, outstanding
+            );
+        }
     }
 
     /// Stop every remaining part of the system on an error path before
