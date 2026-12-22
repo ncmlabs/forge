@@ -1202,10 +1202,22 @@ impl TaskExecutor {
         registry.write().await.take_detached_terminal_error()
     }
 
-    /// Abort every tracked detached descendant and await the aborted handles
-    /// outside the registry lock, bounded as a system stop is (#623 decision 4).
-    async fn stop_detached(registry: &SharedInstanceRegistry) {
+    /// Stop everything a `fn main` run owns (#639): this executor's background
+    /// commands, the registry's tracked detached handles and then the owner's
+    /// instances and tasks, all inside one deadline. Normal completion never
+    /// calls this — only a terminal exit seals the owner (plan decision 12).
+    async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
+        if let Some(ref mgr) = self.command_manager {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        }
+        // Abort every tracked descendant before the owner waits: the handles are
+        // dropped here, so the wait below never depends on the registry lock.
         let detached = registry.write().await.abort_detached();
+        owner
+            .stop(registry, self.event_bus.as_ref(), DETACHED_STOP_LIMIT)
+            .await;
+        // Until every spawn path is tracked by the owner (next step), an
+        // aborted handle that no task owns still has to be awaited here.
         for handle in detached {
             let _ = tokio::time::timeout(DETACHED_STOP_LIMIT, handle).await;
         }
@@ -1314,7 +1326,19 @@ impl TaskExecutor {
                     crate::runtime::instance_registry::InstanceRegistry::new(),
                 ))
             });
-            let exec = self.clone().with_instance_registry(registry.clone());
+            // #639: the run owns its spawns. A caller-supplied owner is used
+            // (so a test or a supervisor can observe the stop); otherwise this
+            // run gets one. Background commands go under the same owner.
+            let owner = self.run_owner.clone().unwrap_or_default();
+            if let Some(ref mgr) = self.command_manager {
+                mgr.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_owner(owner.clone());
+            }
+            let exec = self
+                .clone()
+                .with_instance_registry(registry.clone())
+                .with_run_owner(owner.clone());
             let mut body = exec.exec_stmts(&main_decl.body, &mut env);
 
             // Decision 2: keep reading detached results while the body runs. An
@@ -1344,7 +1368,7 @@ impl TaskExecutor {
                     if let Ok(Err(e)) = handle.await {
                         if detached_terminal(&e) {
                             drop(body);
-                            Self::stop_detached(&registry).await;
+                            self.stop_run(&owner, &registry).await;
                             return Err(e);
                         }
                     }
@@ -1358,14 +1382,14 @@ impl TaskExecutor {
                 Err(e) if !matches!(e, RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal)
             );
             if body_failed {
-                Self::stop_detached(&registry).await;
+                self.stop_run(&owner, &registry).await;
             } else {
                 // Decision 3: wait for every detached descendant, with or
                 // without a budget. Children can spawn children, so re-check
                 // until nothing is running and nothing finished is unconsumed.
                 loop {
                     if let Some(e) = Self::drain_detached(&registry).await {
-                        Self::stop_detached(&registry).await;
+                        self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
                     let mut reg = registry.write().await;
