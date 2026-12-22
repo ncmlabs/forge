@@ -925,8 +925,8 @@ impl SystemRuntime {
 
     /// Stop every remaining part of the system on an error path before
     /// returning from `start`: seal the run owner, ask wardens to shut down,
-    /// stop owned agents and detached children, then join the warden supervision
-    /// loops and the wake service inside the one shutdown deadline. Normal
+    /// stop owned work, then join the warden supervision loops and the wake
+    /// service inside the one shutdown deadline. Normal
     /// completion never calls this — it only drains the wake service (#640
     /// decisions 12 and 16).
     async fn stop_system_work(
@@ -941,13 +941,6 @@ impl SystemRuntime {
             let _ = tokio::time::timeout_at(deadline, tx.send(AgentSignal::Shutdown)).await;
         }
 
-        let mut detached_handles = Vec::new();
-        if let Ok(mut registry) =
-            tokio::time::timeout_at(deadline, self.instance_registry.write()).await
-        {
-            detached_handles = registry.abort_detached();
-        }
-
         let outstanding = self
             .run_owner
             .stop(
@@ -957,15 +950,6 @@ impl SystemRuntime {
             )
             .await;
         self.unsupervised_agents.clear();
-
-        if !detached_handles.is_empty() {
-            let _ = tokio::time::timeout_at(deadline, async {
-                for handle in detached_handles {
-                    let _ = handle.await;
-                }
-            })
-            .await;
-        }
 
         for (_, handle) in warded_handles.drain(..) {
             let abort = handle.abort_handle();

@@ -1273,8 +1273,8 @@ impl TaskExecutor {
     }
 
     /// Stop everything a `fn main` run owns (#639): this executor's background
-    /// commands, the registry's tracked detached handles and then the owner's
-    /// instances and tasks, all inside one deadline. Normal completion never
+    /// commands, then the owner's instances and tasks, all inside one deadline.
+    /// Normal completion never
     /// calls this — only a terminal exit seals the owner (plan decision 12).
     async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
         if let Some(ref mgr) = self.command_manager {
@@ -1286,14 +1286,6 @@ impl TaskExecutor {
         // synchronous, and it aborts the owner's tasks — releases that guard.
         let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
         owner.seal();
-        // Abort every tracked descendant before the owner waits: the handles are
-        // dropped here, so the wait below never depends on the registry lock and
-        // the owner's tracked tasks are the single bounded wait. The registry is
-        // only swept if it can be taken inside the deadline; the owner's wait
-        // below covers what is left either way.
-        if let Ok(mut registry) = tokio::time::timeout_at(deadline, registry.write()).await {
-            drop(registry.abort_detached());
-        }
         let outstanding = owner
             .stop(
                 registry,
