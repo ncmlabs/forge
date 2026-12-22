@@ -3732,12 +3732,9 @@ impl TaskExecutor {
 
                             Ok(ConfidentValue::from_exec(Value::Record(fields), confidence))
                         }
-                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => {
-                            Err(RuntimeError::FlowError(format!(
-                                "command failed to spawn: {}",
-                                e
-                            )))
-                        }
+                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => Err(
+                            RuntimeError::FlowError(format!("command failed to spawn: {}", e)),
+                        ),
                         Err(ForegroundError::Timeout) => Err(RuntimeError::FlowError(format!(
                             "command timed out after {:?}: {}",
                             timeout_dur, cmd_display
@@ -4199,8 +4196,14 @@ impl TaskExecutor {
                 }
                 stage_outputs.insert(stage_name.clone(), bindings);
             } else {
-                // Multiple stages — run concurrently
-                let mut handles = Vec::new();
+                // Multiple stages — run concurrently under the run owner (#639),
+                // so a stop aborts the whole wave and a refused stage leaves no
+                // sibling running behind it.
+                type StageResult = (
+                    String,
+                    Result<(HashMap<String, ConfidentValue>, Option<ConfidentValue>), RuntimeError>,
+                );
+                let mut set: tokio::task::JoinSet<StageResult> = tokio::task::JoinSet::new();
                 for stage_name in wave {
                     let stage_decl = stage_map[stage_name].clone();
                     let flow_args_clone = flow_args.clone();
@@ -4208,7 +4211,7 @@ impl TaskExecutor {
                     let executor_clone = self.clone();
                     let name = stage_name.clone();
 
-                    handles.push(tokio::spawn(async move {
+                    let stage = async move {
                         let result = executor_clone
                             .execute_stage(
                                 &name,
@@ -4218,14 +4221,47 @@ impl TaskExecutor {
                             )
                             .await;
                         (name, result)
-                    }));
+                    };
+                    let refused = match self.run_owner() {
+                        Some(owner) => !owner.try_spawn_in_set(&mut set, stage),
+                        None => {
+                            set.spawn(stage);
+                            false
+                        }
+                    };
+                    if refused {
+                        set.shutdown().await;
+                        return Err(RuntimeError::FlowError(
+                            "flow refused: the run is stopping".into(),
+                        ));
+                    }
                 }
 
-                for handle in handles {
-                    let (name, result) = handle
-                        .await
-                        .map_err(|e| RuntimeError::FlowError(format!("stage join error: {}", e)))?;
-                    let (bindings, give_val) = result?;
+                // A failing or panicking stage takes its siblings down with it,
+                // then the error surfaces. Results are applied in the wave's
+                // declared order, not in completion order.
+                let mut results = Vec::with_capacity(wave.len());
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok((name, Ok(stage_result))) => results.push((name, stage_result)),
+                        Ok((_, Err(e))) => {
+                            set.shutdown().await;
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            set.shutdown().await;
+                            return Err(RuntimeError::FlowError(format!(
+                                "stage join error: {}",
+                                e
+                            )));
+                        }
+                    }
+                }
+                let declared: HashMap<&String, usize> =
+                    wave.iter().enumerate().map(|(i, n)| (n, i)).collect();
+                results.sort_by_key(|(name, _)| declared.get(name).copied().unwrap_or(usize::MAX));
+
+                for (name, (bindings, give_val)) in results {
                     if let Some(gv) = give_val {
                         last_result = gv;
                     }
