@@ -1291,6 +1291,19 @@ impl AgentProcess {
         if let Some(gate) = self.start_gate.as_mut() {
             let _ = gate.wait_for(|open| *open).await;
         }
+        // Partial-startup teardown seals the owner while the gate is still
+        // closed; a dropped gate reads as open, so the stop wins here (#640).
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            self.cleanup_resources();
+            self.trace_error_exit();
+            return Err(RuntimeError::FlowError(
+                "spawn refused: the run is stopping".into(),
+            ));
+        }
 
         // Emit AgentStarted lifecycle event (issue #255)
         if let Some(t) = self.executor.tracer() {
