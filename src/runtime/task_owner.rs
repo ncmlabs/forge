@@ -7,10 +7,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use uuid::Uuid;
+
+use crate::runtime::event_bus::SharedEventBus;
+use crate::runtime::instance_registry::SharedInstanceRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
@@ -190,6 +194,67 @@ impl RunOwner {
     pub fn running(&self) -> usize {
         lock_inner(&self.inner).tasks.len()
     }
+
+    pub async fn stop(
+        &self,
+        registry: &SharedInstanceRegistry,
+        bus: Option<&SharedEventBus>,
+        deadline: Duration,
+    ) -> usize {
+        let (owned_ids, was_stopped) = {
+            let mut inner = lock_inner(&self.inner);
+            let was_stopped = inner.admission == Admission::Stopped;
+            inner.admission = Admission::Stopped;
+            self.stopped.store(true, Ordering::SeqCst);
+            for handle in inner.tasks.values() {
+                handle.abort();
+            }
+            (std::mem::take(&mut inner.owned), was_stopped)
+        };
+        if was_stopped {
+            return self.running();
+        }
+
+        if !owned_ids.is_empty() {
+            let mut registry = registry.write().await;
+            for id in &owned_ids {
+                registry.unregister(id);
+            }
+        }
+
+        if let Some(bus) = bus {
+            if !owned_ids.is_empty() {
+                let mut bus = bus.write().await;
+                for id in &owned_ids {
+                    bus.unsubscribe_instance(id);
+                }
+            }
+        }
+
+        let mut empty_rx = lock_inner(&self.inner).empty_tx.subscribe();
+        let wait_deadline = tokio::time::Instant::now() + deadline;
+        let outstanding = loop {
+            let current = self.running();
+            if current == 0 {
+                break 0;
+            }
+            if tokio::time::Instant::now() >= wait_deadline {
+                break current;
+            }
+            tokio::select! {
+                _ = empty_rx.changed() => {}
+                _ = tokio::time::sleep_until(wait_deadline) => {
+                    break self.running();
+                }
+            }
+        };
+
+        if let Some(bus) = bus {
+            let mut bus = bus.write().await;
+            bus.prune_closed();
+        }
+        outstanding
+    }
 }
 
 #[cfg(test)]
@@ -316,5 +381,102 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!ran.load(Ordering::SeqCst));
         assert_eq!(owner.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn close_normal_still_accepts_spawns() {
+        let owner = RunOwner::new();
+        owner.close_normal();
+        assert_eq!(owner.admission(), Admission::ClosedNormal);
+        let handle = owner.try_spawn(async { 1 }).expect("admitted");
+        assert_eq!(handle.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_unregisters_unsubscribes_owned_and_spares_foreign() {
+        use crate::runtime::event_bus::{EventBus, EventPayload};
+        use crate::runtime::instance_registry::InstanceRegistry;
+
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let bus = EventBus::new_shared(None);
+
+        let owned_id = registry
+            .write()
+            .await
+            .register("owned_agent", Some("owned_alias"));
+        let foreign_id = registry.write().await.register("foreign_agent", None);
+
+        let (foreign_tx, mut foreign_rx) = tokio::sync::mpsc::channel(4);
+        let (owned_tx, mut owned_rx) = tokio::sync::mpsc::channel(4);
+        {
+            let mut bus_guard = bus.write().await;
+            bus_guard.subscribe_into("Ping", "foreign_agent", None, foreign_tx);
+            bus_guard.subscribe_instance_into("Ping", "owned_agent", owned_id, None, owned_tx);
+        }
+
+        let owner = RunOwner::new();
+        assert!(owner.own_instance(owned_id));
+        let _task = owner
+            .try_spawn(std::future::pending::<()>())
+            .expect("admitted");
+
+        let outstanding = owner
+            .stop(&registry, Some(&bus), Duration::from_secs(1))
+            .await;
+        assert_eq!(outstanding, 0);
+        assert_eq!(owner.admission(), Admission::Stopped);
+        assert!(owner.is_stopped());
+
+        {
+            let reg = registry.read().await;
+            assert!(reg.get(&owned_id).is_none());
+            assert!(reg.get(&foreign_id).is_some());
+        }
+        assert!(owner.owned_instances().is_empty());
+
+        let payload = EventPayload {
+            event_name: "Ping".to_string(),
+            args: vec![],
+            source_agent: "source".to_string(),
+            fields: HashMap::new(),
+        };
+        let delivered = bus.read().await.publish(&payload);
+        assert_eq!(delivered, 1);
+        assert_eq!(foreign_rx.recv().await.unwrap().event_name, "Ping");
+        assert!(owned_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_reports_sync_blocked_task_and_second_stop_returns_same() {
+        use crate::runtime::instance_registry::InstanceRegistry;
+
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let owner = RunOwner::new();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handle = owner
+            .try_spawn(async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            })
+            .unwrap();
+        entered_rx.await.unwrap();
+
+        let deadline = Duration::from_millis(200);
+        let first = owner.stop(&registry, None, deadline).await;
+        assert_eq!(first, 1);
+        let second = tokio::time::timeout(
+            Duration::from_millis(100),
+            owner.stop(&registry, None, deadline),
+        )
+        .await
+        .expect("second stop waited again");
+        assert_eq!(second, 1);
+        assert_eq!(owner.running(), 1);
+
+        let _ = release_tx.send(());
+        let _ = handle.await;
     }
 }
