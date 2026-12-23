@@ -300,6 +300,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A pool now waits (bounded to 3 seconds) for its aborted workers to stop
+  before returning, so foreground commands run by losing workers are killed
+  and reaped before a successful run exits (#664).
 - Pool worker descendants are tracked by the run (#631): task workers, agent
   workers and the pool fallback share the run's registry and owner, a child's
   terminal error fails the run, an outer terminal error stops the child, and a

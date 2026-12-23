@@ -17,6 +17,9 @@ use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
 
+/// Bound on waiting for aborted workers to end (#664).
+const ABORT_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Terminal errors end the pool call instead of being treated as a failed
 /// worker answer (#602 decision 14). In this change only budget exhaustion is
 /// terminal for pools.
@@ -223,6 +226,7 @@ impl PoolExecutor {
             }
         } else {
             join_set.abort_all();
+            self.drain_aborted_workers(&mut join_set).await;
             result
         };
         if self.has_budget() {
@@ -272,6 +276,7 @@ impl PoolExecutor {
                         Ok(next) => next,
                         Err(_) => {
                             join_set.abort_all();
+                            self.drain_aborted_workers(join_set).await;
                             break;
                         }
                     }
@@ -395,6 +400,24 @@ impl PoolExecutor {
     fn worker_refused<T: Send + 'static>(&self, join_set: &mut JoinSet<T>) -> RuntimeError {
         join_set.abort_all();
         self.refused()
+    }
+
+    /// Wait for aborted workers to end, bounded to 3 s; their results are
+    /// discarded (#664). On a successful run nothing stops a worker that cannot
+    /// be cancelled, so it keeps running and is reported.
+    async fn drain_aborted_workers<T: 'static>(&self, join_set: &mut JoinSet<T>) {
+        let timed_out = tokio::time::timeout(ABORT_WORKER_JOIN_TIMEOUT, async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await
+        .is_err();
+        if timed_out {
+            eprintln!(
+                "warning: pool '{}' returned with {} aborted worker(s) still running",
+                self.decl.name.node,
+                join_set.len()
+            );
+        }
     }
 
     fn refused(&self) -> RuntimeError {
