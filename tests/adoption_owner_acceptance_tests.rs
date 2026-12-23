@@ -2,6 +2,14 @@
 // Tests only. Synchronization uses channels, Notify, FIFOs and paused time.
 
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -581,4 +589,292 @@ async fn fallback_worker_chain_is_stopped_by_an_outer_terminal_error() {
         reg.find_by_name("child").is_empty(),
         "the child must not be registered after the stop"
     );
+}
+
+// ── (8) held worktree removal is outstanding at the stop deadline ────────────
+
+#[cfg(unix)]
+static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(unix)]
+static NEXT_TEMP_REPO: AtomicUsize = AtomicUsize::new(0);
+
+/// A real git repository entered as the process working directory.
+#[cfg(unix)]
+struct TempRepo {
+    path: PathBuf,
+    old_cwd: PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+impl TempRepo {
+    fn new() -> Self {
+        let lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_cwd = std::env::current_dir().expect("current directory");
+        let id = NEXT_TEMP_REPO.fetch_add(1, Ordering::SeqCst);
+        let raw =
+            std::env::temp_dir().join(format!("forge-656-worktree-{}-{}", std::process::id(), id));
+        std::fs::create_dir_all(&raw).expect("create temp repo dir");
+        let path = std::fs::canonicalize(&raw).expect("canonicalize temp repo dir");
+        std::env::set_current_dir(&path).expect("enter temp repo dir");
+        let repo = Self {
+            path,
+            old_cwd,
+            _lock: lock,
+        };
+        run_git(&repo.path, &["init", "-q"]);
+        run_git(
+            &repo.path,
+            &["config", "user.email", "forge-test@example.invalid"],
+        );
+        run_git(&repo.path, &["config", "user.name", "forge test"]);
+        std::fs::write(repo.path.join("seed.txt"), "seed\n").expect("write seed file");
+        run_git(&repo.path, &["add", "seed.txt"]);
+        run_git(&repo.path, &["commit", "-q", "-m", "seed"]);
+        repo
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.old_cwd);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("failed to run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+}
+
+#[cfg(unix)]
+fn find_real_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH must be set");
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("git");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("git must be on PATH");
+}
+
+#[cfg(unix)]
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Puts a `git` wrapper at the front of `PATH` that forwards every command to
+/// the real git except `git worktree remove`, which the test holds on a FIFO
+/// until it releases it. This keeps the real worktree removal in flight instead
+/// of guessing at a `git` timing.
+#[cfg(unix)]
+struct GitHold {
+    _wrapper_dir: tempfile::TempDir,
+    old_path: std::ffi::OsString,
+    ready_fifo: PathBuf,
+    release_fifo: PathBuf,
+}
+
+#[cfg(unix)]
+impl GitHold {
+    fn new() -> Self {
+        let wrapper_dir = tempfile::tempdir().expect("git wrapper dir");
+        let ready_fifo = wrapper_dir.path().join("ready.fifo");
+        let release_fifo = wrapper_dir.path().join("release.fifo");
+        mkfifo(&ready_fifo);
+        mkfifo(&release_fifo);
+        let real_git = find_real_git().to_string_lossy().to_string();
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"worktree\" ] && [ \"$2\" = \"remove\" ]; then\n\
+               printf 'ready\\n' > {}\n\
+               read line < {} || true\n\
+             fi\n\
+             exec {} \"$@\"\n",
+            shell_quote(&ready_fifo.to_string_lossy()),
+            shell_quote(&release_fifo.to_string_lossy()),
+            shell_quote(&real_git),
+        );
+        let wrapper = wrapper_dir.path().join("git");
+        std::fs::write(&wrapper, script).expect("write git wrapper");
+        let mut perms = std::fs::metadata(&wrapper)
+            .expect("wrapper metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).expect("make wrapper executable");
+
+        let old_path = std::env::var_os("PATH").expect("PATH must be set");
+        let mut paths = vec![wrapper_dir.path().to_path_buf()];
+        paths.extend(std::env::split_paths(&old_path));
+        let new_path = std::env::join_paths(paths).expect("join PATH");
+        std::env::set_var("PATH", new_path);
+        Self {
+            _wrapper_dir: wrapper_dir,
+            old_path,
+            ready_fifo,
+            release_fifo,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GitHold {
+    fn drop(&mut self) {
+        std::env::set_var("PATH", &self.old_path);
+    }
+}
+
+const INLINE_WORKTREE_SRC: &str = r#"agent child
+  on start
+    say "child-done"
+
+fn main
+  spawn child as "c"
+      isolate worktree "feature/656-held-worktree"
+  say "main-finished"
+"#;
+
+/// Guards acceptance item 8: an inline agent owns a worktree whose removal is
+/// held in a cleanup task. A short `RunOwner::stop` under paused time returns
+/// at the deadline and reports the held removal as one outstanding unit;
+/// releasing the hold lets the removal finish.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn inline_agent_held_worktree_removal_is_outstanding_at_stop_deadline() {
+    let repo = TempRepo::new();
+    let branch = "feature/656-held-worktree";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(
+        !worktree.exists(),
+        "the worktree must not exist before the run"
+    );
+    let git_hold = GitHold::new();
+    let ready_fifo = git_hold.ready_fifo.clone();
+    let release_fifo = git_hold.release_fifo.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut ready = String::new();
+        std::fs::File::open(&ready_fifo)
+            .expect("open ready fifo")
+            .read_to_string(&mut ready)
+            .expect("read ready fifo");
+        let _ = ready_tx.send(ready);
+    });
+
+    let tracer = Tracer::with_capture();
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(INLINE_WORKTREE_SRC),
+        mock_providers(),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry.clone())
+    .with_run_owner(owner.clone());
+    let runner = executor.clone();
+    let run_task = tokio::spawn(async move { runner.run().await });
+
+    let ready = tokio::task::spawn_blocking(move || {
+        ready_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("worktree removal must reach git")
+    })
+    .await
+    .expect("ready join");
+    assert_eq!(ready.trim(), "ready");
+    assert!(worktree.exists(), "the worktree must exist while held");
+    assert_eq!(
+        owner.cleanup_running(),
+        1,
+        "the removal must be one tracked owner cleanup task"
+    );
+    assert_eq!(
+        owner.owned_instances().len(),
+        1,
+        "the inline agent must be owned by the run"
+    );
+    assert!(
+        !run_task.is_finished(),
+        "normal completion must wait for the worktree removal"
+    );
+
+    let deadline = Duration::from_millis(200);
+    let start = tokio::time::Instant::now();
+    let stop_task = tokio::spawn({
+        let owner = owner.clone();
+        let registry = registry.clone();
+        async move { owner.stop(&registry, None, deadline).await }
+    });
+    while !owner.is_stopped() {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(deadline + Duration::from_millis(1)).await;
+    let outstanding = stop_task.await.expect("stop join");
+    assert_eq!(
+        outstanding, 1,
+        "the held worktree removal must be reported as one outstanding unit"
+    );
+    assert!(
+        tokio::time::Instant::now() - start >= deadline,
+        "stop returned before its deadline"
+    );
+    assert_eq!(owner.running(), 1, "the held cleanup must still be running");
+    assert!(worktree.exists(), "the removal is still held");
+
+    let release_fifo_for_write = release_fifo.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&release_fifo_for_write, b"go\n").expect("release git wrapper");
+    })
+    .await
+    .expect("release join");
+
+    let real_start = std::time::Instant::now();
+    loop {
+        if !worktree.exists() && owner.cleanup_running() == 0 {
+            break;
+        }
+        if real_start.elapsed() > Duration::from_secs(15) {
+            panic!("released worktree removal did not finish");
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !worktree.exists(),
+        "releasing the hold must let the removal finish"
+    );
+    for _ in 0..100 {
+        if run_task.is_finished() {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+    let result = run_task.await.expect("run join");
+    assert!(result.is_ok(), "fn main run failed after stop: {result:?}");
+    assert_eq!(owner.cleanup_running(), 0);
+    drop(git_hold);
 }
