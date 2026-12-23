@@ -2,21 +2,29 @@
 // Tests only. Synchronization uses channels, Notify, FIFOs and paused time.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use forge::ast::{AgentDecl, Program, ScheduleMode, TopLevel};
 use forge::config::ForgeConfig;
+use forge::llm::cost_tracker::CostTracker;
+use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+};
 use forge::runtime::agent_lifecycle::AgentLifecycle;
 use forge::runtime::correlation_driver::{CorrelationDriver, CorrelationRegistration};
 use forge::runtime::event_bus::EventBus;
-use forge::runtime::executor::TaskExecutor;
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use forge::runtime::storage::{ForgeStorage, SharedStorage};
 use forge::runtime::task_owner::RunOwner;
 use forge::runtime::warded::AgentBlueprint;
 use forge::tracer::Tracer;
+use tokio::sync::{mpsc, Notify};
 
 fn parse_program(src: &str) -> Program {
     forge::parser::parse(src).expect("test source must parse")
@@ -193,5 +201,384 @@ async fn held_correlation_emit_publishes_nothing_after_stop() {
         bus.read().await.subscriber_count("Inbound"),
         1,
         "only the foreign subscriber must remain after the stop"
+    );
+}
+
+// ── (6) pool fallback: a spawned chain is owned by the run ───────────────────
+
+const FALLBACK_CHAIN_SRC: &str = r#"use
+  llm.reason
+
+agent grandchild
+  on start
+    result = reason "grandchild probe"
+    say "grandchild-finished"
+    give "grandchild answer"
+
+agent child
+  on start
+    spawn grandchild as "g"
+    say "child-spawned"
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    broken = 1 / 0
+    give "worker answer"
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    spawn child as "c"
+    say "fallback-finished"
+    give "fallback answer"
+
+pool workers
+  workers: Worker * 1
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = workers.send("run", "probe")
+  say result
+"#;
+
+const FALLBACK_CHAIN_OUTER_ERROR_SRC: &str = r#"use
+  llm.reason
+
+agent grandchild
+  on start
+    result = reason "grandchild probe"
+    say "grandchild-finished"
+
+agent child
+  on start
+    spawn grandchild as "g"
+    say "child-spawned"
+
+agent crosser
+  on start
+    result = reason "crossing probe"
+    say "crosser-finished"
+
+agent Parent
+  on start
+    result = workers.send("run", "probe")
+    spawn crosser as "x"
+    say "parent-finished"
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    broken = 1 / 0
+    give "worker answer"
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    spawn child as "c"
+    say "fallback-finished"
+    give "fallback answer"
+
+pool workers
+  workers: Worker * 1
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  spawn Parent as "p"
+  say "main-finished"
+"#;
+
+/// Reports, on drop, a gated call that was abandoned instead of answered.
+struct DropSignal {
+    tx: mpsc::UnboundedSender<()>,
+    armed: bool,
+}
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.tx.send(());
+        }
+    }
+}
+
+/// A `MockProvider` behind per-prompt gates and counters.
+struct GatedMock {
+    inner: MockProvider,
+    gates: Vec<(&'static str, Arc<Notify>)>,
+    calls: Arc<AtomicUsize>,
+    entered: mpsc::UnboundedSender<String>,
+    dropped: mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl LLMProvider for GatedMock {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let prompt = req.prompt.clone();
+        let _ = self.entered.send(prompt.clone());
+        if let Some((_, gate)) = self.gates.iter().find(|(pat, _)| prompt.contains(*pat)) {
+            let mut signal = DropSignal {
+                tx: self.dropped.clone(),
+                armed: true,
+            };
+            gate.notified().await;
+            signal.armed = false;
+        }
+        self.inner.complete(req).await
+    }
+}
+
+struct PoolHarness {
+    executor: TaskExecutor,
+    registry: SharedInstanceRegistry,
+    owner: RunOwner,
+    calls: Arc<AtomicUsize>,
+    entered: mpsc::UnboundedReceiver<String>,
+    dropped: mpsc::UnboundedReceiver<()>,
+}
+
+impl PoolHarness {
+    fn new(src: &str, gates: Vec<(&'static str, Arc<Notify>)>, budget_usd: Option<f32>) -> Self {
+        let tracer = Tracer::with_capture();
+        let mut mock = MockProvider::new("mock");
+        if budget_usd.is_some() {
+            mock = mock.with_cost(Some(1.0), Some(1.0));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered) = mpsc::unbounded_channel();
+        let (dropped_tx, dropped) = mpsc::unbounded_channel();
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(GatedMock {
+                inner: mock,
+                gates,
+                calls: calls.clone(),
+                entered: entered_tx,
+                dropped: dropped_tx,
+            }),
+        );
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let owner = RunOwner::new();
+        let mut executor = TaskExecutor::new(parse_program(src), Arc::new(providers), Some(tracer))
+            .with_stdout_echo(false)
+            .with_instance_registry(registry.clone())
+            .with_run_owner(owner.clone());
+        if let Some(budget) = budget_usd {
+            executor = executor.with_cost_tracker(CostTracker::new(Some(budget), 100));
+        }
+        Self {
+            executor,
+            registry,
+            owner,
+            calls,
+            entered,
+            dropped,
+        }
+    }
+}
+
+/// Guards the pool fallback path: the fallback task's detached chain
+/// (child -> grandchild) is tracked by the run, so success waits for the
+/// grandchild before `run()` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_worker_chain_success_waits_for_the_chain() {
+    let grandchild_gate = Arc::new(Notify::new());
+    let PoolHarness {
+        executor,
+        registry,
+        owner,
+        calls,
+        mut entered,
+        dropped: _,
+    } = PoolHarness::new(
+        FALLBACK_CHAIN_SRC,
+        vec![("grandchild probe", grandchild_gate.clone())],
+        None,
+    );
+
+    let runner = executor.clone();
+    let run_task = tokio::spawn(async move { runner.run().await });
+    let prompt = tokio::time::timeout(Duration::from_secs(5), entered.recv())
+        .await
+        .expect("the grandchild must reach its provider")
+        .expect("provider channel closed");
+    assert!(
+        prompt.contains("grandchild probe"),
+        "unexpected call: {prompt}"
+    );
+    assert!(
+        !registry.read().await.find_by_name("grandchild").is_empty(),
+        "the grandchild must be registered in the run's registry"
+    );
+    assert!(
+        !run_task.is_finished(),
+        "run() must wait for the detached grandchild"
+    );
+    grandchild_gate.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("the run must return once the chain is released")
+        .expect("run join");
+    assert!(
+        result.is_ok(),
+        "the fallback chain must succeed: {result:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the grandchild calls the provider"
+    );
+    let lines = executor.outputs();
+    for line in ["fallback-finished", "child-spawned", "grandchild-finished"] {
+        assert!(
+            lines.iter().any(|out| out == line),
+            "missing output {line:?}: {lines:?}"
+        );
+    }
+    assert_eq!(owner.running(), 0, "nothing the run owned is still running");
+}
+
+/// Guards the pool fallback path: a terminal `BudgetExceeded` raised by the
+/// detached grandchild fails the run with that typed error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_worker_chain_grandchild_budget_error_fails_the_run() {
+    let PoolHarness {
+        executor,
+        registry: _,
+        owner,
+        calls,
+        mut entered,
+        dropped: _,
+    } = PoolHarness::new(FALLBACK_CHAIN_SRC, vec![], Some(0.001));
+
+    let err = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the grandchild budget error must end the run")
+        .expect_err("the grandchild's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let prompt = entered
+        .try_recv()
+        .expect("the grandchild's call must reach the provider");
+    assert!(
+        prompt.contains("grandchild probe"),
+        "unexpected call: {prompt}"
+    );
+    let lines = executor.outputs();
+    assert!(
+        !lines.iter().any(|line| line == "grandchild-finished"),
+        "the crossing grandchild must not complete: {lines:?}"
+    );
+    assert_eq!(owner.running(), 0, "nothing the run owned is still running");
+    assert!(
+        owner.owned_instances().is_empty(),
+        "the stop must unregister everything the run owned"
+    );
+}
+
+/// Guards the pool fallback path: an outer terminal error stops the detached
+/// chain and leaves no owned instance registered afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_worker_chain_is_stopped_by_an_outer_terminal_error() {
+    let grandchild_gate = Arc::new(Notify::new());
+    let crosser_gate = Arc::new(Notify::new());
+    let PoolHarness {
+        executor,
+        registry,
+        owner,
+        calls,
+        mut entered,
+        mut dropped,
+    } = PoolHarness::new(
+        FALLBACK_CHAIN_OUTER_ERROR_SRC,
+        vec![
+            ("grandchild probe", grandchild_gate),
+            ("crossing probe", crosser_gate.clone()),
+        ],
+        Some(0.001),
+    );
+
+    let runner = executor.clone();
+    let run_task = tokio::spawn(async move { runner.run().await });
+    let gate_task = async {
+        loop {
+            let prompt = entered
+                .recv()
+                .await
+                .expect("the grandchild must reach its provider");
+            if prompt.contains("grandchild probe") {
+                break;
+            }
+            assert!(
+                prompt.contains("crossing probe"),
+                "unexpected call: {prompt}"
+            );
+        }
+        crosser_gate.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run_task, gate_task)
+    })
+    .await
+    .expect("the outer budget error must stop the chain");
+    let err = result
+        .expect("run join")
+        .expect_err("the outer budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the grandchild and the crosser each call the provider"
+    );
+    assert!(
+        dropped.try_recv().is_ok(),
+        "the held grandchild must be aborted, never completed"
+    );
+    let lines = executor.outputs();
+    assert!(
+        !lines.iter().any(|line| line == "grandchild-finished"),
+        "the stopped grandchild must not complete: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "fallback-finished"),
+        "the fallback must have run: {lines:?}"
+    );
+    assert_eq!(owner.running(), 0, "nothing the run owned is still running");
+    assert!(
+        owner.owned_instances().is_empty(),
+        "the stop must unregister everything the run owned"
+    );
+    let reg = registry.read().await;
+    assert!(
+        reg.find_by_name("grandchild").is_empty(),
+        "the grandchild must not be registered after the stop"
+    );
+    assert!(
+        reg.find_by_name("child").is_empty(),
+        "the child must not be registered after the stop"
     );
 }
