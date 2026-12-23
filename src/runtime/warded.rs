@@ -293,7 +293,8 @@ impl WardedRuntime {
     }
 
     /// Hand the enclosing system's run owner to every agent spawned from here
-    /// (#613, #640). Call before `spawn_all`.
+    /// (#613, #640). Call before `spawn_all`: only an agent spawned through the
+    /// owner is aborted by the seal a terminal stop performs (#655).
     pub fn set_run_owner(&mut self, owner: RunOwner) {
         self.run_owner = Some(owner);
     }
@@ -543,11 +544,12 @@ impl WardedRuntime {
     /// `STOP_JOIN_LIMIT` wait.
     async fn stop_agents_terminal(&mut self, names: &[String], label: &str) {
         if let Some(owner) = self.run_owner.clone() {
+            // `seal` aborts every task this owner tracks, and under a run owner
+            // every managed agent is one of them, so supervision only drops
+            // them here (#655).
             owner.seal();
             for name in names {
-                if let Some(agent) = self.agents.remove(name) {
-                    agent.handle.abort();
-                }
+                self.agents.remove(name);
             }
         } else if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(names))
             .await

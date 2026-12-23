@@ -215,32 +215,6 @@ impl RunOwner {
         Some(handle)
     }
 
-    fn spawn_blocking_impl<T: Send + 'static>(
-        &self,
-        f: impl FnOnce() -> T + Send + 'static,
-        cleanup: bool,
-    ) -> Option<JoinHandle<T>> {
-        let id = self.reserve_task(cleanup)?;
-        let runtime = match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => runtime,
-            Err(_) => {
-                self.cancel_reservation(id);
-                return None;
-            }
-        };
-        let guard = TaskGuard {
-            inner: Arc::clone(&self.inner),
-            id,
-        };
-        let task = BlockingCall {
-            call: f,
-            _guard: guard,
-        };
-        let handle = runtime.spawn_blocking(move || task.run());
-        self.finish_spawn(id, handle.abort_handle(), !cleanup);
-        Some(handle)
-    }
-
     pub fn try_spawn<T: Send + 'static>(
         &self,
         fut: impl Future<Output = T> + Send + 'static,
@@ -282,11 +256,31 @@ impl RunOwner {
         self.spawn_async(fut, true)
     }
 
+    /// Spawn a blocking cleanup call: admitted even after a stop, and never
+    /// aborted by `seal` (#613, #637).
     pub fn spawn_cleanup_blocking<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Option<JoinHandle<T>> {
-        self.spawn_blocking_impl(f, true)
+        let id = self.reserve_task(true)?;
+        let runtime = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                self.cancel_reservation(id);
+                return None;
+            }
+        };
+        let guard = TaskGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        };
+        let task = BlockingCall {
+            call: f,
+            _guard: guard,
+        };
+        let handle = runtime.spawn_blocking(move || task.run());
+        self.finish_spawn(id, handle.abort_handle(), false);
+        Some(handle)
     }
 
     pub fn running(&self) -> usize {
