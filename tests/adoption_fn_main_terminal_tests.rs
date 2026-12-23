@@ -74,12 +74,15 @@ fn said(tracer: &Tracer, text: &str) -> bool {
 }
 
 async fn wait_for_say(tracer: &Tracer, text: &str) {
-    loop {
-        if said(tracer, text) {
-            return;
+    // Bounded, and it sleeps instead of spinning so that a `start_paused`
+    // test's timeout can fire instead of freezing virtual time (#655).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !said(tracer, text) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for the run to say {text:?}"));
 }
 
 // ── Programs ────────────────────────────────────────────────────────────────
@@ -2988,9 +2991,13 @@ async fn terminal_stage_error_does_not_add_a_second_deadline() {
     );
 
     held_tx.send(()).expect("release the held stage");
-    while owner.running() != 0 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.running() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the stopped wave's tasks must end once the held stage is released");
 }
 
 /// Both stages park in their provider call until the owner is sealed.
@@ -3522,17 +3529,24 @@ async fn terminal_stage_error_returns_once_the_cancelled_sibling_joined() {
         matches!(err, RuntimeError::BudgetExceeded { .. }),
         "unexpected error: {err:?}"
     );
+    // The fix returns after the one stop deadline (~3 s); the two-deadline path
+    // this guards against is ~6 s (the wave's drain, then the run's stop), so
+    // 5 s separates them with a second of margin over the single stop (#655).
     assert!(
-        elapsed < Duration::from_secs(4),
+        elapsed < Duration::from_secs(5),
         "the wave added its own drain deadline before the run's stop: {elapsed:?}"
     );
 
     // The synchronously held stage is the one the run's stop reports and the
     // only way to end it; releasing it lets the runtime finish the test.
     held_tx.send(()).expect("release the held stage");
-    while owner.running() != 0 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.running() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the released stage must let every task the run left behind end");
 }
 
 /// Guards: a stage cancelled by a stop while the owner is stopped starts the
@@ -3623,13 +3637,16 @@ async fn normal_completion_bounds_the_cleanup_wait() {
     let run_task = tokio::spawn(async move { runner.run().await });
 
     wait_for_say(&tracer, "main-finished").await;
-    loop {
-        let idle = registry.write().await.detached_running() == 0;
-        if idle {
-            break;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if registry.write().await.detached_running() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("the body's detached work must be idle before the cleanup wait is measured");
 
     let started = tokio::time::Instant::now();
     let result = tokio::time::timeout(Duration::from_secs(10), run_task)
@@ -3638,8 +3655,11 @@ async fn normal_completion_bounds_the_cleanup_wait() {
         .expect("run task must not panic");
     let elapsed = started.elapsed();
     assert!(result.is_ok(), "normal fn main run failed: {result:?}");
+    // The paused clock only advances in poll steps, so the runtime can set its
+    // deadline just before `started` is taken: 10 ms of slack for a 1 ms step,
+    // far below the deadline a run that skipped the wait would show (#655).
     assert!(
-        elapsed >= Duration::from_secs(3),
+        elapsed >= Duration::from_secs(3) - Duration::from_millis(10),
         "the run gave up on the cleanup task before its deadline: {elapsed:?}"
     );
     assert_eq!(
