@@ -111,16 +111,17 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | [#577](https://github.com/ncmlabs/forge/issues/577) | checker: command gate follows a result through aliases, task parameters, templates and loop iterations | Done ✅ |
 | [#578](https://github.com/ncmlabs/forge/issues/578) | runtime: terminal lifecycle state survives restore | Done ✅ |
 | [#579](https://github.com/ncmlabs/forge/issues/579) | runtime: `max_retries ... then escalate` is terminal | Done ✅ |
+| [#590](https://github.com/ncmlabs/forge/issues/590) | runtime: agent cleanup is skipped on early exits and for aborted agents | Done ✅ |
 | [#601](https://github.com/ncmlabs/forge/issues/601) | runtime: `forge run` resumes stored agent state when storage is opted into | Done ✅ |
 | [#602](https://github.com/ncmlabs/forge/issues/602) | runtime: configured run budget stops the run | Done ✅ |
 | [#609](https://github.com/ncmlabs/forge/issues/609) | proof: engineering-team proof asserts the fixed behaviour | Done ✅ |
-| [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when the retry cap trips | Open |
+| [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when the retry cap trips (run ownership landed in #662; process-group kill remains in #643) | In progress |
 | [#615](https://github.com/ncmlabs/forge/issues/615) | runtime: resume checks on wake, correlation and signal-race paths | Open |
 | [#617](https://github.com/ncmlabs/forge/issues/617) | runtime: budget follow-ups for sessions and health checks | Open |
 | [#623](https://github.com/ncmlabs/forge/issues/623) | runtime: a budget error from a child spawned by a spawned agent under `fn main` does not fail the run | Done ✅ |
 | [#624](https://github.com/ncmlabs/forge/issues/624) | runtime: a budget error from an agent re-created by a wake has no consumer | Done ✅ |
 | [#625](https://github.com/ncmlabs/forge/issues/625) | config: a `FORGE_CONFIG` path that does not exist is silently ignored | Open |
-| [#631](https://github.com/ncmlabs/forge/issues/631) | runtime: agents spawned by a pool worker are not tracked by the run | Open |
+| [#631](https://github.com/ncmlabs/forge/issues/631) | runtime: agents spawned by a pool worker are not tracked by the run | Done ✅ |
 | [#632](https://github.com/ncmlabs/forge/issues/632) | runtime: an agent woken under `forge serve` after its system finished has no consumer for its terminal error | Open |
 
 ## Suggested order
