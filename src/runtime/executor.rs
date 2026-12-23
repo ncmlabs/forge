@@ -9,7 +9,7 @@ use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::CompletionRequest;
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
-use crate::runtime::command_manager::SharedCommandManager;
+use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::instance_registry::{
     detached_terminal, InstanceInfo, InstanceStatus, SharedInstanceRegistry,
@@ -17,6 +17,7 @@ use crate::runtime::instance_registry::{
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
 };
+use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{LLMResponseInfo, Tracer};
@@ -166,6 +167,57 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Removes the worktree of a spawn that never handed it to a child process
+/// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
+/// whose `Drop` then owns the removal.
+struct WorktreeGuard {
+    branch: Option<String>,
+    owner: Option<RunOwner>,
+}
+
+impl WorktreeGuard {
+    fn new(owner: Option<&RunOwner>) -> Self {
+        Self {
+            branch: None,
+            owner: owner.cloned(),
+        }
+    }
+
+    fn arm(&mut self, branch: String) {
+        self.branch = Some(branch);
+    }
+
+    fn disarm(&mut self) {
+        self.branch = None;
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        let Some(branch) = self.branch.take() else {
+            return;
+        };
+        // Decision 13: a stalled `git worktree remove` inside a `Drop` would
+        // block whoever drops this, so with an owner the removal is a blocking
+        // task the owner tracks and its stop waits for. Without one — a direct
+        // `exec_stmts` caller — there is nothing to track it, and the call that
+        // cannot take the task drops the closure without running it, so both
+        // fall back to removing inline, as before.
+        if let Some(owner) = self.owner.take() {
+            let for_task = branch.clone();
+            let admitted = owner
+                .spawn_cleanup_blocking(move || {
+                    let _ = crate::runtime::sandbox::remove_worktree(&for_task);
+                })
+                .is_some();
+            if admitted {
+                return;
+            }
+        }
+        let _ = crate::runtime::sandbox::remove_worktree(&branch);
+    }
+}
+
 /// The observable record of one `forge run` (#550): the shared `say` buffer,
 /// the stdout echo flag and the run's cost tracker. `TaskExecutor::run` hands
 /// it to a system's runtime so its agents write into the same record as
@@ -234,6 +286,9 @@ pub struct TaskExecutor {
     lazy_session_manager: Arc<OnceLock<SharedSessionManager>>,
     /// Warden signal to attach when the lazy session manager is created.
     session_warden_signal: Option<tokio::sync::mpsc::Sender<AgentSignal>>,
+    /// Owner of this run's work (#639): every spawn the executor admits is
+    /// registered, owned and tracked through it.
+    run_owner: Option<RunOwner>,
     /// Working directory override for sandbox isolation (issue #194).
     working_dir: Option<std::path::PathBuf>,
     /// Correlation driver for inbound event routing (issue #334).
@@ -278,6 +333,7 @@ impl Clone for TaskExecutor {
             session_manager: self.session_manager.clone(),
             lazy_session_manager: self.lazy_session_manager.clone(),
             session_warden_signal: self.session_warden_signal.clone(),
+            run_owner: self.run_owner.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
             agent_lifecycle: self.agent_lifecycle.clone(),
@@ -347,6 +403,7 @@ impl TaskExecutor {
             session_manager: None,
             lazy_session_manager: Arc::new(OnceLock::new()),
             session_warden_signal: None,
+            run_owner: None,
             working_dir: None,
             correlation_driver: None,
             agent_lifecycle: None,
@@ -562,6 +619,17 @@ impl TaskExecutor {
     ) -> Self {
         self.instance_registry = Some(registry);
         self
+    }
+
+    /// Attach the run owner that admits and tracks this run's spawns (#639).
+    pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.run_owner = Some(owner);
+        self
+    }
+
+    /// The run owner this executor spawns under, if any.
+    pub fn run_owner(&self) -> Option<&RunOwner> {
+        self.run_owner.as_ref()
     }
 
     /// Attach the event bus for inter-agent communication (issue #83).
@@ -804,8 +872,21 @@ impl TaskExecutor {
                 }
             }
 
+            // #639 decision 7: the emit is dropped, under the bus read guard, if
+            // the run is stopping or this executor's lifecycle has terminated —
+            // a stop that begins after a correlation rehydrate must not publish
+            // into a run that is being torn down.
+            let bus_guard = bus.read().await;
+            if self.run_owner().is_some_and(|owner| owner.is_stopped())
+                || self
+                    .agent_lifecycle
+                    .as_ref()
+                    .is_some_and(|lifecycle| lifecycle.is_terminated())
+            {
+                return Ok(());
+            }
             // EventBus::publish traces event_emit internally (#325); don't double-trace here.
-            bus.read().await.publish(&payload);
+            bus_guard.publish(&payload);
         } else {
             return Err(RuntimeError::Unsupported("emit outside agent".into()));
         }
@@ -1185,12 +1266,37 @@ impl TaskExecutor {
         registry.write().await.take_detached_terminal_error()
     }
 
-    /// Abort every tracked detached descendant and await the aborted handles
-    /// outside the registry lock, bounded as a system stop is (#623 decision 4).
-    async fn stop_detached(registry: &SharedInstanceRegistry) {
-        let detached = registry.write().await.abort_detached();
-        for handle in detached {
-            let _ = tokio::time::timeout(DETACHED_STOP_LIMIT, handle).await;
+    /// Stop everything a `fn main` run owns (#639): this executor's background
+    /// commands, then the owner's instances and tasks, all inside one deadline.
+    /// Normal completion never
+    /// calls this — only a terminal exit seals the owner (plan decision 12).
+    async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
+        // One deadline for the whole stop (#639 decision 3). Sealing first is
+        // what makes it reachable: a creator parked in admission holds the
+        // registry write guard while it waits for the bus, and only the seal —
+        // synchronous, and it aborts the owner's tasks — releases that guard.
+        // It also runs before shutting the command manager down so a background
+        // spawn cannot race the shutdown (#650).
+        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
+        owner.seal();
+        if let Some(ref mgr) = self.command_manager {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        }
+        let outstanding = owner
+            .stop(
+                registry,
+                self.event_bus.as_ref(),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        // Decision 3: work that has not ended is reported, never presented as
+        // stopped. A task inside a synchronous call cannot be aborted, so the
+        // stop is bounded and this is the honest record of what it left.
+        if outstanding > 0 {
+            eprintln!(
+                "warning: run stopped with {} task(s) or instance(s) still outstanding",
+                outstanding
+            );
         }
     }
 
@@ -1297,7 +1403,19 @@ impl TaskExecutor {
                     crate::runtime::instance_registry::InstanceRegistry::new(),
                 ))
             });
-            let exec = self.clone().with_instance_registry(registry.clone());
+            // #639: the run owns its spawns. A caller-supplied owner is used
+            // (so a test or a supervisor can observe the stop); otherwise this
+            // run gets one. Background commands go under the same owner.
+            let owner = self.run_owner.clone().unwrap_or_default();
+            if let Some(ref mgr) = self.command_manager {
+                mgr.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_owner(owner.clone());
+            }
+            let exec = self
+                .clone()
+                .with_instance_registry(registry.clone())
+                .with_run_owner(owner.clone());
             let mut body = exec.exec_stmts(&main_decl.body, &mut env);
 
             // Decision 2: keep reading detached results while the body runs. An
@@ -1327,7 +1445,7 @@ impl TaskExecutor {
                     if let Ok(Err(e)) = handle.await {
                         if detached_terminal(&e) {
                             drop(body);
-                            Self::stop_detached(&registry).await;
+                            self.stop_run(&owner, &registry).await;
                             return Err(e);
                         }
                     }
@@ -1341,21 +1459,55 @@ impl TaskExecutor {
                 Err(e) if !matches!(e, RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal)
             );
             if body_failed {
-                Self::stop_detached(&registry).await;
+                self.stop_run(&owner, &registry).await;
             } else {
                 // Decision 3: wait for every detached descendant, with or
                 // without a budget. Children can spawn children, so re-check
                 // until nothing is running and nothing finished is unconsumed.
+                let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
                     if let Some(e) = Self::drain_detached(&registry).await {
-                        Self::stop_detached(&registry).await;
+                        self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
-                    let mut reg = registry.write().await;
-                    let idle = reg.detached_running() == 0 && !reg.has_finished_detached();
-                    drop(reg);
-                    if idle {
-                        break;
+                    let detached_idle = {
+                        let mut reg = registry.write().await;
+                        reg.detached_running() == 0 && !reg.has_finished_detached()
+                    };
+                    if detached_idle {
+                        // Agents and pool workers have their own command
+                        // managers, so this ends only what this body started.
+                        // What a descendant started stays until that
+                        // descendant is done, which is why this runs only once
+                        // no detached descendant is still running: a live
+                        // background command is an owner cleanup task, and
+                        // normal completion ends it and waits for its
+                        // watcher/reaping instead of waiting for its timeout.
+                        if let Some(ref mgr) = self.command_manager {
+                            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+                        }
+                        let running = owner.cleanup_running();
+                        if running == 0 {
+                            break;
+                        }
+                        // Bounded (#655): with every other part of the run
+                        // idle, one deadline on the cleanup tasks. A stalled
+                        // removal cannot hold the run forever, and what is
+                        // still running is reported.
+                        let deadline = *cleanup_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + DETACHED_STOP_LIMIT
+                        });
+                        if tokio::time::Instant::now() >= deadline {
+                            eprintln!(
+                                "warning: run completed with {running} cleanup task(s) still running"
+                            );
+                            break;
+                        }
+                    } else {
+                        // A later idle period gets a fresh deadline (#655): work
+                        // that arrives mid-wait must not leave an expired
+                        // deadline behind for it.
+                        cleanup_deadline = None;
                     }
                     tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
                 }
@@ -1874,6 +2026,13 @@ impl TaskExecutor {
                 }
 
                 Stmt::Spawn(spawn) => {
+                    // The run may already be stopping: refuse before any side
+                    // effect — no worktree, no state claim, no registration (#639).
+                    let owner = self.run_owner.clone();
+                    if owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
+                        return Err(spawn_refused());
+                    }
+
                     // 1. Find agent declaration by template name
                     let template_name = &spawn.template.node;
                     let mut agent_decl: Option<AgentDecl> = None;
@@ -1959,6 +2118,7 @@ impl TaskExecutor {
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
                     let mut isolate_branch: Option<String> = None;
                     let mut isolate_dir: Option<std::path::PathBuf> = None;
+                    let mut worktree_guard = WorktreeGuard::new(owner.as_ref());
 
                     for opt in &spawn.options {
                         match &opt.node {
@@ -2001,6 +2161,7 @@ impl TaskExecutor {
                                     .map_err(|e| {
                                         RuntimeError::FlowError(format!("isolate: {}", e))
                                     })?;
+                                worktree_guard.arm(branch.clone());
                                 isolate_branch = Some(branch);
                                 isolate_dir = Some(dir);
                             }
@@ -2043,6 +2204,25 @@ impl TaskExecutor {
                         self.instance_registry.clone(),
                         inherited_ks,
                     );
+                    // The worktree reaches the child before its startup error is
+                    // read, so a process that fails startup still owns it and
+                    // removes it on drop (#639).
+                    if let Some(dir) = isolate_dir {
+                        child_process = child_process.with_working_dir(dir);
+                    }
+                    if let Some(ref branch) = isolate_branch {
+                        child_process = child_process.with_worktree_branch(branch.clone());
+                    }
+                    worktree_guard.disarm();
+                    // Identity before subscription (plan decision 5): the child
+                    // is admitted under the id the run owner and the bus both
+                    // know (#639).
+                    let instance_id = uuid::Uuid::new_v4();
+                    if let Some(ref owner) = owner {
+                        child_process = child_process
+                            .with_instance_id(instance_id)
+                            .with_run_owner(owner.clone());
+                    }
                     if let Some(claim) = live_claim {
                         child_process = child_process.with_live_claim(claim);
                     }
@@ -2093,102 +2273,170 @@ impl TaskExecutor {
                         ctx.memory.set(&field, val);
                     }
 
-                    // 7. Apply sandbox isolation (issue #194)
-                    if let Some(dir) = isolate_dir {
-                        child_process = child_process.with_working_dir(dir);
-                    }
-                    if let Some(ref branch) = isolate_branch {
-                        child_process = child_process.with_worktree_branch(branch.clone());
-                    }
-
-                    // 8. Wire event bus
-                    if let Some(ref bus) = self.event_bus {
-                        child_process = child_process.with_event_bus(bus.clone()).await;
-                    }
-
-                    // 9. Register in instance registry
+                    // 8. Admission (#639). Under a run owner the child is
+                    // subscribed, registered, owned and started in one section:
+                    // the registry write guard, then the bus write guard, then
+                    // no suspension point at all (plan decision 6). A creator
+                    // cancelled while waiting for either guard leaves nothing
+                    // registered, subscribed or running behind, and everything
+                    // the section admits can be stopped by the owner.
                     let alias = if instance_name != *template_name {
                         Some(instance_name.as_str())
                     } else {
                         None
                     };
 
-                    // 9. Spawn child process.
-                    //
-                    // When called from inside an agent handler (self.agent_context.is_some()),
-                    // the child runs as a background tokio task — the parent agent stays alive
-                    // and continues handling its own events.
-                    //
-                    // When called from `fn main` (self.agent_context.is_none()), there is no
-                    // long-lived parent. Fire-and-forget would tear the child down as soon as
-                    // fn main returns. So in that case we run the child inline and await it,
-                    // letting fn main act as a supervisor that waits for spawned agents to
-                    // retire (issue #273 — composition of fn main + spawn + on start).
-                    let instance_id = if self.agent_context.is_some() {
-                        // Background spawn: still share the output buffer so
-                        // child `say` lines land in the shared record (#437).
-                        // Note: a detached child may print after `forge run`
-                        // checks the buffer — the #437 warning only reflects
-                        // output observed at fn-main completion.
-                        let child_process = child_process
-                            .with_shared_output(self.output.clone())
-                            .with_stdout_echo(self.stdout_echo)
-                            .with_cost_tracker_opt(self.cost_tracker.clone());
-                        // #623 decision 5: registration, spawn and tracking are
-                        // one continuous section under a single registry write
-                        // guard, with no suspension point inside it. A parent
-                        // cancelled while it waits for the guard has registered
-                        // and spawned nothing, so the registry never holds an
-                        // instance without a task that owns it; and a tracked
-                        // handle cannot be lost between spawn and track.
-                        let mut registry = match self.instance_registry {
-                            Some(ref ir) => Some(ir.write().await),
-                            None => None,
-                        };
-                        let instance_id = registry.as_mut().map(|registry| {
-                            registry.register_with_worktree(
-                                template_name,
-                                alias,
-                                isolate_branch.clone(),
-                            )
-                        });
-                        let handle = tokio::spawn(async move {
-                            let mut child_process = child_process;
-                            child_process.run().await
-                        });
-                        // Track the detached child in the shared registry
-                        // (#546) so `System::start` and the `fn main` run wait
-                        // for it. Children spawned from the child share the
-                        // same registry (`AgentProcess::new` is handed
-                        // `self.instance_registry`), so descendants are covered
-                        // too. Without a registry there is nothing to wait on:
-                        // keep today's fire-and-forget behaviour.
-                        if let Some(ref mut registry) = registry {
-                            registry.track_detached(handle);
-                        }
-                        instance_id
-                    } else {
-                        // Run inline so fn main waits for the child to retire.
-                        // Errors are surfaced (unlike background spawn which discards them).
-                        // Share our output buffer so the parent's `outputs()`
-                        // includes child `say` lines (#437 — `forge run`
-                        // must be able to see the whole program's output).
-                        let instance_id = if let Some(ref ir) = self.instance_registry {
-                            let id = ir.write().await.register_with_worktree(
-                                template_name,
-                                alias,
-                                isolate_branch.clone(),
-                            );
-                            Some(id)
-                        } else {
-                            None
-                        };
+                    let instance_id: Option<uuid::Uuid> = if let Some(owner) = owner {
+                        // Every spawn shares the output buffer so child `say`
+                        // lines land in the shared record (#437). Note: a
+                        // detached child may print after `forge run` checks the
+                        // buffer — the #437 warning only reflects output
+                        // observed at fn-main completion.
                         let mut child_process = child_process
                             .with_shared_output(self.output.clone())
                             .with_stdout_echo(self.stdout_echo)
                             .with_cost_tracker_opt(self.cost_tracker.clone());
-                        child_process.run().await?;
-                        instance_id
+
+                        // a. Registry guard first, as the warded path does.
+                        let mut reg = match self.instance_registry {
+                            Some(ref ir) => Some(ir.write().await),
+                            None => None,
+                        };
+                        // b. The stop may have begun while this waited for it.
+                        if owner.is_stopped() {
+                            return Err(spawn_refused());
+                        }
+                        // c. Then the bus guard, and check again: `stop` seals
+                        // the owner before it takes the bus lock.
+                        let mut bus_guard = match self.event_bus {
+                            Some(ref bus) => Some(bus.write().await),
+                            None => None,
+                        };
+                        if owner.is_stopped() {
+                            return Err(spawn_refused());
+                        }
+                        // d. Subscribe with the instance id the registry will
+                        // hold, so a stop can unsubscribe exactly this child.
+                        if let (Some(bus), Some(guard)) =
+                            (self.event_bus.as_ref(), bus_guard.as_mut())
+                        {
+                            child_process = child_process.subscribe_with_guard(bus, guard);
+                        }
+                        // e. Register and claim the child for the run.
+                        if let Some(ref mut reg) = reg {
+                            reg.register_with_id_with_worktree(
+                                instance_id,
+                                template_name,
+                                alias,
+                                isolate_branch.clone(),
+                            );
+                        }
+                        if !owner.own_instance(instance_id) {
+                            if let Some(ref mut reg) = reg {
+                                reg.unregister(&instance_id);
+                            }
+                            if let Some(ref mut guard) = bus_guard {
+                                guard.unsubscribe_instance(&instance_id);
+                            }
+                            return Err(spawn_refused());
+                        }
+                        // ponytail: owned ids of finished children are kept
+                        // until the run ends; forget them on exit if a
+                        // long-lived run spawns unboundedly.
+                        //
+                        // f. Start it. From an agent handler the child runs as
+                        // a background task the owner tracks, so the run can
+                        // stop it and the `fn main` monitor still reads its
+                        // result. From `fn main` there is no long-lived parent,
+                        // so the child runs inline and `fn main` waits for it
+                        // (#273); that instance stays registered on a normal
+                        // return, as before.
+                        child_process.arm_for_run();
+                        if self.agent_context.is_some() {
+                            let handle = match owner.try_spawn(async move {
+                                let mut child_process = child_process;
+                                child_process.run().await
+                            }) {
+                                Some(handle) => handle,
+                                None => {
+                                    // A refused spawn keeps no claim on the id.
+                                    if let Some(owner) = self.run_owner() {
+                                        owner.forget_instance(&instance_id);
+                                    }
+                                    if let Some(ref mut reg) = reg {
+                                        reg.unregister(&instance_id);
+                                    }
+                                    if let Some(ref mut guard) = bus_guard {
+                                        guard.unsubscribe_instance(&instance_id);
+                                    }
+                                    return Err(spawn_refused());
+                                }
+                            };
+                            // Track the handle in the shared registry (#546) so
+                            // the `fn main` monitor and `System::start` can read
+                            // its result. Children of this child share the same
+                            // registry and the same owner, so descendants are
+                            // covered too.
+                            if let Some(ref mut reg) = reg {
+                                reg.track_detached(handle);
+                            }
+                        } else {
+                            drop(reg);
+                            drop(bus_guard);
+                            child_process.run().await?;
+                        }
+                        Some(instance_id)
+                    } else {
+                        // No run owner (a direct `exec_stmts` caller): keep the
+                        // previous behaviour exactly.
+                        if let Some(ref bus) = self.event_bus {
+                            child_process = child_process.with_event_bus(bus.clone()).await;
+                        }
+                        if self.agent_context.is_some() {
+                            let child_process = child_process
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                            // #623 decision 5: registration, spawn and tracking
+                            // are one continuous section under a single registry
+                            // write guard, with no suspension point inside it.
+                            let mut registry = match self.instance_registry {
+                                Some(ref ir) => Some(ir.write().await),
+                                None => None,
+                            };
+                            let instance_id = registry.as_mut().map(|registry| {
+                                registry.register_with_worktree(
+                                    template_name,
+                                    alias,
+                                    isolate_branch.clone(),
+                                )
+                            });
+                            let handle = tokio::spawn(async move {
+                                let mut child_process = child_process;
+                                child_process.run().await
+                            });
+                            if let Some(ref mut registry) = registry {
+                                registry.track_detached(handle);
+                            }
+                            instance_id
+                        } else {
+                            let instance_id = if let Some(ref ir) = self.instance_registry {
+                                let id = ir.write().await.register_with_worktree(
+                                    template_name,
+                                    alias,
+                                    isolate_branch.clone(),
+                                );
+                                Some(id)
+                            } else {
+                                None
+                            };
+                            let mut child_process = child_process
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                            child_process.run().await?;
+                            instance_id
+                        }
                     };
 
                     // 10. Bind instance UUID to variable if requested
@@ -3023,7 +3271,9 @@ impl TaskExecutor {
                                 )?
                                 .with_shared_output(self.output.clone())
                                 .with_stdout_echo(self.stdout_echo)
-                                .with_cost_tracker_opt(self.cost_tracker.clone());
+                                .with_cost_tracker_opt(self.cost_tracker.clone())
+                                .with_instance_registry_opt(self.instance_registry.clone())
+                                .with_run_owner_opt(self.run_owner().cloned());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -3256,7 +3506,9 @@ impl TaskExecutor {
                         )?
                         .with_shared_output(self.output.clone())
                         .with_stdout_echo(self.stdout_echo)
-                        .with_cost_tracker_opt(self.cost_tracker.clone());
+                        .with_cost_tracker_opt(self.cost_tracker.clone())
+                        .with_instance_registry_opt(self.instance_registry.clone())
+                        .with_run_owner_opt(self.run_owner().cloned());
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))
@@ -3384,19 +3636,22 @@ impl TaskExecutor {
 
                     let start = std::time::Instant::now();
 
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(&cmd_str)
-                            .output(),
+                    // #639: a foreground command runs under the run owner, which
+                    // kills it on timeout or cancellation and waits for the exit
+                    // before the run can stop.
+                    let mut cmd = tokio::process::Command::new("sh");
+                    cmd.arg("-c").arg(&cmd_str);
+                    let result = run_foreground(
+                        cmd,
+                        Some(std::time::Duration::from_secs(30)),
+                        self.run_owner(),
                     )
                     .await;
 
                     let elapsed = start.elapsed();
 
                     match result {
-                        Ok(Ok(output)) => {
+                        Ok(output) => {
                             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
                             let success = output.status.success();
@@ -3409,11 +3664,16 @@ impl TaskExecutor {
 
                             Ok(ConfidentValue::from_exec(Value::Text(text), confidence))
                         }
-                        Ok(Err(e)) => Err(RuntimeError::FlowError(format!("exec failed: {}", e))),
-                        Err(_) => Err(RuntimeError::FlowError(format!(
+                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => {
+                            Err(RuntimeError::FlowError(format!("exec failed: {}", e)))
+                        }
+                        Err(ForegroundError::Timeout) => Err(RuntimeError::FlowError(format!(
                             "exec timed out after 30s: {}",
                             cmd_str
                         ))),
+                        Err(ForegroundError::Stopped) => Err(RuntimeError::FlowError(
+                            "exec refused: the run is stopping".into(),
+                        )),
                     }
                 }
 
@@ -3484,23 +3744,15 @@ impl TaskExecutor {
 
                         process.stdout(std::process::Stdio::piped());
                         process.stderr(std::process::Stdio::piped());
-
-                        if let Some(ref tracer) = self.tracer {
-                            tracer.command_call(&cmd_display);
-                        }
-
-                        let child = process.spawn().map_err(|e| {
-                            RuntimeError::FlowError(format!(
-                                "background command failed to spawn: {}",
-                                e
-                            ))
-                        })?;
+                        // #639: a background child dies with its handle, so a
+                        // run that stops takes its commands down with it.
+                        process.kill_on_drop(true);
 
                         let handle_id = mgr
                             .lock()
                             .unwrap()
                             .spawn_background(
-                                child,
+                                process,
                                 cmd_display.clone(),
                                 Some(timeout_dur),
                                 self.tracer.clone(),
@@ -3508,6 +3760,7 @@ impl TaskExecutor {
                             .map_err(RuntimeError::FlowError)?;
 
                         if let Some(ref tracer) = self.tracer {
+                            tracer.command_call(&cmd_display);
                             tracer.command_bg_spawn(&cmd_display, &handle_id);
                         }
 
@@ -3520,12 +3773,15 @@ impl TaskExecutor {
                     }
 
                     let start = std::time::Instant::now();
-                    let result = tokio::time::timeout(timeout_dur, process.output()).await;
+                    // #639: a foreground command runs under the run owner, which
+                    // refuses it once the run is stopping, kills it on timeout
+                    // and waits for its exit before the run can finish.
+                    let result = run_foreground(process, Some(timeout_dur), self.run_owner()).await;
                     let elapsed = start.elapsed();
 
                     // 8. Build structured result
                     match result {
-                        Ok(Ok(output)) => {
+                        Ok(output) => {
                             let stdout = String::from_utf8_lossy(&output.stdout)
                                 .trim_end()
                                 .to_string();
@@ -3564,14 +3820,16 @@ impl TaskExecutor {
 
                             Ok(ConfidentValue::from_exec(Value::Record(fields), confidence))
                         }
-                        Ok(Err(e)) => Err(RuntimeError::FlowError(format!(
-                            "command failed to spawn: {}",
-                            e
-                        ))),
-                        Err(_) => Err(RuntimeError::FlowError(format!(
+                        Err(ForegroundError::Spawn(e)) | Err(ForegroundError::Wait(e)) => Err(
+                            RuntimeError::FlowError(format!("command failed to spawn: {}", e)),
+                        ),
+                        Err(ForegroundError::Timeout) => Err(RuntimeError::FlowError(format!(
                             "command timed out after {:?}: {}",
                             timeout_dur, cmd_display
                         ))),
+                        Err(ForegroundError::Stopped) => Err(RuntimeError::FlowError(
+                            "command refused: the run is stopping".into(),
+                        )),
                     }
                 }
 
@@ -4014,6 +4272,14 @@ impl TaskExecutor {
                 tracer.wave_start(wave_idx, wave);
             }
 
+            // #639 decision 15: work that arrives after the stop is refused
+            // before the wave starts anything — a one-stage wave included.
+            if self.run_owner().is_some_and(|owner| owner.is_stopped()) {
+                return Err(RuntimeError::FlowError(
+                    "flow refused: the run is stopping".into(),
+                ));
+            }
+
             if wave.len() == 1 {
                 // Single stage — no spawn overhead
                 let stage_name = &wave[0];
@@ -4026,16 +4292,25 @@ impl TaskExecutor {
                 }
                 stage_outputs.insert(stage_name.clone(), bindings);
             } else {
-                // Multiple stages — run concurrently
-                let mut handles = Vec::new();
-                for stage_name in wave {
+                // Multiple stages — run concurrently under the run owner (#639),
+                // so a stop aborts the whole wave and a refused stage leaves no
+                // sibling running behind it.
+                type StageBindings = (HashMap<String, ConfidentValue>, Option<ConfidentValue>);
+                type StageResult = (usize, Result<StageBindings, RuntimeError>);
+                let mut set: tokio::task::JoinSet<StageResult> = tokio::task::JoinSet::new();
+                // A stage's declared index travels in its result, and a panic
+                // ends the task before it can return one: the id of the task
+                // each stage was spawned as is recorded here at spawn time, so
+                // a join error is still attributed to the stage it belongs to.
+                let mut stage_ids: HashMap<tokio::task::Id, usize> = HashMap::new();
+                for (index, stage_name) in wave.iter().enumerate() {
                     let stage_decl = stage_map[stage_name].clone();
                     let flow_args_clone = flow_args.clone();
                     let stage_outputs_clone = stage_outputs.clone();
                     let executor_clone = self.clone();
                     let name = stage_name.clone();
 
-                    handles.push(tokio::spawn(async move {
+                    let stage = async move {
                         let result = executor_clone
                             .execute_stage(
                                 &name,
@@ -4044,19 +4319,155 @@ impl TaskExecutor {
                                 &stage_outputs_clone,
                             )
                             .await;
-                        (name, result)
-                    }));
+                        (index, result)
+                    };
+                    let task_id = match self.run_owner() {
+                        Some(owner) => owner.try_spawn_in_set(&mut set, stage),
+                        None => {
+                            let abort = set.spawn(stage);
+                            Some(abort.id())
+                        }
+                    };
+                    let Some(task_id) = task_id else {
+                        // The wave never started: refuse it. A sibling parked in
+                        // a synchronous call cannot be aborted, so the drain is
+                        // bounded and the owner counts what is left.
+                        Self::abort_and_drain(&mut set).await;
+                        return Err(RuntimeError::FlowError(
+                            "flow refused: the run is stopping".into(),
+                        ));
+                    };
+                    stage_ids.insert(task_id, index);
                 }
 
-                for handle in handles {
-                    let (name, result) = handle
-                        .await
-                        .map_err(|e| RuntimeError::FlowError(format!("stage join error: {}", e)))?;
-                    let (bindings, give_val) = result?;
+                // A failing or panicking stage takes its siblings down with it.
+                // The drain that follows is bounded (#639): a stage inside a
+                // synchronous call does not end, and the flow must not wait for
+                // it. It keeps collecting while it drains, so the error that
+                // surfaces is the one of the lowest declared failing stage,
+                // whatever the completion order was, and the cancellations the
+                // abort caused are not failures. Results are applied in the
+                // wave's declared order, not in completion order.
+                let mut results: Vec<(usize, StageBindings)> = Vec::with_capacity(wave.len());
+                let mut stage_joined: Vec<bool> = vec![false; wave.len()];
+                let mut failure: Option<(usize, RuntimeError)> = None;
+                let mut drain_deadline: Option<tokio::time::Instant> = None;
+                while !set.is_empty() {
+                    let joined = match drain_deadline {
+                        Some(deadline) => {
+                            match tokio::time::timeout_at(deadline, set.join_next_with_id()).await {
+                                Ok(joined) => joined,
+                                // A stage is still in a synchronous call.
+                                Err(_) => break,
+                            }
+                        }
+                        None => set.join_next_with_id().await,
+                    };
+                    let mut failed = false;
+                    match joined {
+                        Some(Ok((_, (index, Ok(bindings))))) => {
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
+                            results.push((index, bindings));
+                        }
+                        Some(Ok((_, (index, Err(e))))) => {
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                                failure = Some((index, e));
+                            }
+                            failed = true;
+                        }
+                        Some(Err(e)) if e.is_cancelled() => {
+                            // The abort this wave asked for; not a failure.
+                            if let Some(&index) = stage_ids.get(&e.id()) {
+                                if let Some(done) = stage_joined.get_mut(index) {
+                                    *done = true;
+                                }
+                            }
+                            // A stop cancels the wave's stages: the drain gets
+                            // the same bounded deadline, or a sibling parked in
+                            // a synchronous call would hold the flow forever
+                            // (#655).
+                            if self.run_owner().is_some_and(|owner| owner.is_stopped()) {
+                                drain_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + DETACHED_STOP_LIMIT
+                                });
+                            }
+                        }
+                        Some(Err(e)) => {
+                            let index = stage_ids.get(&e.id()).copied().unwrap_or(usize::MAX);
+                            if let Some(done) = stage_joined.get_mut(index) {
+                                *done = true;
+                            }
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                                failure = Some((
+                                    index,
+                                    RuntimeError::FlowError(format!("stage join error: {}", e)),
+                                ));
+                            }
+                            failed = true;
+                        }
+                        None => break,
+                    }
+                    if failed {
+                        set.abort_all();
+                    }
+                    // A terminal stage error ends the flow without the wave's
+                    // own drain deadline, so the run's own stop is the single
+                    // bounded wait instead of a second stop deadline for a
+                    // synchronously held sibling (#650). The wave never seals
+                    // the owner (#655): a seal aborts the task that hosts the
+                    // flow, the typed error is dropped with it, and the run can
+                    // return Ok. The eager path is only taken once every
+                    // lower-declared stage has been joined, so the
+                    // declared-order rule still holds when an earlier stage can
+                    // still fail; that is why the check runs after every join,
+                    // not only after a failing one: a sibling cancelled by the
+                    // abort is what completes the lower-declared set.
+                    if failure.as_ref().is_some_and(|(index, error)| {
+                        detached_terminal(error)
+                            && stage_joined
+                                .get(..*index)
+                                .is_some_and(|lower| lower.iter().all(|&done| done))
+                    }) {
+                        let (_, error) = failure.expect("failure recorded");
+                        return Err(error);
+                    }
+                    if failed {
+                        drain_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + DETACHED_STOP_LIMIT
+                        });
+                    }
+                }
+
+                // What did not end is dropped with the set, which aborts it. A
+                // stage inside a synchronous call is abortable but not joinable,
+                // so the flow returns the lowest declared failure instead of
+                // waiting for it; with an owner that stage is one of its tasks
+                // and the stop counts it as outstanding.
+                drop(set);
+
+                if let Some((_, error)) = failure {
+                    return Err(error);
+                }
+                // A wave whose stages were all cancelled by a stop must not
+                // look like an empty success (#650).
+                if results.len() < wave.len()
+                    && self.run_owner().is_some_and(|owner| owner.is_stopped())
+                {
+                    return Err(RuntimeError::FlowError(
+                        "flow refused: the run is stopping".into(),
+                    ));
+                }
+                results.sort_by_key(|(index, _)| *index);
+                for (index, (bindings, give_val)) in results {
                     if let Some(gv) = give_val {
                         last_result = gv;
                     }
-                    stage_outputs.insert(name, bindings);
+                    stage_outputs.insert(wave[index].clone(), bindings);
                 }
             }
 
@@ -4070,6 +4481,23 @@ impl TaskExecutor {
         }
 
         Ok(last_result)
+    }
+
+    /// Abort a wave's remaining stages and wait for the ones that can still
+    /// end, inside one deadline (#639): a task inside a synchronous call does
+    /// not end when it is aborted, and the flow must not wait for it. Whatever
+    /// is left stays tracked by the run owner and is counted at the stop.
+    async fn abort_and_drain<T: Send + 'static>(set: &mut tokio::task::JoinSet<T>) {
+        set.abort_all();
+        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
+        while !set.is_empty() {
+            if tokio::time::timeout_at(deadline, set.join_next())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     async fn execute_stage(
@@ -4761,6 +5189,78 @@ fn main
         )
         .await;
         assert!(matches!(result, Err(RuntimeError::FlowError(ref msg)) if msg.contains("cycle")));
+    }
+
+    // ── run owner (#639) ─────────────────────────────────────────────
+
+    /// Decision 7: an emit from an executor whose run is stopping, or whose
+    /// lifecycle has terminated, publishes nothing — even though it takes the
+    /// bus lock. A subscriber the run does not own stands in for the run's
+    /// events.
+    #[tokio::test]
+    async fn emit_after_the_stop_publishes_nothing() {
+        use crate::runtime::agent_lifecycle::AgentLifecycle;
+        use crate::runtime::correlation_driver::CorrelationDriver;
+        use crate::runtime::event_bus::EventBus;
+        use crate::runtime::instance_registry::InstanceRegistry;
+        use crate::runtime::storage::ForgeStorage;
+        use crate::runtime::task_owner::RunOwner;
+        use tokio::sync::mpsc;
+
+        let bus = EventBus::new_shared(None);
+        let (tx, mut rx) = mpsc::channel(8);
+        bus.write()
+            .await
+            .subscribe_into("Ping", "outside", None, tx);
+
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register("mock", Arc::new(MockProvider::new("mock")));
+        let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
+
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, Arc::new(providers), None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone());
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a live run must emit");
+        assert!(
+            rx.try_recv().is_ok(),
+            "the live run published nothing, so the check below is vacuous"
+        );
+
+        owner.seal();
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a stopped emit is not an error");
+        assert!(rx.try_recv().is_err(), "a stopped run published an event");
+
+        // The lifecycle operand holds on its own: an unsealed owner with a
+        // terminated lifecycle must not publish either.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage =
+            Arc::new(ForgeStorage::open(&dir.path().join("emit-test.redb")).expect("storage"));
+        let lifecycle = Arc::new(AgentLifecycle::new(
+            Arc::new(HashMap::new()),
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())),
+            bus.clone(),
+            None,
+            None,
+        ));
+        lifecycle.terminate();
+        let executor = executor
+            .with_run_owner(RunOwner::new())
+            .with_correlation(CorrelationDriver::new(storage, Vec::new()), lifecycle);
+        executor
+            .emit_precomputed("Ping", Vec::new(), HashMap::new())
+            .await
+            .expect("a terminated emit is not an error");
+        assert!(
+            rx.try_recv().is_err(),
+            "a terminated lifecycle published an event"
+        );
     }
 
     // ── split / join tests ──────────────────────────────────────────

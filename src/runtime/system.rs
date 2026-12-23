@@ -25,13 +25,14 @@ use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
+use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::wake_service::{
     BudgetQuery, ScheduleRegistration, WakeService, WakeServiceConfig,
 };
 use crate::runtime::warded::{AgentBlueprint, SharedWardenSnapshots, WardedRuntime};
 use crate::tracer::Tracer;
 
-/// Bound for each join while stopping remaining system work on a terminal error.
+/// Bound for the whole stop of remaining system work on a terminal error.
 const SHUTDOWN_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 type WardedHandle = (
@@ -84,6 +85,8 @@ pub struct SystemRuntime {
     /// callers (HTTP server / correlation driver) must share the same instance
     /// so that rehydrated agents register in one `InstanceRegistry`.
     agent_lifecycle: Option<Arc<AgentLifecycle>>,
+    /// Owns admission, instance ids and tracked tasks for this system run (#613, #640).
+    run_owner: RunOwner,
 }
 
 impl SystemRuntime {
@@ -257,6 +260,7 @@ impl SystemRuntime {
             clock: None,
             budget_query: None,
             agent_lifecycle: None,
+            run_owner: RunOwner::new(),
         })
     }
 
@@ -274,7 +278,8 @@ impl SystemRuntime {
             self.event_bus.clone(),
             self.storage.clone(),
             self.max_agents,
-        );
+        )
+        .with_run_owner(self.run_owner.clone());
         if let Some(tracker) = self
             .run_record
             .as_ref()
@@ -589,16 +594,49 @@ impl SystemRuntime {
         }
 
         process = process.with_start_gate(start_gate.clone());
-        process = process.with_event_bus(self.event_bus.clone()).await;
 
+        // Admission (#640 decision 5 and 6): identity before subscription, then
+        // the registry write guard, then the bus write guard, then subscribe,
+        // register, own and spawn with no suspension point after the guards.
+        let instance_id = Uuid::new_v4();
+        let owner = self.run_owner.clone();
+        process = process
+            .with_instance_id(instance_id)
+            .with_run_owner(owner.clone());
         let context_ref = process.context().clone();
-        let instance_id = self.instance_registry.write().await.register_with_context(
+
+        let mut registry = self.instance_registry.write().await;
+        if owner.is_stopped() {
+            return Err(spawn_refused());
+        }
+        let mut bus_guard = self.event_bus.write().await;
+        if owner.is_stopped() {
+            return Err(spawn_refused());
+        }
+        process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
+        registry.register_with_id_with_context(
+            instance_id,
             &blueprint.decl.name.node,
             Some(alias),
             context_ref,
         );
-
-        let handle = tokio::spawn(async move { process.run().await });
+        if !owner.own_instance(instance_id) {
+            registry.unregister(&instance_id);
+            bus_guard.unsubscribe_instance(&instance_id);
+            return Err(spawn_refused());
+        }
+        process.arm_for_run();
+        let handle = match owner.try_spawn(async move { process.run().await }) {
+            Some(handle) => handle,
+            None => {
+                owner.forget_instance(&instance_id);
+                registry.unregister(&instance_id);
+                bus_guard.unsubscribe_instance(&instance_id);
+                return Err(spawn_refused());
+            }
+        };
+        drop(bus_guard);
+        drop(registry);
 
         self.unsupervised_agents.insert(
             alias.to_string(),
@@ -638,14 +676,24 @@ impl SystemRuntime {
 
         // Spawn supervised agents via warded runtimes
         for warded in &mut self.warded_runtimes {
+            warded.set_run_owner(self.run_owner.clone());
             warded.set_start_gate(start_gate_rx.clone());
-            warded.spawn_all().await?;
+            if let Err(e) = warded.spawn_all().await {
+                // Stop the already-started agents while the gate is still held
+                // closed: dropping it first would read as open and let them run
+                // `on start` (#640 decision 16).
+                self.stop_partial_startup().await;
+                return Err(e);
+            }
         }
 
         // Spawn unsupervised agents
         let unsupervised_aliases: Vec<String> = self.unsupervised_blueprints.clone();
         for alias in &unsupervised_aliases {
-            self.spawn_unsupervised(alias, &start_gate_rx).await?;
+            if let Err(e) = self.spawn_unsupervised(alias, &start_gate_rx).await {
+                self.stop_partial_startup().await;
+                return Err(e);
+            }
         }
 
         // All subscriptions exist: open the gate. The sender lives until
@@ -684,6 +732,7 @@ impl SystemRuntime {
         }
 
         // Monitor until all agents have exited
+        let mut cleanup_deadline: Option<tokio::time::Instant> = None;
         loop {
             // Check unsupervised agents
             let mut finished = Vec::new();
@@ -698,6 +747,7 @@ impl SystemRuntime {
                         .write()
                         .await
                         .unregister(&agent.instance_id);
+                    self.run_owner.forget_instance(&agent.instance_id);
                     match agent.handle.await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => match e {
@@ -717,10 +767,12 @@ impl SystemRuntime {
                             }
                         },
                         Err(e) => {
-                            eprintln!(
-                                "system '{}': unsupervised agent '{}' panicked: {}",
-                                self.name, alias, e
-                            );
+                            if !(e.is_cancelled() && self.run_owner.is_stopped()) {
+                                eprintln!(
+                                    "system '{}': unsupervised agent '{}' panicked: {}",
+                                    self.name, alias, e
+                                );
+                            }
                         }
                     }
                 }
@@ -740,18 +792,8 @@ impl SystemRuntime {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         lifecycle.terminate();
-                        if tokio::time::timeout(
-                            SHUTDOWN_JOIN_LIMIT,
-                            self.stop_system_work(&mut warded_handles, &mut wake_handle),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            eprintln!(
-                                "system '{}': stop did not finish within {:?}; continuing to return the error",
-                                self.name, SHUTDOWN_JOIN_LIMIT,
-                            );
-                        }
+                        self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                            .await;
                         return Err(e);
                     }
                     Err(join_err) => {
@@ -782,10 +824,34 @@ impl SystemRuntime {
                     let error = registry.take_detached_terminal_error();
                     let detached_done =
                         registry.detached_running() == 0 && !registry.has_finished_detached();
-                    let done = error.is_none()
+                    let others_idle = error.is_none()
                         && detached_done
                         && self.unsupervised_agents.is_empty()
                         && warded_handles.is_empty();
+                    // A later idle period gets a fresh deadline (#655): work
+                    // that arrives mid-wait must not leave an expired deadline
+                    // behind for it.
+                    if !others_idle {
+                        cleanup_deadline = None;
+                    }
+                    // Normal completion bounds the wait for the owner's cleanup
+                    // tasks (#655): one deadline once every other part of the
+                    // system is idle, then what is still running is reported
+                    // instead of waited for.
+                    let cleanup_running = self.run_owner.cleanup_running();
+                    let cleanup_done = cleanup_running == 0
+                        || (others_idle
+                            && tokio::time::Instant::now()
+                                >= *cleanup_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT
+                                }));
+                    if others_idle && cleanup_running > 0 && cleanup_done {
+                        eprintln!(
+                            "system '{}': completed with {} cleanup task(s) still running",
+                            self.name, cleanup_running
+                        );
+                    }
+                    let done = others_idle && cleanup_done;
                     if done {
                         // Close under the same write guard as the final
                         // check (#624 decision 9): a wake tracking after this
@@ -809,8 +875,7 @@ impl SystemRuntime {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        self.stop_system_work(&mut warded_handles, &mut wake_handle)
-            .await;
+        self.drain_wake_service(&mut wake_handle).await;
 
         eprintln!("system '{}': all agents exited", self.name);
         Ok(())
@@ -856,50 +921,95 @@ impl SystemRuntime {
         Ok(())
     }
 
-    /// Stop every remaining part of the system before returning from `start`:
-    /// other warded runtimes (graceful shutdown signal), unsupervised agents,
-    /// detached children and the wake service. Timers die with their agents.
+    /// Stop a partially started system on an error path. The caller keeps the
+    /// start gate sender alive and `false` until this returns (#640 decision 16).
+    async fn stop_partial_startup(&mut self) {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
+        let outstanding = self
+            .run_owner
+            .stop(
+                &self.instance_registry,
+                Some(&self.event_bus),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        self.unsupervised_agents.clear();
+        if outstanding > 0 {
+            eprintln!(
+                "system '{}': stopped with {} task(s) or instance(s) still outstanding",
+                self.name, outstanding
+            );
+        }
+    }
+
+    /// Stop every remaining part of the system on an error path before
+    /// returning from `start`: seal the run owner, ask wardens to shut down,
+    /// stop owned work, then join the warden supervision loops and the wake
+    /// service inside the one shutdown deadline. Normal
+    /// completion never calls this — it only drains the wake service (#640
+    /// decisions 12 and 16).
     async fn stop_system_work(
         &mut self,
         warded_handles: &mut Vec<WardedHandle>,
         wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
     ) {
-        for (tx, _) in warded_handles.iter() {
-            let _ = tx.send(AgentSignal::Shutdown).await;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
+        self.run_owner.seal();
+
+        // Before anything else runs: a stopped run's wake service creates no
+        // agent, so it is told to stop as soon as the owner is sealed (#655).
+        // The bounded join below stays where it is.
+        if let Some(handle) = wake_handle.as_ref() {
+            handle.shutdown();
         }
+
+        for (tx, _) in warded_handles.iter() {
+            let _ = tokio::time::timeout_at(deadline, tx.send(AgentSignal::Shutdown)).await;
+        }
+
+        let outstanding = self
+            .run_owner
+            .stop(
+                &self.instance_registry,
+                Some(&self.event_bus),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        self.unsupervised_agents.clear();
+
         for (_, handle) in warded_handles.drain(..) {
             let abort = handle.abort_handle();
-            if tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, handle).await.is_err() {
                 abort.abort();
             }
         }
 
-        let aliases: Vec<String> = self.unsupervised_agents.keys().cloned().collect();
-        for alias in aliases {
-            if let Some(agent) = self.unsupervised_agents.remove(&alias) {
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&agent.instance_id);
-                self.event_bus
-                    .write()
-                    .await
-                    .unsubscribe_instance(&agent.instance_id);
-                agent.handle.abort();
-                let _ = tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, agent.handle).await;
+        if let Some(handle) = wake_handle.take() {
+            handle.shutdown();
+            let abort = handle.join.abort_handle();
+            match tokio::time::timeout_at(deadline, handle.join).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => eprintln!("system '{}': wake_service error: {e}", self.name),
+                Ok(Err(e)) => eprintln!("system '{}': wake_service panicked: {e}", self.name),
+                Err(_) => abort.abort(),
             }
         }
 
-        let detached = self.instance_registry.write().await.abort_detached();
-        for handle in detached {
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_LIMIT, handle).await;
+        if outstanding > 0 {
+            eprintln!(
+                "system '{}': stopped with {} task(s) or instance(s) still outstanding",
+                self.name, outstanding
+            );
         }
+    }
 
-        // Drain the WakeService cleanly so its claim release lands on disk
-        // before the monitor returns (test harnesses and replay rely on this).
+    /// Drain the WakeService cleanly on normal completion so its claim release
+    /// lands on disk before the monitor returns. Normal completion does not seal
+    /// the owner or reject later wakes (#640 decision 12).
+    async fn drain_wake_service(
+        &mut self,
+        wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
+    ) {
         if let Some(handle) = wake_handle.take() {
             handle.shutdown();
             match handle.join.await {
@@ -971,6 +1081,11 @@ impl SystemRuntime {
         )
         .with_lifecycle(lifecycle);
         Some(service.spawn())
+    }
+
+    /// The run owner that tracks this system run's agents and tasks (#613, #640).
+    pub fn run_owner(&self) -> &RunOwner {
+        &self.run_owner
     }
 
     /// Get a reference to the shared event bus.

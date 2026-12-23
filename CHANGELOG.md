@@ -208,6 +208,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A terminal error now stops the whole run's work inside one 3-second
+  deadline; work still inside a blocking call at that deadline is reported on
+  stderr as outstanding instead of being presented as stopped (#613).
+- Parallel flow stages abort their siblings when one fails, and the earliest
+  declared failing stage's error is the one returned (#639). A wave never stops
+  the run: the agent hosting the flow keeps and returns the typed error, and
+  one bounded drain covers the stages its abort cancelled (#655). When a stage
+  declared before the failing one is inside a synchronous call, that drain is
+  waited for before the run's stop starts, so the stop can take two deadlines
+  (about 6 seconds) in that case.
+- A stopped run refuses new work: `spawn`, flow waves, pool workers and
+  fallbacks, `exec`/`command`, late webhook wakes (answering `503`) and late
+  schedule fires no longer start or publish (#613).
 - MSRV raised from 1.89 to 1.90; `redb` updated to 4.2 (#463).
 - `forge check` now exits `2` (not `1`) when a file has warnings but no errors,
   and other commands use the same semantic table: `0` success, `1` error,
@@ -287,6 +300,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Pool worker descendants are tracked by the run (#631): task workers, agent
+  workers and the pool fallback share the run's registry and owner, a child's
+  terminal error fails the run, an outer terminal error stops the child, and a
+  refused pool call runs neither a worker nor its fallback.
+- Agent resources are cleaned up on every exit path, including abort before
+  first poll, abort mid-handler and panic (#590): timers and background
+  commands are cancelled, a worktree is removed before the stop returns when
+  removal finishes inside the deadline (otherwise it is reported outstanding),
+  and exactly one `AgentShutdown` is traced for an armed agent.
+- A terminal error now reaches all work a run started — agents, detached
+  children, wake-created agents, pool workers, flow stages, timers and
+  commands — within the single deadline, and late wakes publish nothing (part
+  of #613). Stopping one run no longer sweeps a registry shared with another
+  run. Only the direct child process of `command`/`exec` is killed, on Unix and
+  Windows; a shell command's grandchildren can survive, so use the argv form
+  where termination matters. A background `command` still running when `fn
+  main` completes is ended with the run; a successful run waits for its cleanup
+  (worktree removal, command reaping) before returning, and stop warnings count
+  outstanding tasks and still-owned instances. Any error raised by the `fn
+  main` body itself stops everything the run started — the body's error wins
+  over a detached child's. Normal completion stops nothing but bounds that
+  cleanup wait the same way, warning with the count still running; a stop tells
+  the wake service to stop at the seal, and a warden handles no signal queued
+  before it (#655). A warden's terminal stop aborts every agent it manages, not
+  only the ones the run owner tracks, so an agent spawned before the owner was
+  attached cannot outlive it. A skill subprocess is not owned by the run: a stop
+  kills a subprocess with the task that started it but does not wait for its
+  exit. #613 stays open on #643.
 - A `fn main` run now owns an instance registry, so a budget or retry-limit
   error raised by a descendant spawned from an agent handler fails the run
   instead of being dropped, and a successful run waits for every detached

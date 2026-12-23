@@ -21,6 +21,7 @@ use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
+use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
 use crate::tracer::Tracer;
 
@@ -89,6 +90,9 @@ pub struct WardedRuntime {
     start_gate: Option<tokio::sync::watch::Receiver<bool>>,
     /// Latched once the retry cap trips so later snapshots keep the terminal state.
     terminal_circuit_breaker: bool,
+    /// Run owner of the enclosing system (#640); `None` — a standalone warden
+    /// keeps its existing behaviour.
+    run_owner: Option<RunOwner>,
 }
 
 impl WardedRuntime {
@@ -164,6 +168,7 @@ impl WardedRuntime {
             shared_snapshots: None,
             start_gate: None,
             terminal_circuit_breaker: false,
+            run_owner: None,
         }
     }
 
@@ -236,6 +241,7 @@ impl WardedRuntime {
             shared_snapshots: None,
             start_gate: None,
             terminal_circuit_breaker: false,
+            run_owner: None,
         }
     }
 
@@ -284,6 +290,14 @@ impl WardedRuntime {
     /// from here, including warden restarts. Call before `spawn_all`.
     pub fn set_run_record(&mut self, record: RunRecord) {
         self.run_record = Some(record);
+    }
+
+    /// Hand the enclosing system's run owner to every agent spawned from here
+    /// (#613, #640). Call before `spawn_all`, so the seal a terminal stop
+    /// performs covers every managed agent; the stop also aborts each handle it
+    /// drops, for a caller that attaches the owner later (#655).
+    pub fn set_run_owner(&mut self, owner: RunOwner) {
+        self.run_owner = Some(owner);
     }
 
     /// Hand the system start gate to every agent spawned from here (#545).
@@ -387,6 +401,52 @@ impl WardedRuntime {
         }
 
         let context_ref = process.context().clone();
+        if let Some(owner) = self.run_owner.clone() {
+            // Admission under the system's run owner (#640 decisions 5 and 6):
+            // identity before subscription, registry write guard then bus write
+            // guard, and no suspension point after the guards are taken.
+            let instance_id = Uuid::new_v4();
+            process = process
+                .with_instance_id(instance_id)
+                .with_run_owner(owner.clone());
+            let mut registry = self.instance_registry.write().await;
+            if owner.is_stopped() {
+                return Err(spawn_refused());
+            }
+            let mut bus_guard = self.event_bus.write().await;
+            if owner.is_stopped() {
+                return Err(spawn_refused());
+            }
+            process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
+            registry.register_with_id_with_context(instance_id, name, None, context_ref);
+            if !owner.own_instance(instance_id) {
+                registry.unregister(&instance_id);
+                bus_guard.unsubscribe_instance(&instance_id);
+                return Err(spawn_refused());
+            }
+            process.arm_for_run();
+            let handle = match owner.try_spawn(async move { process.run().await }) {
+                Some(handle) => handle,
+                None => {
+                    owner.forget_instance(&instance_id);
+                    registry.unregister(&instance_id);
+                    bus_guard.unsubscribe_instance(&instance_id);
+                    return Err(spawn_refused());
+                }
+            };
+            drop(bus_guard);
+            drop(registry);
+            self.agents.insert(
+                name.to_string(),
+                ManagedAgent {
+                    blueprint: blueprint.clone(),
+                    handle,
+                    instance_id,
+                },
+            );
+            return Ok(());
+        }
+
         // Lock order: instance registry, then event bus (no path takes them in
         // reverse). Keep the registry write guard until the subscriptions exist
         // so no observer sees a live instance before it is on the bus (#575).
@@ -424,21 +484,7 @@ impl WardedRuntime {
     /// `.await`, and a task inside a synchronous call must not stall the
     /// supervision loop — nor multiply the bound by the group size.
     async fn stop_agents(&mut self, names: &[String]) {
-        let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
-        for name in names {
-            if let Some(agent) = self.agents.remove(name) {
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&agent.instance_id);
-                self.event_bus
-                    .write()
-                    .await
-                    .unsubscribe_instance(&agent.instance_id);
-                agent.handle.abort();
-                stopped.push((name.clone(), agent.handle));
-            }
-        }
+        let stopped = self.remove_agents(names).await;
         if stopped.is_empty() {
             return;
         }
@@ -464,6 +510,61 @@ impl WardedRuntime {
         }
     }
 
+    /// Remove agents from supervision: unregister, unsubscribe and forget them
+    /// from the owner, then abort their tasks. Returns the aborted handles so
+    /// the caller chooses whether to wait for them.
+    async fn remove_agents(
+        &mut self,
+        names: &[String],
+    ) -> Vec<(String, JoinHandle<Result<(), RuntimeError>>)> {
+        let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
+        for name in names {
+            if let Some(agent) = self.agents.remove(name) {
+                self.instance_registry
+                    .write()
+                    .await
+                    .unregister(&agent.instance_id);
+                self.event_bus
+                    .write()
+                    .await
+                    .unsubscribe_instance(&agent.instance_id);
+                if let Some(owner) = &self.run_owner {
+                    owner.forget_instance(&agent.instance_id);
+                }
+                agent.handle.abort();
+                stopped.push((name.clone(), agent.handle));
+            }
+        }
+        stopped
+    }
+
+    /// Stop every agent on a terminal path. Under a system owner the owner is
+    /// sealed and the agents are aborted and dropped from supervision without
+    /// waiting: the system's single bounded wait and registry/bus sweep cover
+    /// them (#640 decision 16). A standalone warden keeps its bounded
+    /// `STOP_JOIN_LIMIT` wait.
+    async fn stop_agents_terminal(&mut self, names: &[String], label: &str) {
+        if let Some(owner) = self.run_owner.clone() {
+            // `seal` aborts every task the owner tracks. `WardedRuntime` is
+            // public and `spawn_all` may run before `set_run_owner`, so an
+            // agent that is not an owner task is aborted per handle (#655).
+            owner.seal();
+            for name in names {
+                if let Some(agent) = self.agents.remove(name) {
+                    agent.handle.abort();
+                }
+            }
+        } else if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(names))
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "[warden] {}: stop did not finish within {:?}; continuing to return the {} error",
+                self.warden.decl.name.node, STOP_JOIN_LIMIT, label,
+            );
+        }
+    }
+
     /// Forget a finished instance when its task exits: remove it from the
     /// instance registry and drop its bus subscriptions, before the failure
     /// policy runs (#576).
@@ -473,6 +574,9 @@ impl WardedRuntime {
             .write()
             .await
             .unsubscribe_instance(instance_id);
+        if let Some(owner) = &self.run_owner {
+            owner.forget_instance(instance_id);
+        }
     }
 
     /// The main monitoring loop.
@@ -488,6 +592,16 @@ impl WardedRuntime {
             tokio::select! {
                 // Check for agent signals (stuck, timeout, hallucination, budget)
                 signal = self.signal_rx.recv() => {
+                    // A stop sealed elsewhere is not a supervision failure, and
+                    // a signal that was queued before it is stale: stop acting
+                    // and return cleanly without handling it (#655).
+                    if self
+                        .run_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.is_stopped())
+                    {
+                        return Ok(());
+                    }
                     match signal {
                         Some(AgentSignal::Stuck { agent_name }) => {
                             let fs = FailureSignal {
@@ -562,15 +676,7 @@ impl WardedRuntime {
                                     | RuntimeError::DuplicateAgentState { .. }
                             ) {
                                 let names: Vec<String> = self.agents.keys().cloned().collect();
-                                if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
-                                    .await
-                                    .is_err()
-                                {
-                                    eprintln!(
-                                        "[warden] {}: stop did not finish within {:?}; continuing to return the storage error",
-                                        self.warden.decl.name.node, STOP_JOIN_LIMIT,
-                                    );
-                                }
+                                self.stop_agents_terminal(&names, "storage").await;
                                 self.update_shared_snapshot().await;
                                 return Err(runtime_err);
                             }
@@ -586,6 +692,17 @@ impl WardedRuntime {
                                 let _ = self.handle_signal(fs).await;
                                 return Err(runtime_err);
                             }
+                            // A refused spawn under a stopped owner is the stop,
+                            // not a crash: no failure signal, no `ward_action`
+                            // trace and no restart, and supervision ends here
+                            // (#650, #655).
+                            if self
+                                .run_owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.is_stopped())
+                            {
+                                return Ok(());
+                            }
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
@@ -595,6 +712,18 @@ impl WardedRuntime {
                         }
                         Err(join_err) => {
                             self.forget_finished_instance(&instance_id).await;
+                            // A cancelled join while the owner is stopped is the
+                            // stop, not a crash: no failure signal, no
+                            // `ward_action` trace and no restart, and supervision
+                            // ends here (#640 decision 16, #655).
+                            if join_err.is_cancelled()
+                                && self
+                                    .run_owner
+                                    .as_ref()
+                                    .is_some_and(|owner| owner.is_stopped())
+                            {
+                                return Ok(());
+                            }
                             let fs = FailureSignal {
                                 agent_name: name,
                                 failure_type: FailureType::Crash,
@@ -606,11 +735,30 @@ impl WardedRuntime {
                 }
             }
 
+            // A stop sealed by another warden (or the system) is not a
+            // supervision failure: stop acting and return cleanly.
+            if self
+                .run_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_stopped())
+            {
+                return Ok(());
+            }
+
             // Update shared snapshot after state changes
             self.update_shared_snapshot().await;
         }
 
         Ok(())
+    }
+
+    /// A refused spawn caused by a stopped owner is the stop, not a failure.
+    fn is_stop_refusal(&self, err: &RuntimeError) -> bool {
+        matches!(err, RuntimeError::FlowError(message) if message == SPAWN_REFUSED)
+            && self
+                .run_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_stopped())
     }
 
     /// Handle a failure signal: resolve policy, execute response, apply scope.
@@ -650,15 +798,7 @@ impl WardedRuntime {
             self.warden.decl.name.node, agent_name,
         );
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
-            .await
-            .is_err()
-        {
-            eprintln!(
-                "[warden] {}: stop did not finish within {:?}; continuing to return the budget error",
-                self.warden.decl.name.node, STOP_JOIN_LIMIT,
-            );
-        }
+        self.stop_agents_terminal(&names, "budget").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
@@ -700,15 +840,7 @@ impl WardedRuntime {
         );
         self.terminal_circuit_breaker = true;
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(&names))
-            .await
-            .is_err()
-        {
-            eprintln!(
-                "[warden] {}: stop did not finish within {:?}; continuing to return the retry-limit error",
-                self.warden.decl.name.node, STOP_JOIN_LIMIT,
-            );
-        }
+        self.stop_agents_terminal(&names, "retry-limit").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
@@ -747,7 +879,12 @@ impl WardedRuntime {
                 // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
                 self.stop_agent(&agent_name).await;
                 if self.blueprints.contains_key(&agent_name) {
-                    self.spawn_one(&agent_name).await?;
+                    if let Err(err) = self.spawn_one(&agent_name).await {
+                        if self.is_stop_refusal(&err) {
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
                 }
             }
             WardResponse::Escalate => {
@@ -812,7 +949,12 @@ impl WardedRuntime {
                     .collect();
                 self.stop_agents(&other_names).await;
                 for name in other_names {
-                    self.spawn_one(&name).await?;
+                    if let Err(err) = self.spawn_one(&name).await {
+                        if self.is_stop_refusal(&err) {
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -912,5 +1054,75 @@ mod tests {
             join_stopped(handle, Duration::from_millis(200)).await,
             "an aborted task blocked on an await never reported as stopped"
         );
+    }
+
+    const ONE_MANAGED_AGENT: &str = r#"warden boss
+  manages [worker]
+
+agent worker
+  on start
+    say "hello"
+"#;
+
+    /// Guards (#655): a terminal stop aborts each managed agent it drops, even
+    /// one the run owner never tracked — `WardedRuntime` is public and
+    /// `spawn_all()` may run before `set_run_owner()`, so the seal does not
+    /// cover every agent. Fails without this change: the handle is only
+    /// dropped, which detaches the task, so the agent keeps running.
+    #[tokio::test]
+    async fn a_terminal_stop_aborts_a_managed_agent_it_does_not_own() {
+        let program = crate::parser::parse(ONE_MANAGED_AGENT).expect("test source must parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        let mut runtime = WardedRuntime::new(decl, &program, Arc::new(providers), None);
+        // The order this guards against: the agent exists before the owner, so
+        // it is not one of the owner's tasks.
+        runtime
+            .spawn_all()
+            .await
+            .expect("the warden spawns its agent");
+
+        // The agent's task is replaced by one whose cancellation this test can
+        // observe; the map entry and the stop path stay the real ones.
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let mut managed = runtime.agents.remove("worker").expect("managed agent");
+        managed.handle = tokio::spawn(async move {
+            struct Report(tokio::sync::mpsc::UnboundedSender<()>);
+            impl Drop for Report {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _report = Report(dropped_tx);
+            let _ = polled_tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        runtime.agents.insert("worker".to_string(), managed);
+        runtime.set_run_owner(RunOwner::new());
+        // Aborting a task that has not been polled cancels it before the guard
+        // exists, which would make this look like a stop that never aborted.
+        polled_rx.await.expect("the agent task must be polled");
+
+        runtime
+            .stop_agents_terminal(&["worker".to_string()], "test")
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .expect("the stop must abort the agent it dropped")
+            .expect("the aborted task reports its drop");
     }
 }

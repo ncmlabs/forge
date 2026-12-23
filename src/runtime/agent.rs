@@ -11,11 +11,12 @@ use uuid::Uuid;
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::event_bus::{EventPayload, SharedEventBus};
+use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
 use crate::runtime::knowledge_store::{KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
+use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::{TimerEngine, TimerFired};
 use crate::tracer::Tracer;
 
@@ -429,6 +430,28 @@ pub struct AgentProcess {
     startup_error: Option<RuntimeError>,
     /// Live identity held in shared storage while this agent is alive (#601).
     live_claim: Option<LiveStateClaim>,
+    /// Run owner that tracks blocking cleanup work for this agent (#613, #637).
+    run_owner: Option<RunOwner>,
+    /// True once this process was committed to a run task (#590, #637).
+    armed_for_run: bool,
+    /// True once `shutdown()` traced this process's orderly shutdown.
+    shutdown_traced: bool,
+}
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        self.cleanup_resources();
+        if self.armed_for_run && !self.shutdown_traced {
+            let reason = if std::thread::panicking() {
+                "panic"
+            } else {
+                "aborted"
+            };
+            if let Some(t) = self.executor.tracer() {
+                t.agent_shutdown(&self.decl.name.node, reason);
+            }
+        }
+    }
 }
 
 impl AgentProcess {
@@ -648,6 +671,9 @@ impl AgentProcess {
             start_gate: None,
             startup_error,
             live_claim: None,
+            run_owner: None,
+            armed_for_run: false,
+            shutdown_traced: false,
         }
     }
 
@@ -735,14 +761,14 @@ impl AgentProcess {
     /// observable.
     pub fn with_shared_output(mut self, output: Arc<Mutex<Vec<String>>>) -> Self {
         self.shared_output = Some(output.clone());
-        self.executor = self.executor.with_shared_output(output);
+        self.executor = self.executor.clone().with_shared_output(output);
         self
     }
 
     /// Inherit the spawning parent's `say` echo setting (#475) so a child
     /// agent never writes to stdout under `forge run --json`.
     pub fn with_stdout_echo(mut self, echo: bool) -> Self {
-        self.executor = self.executor.with_stdout_echo(echo);
+        self.executor = self.executor.clone().with_stdout_echo(echo);
         self
     }
 
@@ -751,13 +777,13 @@ impl AgentProcess {
         mut self,
         tracker: Option<crate::llm::cost_tracker::CostTracker>,
     ) -> Self {
-        self.executor = self.executor.with_cost_tracker_opt(tracker);
+        self.executor = self.executor.clone().with_cost_tracker_opt(tracker);
         self
     }
 
     /// Set working directory for sandbox isolation (issue #194).
     pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
-        self.executor = self.executor.with_working_dir(dir);
+        self.executor = self.executor.clone().with_working_dir(dir);
         self
     }
 
@@ -766,7 +792,7 @@ impl AgentProcess {
         mut self,
         skill_exec: std::sync::Arc<crate::runtime::skill_executor::SkillExecutor>,
     ) -> Self {
-        self.executor = self.executor.with_skill_executor(skill_exec);
+        self.executor = self.executor.clone().with_skill_executor(skill_exec);
         self
     }
 
@@ -774,6 +800,28 @@ impl AgentProcess {
     pub fn with_worktree_branch(mut self, branch: String) -> Self {
         self.worktree_branch = Some(branch);
         self
+    }
+
+    /// Attach the run owner that tracks blocking cleanup tasks (#613, #637).
+    pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.timer_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_owner(owner.clone());
+        if let Some(mgr) = self.executor.command_manager() {
+            mgr.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_owner(owner.clone());
+        }
+        self.executor = self.executor.clone().with_run_owner(owner.clone());
+        self.run_owner = Some(owner);
+        self
+    }
+
+    /// Mark this process as committed to a run task so an abort or panic
+    /// traces one `AgentShutdown` from `Drop` (#590, #637).
+    pub fn arm_for_run(&mut self) {
+        self.armed_for_run = true;
     }
 
     /// Get a reference to the shared context.
@@ -1059,7 +1107,15 @@ impl AgentProcess {
     /// "schedules arrive as normal bus events" contract honest without
     /// forcing every agent author to write an explicit `subscribe` line
     /// alongside each `schedule` block (issue #332).
-    pub async fn with_event_bus(mut self, bus: SharedEventBus) -> Self {
+    pub async fn with_event_bus(self, bus: SharedEventBus) -> Self {
+        let mut bus_guard = bus.write().await;
+        self.subscribe_with_guard(&bus, &mut bus_guard)
+    }
+
+    /// Synchronous subscription body for callers already holding the bus write
+    /// guard (#613, #637). Registers the same subscriptions and inbox as
+    /// [`AgentProcess::with_event_bus`].
+    pub fn subscribe_with_guard(mut self, bus: &SharedEventBus, bus_guard: &mut EventBus) -> Self {
         let mut filters: HashMap<String, Vec<Option<Spanned<Expr>>>> = HashMap::new();
         for sub in &self.decl.subscriptions {
             filters
@@ -1101,31 +1157,28 @@ impl AgentProcess {
 
         let capacity = crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY;
         let (tx, rx) = mpsc::channel(capacity);
-        {
-            let mut bus_guard = bus.write().await;
-            // A previous instance of this agent may have died without running
-            // its shutdown path (warden abort, panic): forget its dead
-            // subscriptions before this instance registers (#576).
-            bus_guard.prune_closed();
-            for (event_name, name_filters) in &filters {
-                // The bus never evaluates filters — that is agent-side — so
-                // the registered one only feeds subscription introspection.
-                let bus_filter = name_filters.iter().flatten().next().cloned();
-                match self.instance_id {
-                    Some(instance_id) => bus_guard.subscribe_instance_into(
-                        event_name,
-                        &self.decl.name.node,
-                        instance_id,
-                        bus_filter,
-                        tx.clone(),
-                    ),
-                    None => bus_guard.subscribe_into(
-                        event_name,
-                        &self.decl.name.node,
-                        bus_filter,
-                        tx.clone(),
-                    ),
-                }
+        // A previous instance of this agent may have died without running
+        // its shutdown path (warden abort, panic): forget its dead
+        // subscriptions before this instance registers (#576).
+        bus_guard.prune_closed();
+        for (event_name, name_filters) in &filters {
+            // The bus never evaluates filters — that is agent-side — so
+            // the registered one only feeds subscription introspection.
+            let bus_filter = name_filters.iter().flatten().next().cloned();
+            match self.instance_id {
+                Some(instance_id) => bus_guard.subscribe_instance_into(
+                    event_name,
+                    &self.decl.name.node,
+                    instance_id,
+                    bus_filter,
+                    tx.clone(),
+                ),
+                None => bus_guard.subscribe_into(
+                    event_name,
+                    &self.decl.name.node,
+                    bus_filter,
+                    tx.clone(),
+                ),
             }
         }
         // Every live sender belongs to the bus now: dropping ours lets the
@@ -1133,31 +1186,99 @@ impl AgentProcess {
         drop(tx);
 
         self.event_bus = Some(bus.clone());
-        self.executor = self.executor.with_event_bus(bus);
+        self.executor = self.executor.clone().with_event_bus(bus.clone());
         self.event_inbox = Some(rx);
         self.event_filters = filters;
         self
+    }
+
+    /// Stop this agent's timers and background commands and remove its
+    /// worktree. Idempotent: safe to call on every exit and again from `Drop`.
+    fn cleanup_resources(&mut self) {
+        self.timer_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_all();
+
+        let has_worktree = self.worktree_branch.is_some();
+        let mut watchers = Vec::new();
+        if let Some(mgr) = self.executor.command_manager() {
+            let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.shutdown_all();
+            if has_worktree {
+                watchers = mgr.take_watchers();
+            }
+        }
+
+        if let Some(branch) = self.worktree_branch.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let branch_for_task = branch.clone();
+                    let task = async move {
+                        for watcher in watchers {
+                            let _ = watcher.await;
+                        }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::runtime::sandbox::remove_worktree(&branch_for_task);
+                        })
+                        .await;
+                    };
+                    if let Some(owner) = self.run_owner.as_ref() {
+                        if owner.spawn_cleanup(task).is_none() {
+                            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+                        }
+                    } else {
+                        handle.spawn(task);
+                    }
+                }
+                Err(_) => {
+                    let _ = crate::runtime::sandbox::remove_worktree(&branch);
+                }
+            }
+        }
+    }
+
+    /// Trace an early error exit that returns before `shutdown()` (#637).
+    fn trace_error_exit(&mut self) {
+        self.shutdown_traced = true;
+        if let Some(t) = self.executor.tracer() {
+            t.agent_shutdown(&self.decl.name.node, "error");
+        }
     }
 
     /// Run the agent event loop: receive events from the bus and timer expiry
     /// events, dispatch to handlers, and drain emitted events back through the bus.
     /// Returns when all event channels are closed.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
+        self.arm_for_run();
         if let Some(err) = self.startup_error.take() {
+            self.cleanup_resources();
+            self.trace_error_exit();
             return Err(err);
         }
         // Reserve the declaration's live identity before any handler can write
         // shared state (#601).
         if self.live_claim.is_none() {
             if let Some(ref storage) = self.storage {
-                if declaration_has_shared_state(storage, &self.decl)? {
-                    self.live_claim = Some(
-                        LiveStateClaim::acquire(storage.clone(), &self.decl.name.node).ok_or_else(
-                            || RuntimeError::DuplicateAgentState {
+                let has_shared_state = match declaration_has_shared_state(storage, &self.decl) {
+                    Ok(has) => has,
+                    Err(err) => {
+                        self.cleanup_resources();
+                        self.trace_error_exit();
+                        return Err(err);
+                    }
+                };
+                if has_shared_state {
+                    match LiveStateClaim::acquire(storage.clone(), &self.decl.name.node) {
+                        Some(claim) => self.live_claim = Some(claim),
+                        None => {
+                            self.cleanup_resources();
+                            self.trace_error_exit();
+                            return Err(RuntimeError::DuplicateAgentState {
                                 agent: self.decl.name.node.clone(),
-                            },
-                        )?,
-                    );
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1169,6 +1290,17 @@ impl AgentProcess {
         // hanging the agent.
         if let Some(gate) = self.start_gate.as_mut() {
             let _ = gate.wait_for(|open| *open).await;
+        }
+        // Partial-startup teardown seals the owner while the gate is still
+        // closed; a dropped gate reads as open, so the stop wins here (#640).
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            self.cleanup_resources();
+            self.trace_error_exit();
+            return Err(spawn_refused());
         }
 
         // Emit AgentStarted lifecycle event (issue #255)
@@ -1190,15 +1322,21 @@ impl AgentProcess {
             match self.dispatch("start", HashMap::new()).await {
                 Ok(_) => {
                     // Drain any events the start handler emitted into the bus.
-                    self.drain_event_sink().await?;
+                    if let Err(err) = self.drain_event_sink().await {
+                        self.cleanup_resources();
+                        self.trace_error_exit();
+                        return Err(err);
+                    }
                 }
                 Err(RuntimeError::RetireSignal) => {
                     // Agent retired during start: publish what it emitted
                     // before retiring, then shut down.
+                    self.cleanup_resources();
                     self.shutdown("retire").await?;
                     return Ok(());
                 }
                 Err(e) => {
+                    self.cleanup_resources();
                     self.shutdown("error").await?;
                     return Err(e);
                 }
@@ -1251,24 +1389,14 @@ impl AgentProcess {
                     // (#576).
                     self.event_inbox = Some(inbox);
                     // Publish what the failing handler emitted before giving up.
+                    self.cleanup_resources();
                     self.shutdown("error").await?;
                     return Err(e);
                 }
             }
         }
 
-        // Shutdown: cancel all active timers
-        self.timer_engine.lock().unwrap().cancel_all();
-
-        // Shutdown: cancel all background commands (issue #162)
-        if let Some(mgr) = self.executor.command_manager() {
-            mgr.lock().unwrap().shutdown_all();
-        }
-
-        // Cleanup worktree on agent exit (issue #194)
-        if let Some(ref branch) = self.worktree_branch {
-            let _ = crate::runtime::sandbox::remove_worktree(branch);
-        }
+        self.cleanup_resources();
 
         // Publish what the last handler emitted, close the inbox, let the bus
         // forget this agent, then trace AgentShutdown (issue #255). The inbox
@@ -1340,6 +1468,7 @@ impl AgentProcess {
             bus.write().await.prune_closed();
         }
         if let Some(t) = self.executor.tracer() {
+            self.shutdown_traced = true;
             t.agent_shutdown(&self.decl.name.node, reason);
         }
         Ok(())
@@ -1436,6 +1565,14 @@ impl AgentProcess {
 
         if let Some(ref bus) = self.event_bus {
             let bus_guard = bus.read().await;
+            // A stopped run publishes nothing: drop the buffered emits (#650).
+            if self
+                .run_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_stopped())
+            {
+                return Ok(());
+            }
             for event in emitted {
                 let payload = EventPayload {
                     event_name: event.name,
