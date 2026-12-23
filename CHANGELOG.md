@@ -305,8 +305,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first poll, abort mid-handler and panic (#590): timers and background
   commands are cancelled, a worktree is removed before the stop returns when
   removal finishes inside the deadline (otherwise it is reported outstanding),
-  and exactly one `AgentShutdown` is traced for an armed agent that ran; a
-  spawn refused by a stopped run traces none (#655).
+  and exactly one `AgentShutdown` is traced for an armed agent.
 - A terminal error now reaches all work a run started — agents, detached
   children, wake-created agents, pool workers, flow stages, timers and
   commands — within the single deadline, and late wakes publish nothing (part

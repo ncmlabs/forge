@@ -895,14 +895,14 @@ async fn a_signal_queued_before_the_stop_is_not_handled() {
     );
 }
 
-/// Guards: a spawn the owner refuses after `arm_for_run` traces no
-/// `AgentShutdown`. The process never entered `run()`, so it never started and
-/// was never aborted.
-/// Fails without this change (#655): the refusal drops the armed process, whose
-/// `Drop` traces `AgentShutdown("aborted")` for an agent that never ran.
+/// Guards: an agent the owner admitted (spawned through `try_spawn`) and then
+/// aborted by the stop's seal before its first poll traces exactly one
+/// `AgentShutdown("aborted")` — plan decision 14 / #655 acceptance item 7.
+/// This is the case a refused spawn must not be confused with: the process was
+/// admitted, so its abort is real and must stay traced.
 #[tokio::test]
-async fn refused_spawn_after_arm_traces_no_shutdown() {
-    let src = r#"agent refused
+async fn an_admitted_agent_sealed_before_its_first_poll_traces_one_abort() {
+    let src = r#"agent sealed
   on start
     say "never"
 "#;
@@ -929,18 +929,32 @@ async fn refused_spawn_after_arm_traces_no_shutdown() {
     )
     .with_run_owner(owner.clone());
     process.arm_for_run();
-    owner.seal();
 
-    let spawned = owner.try_spawn(async move { process.run().await });
-    assert!(spawned.is_none(), "a stopped owner must refuse the spawn");
-    let events: Vec<_> = tracer
-        .captured_log()
-        .into_iter()
-        .filter(|(name, _)| name == "AgentShutdown" || name == "AgentStarted")
-        .collect();
+    let handle = owner
+        .try_spawn(async move { process.run().await })
+        .expect("an open owner admits the spawn");
+    // No await between the spawn and the seal, so on the current-thread runtime
+    // the admitted task cannot have been polled yet.
+    owner.seal();
     assert!(
-        events.is_empty(),
-        "a refused spawn must trace no agent lifecycle: {events:?}"
+        handle.await.unwrap_err().is_cancelled(),
+        "the seal aborts the admitted agent"
+    );
+
+    let log = tracer.captured_log();
+    assert!(
+        !log.iter().any(|(name, _)| name == "AgentStarted"),
+        "the aborted task was polled before the seal: {log:?}"
+    );
+    let aborts: Vec<String> = log
+        .iter()
+        .filter(|(name, value)| name == "AgentShutdown" && value["agent"] == "sealed")
+        .map(|(_, value)| value["reason"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        aborts,
+        vec!["aborted"],
+        "exactly one aborted shutdown: {log:?}"
     );
 }
 

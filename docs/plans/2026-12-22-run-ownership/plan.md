@@ -122,7 +122,11 @@ at a3fec69 and accepted all of them. They changed decisions 2, 6, 7 and 8 and ad
 Nothing was rejected, so no blocker is open. Known limit recorded at the slice 2 audit: a skill subprocess is killed when its task is aborted,
 but the run does not wait for its exit. Accepted notes: unbiased timer select, the cleanup
 guard's fallback spawn, bounded owner memory under `forge serve`, and the invalid multi-filter
-`cargo test` command.
+`cargo test` command. Accepted limit from #655: a spawn the stopped run refused still traces
+`AgentShutdown("aborted")` for a process that never ran. Suppressing it by checking whether `run()`
+was entered trades that narrow false trace for a missing one, because the stop's seal also aborts an
+admitted agent before its first poll — the case decision 14 requires to stay traced. The refused
+trace is left as is.
 
 ## Strongest reason this fails
 
