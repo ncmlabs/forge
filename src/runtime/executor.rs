@@ -4364,6 +4364,15 @@ impl TaskExecutor {
                                     *done = true;
                                 }
                             }
+                            // A stop cancels the wave's stages: the drain gets
+                            // the same bounded deadline, or a sibling parked in
+                            // a synchronous call would hold the flow forever
+                            // (#655).
+                            if self.run_owner().is_some_and(|owner| owner.is_stopped()) {
+                                drain_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + DETACHED_STOP_LIMIT
+                                });
+                            }
                         }
                         Some(Err(e)) => {
                             let index = stage_ids.get(&e.id()).copied().unwrap_or(usize::MAX);
@@ -4382,25 +4391,29 @@ impl TaskExecutor {
                     }
                     if failed {
                         set.abort_all();
-                        // A terminal stage error ends the run itself: sealing
-                        // the owner and returning lets the run's own stop be
-                        // the single bounded wait instead of adding a second
-                        // stop deadline for a synchronously held sibling (#650).
-                        // The eager path is only taken once every lower-declared
-                        // stage has been joined, so the declared-order rule
-                        // still holds when an earlier stage can still fail.
-                        if failure.as_ref().is_some_and(|(index, error)| {
-                            detached_terminal(error)
-                                && stage_joined
-                                    .get(..*index)
-                                    .is_some_and(|lower| lower.iter().all(|&done| done))
-                        }) {
-                            if let Some(owner) = self.run_owner() {
-                                owner.seal();
-                                let (_, error) = failure.expect("failure recorded");
-                                return Err(error);
-                            }
-                        }
+                    }
+                    // A terminal stage error ends the flow without the wave's
+                    // own drain deadline, so the run's own stop is the single
+                    // bounded wait instead of a second stop deadline for a
+                    // synchronously held sibling (#650). The wave never seals
+                    // the owner (#655): a seal aborts the task that hosts the
+                    // flow, the typed error is dropped with it, and the run can
+                    // return Ok. The eager path is only taken once every
+                    // lower-declared stage has been joined, so the
+                    // declared-order rule still holds when an earlier stage can
+                    // still fail; that is why the check runs after every join,
+                    // not only after a failing one: a sibling cancelled by the
+                    // abort is what completes the lower-declared set.
+                    if failure.as_ref().is_some_and(|(index, error)| {
+                        detached_terminal(error)
+                            && stage_joined
+                                .get(..*index)
+                                .is_some_and(|lower| lower.iter().all(|&done| done))
+                    }) {
+                        let (_, error) = failure.expect("failure recorded");
+                        return Err(error);
+                    }
+                    if failed {
                         drain_deadline.get_or_insert_with(|| {
                             tokio::time::Instant::now() + DETACHED_STOP_LIMIT
                         });

@@ -3216,3 +3216,378 @@ async fn a_one_stage_wave_refuses_once_the_run_is_stopping() {
         executor.outputs()
     );
 }
+
+// ── the wave never seals the run (#655) ─────────────────────────────────────
+
+/// `fn main` spawns `parent` inline; `parent` spawns `host` detached, and
+/// `host`'s `on start` runs a two-stage flow. The host is the task that carries
+/// the flow's error, and it is an owner task, so a seal would abort it.
+const FN_MAIN_FLOW_AGENT: &str = r#"use
+  llm.reason
+
+flow hostflow
+  gives Text
+
+  stage budget
+    give reason "budget probe"
+
+  stage held
+    give reason "held probe"
+
+agent host
+  on start
+    say hostflow()
+
+agent parent
+  on start
+    spawn host as "h"
+    say "parent-finished"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#;
+
+/// Answers the `budget` stage after the test's release with a cost that crosses
+/// the run's budget, and parks `held` until its task is aborted. The drop of
+/// the parked future is reported, so the test knows the wave's abort is in
+/// flight without waiting a deadline for it.
+struct BudgetStageAndDropProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    budget_release: Arc<Notify>,
+    aborted: mpsc::UnboundedSender<()>,
+}
+
+struct AbortSignal(mpsc::UnboundedSender<()>);
+
+impl Drop for AbortSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[async_trait]
+impl LLMProvider for BudgetStageAndDropProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let budget = req.prompt.contains("budget");
+        let _ = self
+            .started
+            .send(if budget { "budget" } else { "held" }.to_string());
+        if budget {
+            self.budget_release.notified().await;
+            return Ok(response(&self.name, "budget answer", 2.0));
+        }
+        let _abort_signal = AbortSignal(self.aborted.clone());
+        std::future::pending::<Result<CompletionResponse, ProviderError>>().await
+    }
+}
+
+/// Guards: a terminal stage error keeps the typed error of the agent that hosts
+/// the flow. The run returns `BudgetExceeded`.
+/// Fails without this change (#655): the wave seals the run owner, the seal
+/// aborts the host task while `shutdown` waits for the bus write guard the test
+/// holds, the typed error is dropped with the task, and the cancelled join
+/// reads as the stop: the run returns `Ok`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stage_error_in_an_agent_keeps_the_run_error() {
+    let tracer = Tracer::with_capture();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let (aborted_tx, mut aborted_rx) = mpsc::unbounded_channel();
+    let budget_release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(BudgetStageAndDropProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            budget_release: budget_release.clone(),
+            aborted: aborted_tx,
+        }),
+    );
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_FLOW_AGENT),
+        Arc::new(providers),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone())
+    .with_event_bus(bus.clone())
+    .with_cost_tracker(CostTracker::new(Some(0.001), 100));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach the provider");
+                seen.insert(label);
+            }
+            // Hold the bus the host's `shutdown` waits for, fail the stage, and
+            // release only once the wave aborted its parked sibling: on a wave
+            // that seals, the seal lands on that wait.
+            let bus_guard = bus.write().await;
+            budget_release.notify_one();
+            aborted_rx
+                .recv()
+                .await
+                .expect("the wave must abort the held stage");
+            drop(bus_guard);
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the run must return");
+
+    let err = outcome.expect_err("the stage's budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// Three stages in one wave: `gate` parks in its provider, `budget` crosses the
+/// budget on the test's release, `held` parks in a synchronous call an abort
+/// cannot interrupt. Only the `budget` stage fails.
+const FN_FLOW_THREE_STAGE: &str = r#"use
+  llm.reason
+
+flow threestage
+  gives Text
+
+  stage gate
+    give reason "gate probe"
+
+  stage budget
+    give reason "budget probe"
+
+  stage held
+    give reason "held probe"
+
+fn main
+  say threestage()
+"#;
+
+/// Two stages in one wave: `gate` parks in its provider, `held` in a
+/// synchronous call.
+const FN_FLOW_TWO_STAGE: &str = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage gate
+    give reason "gate probe"
+
+  stage held
+    give reason "held probe"
+
+fn main
+  say twostage()
+"#;
+
+/// Parks `gate` on a `Notify`, answers `budget` with a budget-crossing cost
+/// after the test's release, and parks `held` in a synchronous receive for
+/// good: an abort cannot end it.
+struct GatedSyncHoldProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<String>,
+    gate_release: Arc<Notify>,
+    budget_release: Arc<Notify>,
+    held_release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[async_trait]
+impl LLMProvider for GatedSyncHoldProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let label = if req.prompt.contains("gate") {
+            "gate"
+        } else if req.prompt.contains("budget") {
+            "budget"
+        } else {
+            "held"
+        };
+        let _ = self.started.send(label.to_string());
+        if label == "held" {
+            let _ = self
+                .held_release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv();
+            return Ok(response(&self.name, "held answer", 0.0));
+        }
+        if label == "gate" {
+            self.gate_release.notified().await;
+        } else {
+            self.budget_release.notified().await;
+        }
+        let cost = if label == "budget" { 2.0 } else { 0.0 };
+        Ok(response(&self.name, "stage answer", cost))
+    }
+}
+
+fn gated_sync_hold_executor(
+    src: &str,
+    provider: GatedSyncHoldProvider,
+    owner: &RunOwner,
+) -> TaskExecutor {
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register("mock", Arc::new(provider));
+    TaskExecutor::new(
+        parse_program(src),
+        Arc::new(providers),
+        Some(Tracer::with_capture()),
+    )
+    .with_stdout_echo(false)
+    .with_run_owner(owner.clone())
+    .with_cost_tracker(CostTracker::new(Some(0.001), 100))
+}
+
+/// Guards: the eager terminal path is taken as soon as every lower-declared
+/// stage is joined, whichever join completes it. A sibling cancelled by the
+/// wave's abort is such a join.
+/// Fails without this change (#655): the cancelled sibling does not re-check
+/// the eager condition, so the wave waits its full drain deadline for the
+/// synchronously held stage and the run's stop waits another: over 6 s instead
+/// of the one bounded stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_stage_error_returns_once_the_cancelled_sibling_joined() {
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let gate_release = Arc::new(Notify::new());
+    let budget_release = Arc::new(Notify::new());
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let owner = RunOwner::new();
+    let executor = gated_sync_hold_executor(
+        FN_FLOW_THREE_STAGE,
+        GatedSyncHoldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            gate_release: gate_release.clone(),
+            budget_release: budget_release.clone(),
+            held_release: std::sync::Mutex::new(held_rx),
+        },
+        &owner,
+    );
+
+    let (outcome, released_at) = tokio::time::timeout(Duration::from_secs(15), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 3 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("all three stages must reach the provider");
+                seen.insert(label);
+            }
+            // The measurement starts at the failure, not at the wave's start:
+            // a second stop deadline is the difference under test.
+            let released_at = std::time::Instant::now();
+            budget_release.notify_one();
+            released_at
+        };
+        let (result, released_at) = tokio::join!(executor.run(), orchestrate);
+        (result, released_at)
+    })
+    .await
+    .expect("the terminal stage error must end the run");
+    let elapsed = released_at.elapsed();
+
+    let err = outcome.expect_err("the budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the wave added its own drain deadline before the run's stop: {elapsed:?}"
+    );
+
+    // The synchronously held stage is the one the run's stop reports and the
+    // only way to end it; releasing it lets the runtime finish the test.
+    held_tx.send(()).expect("release the held stage");
+    while owner.running() != 0 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Guards: a stage cancelled by a stop while the owner is stopped starts the
+/// wave's bounded drain deadline, so a sibling inside a synchronous call cannot
+/// hold the flow forever.
+/// Fails without this change (#655): the wave waits for the synchronously held
+/// stage with no deadline and `run()` never returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wave_with_a_held_stage_returns_after_an_external_stop() {
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let gate_release = Arc::new(Notify::new());
+    let budget_release = Arc::new(Notify::new());
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let owner = RunOwner::new();
+    let executor = gated_sync_hold_executor(
+        FN_FLOW_TWO_STAGE,
+        GatedSyncHoldProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            started: started_tx,
+            gate_release: gate_release.clone(),
+            budget_release: budget_release.clone(),
+            held_release: std::sync::Mutex::new(held_rx),
+        },
+        &owner,
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+        let orchestrate = async {
+            let mut seen = HashSet::new();
+            while seen.len() < 2 {
+                let label = started_rx
+                    .recv()
+                    .await
+                    .expect("both stages must reach the provider");
+                seen.insert(label);
+            }
+            // The stop cancels the parked stage; the stage inside the
+            // synchronous call stays.
+            owner.seal();
+        };
+        let (result, ()) = tokio::join!(executor.run(), orchestrate);
+        result
+    })
+    .await
+    .expect("the stopped wave must return instead of waiting for the held stage");
+
+    let err = outcome.expect_err("a wave that lost a stage to the stop must be refused");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref msg) if msg == "flow refused: the run is stopping"),
+        "unexpected error: {err:?}"
+    );
+
+    held_tx.send(()).expect("release the held stage");
+    while owner.running() != 0 {
+        tokio::task::yield_now().await;
+    }
+}
