@@ -587,6 +587,16 @@ impl WardedRuntime {
             tokio::select! {
                 // Check for agent signals (stuck, timeout, hallucination, budget)
                 signal = self.signal_rx.recv() => {
+                    // A stop sealed elsewhere is not a supervision failure, and
+                    // a signal that was queued before it is stale: stop acting
+                    // and return cleanly without handling it (#655).
+                    if self
+                        .run_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.is_stopped())
+                    {
+                        return Ok(());
+                    }
                     match signal {
                         Some(AgentSignal::Stuck { agent_name }) => {
                             let fs = FailureSignal {
@@ -679,13 +689,14 @@ impl WardedRuntime {
                             }
                             // A refused spawn under a stopped owner is the stop,
                             // not a crash: no failure signal, no `ward_action`
-                            // trace and no restart (#650).
+                            // trace and no restart, and supervision ends here
+                            // (#650, #655).
                             if self
                                 .run_owner
                                 .as_ref()
                                 .is_some_and(|owner| owner.is_stopped())
                             {
-                                continue;
+                                return Ok(());
                             }
                             let fs = FailureSignal {
                                 agent_name: name,
@@ -698,14 +709,15 @@ impl WardedRuntime {
                             self.forget_finished_instance(&instance_id).await;
                             // A cancelled join while the owner is stopped is the
                             // stop, not a crash: no failure signal, no
-                            // `ward_action` trace and no restart (#640 decision 16).
+                            // `ward_action` trace and no restart, and supervision
+                            // ends here (#640 decision 16, #655).
                             if join_err.is_cancelled()
                                 && self
                                     .run_owner
                                     .as_ref()
                                     .is_some_and(|owner| owner.is_stopped())
                             {
-                                continue;
+                                return Ok(());
                             }
                             let fs = FailureSignal {
                                 agent_name: name,

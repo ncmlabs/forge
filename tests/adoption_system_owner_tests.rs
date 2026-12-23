@@ -820,6 +820,81 @@ async fn cancelled_join_during_stop_writes_no_ward_action_trace() {
     );
 }
 
+// Guards: a warden stops acting once the owner is stopped. A failure signal
+// queued before the stop is stale: the warden returns `Ok(())` without handling
+// it, so it records no `ward_action` and reports no retry-limit error.
+// Fails without this change (#655): the queued `Stuck` signal trips the circuit
+// breaker, so the warden records a `ward_action` and returns
+// `RetryLimitExceeded`.
+const QUEUED_SIGNAL_SYSTEM: &str = r#"use
+  llm.reason
+
+event Idle
+  n: Number
+
+agent worker
+  subscribe Idle
+  on start
+    result = reason "worker boot"
+    say result
+  on Idle(n: Number)
+    say "idle"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+  max_retries 1 per 1s then escalate
+
+system queued_signal
+  use
+    w: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_signal_queued_before_the_stop_is_not_handled() {
+    let (providers, mut events, _release) = gated_providers();
+    let tracer = Tracer::with_capture();
+    let program = parse_program(QUEUED_SIGNAL_SYSTEM);
+    let decl = warden_decl(&program, "boss");
+    let mut runtime = WardedRuntime::new(decl, &program, providers, Some(tracer.clone()));
+    // The agent is spawned before the owner exists, so the stop cannot cancel
+    // it: the queued signal is the only thing that could make the warden act.
+    runtime.spawn_all().await.expect("warden spawns its agent");
+    let owner = RunOwner::new();
+    runtime.set_run_owner(owner.clone());
+    let signal_tx = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    wait_event(&mut events, "worker-boot").await;
+
+    // One worker thread and no await between the two statements: the warden
+    // cannot observe the signal before the owner is stopped, so it is queued.
+    signal_tx
+        .try_send(AgentSignal::Stuck {
+            agent_name: "worker".to_string(),
+        })
+        .expect("signal queued");
+    owner.seal();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), warden)
+        .await
+        .expect("the warden must return once the owner is stopped")
+        .expect("warden task join");
+    assert!(
+        result.is_ok(),
+        "a stale signal must not fail the warden: {result:?}"
+    );
+    let actions: Vec<_> = tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "ward_action")
+        .collect();
+    assert!(
+        actions.is_empty(),
+        "a stale signal must not be handled: {actions:?}"
+    );
+}
+
 // ── Correction tests ─────────────────────────────────────────────────────────
 
 fn two_warden_source(alpha_first: bool, retry_terminal: bool) -> String {
