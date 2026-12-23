@@ -1055,4 +1055,74 @@ mod tests {
             "an aborted task blocked on an await never reported as stopped"
         );
     }
+
+    const ONE_MANAGED_AGENT: &str = r#"warden boss
+  manages [worker]
+
+agent worker
+  on start
+    say "hello"
+"#;
+
+    /// Guards (#655): a terminal stop aborts each managed agent it drops, even
+    /// one the run owner never tracked — `WardedRuntime` is public and
+    /// `spawn_all()` may run before `set_run_owner()`, so the seal does not
+    /// cover every agent. Fails without this change: the handle is only
+    /// dropped, which detaches the task, so the agent keeps running.
+    #[tokio::test]
+    async fn a_terminal_stop_aborts_a_managed_agent_it_does_not_own() {
+        let program = crate::parser::parse(ONE_MANAGED_AGENT).expect("test source must parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        let mut runtime = WardedRuntime::new(decl, &program, Arc::new(providers), None);
+        // The order this guards against: the agent exists before the owner, so
+        // it is not one of the owner's tasks.
+        runtime
+            .spawn_all()
+            .await
+            .expect("the warden spawns its agent");
+
+        // The agent's task is replaced by one whose cancellation this test can
+        // observe; the map entry and the stop path stay the real ones.
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let mut managed = runtime.agents.remove("worker").expect("managed agent");
+        managed.handle = tokio::spawn(async move {
+            struct Report(tokio::sync::mpsc::UnboundedSender<()>);
+            impl Drop for Report {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _report = Report(dropped_tx);
+            let _ = polled_tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        runtime.agents.insert("worker".to_string(), managed);
+        runtime.set_run_owner(RunOwner::new());
+        // Aborting a task that has not been polled cancels it before the guard
+        // exists, which would make this look like a stop that never aborted.
+        polled_rx.await.expect("the agent task must be polled");
+
+        runtime
+            .stop_agents_terminal(&["worker".to_string()], "test")
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .expect("the stop must abort the agent it dropped")
+            .expect("the aborted task reports its drop");
+    }
 }
