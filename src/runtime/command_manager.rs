@@ -82,6 +82,24 @@ fn abort_readers(handles: &Mutex<Vec<AbortHandle>>) {
     }
 }
 
+/// Upper bound on how long a killed process's readers may take to drain output
+/// the process wrote before the kill (issue #659).
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Wait for the output readers to reach EOF, so bytes the child wrote before
+/// the kill still land in the buffers, but never longer than
+/// `READER_DRAIN_TIMEOUT`: a grandchild holding a pipe open must not stall the
+/// watcher. The caller aborts whatever is left.
+async fn drain_readers(readers: &Mutex<Vec<JoinHandle<()>>>) {
+    let pending: Vec<JoinHandle<()>> = readers.lock().unwrap().drain(..).collect();
+    let drained = async {
+        for reader in pending {
+            let _ = reader.await;
+        }
+    };
+    let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, drained).await;
+}
+
 impl Default for CommandManager {
     fn default() -> Self {
         Self::new()
@@ -129,10 +147,10 @@ impl CommandManager {
     fn spawn_abortable_task(
         &self,
         fut: impl Future<Output = ()> + Send + 'static,
-    ) -> Option<AbortHandle> {
+    ) -> Option<JoinHandle<()>> {
         match self.owner {
-            Some(ref owner) => owner.try_spawn(fut).map(|handle| handle.abort_handle()),
-            None => Some(tokio::spawn(fut).abort_handle()),
+            Some(ref owner) => owner.try_spawn(fut),
+            None => Some(tokio::spawn(fut)),
         }
     }
 
@@ -187,10 +205,13 @@ impl CommandManager {
         let reader_aborts = Arc::new(Mutex::new(Vec::new()));
         self.reader_aborts
             .insert(handle_id.clone(), Arc::clone(&reader_aborts));
+        // The watcher awaits these after a kill, so output written before the
+        // kill still gets delivered (issue #659).
+        let reader_joins: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
         // Spawn stdout reader task (ordinary abortable task)
         let state_for_stdout = Arc::clone(&state);
-        if let Some(abort) = self.spawn_abortable_task(async move {
+        if let Some(reader) = self.spawn_abortable_task(async move {
             let reader = BufReader::new(child_stdout);
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -202,19 +223,21 @@ impl CommandManager {
                 notify.notify_one();
             }
         }) {
-            reader_aborts.lock().unwrap().push(abort);
+            reader_aborts.lock().unwrap().push(reader.abort_handle());
+            reader_joins.lock().unwrap().push(reader);
         }
 
         // Spawn stderr reader task (ordinary abortable task)
         let state_for_stderr = Arc::clone(&state);
-        if let Some(abort) = self.spawn_abortable_task(async move {
+        if let Some(reader) = self.spawn_abortable_task(async move {
             let reader = BufReader::new(child_stderr);
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 state_for_stderr.lock().unwrap().stderr_buf.push(line);
             }
         }) {
-            reader_aborts.lock().unwrap().push(abort);
+            reader_aborts.lock().unwrap().push(reader.abort_handle());
+            reader_joins.lock().unwrap().push(reader);
         }
 
         // Spawn watcher task — handles: natural exit, cancel, and timeout
@@ -222,6 +245,7 @@ impl CommandManager {
         let timeout_dur = timeout;
         let handle_for_trace = handle_id.clone();
         let reader_aborts_for_wait = Arc::clone(&reader_aborts);
+        let reader_joins_for_wait = Arc::clone(&reader_joins);
         if let Some(watcher) = self.spawn_task(async move {
             let start = std::time::Instant::now();
 
@@ -269,6 +293,7 @@ impl CommandManager {
                         s.status = ProcessStatus::Cancelled;
                     }
                     let _ = child.kill().await;
+                    drain_readers(&reader_joins_for_wait).await;
                     abort_readers(&reader_aborts_for_wait);
                     false
                 }
@@ -282,6 +307,7 @@ impl CommandManager {
                         s.status = ProcessStatus::TimedOut;
                     }
                     let _ = child.kill().await;
+                    drain_readers(&reader_joins_for_wait).await;
                     abort_readers(&reader_aborts_for_wait);
                     false
                 }
