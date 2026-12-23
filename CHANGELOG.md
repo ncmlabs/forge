@@ -212,7 +212,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deadline; work still inside a blocking call at that deadline is reported on
   stderr as outstanding instead of being presented as stopped (#613).
 - Parallel flow stages abort their siblings when one fails, and the earliest
-  declared failing stage's error is the one returned (#639).
+  declared failing stage's error is the one returned (#639). A wave never stops
+  the run: the agent hosting the flow keeps and returns the typed error, and
+  one bounded drain covers the stages its abort cancelled (#655).
 - A stopped run refuses new work: `spawn`, flow waves, pool workers and
   fallbacks, `exec`/`command`, late webhook wakes (answering `503`) and late
   schedule fires no longer start or publish (#613).
@@ -303,7 +305,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first poll, abort mid-handler and panic (#590): timers and background
   commands are cancelled, a worktree is removed before the stop returns when
   removal finishes inside the deadline (otherwise it is reported outstanding),
-  and exactly one `AgentShutdown` is traced for an armed agent.
+  and exactly one `AgentShutdown` is traced for an armed agent that ran; a
+  spawn refused by a stopped run traces none (#655).
 - A terminal error now reaches all work a run started — agents, detached
   children, wake-created agents, pool workers, flow stages, timers and
   commands — within the single deadline, and late wakes publish nothing (part
@@ -313,7 +316,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where termination matters. A background `command` still running when `fn
   main` completes is ended with the run; a successful run waits for its cleanup
   (worktree removal, command reaping) before returning, and stop warnings count
-  outstanding tasks and still-owned instances. #613 stays open on #643.
+  outstanding tasks and still-owned instances. Any error raised by the `fn
+  main` body itself stops everything the run started — the body's error wins
+  over a detached child's. Normal completion stops nothing but bounds that
+  cleanup wait the same way, warning with the count still running; a stop tells
+  the wake service to stop at the seal, and a warden handles no signal queued
+  before it (#655). A skill subprocess is not owned by the run: a stop kills a
+  subprocess with the task that started it but does not wait for its exit.
+  #613 stays open on #643.
 - A `fn main` run now owns an instance registry, so a budget or retry-limit
   error raised by a descendant spawned from an agent handler fails the run
   instead of being dropped, and a successful run waits for every detached

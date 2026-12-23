@@ -1283,19 +1283,26 @@ error from any of them fails the run with exit code `1` (#623). An agent
 re-created by a wake is tracked the same way by its system: the system waits
 for it, and its budget or retry-limit error stops the system (#624), and agents
 spawned by pool workers are tracked too (#631). A terminal error — budget
-exhaustion or a retry-limit error, or a storage error raised by the run body or
-a supervised or unsupervised system agent (not by a detached child or a pool
-worker) — stops everything the run started: agents, detached children,
+exhaustion, a retry-limit error, or any error raised by the run body itself
+(a storage error, a refused spawn, a failed stage), or by a supervised or
+unsupervised system agent, and not an ordinary error of a detached child or a
+pool worker — stops everything the run started: agents, detached children,
 wake-created agents, pool workers, flow stages, timers and commands, inside one
 3-second deadline. Work still inside a blocking call at that deadline is
 reported on stderr as outstanding; the stop is bounded and never claims such a
-task has ended. Work arriving after the stop is refused: `spawn refused`, `flow
-refused`, `pool … refused`, `exec refused`, a foreground `command refused`; a
-background `command` reports `run stopped`. Webhooks answer `503`, and a
-schedule fire is skipped (zero deliveries, counted as a schedule error like a
-refused wake). Normal completion does not stop the run's wakes. Parallel flow
-stages are aborted together when one fails, and the earliest declared failing
-stage's error is returned.
+task has ended, and its warning counts the outstanding tasks and still-owned
+instances. Normal completion stops nothing: it waits for the run's own cleanup
+tasks (worktree removal, command reaping) with one deadline once every other
+part of the run is idle, and reports what is still running as a warning before
+returning. Skill subprocesses are not owned by the run: a stop kills a
+subprocess with the task that started it but does not wait for its exit. Work
+arriving after the stop is refused: `spawn refused`, `flow refused`, `pool …
+refused`, `exec refused`, a foreground `command refused`; a background
+`command` reports `run stopped`. Webhooks answer `503`, and a schedule fire is
+skipped (zero deliveries, counted as a schedule error like a refused wake).
+Normal completion does not stop the run's wakes. Parallel flow stages are
+aborted together when one fails, and the earliest declared failing stage's
+error is returned.
 
 **Limit:** only the direct child process of `command` and `exec` is killed, on
 Unix and Windows. A shell command's grandchildren can survive, so use the argv
@@ -2896,7 +2903,7 @@ task watch_once
     else -> give "no output"
 ```
 
-Background `status()` and `output()` confidence follow the process outcome, like foreground `command`, at both record and field level: 0.9 when the process completed successfully, 0.3 when it failed, was cancelled or timed out, and 0.5 while it is still running. A background `command` still running when `fn main` completes is ended with the run; a successful run waits for its cleanup (worktree removal, command reaping) before returning, and stop warnings count outstanding tasks and still-owned instances.
+Background `status()` and `output()` confidence follow the process outcome, like foreground `command`, at both record and field level: 0.9 when the process completed successfully, 0.3 when it failed, was cancelled or timed out, and 0.5 while it is still running. A background `command` still running when `fn main` completes is ended with the run, which waits for its cleanup (worktree removal, command reaping) inside the one bounded wait described in section 6.
 
 When a run stops, only the direct child process of `command` and `exec` is killed; see the run-ownership notes under Run Budget in §6 for the shell-grandchildren limit.
 
