@@ -293,7 +293,9 @@ impl WardedRuntime {
     }
 
     /// Hand the enclosing system's run owner to every agent spawned from here
-    /// (#613, #640). Call before `spawn_all`.
+    /// (#613, #640). Call before `spawn_all`, so the seal a terminal stop
+    /// performs covers every managed agent; the stop also aborts each handle it
+    /// drops, for a caller that attaches the owner later (#655).
     pub fn set_run_owner(&mut self, owner: RunOwner) {
         self.run_owner = Some(owner);
     }
@@ -543,6 +545,9 @@ impl WardedRuntime {
     /// `STOP_JOIN_LIMIT` wait.
     async fn stop_agents_terminal(&mut self, names: &[String], label: &str) {
         if let Some(owner) = self.run_owner.clone() {
+            // `seal` aborts every task the owner tracks. `WardedRuntime` is
+            // public and `spawn_all` may run before `set_run_owner`, so an
+            // agent that is not an owner task is aborted per handle (#655).
             owner.seal();
             for name in names {
                 if let Some(agent) = self.agents.remove(name) {
@@ -587,6 +592,16 @@ impl WardedRuntime {
             tokio::select! {
                 // Check for agent signals (stuck, timeout, hallucination, budget)
                 signal = self.signal_rx.recv() => {
+                    // A stop sealed elsewhere is not a supervision failure, and
+                    // a signal that was queued before it is stale: stop acting
+                    // and return cleanly without handling it (#655).
+                    if self
+                        .run_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.is_stopped())
+                    {
+                        return Ok(());
+                    }
                     match signal {
                         Some(AgentSignal::Stuck { agent_name }) => {
                             let fs = FailureSignal {
@@ -679,13 +694,14 @@ impl WardedRuntime {
                             }
                             // A refused spawn under a stopped owner is the stop,
                             // not a crash: no failure signal, no `ward_action`
-                            // trace and no restart (#650).
+                            // trace and no restart, and supervision ends here
+                            // (#650, #655).
                             if self
                                 .run_owner
                                 .as_ref()
                                 .is_some_and(|owner| owner.is_stopped())
                             {
-                                continue;
+                                return Ok(());
                             }
                             let fs = FailureSignal {
                                 agent_name: name,
@@ -698,14 +714,15 @@ impl WardedRuntime {
                             self.forget_finished_instance(&instance_id).await;
                             // A cancelled join while the owner is stopped is the
                             // stop, not a crash: no failure signal, no
-                            // `ward_action` trace and no restart (#640 decision 16).
+                            // `ward_action` trace and no restart, and supervision
+                            // ends here (#640 decision 16, #655).
                             if join_err.is_cancelled()
                                 && self
                                     .run_owner
                                     .as_ref()
                                     .is_some_and(|owner| owner.is_stopped())
                             {
-                                continue;
+                                return Ok(());
                             }
                             let fs = FailureSignal {
                                 agent_name: name,
@@ -1037,5 +1054,75 @@ mod tests {
             join_stopped(handle, Duration::from_millis(200)).await,
             "an aborted task blocked on an await never reported as stopped"
         );
+    }
+
+    const ONE_MANAGED_AGENT: &str = r#"warden boss
+  manages [worker]
+
+agent worker
+  on start
+    say "hello"
+"#;
+
+    /// Guards (#655): a terminal stop aborts each managed agent it drops, even
+    /// one the run owner never tracked — `WardedRuntime` is public and
+    /// `spawn_all()` may run before `set_run_owner()`, so the seal does not
+    /// cover every agent. Fails without this change: the handle is only
+    /// dropped, which detaches the task, so the agent keeps running.
+    #[tokio::test]
+    async fn a_terminal_stop_aborts_a_managed_agent_it_does_not_own() {
+        let program = crate::parser::parse(ONE_MANAGED_AGENT).expect("test source must parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        let mut runtime = WardedRuntime::new(decl, &program, Arc::new(providers), None);
+        // The order this guards against: the agent exists before the owner, so
+        // it is not one of the owner's tasks.
+        runtime
+            .spawn_all()
+            .await
+            .expect("the warden spawns its agent");
+
+        // The agent's task is replaced by one whose cancellation this test can
+        // observe; the map entry and the stop path stay the real ones.
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let mut managed = runtime.agents.remove("worker").expect("managed agent");
+        managed.handle = tokio::spawn(async move {
+            struct Report(tokio::sync::mpsc::UnboundedSender<()>);
+            impl Drop for Report {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _report = Report(dropped_tx);
+            let _ = polled_tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        runtime.agents.insert("worker".to_string(), managed);
+        runtime.set_run_owner(RunOwner::new());
+        // Aborting a task that has not been polled cancels it before the guard
+        // exists, which would make this look like a stop that never aborted.
+        polled_rx.await.expect("the agent task must be polled");
+
+        runtime
+            .stop_agents_terminal(&["worker".to_string()], "test")
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .expect("the stop must abort the agent it dropped")
+            .expect("the aborted task reports its drop");
     }
 }

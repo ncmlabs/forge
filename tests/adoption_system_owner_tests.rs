@@ -820,6 +820,270 @@ async fn cancelled_join_during_stop_writes_no_ward_action_trace() {
     );
 }
 
+// Guards: a warden stops acting once the owner is stopped. A failure signal
+// queued before the stop is stale: the warden returns `Ok(())` without handling
+// it, so it records no `ward_action` and reports no retry-limit error.
+// Fails without this change (#655): the queued `Stuck` signal trips the circuit
+// breaker, so the warden records a `ward_action` and returns
+// `RetryLimitExceeded`.
+const QUEUED_SIGNAL_SYSTEM: &str = r#"use
+  llm.reason
+
+event Idle
+  n: Number
+
+agent worker
+  subscribe Idle
+  on start
+    result = reason "worker boot"
+    say result
+  on Idle(n: Number)
+    say "idle"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+  max_retries 1 per 1s then escalate
+
+system queued_signal
+  use
+    w: worker
+"#;
+
+#[tokio::test]
+async fn a_signal_queued_before_the_stop_is_not_handled() {
+    let (providers, _events, _release) = gated_providers();
+    let tracer = Tracer::with_capture();
+    let program = parse_program(QUEUED_SIGNAL_SYSTEM);
+    let decl = warden_decl(&program, "boss");
+    let mut runtime = WardedRuntime::new(decl, &program, providers, Some(tracer.clone()));
+    let owner = RunOwner::new();
+    // The documented order: every managed agent is an owner task.
+    runtime.set_run_owner(owner.clone());
+    runtime.spawn_all().await.expect("warden spawns its agent");
+    let signal_tx = runtime.signal_sender();
+
+    // No warden task exists yet, so nothing can observe the signal before the
+    // owner is stopped: it is stale by construction, on every runtime.
+    signal_tx
+        .try_send(AgentSignal::Stuck {
+            agent_name: "worker".to_string(),
+        })
+        .expect("signal queued");
+    owner.seal();
+
+    // The warden's first poll happens here, after the seal.
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.run())
+        .await
+        .expect("the warden must return once the owner is stopped");
+    assert!(
+        result.is_ok(),
+        "a stale signal must not fail the warden: {result:?}"
+    );
+    let actions: Vec<_> = tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "ward_action")
+        .collect();
+    assert!(
+        actions.is_empty(),
+        "a stale signal must not be handled: {actions:?}"
+    );
+}
+
+/// Pins plan decision 14: an agent the owner admitted (spawned through
+/// `try_spawn`) and then aborted by the stop's seal before its first poll traces
+/// exactly one `AgentShutdown("aborted")`. It passes on d72d6db by design — it
+/// is not a regression test for #655, but the case a refused spawn must not be
+/// confused with: the process was admitted, so its abort is real and must stay
+/// traced.
+#[tokio::test]
+async fn an_admitted_agent_sealed_before_its_first_poll_traces_one_abort() {
+    let src = r#"agent sealed
+  on start
+    say "never"
+"#;
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent declaration");
+    let tracer = Tracer::with_capture();
+    let owner = RunOwner::new();
+    let mut process = AgentProcess::new(
+        decl,
+        None,
+        mock_providers(),
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    )
+    .with_run_owner(owner.clone());
+    process.arm_for_run();
+
+    let handle = owner
+        .try_spawn(async move { process.run().await })
+        .expect("an open owner admits the spawn");
+    // No await between the spawn and the seal, so on the current-thread runtime
+    // the admitted task cannot have been polled yet.
+    owner.seal();
+    assert!(
+        handle.await.unwrap_err().is_cancelled(),
+        "the seal aborts the admitted agent"
+    );
+
+    let log = tracer.captured_log();
+    assert!(
+        !log.iter().any(|(name, _)| name == "AgentStarted"),
+        "the aborted task was polled before the seal: {log:?}"
+    );
+    let aborts: Vec<String> = log
+        .iter()
+        .filter(|(name, value)| name == "AgentShutdown" && value["agent"] == "sealed")
+        .map(|(_, value)| value["reason"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        aborts,
+        vec!["aborted"],
+        "exactly one aborted shutdown: {log:?}"
+    );
+}
+
+// ── The wake service stops with the seal (#655) ─────────────────────────────
+
+/// A clock the test drives, so the schedule is only due when the test says so.
+#[derive(Clone)]
+struct TestClock(Arc<AtomicUsize>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn set(&self, ms: u64) {
+        self.0.store(ms as usize, Ordering::SeqCst);
+    }
+}
+
+impl forge::runtime::clock::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst) as u64
+    }
+}
+
+/// One unsupervised agent with a high-precision schedule that emits on every
+/// fire, and a bomb handler the test crosses the budget with.
+const SCHEDULED_STOP_SYSTEM: &str = r#"use
+  llm.reason
+
+event Bomb
+  n: Number
+
+event Beat
+  n: Number
+
+agent worker
+  schedule beat
+    when: every 1s
+    precision: high
+    mode: wake
+    emit: Beat
+  subscribe Bomb
+  on start
+    result = reason "worker boot"
+    say result
+  on Bomb(n: Number)
+    result = reason "bomb budget call"
+    say result
+
+system scheduled_stop
+  use
+    w: worker
+"#;
+
+/// Guards: the run tells the wake service to stop the moment it is sealed, so a
+/// schedule that becomes due while the stop is still waiting cannot fire.
+/// Fails without this change (#655): the service is only shut down after the
+/// stop's waits, so the due schedule fires inside that window.
+#[tokio::test(start_paused = true)]
+async fn the_wake_service_stops_with_the_seal() {
+    let (providers, mut events, _release) = gated_providers();
+    let tracer = Tracer::with_capture();
+    let clock = TestClock::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).expect("storage"));
+    let program = parse_program(SCHEDULED_STOP_SYSTEM);
+    let decl = system_decl(&program);
+    let runtime = SystemRuntime::new(&decl, &program, providers, Some(tracer.clone()), None)
+        .expect("system builds")
+        .with_shared_storage(storage)
+        .with_clock(Arc::new(clock.clone()))
+        .with_run_record(
+            Arc::new(Mutex::new(Vec::new())),
+            false,
+            Some(CostTracker::new(Some(0.001), 100)),
+        );
+    let owner = runtime.run_owner().clone();
+    let bus = runtime.event_bus().clone();
+    // Holds `run_owner.stop` open: the window a due schedule could fire in.
+    let held = owner
+        .spawn_cleanup(std::future::pending::<()>())
+        .expect("cleanup admitted");
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    wait_event(&mut events, "worker-boot").await;
+    let fired = |tracer: &Tracer| {
+        tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, _)| name == "schedule_fired")
+            .count()
+    };
+    assert_eq!(fired(&tracer), 0, "the schedule is not due yet");
+
+    publish(&bus, "Bomb").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Sleeping, not yielding: the monitor needs its own tick to see the
+        // agent's budget error, and only an idle runtime advances the clock.
+        while !owner.is_stopped() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the budget error must stop the run");
+
+    // Due now, and the stop is still waiting: only a running wake service can
+    // fire it.
+    clock.set(2_000);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        fired(&tracer),
+        0,
+        "the wake service fired a schedule after the run was sealed"
+    );
+
+    // The stop still ends on its deadline.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), system)
+        .await
+        .expect("the stopped system must return")
+        .expect("system task join");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    drop(held);
+}
+
 // ── Correction tests ─────────────────────────────────────────────────────────
 
 fn two_warden_source(alpha_first: bool, retry_terminal: bool) -> String {
@@ -1452,4 +1716,57 @@ system cleanup
         "start() returned before removing {}",
         worktree.display()
     );
+}
+
+// ── Normal completion bounds the cleanup wait (#655) ─────────────────────────
+
+const NORMAL_CLEANUP_SYSTEM: &str = r#"use
+  llm.reason
+
+agent eater
+  on start
+    say "eater-bound"
+    retire
+
+system cleanup_bound
+  use
+    e: eater
+"#;
+
+/// Guards: normal completion of a system bounds its wait for the owner's
+/// cleanup tasks with one deadline, and reports what is still running.
+/// Fails without this change (#655): `start()` waits for the cleanup task with
+/// no bound and never returns.
+#[tokio::test(start_paused = true)]
+async fn system_normal_completion_bounds_the_cleanup_wait() {
+    let tracer = Tracer::with_capture();
+    let runtime = build_runtime(
+        NORMAL_CLEANUP_SYSTEM,
+        mock_providers(),
+        Some(tracer),
+        None,
+        None,
+    );
+    let owner = runtime.run_owner().clone();
+    // The only work left once the agent retired, and it never ends.
+    let held = owner
+        .spawn_cleanup(std::future::pending::<()>())
+        .expect("cleanup admitted");
+
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), runtime.start())
+        .await
+        .expect("the bounded cleanup wait must end the system");
+    let elapsed = started.elapsed();
+    assert!(result.is_ok(), "normal system failed: {result:?}");
+    assert!(
+        elapsed >= SHUTDOWN_JOIN_LIMIT,
+        "the system gave up on the cleanup task before its deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        owner.cleanup_running(),
+        1,
+        "the held cleanup task is what the system stopped waiting for"
+    );
+    drop(held);
 }
