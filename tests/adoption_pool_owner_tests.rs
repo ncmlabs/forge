@@ -606,3 +606,85 @@ async fn sealed_owner_refuses_a_task_pool_before_any_worker_or_fallback() {
         "the fallback must not run after a refusal: {lines:?}"
     );
 }
+
+// ── #664: a pool waits for its aborted workers before returning ──────────────
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Kills any leaked worker command if the test fails before its assertion.
+#[cfg(unix)]
+struct PidCleanup(Vec<u32>);
+
+#[cfg(unix)]
+impl Drop for PidCleanup {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            if pid_alive(*pid) {
+                let _ = std::process::Command::new("kill")
+                    .arg("-9")
+                    .arg(pid.to_string())
+                    .status();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fastest_pool_returns_after_aborted_command_workers_have_ended() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().display().to_string().replace('\\', "/");
+    let src = format!(
+        r#"agent Worker
+  on run
+    result = command ["sh", "-c", "mkdir {path}/won 2>/dev/null && exit 0; echo $$ > {path}/pid.$$; exec sleep 600"]
+    give "worker answer"
+
+pool workers
+  workers: Worker * 3
+  strategy: fastest
+
+fn main
+  result = workers.send("run", "probe")
+  say "main-finished"
+"#
+    );
+    let Harness {
+        executor,
+        registry: _,
+        owner: _,
+        tracer: _,
+        calls: _,
+        entered: _,
+        dropped: _,
+    } = Harness::new(&src, vec![], None);
+
+    tokio::time::timeout(Duration::from_secs(10), executor.run())
+        .await
+        .expect("the pool run must return")
+        .expect("the pool run must succeed");
+
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).expect("read tempdir") {
+        let name = entry.expect("dir entry").file_name();
+        if let Some(pid) = name.to_string_lossy().strip_prefix("pid.") {
+            pids.push(pid.parse::<u32>().expect("pid in filename"));
+        }
+    }
+    let _cleanup = PidCleanup(pids.clone());
+    for pid in pids {
+        assert!(
+            !pid_alive(pid),
+            "worker command process {pid} is still alive after the pool returned"
+        );
+    }
+}

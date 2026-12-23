@@ -17,6 +17,9 @@ use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
 
+/// Bound on waiting for aborted workers to end (#664).
+const ABORT_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Terminal errors end the pool call instead of being treated as a failed
 /// worker answer (#602 decision 14). In this change only budget exhaustion is
 /// terminal for pools.
@@ -184,7 +187,7 @@ impl PoolExecutor {
         // Spawn workers. A refused call runs neither the strategy nor the
         // fallback (decision 15).
         let mut join_set = JoinSet::new();
-        self.spawn_workers(&mut join_set, event, &args)?;
+        self.spawn_workers(&mut join_set, event, &args).await?;
 
         // Compute timeout
         let timeout_dur = self
@@ -223,6 +226,7 @@ impl PoolExecutor {
             }
         } else {
             join_set.abort_all();
+            Self::drain_aborted_workers(&mut join_set).await;
             result
         };
         if self.has_budget() {
@@ -272,6 +276,7 @@ impl PoolExecutor {
                         Ok(next) => next,
                         Err(_) => {
                             join_set.abort_all();
+                            Self::drain_aborted_workers(join_set).await;
                             break;
                         }
                     }
@@ -317,7 +322,7 @@ impl PoolExecutor {
     /// Spawn the pool's workers, under the run's owner when it has one. A
     /// refusal aborts the workers already started and is reported so the caller
     /// runs neither the remaining workers nor a fallback (decision 15).
-    fn spawn_workers(
+    async fn spawn_workers(
         &self,
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
         event: &str,
@@ -331,7 +336,7 @@ impl PoolExecutor {
                     let args = args.to_vec();
                     let fut = async move { executor.call_task(&decl, args).await };
                     if !self.spawn_worker(join_set, fut) {
-                        return Err(self.worker_refused(join_set));
+                        return Err(self.worker_refused(join_set).await);
                     }
                 }
                 WorkerKind::Agent(agent_decl) => {
@@ -366,7 +371,7 @@ impl PoolExecutor {
                             .map(|opt| opt.unwrap_or(ConfidentValue::deterministic(Value::Unit)))
                     };
                     if !self.spawn_worker(join_set, fut) {
-                        return Err(self.worker_refused(join_set));
+                        return Err(self.worker_refused(join_set).await);
                     }
                 }
             }
@@ -392,9 +397,19 @@ impl PoolExecutor {
 
     /// The refusal a stopped owner gives: abort what already started, then
     /// report it (decision 15).
-    fn worker_refused<T: Send + 'static>(&self, join_set: &mut JoinSet<T>) -> RuntimeError {
+    async fn worker_refused<T: Send + 'static>(&self, join_set: &mut JoinSet<T>) -> RuntimeError {
         join_set.abort_all();
+        Self::drain_aborted_workers(join_set).await;
         self.refused()
+    }
+
+    /// Wait for aborted workers to end, bounded so an uncancellable worker is
+    /// left to the run's stop. Their results are discarded (#664).
+    async fn drain_aborted_workers<T: 'static>(join_set: &mut JoinSet<T>) {
+        let _ = tokio::time::timeout(ABORT_WORKER_JOIN_TIMEOUT, async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
     }
 
     fn refused(&self) -> RuntimeError {
