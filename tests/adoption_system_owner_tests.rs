@@ -891,11 +891,12 @@ async fn a_signal_queued_before_the_stop_is_not_handled() {
     );
 }
 
-/// Guards: an agent the owner admitted (spawned through `try_spawn`) and then
-/// aborted by the stop's seal before its first poll traces exactly one
-/// `AgentShutdown("aborted")` — plan decision 14 / #655 acceptance item 7.
-/// This is the case a refused spawn must not be confused with: the process was
-/// admitted, so its abort is real and must stay traced.
+/// Pins plan decision 14: an agent the owner admitted (spawned through
+/// `try_spawn`) and then aborted by the stop's seal before its first poll traces
+/// exactly one `AgentShutdown("aborted")`. It passes on d72d6db by design — it
+/// is not a regression test for #655, but the case a refused spawn must not be
+/// confused with: the process was admitted, so its abort is real and must stay
+/// traced.
 #[tokio::test]
 async fn an_admitted_agent_sealed_before_its_first_poll_traces_one_abort() {
     let src = r#"agent sealed
