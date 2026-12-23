@@ -323,9 +323,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over a detached child's. Normal completion stops nothing but bounds that
   cleanup wait the same way, warning with the count still running; a stop tells
   the wake service to stop at the seal, and a warden handles no signal queued
-  before it (#655). A skill subprocess is not owned by the run: a stop kills a
-  subprocess with the task that started it but does not wait for its exit.
-  #613 stays open on #643.
+  before it (#655). A warden's terminal stop aborts every agent it manages, not
+  only the ones the run owner tracks, so an agent spawned before the owner was
+  attached cannot outlive it. A skill subprocess is not owned by the run: a stop
+  kills a subprocess with the task that started it but does not wait for its
+  exit. #613 stays open on #643.
 - A `fn main` run now owns an instance registry, so a budget or retry-limit
   error raised by a descendant spawned from an agent handler fails the run
   instead of being dropped, and a successful run waits for every detached
