@@ -1302,7 +1302,9 @@ refused`, `exec refused`, a foreground `command refused`; a background
 skipped (zero deliveries, counted as a schedule error like a refused wake).
 Normal completion does not stop the run's wakes. Parallel flow stages are
 aborted together when one fails, and the earliest declared failing stage's
-error is returned.
+error is returned. A stage declared before the failing one that sits inside a
+synchronous call is waited for by the flow's own bounded drain before the run's
+stop starts, so in that case the stop can take two deadlines, about 6 seconds.
 
 **Limit:** only the direct child process of `command` and `exec` is killed, on
 Unix and Windows. A shell command's grandchildren can survive, so use the argv

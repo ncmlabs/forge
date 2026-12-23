@@ -214,7 +214,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parallel flow stages abort their siblings when one fails, and the earliest
   declared failing stage's error is the one returned (#639). A wave never stops
   the run: the agent hosting the flow keeps and returns the typed error, and
-  one bounded drain covers the stages its abort cancelled (#655).
+  one bounded drain covers the stages its abort cancelled (#655). When a stage
+  declared before the failing one is inside a synchronous call, that drain is
+  waited for before the run's stop starts, so the stop can take two deadlines
+  (about 6 seconds) in that case.
 - A stopped run refuses new work: `spawn`, flow waves, pool workers and
   fallbacks, `exec`/`command`, late webhook wakes (answering `503`) and late
   schedule fires no longer start or publish (#613).
