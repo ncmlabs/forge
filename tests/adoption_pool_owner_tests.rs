@@ -646,7 +646,7 @@ async fn fastest_pool_returns_after_aborted_command_workers_have_ended() {
     let src = format!(
         r#"agent Worker
   on run
-    result = command ["sh", "-c", "mkdir {path}/won 2>/dev/null && exit 0; echo $$ > {path}/pid.$$; exec sleep 600"]
+    result = command ["sh", "-c", "echo $$ > {path}/pid.$$; while [ $(ls {path}/pid.* 2>/dev/null | wc -l) -lt 3 ]; do :; done; mkdir {path}/won 2>/dev/null && exit 0; exec sleep 600"]
     give "worker answer"
 
 pool workers
@@ -680,6 +680,11 @@ fn main
             pids.push(pid.parse::<u32>().expect("pid in filename"));
         }
     }
+    assert_eq!(
+        pids.len(),
+        3,
+        "every worker must record its pid before the pool returns: {pids:?}"
+    );
     let _cleanup = PidCleanup(pids.clone());
     for pid in pids {
         assert!(

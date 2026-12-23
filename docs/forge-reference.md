@@ -2210,7 +2210,7 @@ pool <name>
 | `pool <name>` | Yes | Declares a pool with a lowercase identifier |
 | `workers: <Name> * <N>` | Yes | Specifies the worker type and instance count |
 | `strategy: <strategy>` | Yes | Specifies how results are aggregated |
-| `timeout: <duration>` | No | Maximum wait time before fallback (e.g., `15s`, `30s`) |
+| `timeout: <duration>` | No | Maximum wait time before fallback (e.g., `15s`, `30s`). After a result or the timeout, the pool waits up to 3 s for the workers it aborted to end, so with a worker that cannot be cancelled the caller can resume up to 3 s later. |
 | `fallback: <handler>` | No | Handler to invoke if all workers fail or timeout |
 
 ### Strategies
