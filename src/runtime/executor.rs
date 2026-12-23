@@ -1464,6 +1464,7 @@ impl TaskExecutor {
                 // Decision 3: wait for every detached descendant, with or
                 // without a budget. Children can spawn children, so re-check
                 // until nothing is running and nothing finished is unconsumed.
+                let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
                     if let Some(e) = Self::drain_detached(&registry).await {
                         self.stop_run(&owner, &registry).await;
@@ -1474,17 +1475,34 @@ impl TaskExecutor {
                         reg.detached_running() == 0 && !reg.has_finished_detached()
                     };
                     if detached_idle {
-                        // A live background command is an owner cleanup task,
-                        // so normal completion ends it and waits for its
+                        // Agents and pool workers have their own command
+                        // managers, so this ends only what this body started.
+                        // What a descendant started stays until that
+                        // descendant is done, which is why this runs only once
+                        // no detached descendant is still running: a live
+                        // background command is an owner cleanup task, and
+                        // normal completion ends it and waits for its
                         // watcher/reaping instead of waiting for its timeout.
-                        // Descendants share the manager, so this runs only once
-                        // no detached descendant is still running.
                         if let Some(ref mgr) = self.command_manager {
                             mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
                         }
-                    }
-                    if detached_idle && owner.cleanup_running() == 0 {
-                        break;
+                        let running = owner.cleanup_running();
+                        if running == 0 {
+                            break;
+                        }
+                        // Bounded (#655): with every other part of the run
+                        // idle, one deadline on the cleanup tasks. A stalled
+                        // removal cannot hold the run forever, and what is
+                        // still running is reported.
+                        let deadline = *cleanup_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + DETACHED_STOP_LIMIT
+                        });
+                        if tokio::time::Instant::now() >= deadline {
+                            eprintln!(
+                                "warning: run completed with {running} cleanup task(s) still running"
+                            );
+                            break;
+                        }
                     }
                     tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
                 }

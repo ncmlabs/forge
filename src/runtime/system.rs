@@ -732,6 +732,7 @@ impl SystemRuntime {
         }
 
         // Monitor until all agents have exited
+        let mut cleanup_deadline: Option<tokio::time::Instant> = None;
         loop {
             // Check unsupervised agents
             let mut finished = Vec::new();
@@ -823,11 +824,28 @@ impl SystemRuntime {
                     let error = registry.take_detached_terminal_error();
                     let detached_done =
                         registry.detached_running() == 0 && !registry.has_finished_detached();
-                    let done = error.is_none()
+                    let others_idle = error.is_none()
                         && detached_done
-                        && self.run_owner.cleanup_running() == 0
                         && self.unsupervised_agents.is_empty()
                         && warded_handles.is_empty();
+                    // Normal completion bounds the wait for the owner's cleanup
+                    // tasks (#655): one deadline once every other part of the
+                    // system is idle, then what is still running is reported
+                    // instead of waited for.
+                    let cleanup_running = self.run_owner.cleanup_running();
+                    let cleanup_done = cleanup_running == 0
+                        || (others_idle
+                            && tokio::time::Instant::now()
+                                >= *cleanup_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT
+                                }));
+                    if others_idle && cleanup_running > 0 && cleanup_done {
+                        eprintln!(
+                            "system '{}': completed with {} cleanup task(s) still running",
+                            self.name, cleanup_running
+                        );
+                    }
+                    let done = others_idle && cleanup_done;
                     if done {
                         // Close under the same write guard as the final
                         // check (#624 decision 9): a wake tracking after this

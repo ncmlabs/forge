@@ -3591,3 +3591,61 @@ async fn a_wave_with_a_held_stage_returns_after_an_external_stop() {
         tokio::task::yield_now().await;
     }
 }
+
+/// Guards: normal completion of a `fn main` bounds its wait for the owner's
+/// cleanup tasks. With every other part of the run idle the run returns after
+/// one deadline, whether or not a cleanup task ended, and reports the count.
+/// Fails without this change (#655): `run()` waits for the cleanup task with no
+/// bound and never returns.
+const FN_MAIN_NORMAL_CLEANUP: &str = r#"fn main
+  say "main-finished"
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn normal_completion_bounds_the_cleanup_wait() {
+    let tracer = Tracer::with_capture();
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let owner = RunOwner::new();
+    // The only work left once the body is done, and it never ends.
+    let held = owner
+        .spawn_cleanup(std::future::pending::<()>())
+        .expect("cleanup admitted");
+    let executor = TaskExecutor::new(
+        parse_program(FN_MAIN_NORMAL_CLEANUP),
+        pop_providers(),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry.clone())
+    .with_run_owner(owner.clone());
+    let runner = executor.clone();
+    let run_task = tokio::spawn(async move { runner.run().await });
+
+    wait_for_say(&tracer, "main-finished").await;
+    loop {
+        let idle = registry.write().await.detached_running() == 0;
+        if idle {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), run_task)
+        .await
+        .expect("the bounded cleanup wait must end the run")
+        .expect("run task must not panic");
+    let elapsed = started.elapsed();
+    assert!(result.is_ok(), "normal fn main run failed: {result:?}");
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "the run gave up on the cleanup task before its deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        owner.cleanup_running(),
+        1,
+        "the held cleanup task is what the run stopped waiting for"
+    );
+    drop(held);
+}

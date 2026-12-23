@@ -1453,3 +1453,56 @@ system cleanup
         worktree.display()
     );
 }
+
+// ── Normal completion bounds the cleanup wait (#655) ─────────────────────────
+
+const NORMAL_CLEANUP_SYSTEM: &str = r#"use
+  llm.reason
+
+agent eater
+  on start
+    say "eater-bound"
+    retire
+
+system cleanup_bound
+  use
+    e: eater
+"#;
+
+/// Guards: normal completion of a system bounds its wait for the owner's
+/// cleanup tasks with one deadline, and reports what is still running.
+/// Fails without this change (#655): `start()` waits for the cleanup task with
+/// no bound and never returns.
+#[tokio::test(start_paused = true)]
+async fn system_normal_completion_bounds_the_cleanup_wait() {
+    let tracer = Tracer::with_capture();
+    let runtime = build_runtime(
+        NORMAL_CLEANUP_SYSTEM,
+        mock_providers(),
+        Some(tracer),
+        None,
+        None,
+    );
+    let owner = runtime.run_owner().clone();
+    // The only work left once the agent retired, and it never ends.
+    let held = owner
+        .spawn_cleanup(std::future::pending::<()>())
+        .expect("cleanup admitted");
+
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), runtime.start())
+        .await
+        .expect("the bounded cleanup wait must end the system");
+    let elapsed = started.elapsed();
+    assert!(result.is_ok(), "normal system failed: {result:?}");
+    assert!(
+        elapsed >= SHUTDOWN_JOIN_LIMIT,
+        "the system gave up on the cleanup task before its deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        owner.cleanup_running(),
+        1,
+        "the held cleanup task is what the system stopped waiting for"
+    );
+    drop(held);
+}
