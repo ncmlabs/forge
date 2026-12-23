@@ -850,25 +850,21 @@ system queued_signal
     w: worker
 "#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::test]
 async fn a_signal_queued_before_the_stop_is_not_handled() {
-    let (providers, mut events, _release) = gated_providers();
+    let (providers, _events, _release) = gated_providers();
     let tracer = Tracer::with_capture();
     let program = parse_program(QUEUED_SIGNAL_SYSTEM);
     let decl = warden_decl(&program, "boss");
     let mut runtime = WardedRuntime::new(decl, &program, providers, Some(tracer.clone()));
-    // The agent is spawned before the owner exists, so the stop cannot cancel
-    // it: the queued signal is the only thing that could make the warden act.
-    runtime.spawn_all().await.expect("warden spawns its agent");
     let owner = RunOwner::new();
+    // The documented order: every managed agent is an owner task.
     runtime.set_run_owner(owner.clone());
+    runtime.spawn_all().await.expect("warden spawns its agent");
     let signal_tx = runtime.signal_sender();
-    let warden = tokio::spawn(async move { runtime.run().await });
 
-    wait_event(&mut events, "worker-boot").await;
-
-    // One worker thread and no await between the two statements: the warden
-    // cannot observe the signal before the owner is stopped, so it is queued.
+    // No warden task exists yet, so nothing can observe the signal before the
+    // owner is stopped: it is stale by construction, on every runtime.
     signal_tx
         .try_send(AgentSignal::Stuck {
             agent_name: "worker".to_string(),
@@ -876,10 +872,10 @@ async fn a_signal_queued_before_the_stop_is_not_handled() {
         .expect("signal queued");
     owner.seal();
 
-    let result = tokio::time::timeout(Duration::from_secs(5), warden)
+    // The warden's first poll happens here, after the seal.
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.run())
         .await
-        .expect("the warden must return once the owner is stopped")
-        .expect("warden task join");
+        .expect("the warden must return once the owner is stopped");
     assert!(
         result.is_ok(),
         "a stale signal must not fail the warden: {result:?}"
