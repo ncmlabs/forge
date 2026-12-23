@@ -914,6 +914,114 @@ mod tests {
         drop(mgr);
     }
 
+    /// Spawn `first\nready` in a single write, so the reader takes both out of
+    /// the pipe in one read: `first` is delivered as a line, `ready` stays in
+    /// the reader waiting for its newline. The grandchild keeps the pipe open
+    /// (no EOF) and writes that newline after `newline_delay`, i.e. after the
+    /// kill, so only a drain can deliver `ready`.
+    #[cfg(unix)]
+    fn spawn_partial_line(
+        mgr: &mut CommandManager,
+        fifo: &std::path::Path,
+        newline_delay: &str,
+        timeout: Option<Duration>,
+    ) -> (HandleId, Arc<Mutex<ProcessState>>) {
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(format!(
+                r#"{{ sleep {newline_delay}; echo; }} & printf 'first\nready'; echo > "$1"; exec sleep 600"#
+            ))
+            .arg("sh")
+            .arg(fifo);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let handle = mgr
+            .spawn_background(command, "first/ready; sleep".to_string(), timeout, None)
+            .unwrap();
+        let state = Arc::clone(&mgr.processes[&handle]);
+        (handle, state)
+    }
+
+    /// Take the output text out of an `output()` record.
+    #[cfg(unix)]
+    fn output_stdout(mgr: &CommandManager, handle: &str) -> String {
+        let output = mgr.output(handle).unwrap();
+        match &record_fields(&output)["stdout"].value {
+            Value::Text(stdout) => stdout.clone(),
+            other => panic!("expected stdout text, got {other:?}"),
+        }
+    }
+
+    /// A cancel must let the readers finish output the process wrote before the
+    /// kill (issue #659). Here the reader holds `ready` without its newline and
+    /// the pipe carries neither bytes nor EOF, so the reader cannot be woken
+    /// before the grandchild's newline arrives 60 ms after the kill. Without
+    /// the fix the watcher aborts the reader right after `child.kill().await`
+    /// and stdout keeps only `first`; with it the watcher drains first.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_keeps_output_the_reader_has_not_delivered_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wrote = tmp.path().join("wrote.fifo");
+        mkfifo(&wrote);
+        let mut mgr = CommandManager::new();
+        let (handle, state) = spawn_partial_line(&mut mgr, &wrote, "0.06", None);
+
+        // `first` proves the reader polled and pulled both parts out of the
+        // pipe; the FIFO rendezvous proves the process wrote them.
+        assert_eq!(first_stdout_line(&state).await, "first");
+        let _ = std::fs::read_to_string(&wrote).unwrap();
+        assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
+
+        mgr.cancel(&handle).unwrap();
+        let watchers = mgr.take_watchers();
+        for watcher in watchers {
+            watcher.await.expect("watcher should finish cleanly");
+        }
+
+        let stdout = output_stdout(&mgr, &handle);
+        assert!(
+            stdout.contains("ready"),
+            "cancel lost output written before the kill: {stdout:?}"
+        );
+        drop(mgr);
+    }
+
+    /// The timeout arm owes the readers the same drain as the cancel arm
+    /// (issue #659). The timeout is 400 ms, so the process has long since
+    /// written its output when the arm fires; the grandchild's newline lands
+    /// 100 ms later, inside the drain bound. Without the fix the abort happens
+    /// at the timeout and `ready` is lost; with it the drain delivers it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn timeout_keeps_output_the_reader_has_not_delivered_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wrote = tmp.path().join("wrote.fifo");
+        mkfifo(&wrote);
+        let mut mgr = CommandManager::new();
+        let (handle, state) =
+            spawn_partial_line(&mut mgr, &wrote, "0.5", Some(Duration::from_millis(400)));
+
+        assert_eq!(first_stdout_line(&state).await, "first");
+        let _ = std::fs::read_to_string(&wrote).unwrap();
+        assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
+
+        let watchers = mgr.take_watchers();
+        for watcher in watchers {
+            watcher.await.expect("watcher should finish cleanly");
+        }
+
+        assert_eq!(state.lock().unwrap().status, ProcessStatus::TimedOut);
+        let stdout = output_stdout(&mgr, &handle);
+        assert!(
+            stdout.contains("ready"),
+            "timed out command lost output written before the kill: {stdout:?}"
+        );
+        drop(mgr);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_all_then_awaiting_taken_watchers_reaps_child() {
