@@ -434,6 +434,9 @@ pub struct AgentProcess {
     run_owner: Option<RunOwner>,
     /// True once this process was committed to a run task (#590, #637).
     armed_for_run: bool,
+    /// True once `run()` was entered: an armed process that never got there was
+    /// refused by a stopped owner, so it never started (#655).
+    run_entered: bool,
     /// True once `shutdown()` traced this process's orderly shutdown.
     shutdown_traced: bool,
 }
@@ -441,7 +444,16 @@ pub struct AgentProcess {
 impl Drop for AgentProcess {
     fn drop(&mut self) {
         self.cleanup_resources();
-        if self.armed_for_run && !self.shutdown_traced {
+        // A refused spawn is not an abort: `run_owner.try_spawn` returned
+        // `None` because the run was stopping, so this process never entered
+        // `run()` and never started. Tracing a shutdown for it would report an
+        // agent that never existed (#655).
+        let refused = !self.run_entered
+            && self
+                .run_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_stopped());
+        if self.armed_for_run && !self.shutdown_traced && !refused {
             let reason = if std::thread::panicking() {
                 "panic"
             } else {
@@ -673,6 +685,7 @@ impl AgentProcess {
             live_claim: None,
             run_owner: None,
             armed_for_run: false,
+            run_entered: false,
             shutdown_traced: false,
         }
     }
@@ -1251,6 +1264,7 @@ impl AgentProcess {
     /// Returns when all event channels are closed.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
         self.arm_for_run();
+        self.run_entered = true;
         if let Some(err) = self.startup_error.take() {
             self.cleanup_resources();
             self.trace_error_exit();

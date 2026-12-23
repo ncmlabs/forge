@@ -895,6 +895,55 @@ async fn a_signal_queued_before_the_stop_is_not_handled() {
     );
 }
 
+/// Guards: a spawn the owner refuses after `arm_for_run` traces no
+/// `AgentShutdown`. The process never entered `run()`, so it never started and
+/// was never aborted.
+/// Fails without this change (#655): the refusal drops the armed process, whose
+/// `Drop` traces `AgentShutdown("aborted")` for an agent that never ran.
+#[tokio::test]
+async fn refused_spawn_after_arm_traces_no_shutdown() {
+    let src = r#"agent refused
+  on start
+    say "never"
+"#;
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent declaration");
+    let tracer = Tracer::with_capture();
+    let owner = RunOwner::new();
+    let mut process = AgentProcess::new(
+        decl,
+        None,
+        mock_providers(),
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    )
+    .with_run_owner(owner.clone());
+    process.arm_for_run();
+    owner.seal();
+
+    let spawned = owner.try_spawn(async move { process.run().await });
+    assert!(spawned.is_none(), "a stopped owner must refuse the spawn");
+    let events: Vec<_> = tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "AgentShutdown" || name == "AgentStarted")
+        .collect();
+    assert!(
+        events.is_empty(),
+        "a refused spawn must trace no agent lifecycle: {events:?}"
+    );
+}
+
 // ── The wake service stops with the seal (#655) ─────────────────────────────
 
 /// A clock the test drives, so the schedule is only due when the test says so.
