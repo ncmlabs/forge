@@ -828,6 +828,12 @@ impl SystemRuntime {
                         && detached_done
                         && self.unsupervised_agents.is_empty()
                         && warded_handles.is_empty();
+                    // A later idle period gets a fresh deadline (#655): work
+                    // that arrives mid-wait must not leave an expired deadline
+                    // behind for it.
+                    if !others_idle {
+                        cleanup_deadline = None;
+                    }
                     // Normal completion bounds the wait for the owner's cleanup
                     // tasks (#655): one deadline once every other part of the
                     // system is idle, then what is still running is reported

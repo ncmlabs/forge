@@ -1503,6 +1503,11 @@ impl TaskExecutor {
                             );
                             break;
                         }
+                    } else {
+                        // A later idle period gets a fresh deadline (#655): work
+                        // that arrives mid-wait must not leave an expired
+                        // deadline behind for it.
+                        cleanup_deadline = None;
                     }
                     tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
                 }
