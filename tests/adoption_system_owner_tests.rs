@@ -895,6 +895,135 @@ async fn a_signal_queued_before_the_stop_is_not_handled() {
     );
 }
 
+// ── The wake service stops with the seal (#655) ─────────────────────────────
+
+/// A clock the test drives, so the schedule is only due when the test says so.
+#[derive(Clone)]
+struct TestClock(Arc<AtomicUsize>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn set(&self, ms: u64) {
+        self.0.store(ms as usize, Ordering::SeqCst);
+    }
+}
+
+impl forge::runtime::clock::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst) as u64
+    }
+}
+
+/// One unsupervised agent with a high-precision schedule that emits on every
+/// fire, and a bomb handler the test crosses the budget with.
+const SCHEDULED_STOP_SYSTEM: &str = r#"use
+  llm.reason
+
+event Bomb
+  n: Number
+
+event Beat
+  n: Number
+
+agent worker
+  schedule beat
+    when: every 1s
+    precision: high
+    mode: wake
+    emit: Beat
+  subscribe Bomb
+  on start
+    result = reason "worker boot"
+    say result
+  on Bomb(n: Number)
+    result = reason "bomb budget call"
+    say result
+
+system scheduled_stop
+  use
+    w: worker
+"#;
+
+/// Guards: the run tells the wake service to stop the moment it is sealed, so a
+/// schedule that becomes due while the stop is still waiting cannot fire.
+/// Fails without this change (#655): the service is only shut down after the
+/// stop's waits, so the due schedule fires inside that window.
+#[tokio::test(start_paused = true)]
+async fn the_wake_service_stops_with_the_seal() {
+    let (providers, mut events, _release) = gated_providers();
+    let tracer = Tracer::with_capture();
+    let clock = TestClock::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).expect("storage"));
+    let program = parse_program(SCHEDULED_STOP_SYSTEM);
+    let decl = system_decl(&program);
+    let runtime = SystemRuntime::new(&decl, &program, providers, Some(tracer.clone()), None)
+        .expect("system builds")
+        .with_shared_storage(storage)
+        .with_clock(Arc::new(clock.clone()))
+        .with_run_record(
+            Arc::new(Mutex::new(Vec::new())),
+            false,
+            Some(CostTracker::new(Some(0.001), 100)),
+        );
+    let owner = runtime.run_owner().clone();
+    let bus = runtime.event_bus().clone();
+    // Holds `run_owner.stop` open: the window a due schedule could fire in.
+    let held = owner
+        .spawn_cleanup(std::future::pending::<()>())
+        .expect("cleanup admitted");
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    wait_event(&mut events, "worker-boot").await;
+    let fired = |tracer: &Tracer| {
+        tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, _)| name == "schedule_fired")
+            .count()
+    };
+    assert_eq!(fired(&tracer), 0, "the schedule is not due yet");
+
+    publish(&bus, "Bomb").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Sleeping, not yielding: the monitor needs its own tick to see the
+        // agent's budget error, and only an idle runtime advances the clock.
+        while !owner.is_stopped() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the budget error must stop the run");
+
+    // Due now, and the stop is still waiting: only a running wake service can
+    // fire it.
+    clock.set(2_000);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        fired(&tracer),
+        0,
+        "the wake service fired a schedule after the run was sealed"
+    );
+
+    // The stop still ends on its deadline.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), system)
+        .await
+        .expect("the stopped system must return")
+        .expect("system task join");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    drop(held);
+}
+
 // ── Correction tests ─────────────────────────────────────────────────────────
 
 fn two_warden_source(alpha_first: bool, retry_terminal: bool) -> String {

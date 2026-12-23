@@ -950,6 +950,13 @@ impl SystemRuntime {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
         self.run_owner.seal();
 
+        // Before anything else runs: a stopped run's wake service creates no
+        // agent, so it is told to stop as soon as the owner is sealed (#655).
+        // The bounded join below stays where it is.
+        if let Some(handle) = wake_handle.as_ref() {
+            handle.shutdown();
+        }
+
         for (tx, _) in warded_handles.iter() {
             let _ = tokio::time::timeout_at(deadline, tx.send(AgentSignal::Shutdown)).await;
         }
