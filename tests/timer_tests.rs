@@ -514,7 +514,7 @@ async fn retire_from_a_timer_handler_publishes_its_emit_and_shuts_down() {
     let log = tracer.captured_log();
     assert!(
         log.iter().any(|(name, v)| name == "event_emit"
-            && v["event"] == "TimedOut"
+            && v["event_name"] == "TimedOut"
             && v["source_agent"] == "test_agent"),
         "the emit before retire never reached the bus; log={:?}",
         log.iter().map(|(n, _)| n).collect::<Vec<_>>()

@@ -171,14 +171,15 @@ impl Tracer {
 
     fn emit(&self, event: &str, data: serde_json::Value) {
         self.stats.record(event, &data);
-        let mut obj = serde_json::json!({
-            "ts_ms": self.ts_ms(),
-            "event": event,
-        });
-        if let serde_json::Value::Object(map) = data {
-            if let serde_json::Value::Object(ref mut root) = obj {
-                root.extend(map);
-            }
+        // Root keys are reserved for the trace kind and timestamp, so a
+        // payload field can never overwrite them (#607).
+        let mut obj = match data {
+            serde_json::Value::Object(map) => serde_json::Value::Object(map),
+            _ => serde_json::json!({}),
+        };
+        if let serde_json::Value::Object(ref mut root) = obj {
+            root.insert("ts_ms".to_string(), serde_json::json!(self.ts_ms()));
+            root.insert("event".to_string(), serde_json::json!(event));
         }
         if let Some(ref buf) = self.captured {
             buf.lock().unwrap().push((event.to_string(), obj.clone()));
@@ -322,7 +323,7 @@ impl Tracer {
             "pool_send",
             serde_json::json!({
                 "pool": pool_name,
-                "event": event,
+                "event_name": event,
                 "workers": worker_count,
                 "strategy": strategy,
             }),
@@ -354,7 +355,7 @@ impl Tracer {
             "event_emit",
             serde_json::json!({
                 "source_agent": source_agent,
-                "event": event_name,
+                "event_name": event_name,
                 "subscribers": subscriber_count,
             }),
         );
@@ -364,7 +365,7 @@ impl Tracer {
         self.emit(
             "event_delivered",
             serde_json::json!({
-                "event": event_name,
+                "event_name": event_name,
                 "target_agent": target_agent,
             }),
         );
@@ -374,7 +375,7 @@ impl Tracer {
         self.emit(
             "event_delivery_failed",
             serde_json::json!({
-                "event": event_name,
+                "event_name": event_name,
                 "target_agent": target_agent,
                 "reason": reason,
             }),
@@ -987,5 +988,24 @@ mod tests {
         child.llm_response(&response(0.5));
         assert_eq!(tracer.stats().llm_calls(), 1);
         assert_eq!(tracer.stats().confidences().len(), 1);
+    }
+
+    #[test]
+    fn payload_event_does_not_overwrite_the_trace_kind() {
+        let tracer = Tracer::with_capture();
+        tracer.event_delivery_failed("Item", "worker", "channel full");
+        tracer.emit(
+            "custom_event",
+            serde_json::json!({ "event": "spoofed", "ts_ms": "spoofed" }),
+        );
+
+        let log = tracer.captured_log();
+        let failure = &log[0].1;
+        assert_eq!(failure["event"], "event_delivery_failed");
+        assert_eq!(failure["event_name"], "Item");
+
+        let custom = &log[1].1;
+        assert_eq!(custom["event"], "custom_event");
+        assert!(custom["ts_ms"].is_u64());
     }
 }

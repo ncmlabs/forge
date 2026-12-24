@@ -300,6 +300,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Trace frames reserve the root `event` and `ts_ms` fields for the trace kind
+  and timestamp; payload application event names are now written as
+  `event_name` in `pool_send`, `event_emit`, `event_delivered` and
+  `event_delivery_failed`, so a delivery failure for `Item` serializes as
+  `"event":"event_delivery_failed","event_name":"Item"` (#607).
 - A pool now waits (bounded to 3 seconds) for its aborted workers to stop
   before returning, so foreground commands run by losing workers are killed
   and reaped before a successful run exits (#664).
