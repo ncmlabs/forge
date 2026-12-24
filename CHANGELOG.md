@@ -300,6 +300,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge test` replays a recording whose calls all name the mock provider with
+  no provider configuration at all, with or without `--expect`: the fixture
+  alone selects the mock provider, so a replay no longer needs `FORGE_MOCK=1`
+  or a mock config. A recording that names any other provider still requires
+  that provider to be configured, and a missing, malformed or exhausted
+  recording stays a fixture error with exit 1 and no provider request (#606).
 - A pool now waits (bounded to 3 seconds) for its aborted workers to stop
   before returning, so foreground commands run by losing workers are killed
   and reaped before a successful run exits (#664).

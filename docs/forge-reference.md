@@ -1502,7 +1502,11 @@ forge trace program.forge 2> trace.json
 
 `forge run --record` stores every provider response in a JSON fixture file;
 `forge test` replays that file. A replayed run makes no provider calls and
-reports zero tokens and zero cost, so iterating on a program is free.
+reports zero tokens and zero cost, so iterating on a program is free. A
+recording whose calls all name the mock provider (and an empty recording that
+makes no call) replays with no provider configuration at all — the fixture
+alone selects the mock provider — while a recording that names any other
+provider still needs that provider configured.
 
 ```bash
 forge run program.forge --record               # → program.forge.fixtures.json

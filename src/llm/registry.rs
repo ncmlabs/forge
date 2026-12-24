@@ -1,16 +1,20 @@
 use crate::config::ForgeConfig;
 use crate::llm::cost_tracker::CostTracker;
-use crate::llm::providers::build_provider;
+use crate::llm::providers::{build_provider, mock};
 use crate::llm::{
     BoxedProvider, CapabilityHint, CompletionRequest, CompletionResponse, LLMProvider,
     ProviderError,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct ProviderRegistry {
     providers: HashMap<String, BoxedProvider>,
     fallbacks: HashMap<String, String>,
     default: String,
+    /// #606 — the recording being replayed names only the mock provider, so
+    /// every call resolves to it whatever the hints or ambient config say.
+    replay_all_mock: bool,
     /// Phase → ordered provider chain (#361). When a `CapabilityHint.phase`
     /// matches a key here, the chain is tried in order; on failure we fall
     /// through to the per-provider `fallbacks` link from the last attempted
@@ -37,6 +41,7 @@ impl ProviderRegistry {
             providers: HashMap::new(),
             fallbacks: HashMap::new(),
             default: config.llm.default.clone(),
+            replay_all_mock: false,
             routing,
         };
 
@@ -51,6 +56,20 @@ impl ProviderRegistry {
             if let Some(fb) = &provider_config.fallback {
                 registry.fallbacks.insert(name.clone(), fb.clone());
             }
+        }
+
+        // #606 — a replay whose recording is all-mock resolves from the fixture
+        // alone: select the mock provider instead of requiring configuration.
+        // Config-provided providers stay, so a pinned mock keeps its entry.
+        if crate::llm::fixtures::replay_is_all_mock()? {
+            registry.replay_all_mock = true;
+            registry
+                .providers
+                .entry(crate::llm::fixtures::MOCK_PROVIDER.to_string())
+                .or_insert_with(|| {
+                    Arc::new(mock::MockProvider::new(crate::llm::fixtures::MOCK_PROVIDER))
+                        as BoxedProvider
+                });
         }
 
         // #503 — every routing entry must name a provider that exists. This
@@ -81,6 +100,7 @@ impl ProviderRegistry {
             providers: HashMap::new(),
             fallbacks: HashMap::new(),
             default: default.to_string(),
+            replay_all_mock: false,
             routing: HashMap::new(),
         }
     }
@@ -189,6 +209,12 @@ impl ProviderRegistry {
     /// Unknown phase keys fall through to (4) — config-only typos shouldn't
     /// stop the runtime; the diagnostic surfaces in the warning logs.
     fn choose_chain(&self, hint: Option<&CapabilityHint>) -> Result<Vec<String>, ProviderError> {
+        // #606 — every recorded call names the mock provider, so replay pins
+        // resolution to it: a capability hint, phase chain or default from
+        // ambient configuration cannot be served by the recording anyway.
+        if self.replay_all_mock {
+            return Ok(vec![crate::llm::fixtures::MOCK_PROVIDER.to_string()]);
+        }
         match hint {
             Some(h) if h.provider_name.is_some() => {
                 let name = h.provider_name.as_ref().unwrap();

@@ -2169,8 +2169,21 @@ async fn run_program(
     let fname = file.display().to_string();
 
     // Load config and skills early — needed for compile-time skill validation
-    let config =
-        forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let config = match forge::config::ForgeConfig::try_load_or_default() {
+        Ok(config) => config,
+        Err(e) => {
+            // #606 — an all-mock recording replays from the fixture alone, so
+            // "no configuration found" must not refuse it. A pinned config that
+            // is missing or broken stays the hard #447 error.
+            let no_config_found =
+                matches!(e, forge::config::ConfigError::NoConfigurationFound { .. });
+            if no_config_found && forge::llm::fixtures::replay_is_all_mock()? {
+                forge::config::ForgeConfig::default_mock_config()
+            } else {
+                return Err(anyhow::anyhow!("{e}"));
+            }
+        }
+    };
     let config_clone = config.clone();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
