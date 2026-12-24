@@ -1648,3 +1648,197 @@ fn main
     }
 }
 
+// ── Case 9: aborted shutdown and restored state frames carry identity ───────
+
+#[tokio::test]
+async fn aborted_process_shutdown_frame_carries_identity() {
+    let (providers, entered_rx, _release_tx) = gated_registry();
+    let tracer = Tracer::with_capture();
+    let (decl, program) = parse_agent(
+        r#"use
+  llm.reason
+
+agent blocked
+  on start
+    answer = reason "hold probe"
+    say answer
+"#,
+    );
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        providers,
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    );
+    let identity = agent.identity().clone();
+    let handle = tokio::spawn(async move { agent.run().await });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("handler never reached the provider")
+        .expect("entered channel");
+
+    handle.abort();
+    assert!(
+        handle
+            .await
+            .expect_err("aborted task must be cancelled")
+            .is_cancelled(),
+        "agent task was not cancelled"
+    );
+
+    let shutdowns = frames(&tracer, "AgentShutdown");
+    assert_eq!(shutdowns.len(), 1, "expected one shutdown: {shutdowns:?}");
+    let shutdown = &shutdowns[0];
+    assert_eq!(shutdown["agent"], "blocked");
+    assert_eq!(shutdown["reason"], "aborted");
+    assert_eq!(
+        shutdown["instance_id"],
+        identity.instance_id.to_string(),
+        "aborted AgentShutdown must carry the process instance_id"
+    );
+    assert_eq!(shutdown["attempt"], identity.attempt);
+    assert_eq!(shutdown["attempt"], 1);
+    assert!(
+        shutdown.get("previous_instance_id").is_none(),
+        "first attempt must not carry previous_instance_id: {shutdown}"
+    );
+}
+
+const RESUME_SYSTEM: &str = r#"event Init
+  n: Number
+
+states Phase
+  waiting -> ready
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+    count: Number
+  subscribe Init
+  on start
+    if lifecycle == ready
+      retire
+
+  on Init(n: Number)
+    requires lifecycle == waiting on fail: give "already"
+    memory.note = "saved"
+    memory.count = memory.count + 1
+    transition to ready
+    retire
+
+agent driver
+  on start
+    emit Init(n: 1)
+
+system resume_system
+  use
+    w: worker
+    d: driver
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_process_state_frame_carries_identity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_path = dir.path().join("store.redb");
+    run_system_with_storage(RESUME_SYSTEM, &store_path, None)
+        .await
+        .expect("first run should persist state");
+
+    let tracer = Tracer::with_capture();
+    run_system_with_storage(RESUME_SYSTEM, &store_path, Some(tracer.clone()))
+        .await
+        .expect("second run should restore state");
+
+    let started = frames(&tracer, "AgentStarted");
+    let worker_started = started
+        .iter()
+        .find(|frame| frame["agent"] == "worker")
+        .expect("worker AgentStarted");
+    let restored = frames(&tracer, "agent_state_restored");
+    assert_eq!(restored.len(), 1, "{restored:?}");
+    let restored = &restored[0];
+    assert_eq!(restored["agent"], "worker");
+    assert_eq!(
+        restored["instance_id"], worker_started["instance_id"],
+        "agent_state_restored must carry the restoring process's instance_id"
+    );
+    assert_eq!(restored["attempt"], worker_started["attempt"]);
+    assert_eq!(restored["attempt"], 1);
+    assert!(
+        restored.get("previous_instance_id").is_none(),
+        "first attempt restore must not carry previous_instance_id: {restored}"
+    );
+    assert_eq!(restored["lifecycle_state"], "ready");
+    assert_eq!(
+        restored["memory_keys_restored"],
+        serde_json::json!(["count", "note"])
+    );
+}
+
+// ── Case 10: real `reason` call site pairs request_id ───────────────────────
+
+const REASON_SOURCE: &str = r#"use
+  llm.reason
+
+agent reasoner
+  on start
+    answer = reason "request response pairing probe"
+    say answer
+
+system pairing
+  use
+    r: reasoner
+"#;
+
+#[tokio::test]
+async fn real_reason_call_site_pairs_request_and_response_by_request_id() {
+    let tracer = Tracer::with_capture();
+    let providers = mock_registry_with(Arc::new(
+        MockProvider::new("mock").with_default("paired answer"),
+    ));
+    let executor = TaskExecutor::new(
+        parse_program(REASON_SOURCE),
+        providers,
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false);
+    executor.run().await.expect("fixture should run");
+
+    let requests = frames(&tracer, "llm_request");
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    let request = &requests[0];
+    let response = &responses[0];
+    assert_eq!(request["operation"], "reason");
+    assert_eq!(response["operation"], "reason");
+    let request_id = request["request_id"].as_str().expect("request_id");
+    assert!(
+        uuid::Uuid::parse_str(request_id).is_ok(),
+        "request_id must be a UUID: {request_id}"
+    );
+    assert_eq!(
+        response["request_id"], request["request_id"],
+        "response must pair with its request by request_id"
+    );
+    assert_eq!(request["agent"], "reasoner");
+    assert_eq!(response["agent"], request["agent"]);
+    assert_eq!(response["instance_id"], request["instance_id"]);
+    assert_eq!(response["attempt"], request["attempt"]);
+    assert_eq!(request["attempt"], 1);
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.by_agent[0].identity.agent, "reasoner");
+    assert_eq!(
+        snapshot.by_agent[0].identity.instance_id.to_string(),
+        request["instance_id"]
+    );
+    assert_eq!(snapshot.by_agent[0].bucket.llm_calls, 1);
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
+}
