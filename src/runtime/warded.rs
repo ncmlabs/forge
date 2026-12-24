@@ -405,7 +405,7 @@ impl WardedRuntime {
             // Admission under the system's run owner (#640 decisions 5 and 6):
             // identity before subscription, registry write guard then bus write
             // guard, and no suspension point after the guards are taken.
-            let instance_id = Uuid::new_v4();
+            let instance_id = process.identity().instance_id;
             process = process
                 .with_instance_id(instance_id)
                 .with_run_owner(owner.clone());
@@ -450,8 +450,9 @@ impl WardedRuntime {
         // Lock order: instance registry, then event bus (no path takes them in
         // reverse). Keep the registry write guard until the subscriptions exist
         // so no observer sees a live instance before it is on the bus (#575).
+        let instance_id = process.identity().instance_id;
         let mut registry = self.instance_registry.write().await;
-        let instance_id = registry.register_with_context(name, None, context_ref);
+        registry.register_with_id_with_context(instance_id, name, None, context_ref);
         process = process
             .with_instance_id(instance_id)
             .with_event_bus(self.event_bus.clone())
