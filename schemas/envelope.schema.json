@@ -110,7 +110,7 @@
     },
     "run_summary": {
       "title": "RunSummary",
-      "description": "End-of-run economics and trust signals (#479): `data.summary` on `run`, `trace` and `test`. Counters come from the run's cost tracker and trace events, with spawned children and pool workers folded in.",
+      "description": "End-of-run economics and trust signals (#479/#683): `data.summary` on `run`, `trace` and `test`. Every field comes from one trace snapshot, with spawned children and pool workers folded in. Totals are the fold of `by_agent` rows in order plus `outside_agent`; run `confidence` is pooled from all sample values, not composed from per-row percentiles.",
       "type": "object",
       "required": [
         "llm_calls",
@@ -119,6 +119,8 @@
         "cost_usd",
         "confidence",
         "warden_events",
+        "by_agent",
+        "outside_agent",
         "duration_ms"
       ],
       "additionalProperties": false,
@@ -143,6 +145,95 @@
           ]
         },
         "warden_events": { "type": "integer", "minimum": 0 },
+        "by_agent": {
+          "description": "One row per agent incarnation, in snapshot order. `instance_id` is the runtime instance UUID; `attempt` is the incarnation number (1 for a new instance, incremented on supervised recreation).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "agent",
+              "instance_id",
+              "attempt",
+              "llm_calls",
+              "tokens_in",
+              "tokens_out",
+              "cost_usd",
+              "confidence",
+              "warden_events"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "description": "Agent declaration name.",
+                "type": "string"
+              },
+              "instance_id": {
+                "description": "Runtime instance UUID, fresh on every recreation.",
+                "type": "string"
+              },
+              "attempt": {
+                "description": "Agent incarnation (1 for a new instance, +1 along a supervised restart lineage).",
+                "type": "integer",
+                "minimum": 1
+              },
+              "llm_calls": { "type": "integer", "minimum": 0 },
+              "tokens_in": { "type": "integer", "minimum": 0 },
+              "tokens_out": { "type": "integer", "minimum": 0 },
+              "cost_usd": { "type": "number", "minimum": 0 },
+              "confidence": {
+                "description": "Median (`p50`) and minimum of this row's non-embedding LLM confidences; `null` when the row has no confidence sample.",
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "required": ["p50", "min"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "p50": { "type": "number" },
+                      "min": { "type": "number" }
+                    }
+                  }
+                ]
+              },
+              "warden_events": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "outside_agent": {
+          "description": "Metrics for LLM calls and warden events not attributed to an agent instance (for example from `fn main`).",
+          "type": "object",
+          "required": [
+            "llm_calls",
+            "tokens_in",
+            "tokens_out",
+            "cost_usd",
+            "confidence",
+            "warden_events"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "llm_calls": { "type": "integer", "minimum": 0 },
+            "tokens_in": { "type": "integer", "minimum": 0 },
+            "tokens_out": { "type": "integer", "minimum": 0 },
+            "cost_usd": { "type": "number", "minimum": 0 },
+            "confidence": {
+              "description": "Median (`p50`) and minimum of the outside-agent confidences; `null` when there is no sample.",
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "required": ["p50", "min"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "p50": { "type": "number" },
+                    "min": { "type": "number" }
+                  }
+                }
+              ]
+            },
+            "warden_events": { "type": "integer", "minimum": 0 }
+          }
+        },
         "duration_ms": { "type": "integer", "minimum": 0 }
       }
     },
