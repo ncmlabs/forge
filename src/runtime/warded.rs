@@ -23,7 +23,7 @@ use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 // ── Introspection Snapshot ─────────────────────────────────────────────────
 
@@ -69,6 +69,11 @@ pub struct ManagedAgent {
 pub struct WardedRuntime {
     pub warden: Warden,
     agents: HashMap<String, ManagedAgent>,
+    /// Last identity spawned per managed name (#680), kept across instance
+    /// removal: `remove_agents`, `poll_agents` and `forget_finished_instance`
+    /// drop the running instance, not its lineage, so every recreation chains
+    /// to the instance it replaced.
+    lineage: HashMap<String, AgentIdentity>,
     blueprints: HashMap<String, AgentBlueprint>,
     event_bus: SharedEventBus,
     instance_registry: SharedInstanceRegistry,
@@ -156,6 +161,7 @@ impl WardedRuntime {
         Self {
             warden: Warden::new(warden_decl, tracer),
             agents: HashMap::new(),
+            lineage: HashMap::new(),
             blueprints,
             event_bus,
             instance_registry,
@@ -229,6 +235,7 @@ impl WardedRuntime {
         Self {
             warden: Warden::new(warden_decl, tracer),
             agents: HashMap::new(),
+            lineage: HashMap::new(),
             blueprints,
             event_bus,
             instance_registry,
@@ -366,12 +373,25 @@ impl WardedRuntime {
     }
 
     /// Spawn a single agent by name.
+    ///
+    /// The first instance of a managed name is attempt 1; every later spawn is
+    /// a replacement of the last identity this warden built for that name
+    /// (#680) — a Restart/Replace/Nudge/Downgrade subject and each scope
+    /// sibling advance their own lineage independently of `RetryTracker`,
+    /// which counts failures per type.
     async fn spawn_one(&mut self, name: &str) -> Result<(), RuntimeError> {
         let blueprint = self.blueprints.get(name).ok_or_else(|| {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
 
-        let mut process = AgentProcess::new(
+        let identity = match self.lineage.get(name) {
+            Some(previous) => AgentIdentity::replacement_of(previous),
+            None => AgentIdentity::new(name),
+        };
+        self.lineage.insert(name.to_string(), identity.clone());
+
+        let mut process = AgentProcess::new_with_identity(
+            identity,
             blueprint.decl.clone(),
             blueprint.states.as_ref(),
             blueprint.registry.clone(),
@@ -406,9 +426,7 @@ impl WardedRuntime {
             // identity before subscription, registry write guard then bus write
             // guard, and no suspension point after the guards are taken.
             let instance_id = process.identity().instance_id;
-            process = process
-                .with_instance_id(instance_id)
-                .with_run_owner(owner.clone());
+            process = process.with_identity_token().with_run_owner(owner.clone());
             let mut registry = self.instance_registry.write().await;
             if owner.is_stopped() {
                 return Err(spawn_refused());
@@ -454,7 +472,7 @@ impl WardedRuntime {
         let mut registry = self.instance_registry.write().await;
         registry.register_with_id_with_context(instance_id, name, None, context_ref);
         process = process
-            .with_instance_id(instance_id)
+            .with_identity_token()
             .with_event_bus(self.event_bus.clone())
             .await;
         drop(registry);
@@ -821,7 +839,12 @@ impl WardedRuntime {
             .unwrap_or(&[]);
 
         let now = self.timestamp_ms();
-        let action = self.warden.handle_failure(&signal, overrides, now);
+        // The subject is the lineage entry for this name (#680): the affected,
+        // pre-intervention instance, still known after the completion path
+        // already removed it from supervision.
+        let action =
+            self.warden
+                .handle_failure_for(&signal, overrides, now, self.lineage.get(&agent_name));
 
         if let Some(action) = action {
             if action.failure_type == FailureType::Budget {

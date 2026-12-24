@@ -440,9 +440,10 @@ pub struct AgentProcess {
     event_bus: Option<SharedEventBus>,
     /// Identity this process owns from construction (#677).
     identity: AgentIdentity,
-    /// Instance identity the supervisor registered for this process, used to
-    /// unsubscribe only this instance from the bus (#576).
-    instance_id: Option<Uuid>,
+    /// Subscribe on the bus under the identity's instance id, so stopping one
+    /// instance of a declaration leaves other instances subscribed (#576).
+    /// `false` for a process no supervisor registered (#680).
+    bus_token: bool,
     /// One ordered inbox per agent (#575): every subscription — declared,
     /// schedule, correlate — delivers into this receiver, in publish order.
     /// Dropped on shutdown so the bus can forget the agent (#576).
@@ -726,7 +727,7 @@ impl AgentProcess {
             executor,
             event_bus: None,
             identity,
-            instance_id: None,
+            bus_token: false,
             event_inbox: None,
             event_filters: HashMap::new(),
             timer_engine,
@@ -1174,13 +1175,13 @@ impl AgentProcess {
         self
     }
 
-    /// Attach the instance ID the supervisor registered for this process.
-    ///
-    /// Subscriptions are registered with this token so stopping one instance of
-    /// a declaration leaves other instances subscribed (#576).
-    pub fn with_instance_id(mut self, instance_id: Uuid) -> Self {
-        debug_assert_eq!(instance_id, self.identity.instance_id);
-        self.instance_id = Some(instance_id);
+    /// Subscribe this process under its identity's instance id (#680), so the
+    /// identity is the single source of the bus token, the registry id and the
+    /// trace id alike. Callers that register the instance with a supervisor
+    /// call this before subscribing; a standalone process (`forge agent`, a
+    /// generated runtime) keeps its tokenless subscription.
+    pub fn with_identity_token(mut self) -> Self {
+        self.bus_token = true;
         self
     }
 
@@ -1256,20 +1257,16 @@ impl AgentProcess {
             // The bus never evaluates filters — that is agent-side — so
             // the registered one only feeds subscription introspection.
             let bus_filter = name_filters.iter().flatten().next().cloned();
-            match self.instance_id {
-                Some(instance_id) => bus_guard.subscribe_instance_into(
+            if self.bus_token {
+                bus_guard.subscribe_instance_into(
                     event_name,
                     &self.decl.name.node,
-                    instance_id,
+                    self.identity.instance_id,
                     bus_filter,
                     tx.clone(),
-                ),
-                None => bus_guard.subscribe_into(
-                    event_name,
-                    &self.decl.name.node,
-                    bus_filter,
-                    tx.clone(),
-                ),
+                );
+            } else {
+                bus_guard.subscribe_into(event_name, &self.decl.name.node, bus_filter, tx.clone());
             }
         }
         // Every live sender belongs to the bus now: dropping ours lets the
