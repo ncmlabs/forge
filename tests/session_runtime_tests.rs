@@ -2,16 +2,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use forge::ast::TopLevel;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::runtime::agent::AgentSignal;
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::session_manager::{
     default_session_dir, NoopSessionController, SessionConfig, SessionDriver, SessionDriverEvent,
     SessionEvent, SessionListener, SessionManager, SessionRuntimeHandle, SessionState,
 };
+use forge::runtime::verification::{
+    Claim, ClaimKind, Contradiction, ContradictionSeverity, Evidence, EvidenceKind,
+    EvidencePolarity,
+};
+use forge::runtime::verification_engine::{
+    StageResult, Validator, VerificationContext, VerificationEngine,
+};
+use forge::runtime::warded::WardedRuntime;
 use forge::runtime::{confidence::ConfidentValue, confidence::Value};
-use forge::tracer::Tracer;
+use forge::tracer::{AgentIdentity, Tracer};
+use forge::types::ConfidenceSource;
 
 fn mock_registry() -> Arc<ProviderRegistry> {
     let mock = MockProvider::new("mock").with_default("mock");
@@ -26,6 +37,26 @@ fn parse_source(src: &str) -> forge::ast::Program {
 
 fn text_value(s: &str) -> ConfidentValue {
     ConfidentValue::from_skill(Value::Text(s.to_string()), 0.84)
+}
+
+/// An AgentResult record: the verification result is injected into its
+/// `metadata`, so the driver's completion can carry a contradiction.
+fn agent_result_value() -> ConfidentValue {
+    ConfidentValue::from_agent_result(
+        [
+            ("plan".to_string(), text_value("review completed")),
+            (
+                "confidence".to_string(),
+                ConfidentValue::deterministic(Value::Number(0.9)),
+            ),
+            (
+                "cost_usd".to_string(),
+                ConfidentValue::deterministic(Value::Number(0.0)),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )
 }
 
 struct ScriptedDriver {
@@ -492,4 +523,314 @@ fn main
         "expected 'unknown session' fallback, got: {:?}",
         outputs
     );
+}
+
+// ── Issue #679: failure signals carry their origin instance ────────────────
+
+/// A verification stage that always reports one high-severity contradiction,
+/// so a completed session emits its warden signal. `coding_session()` would
+/// instead validate from the process working directory (and run `cargo check`
+/// in this repository), which the assertions here do not need.
+struct AlwaysContradicted;
+
+#[async_trait]
+impl Validator for AlwaysContradicted {
+    fn name(&self) -> &str {
+        "always-contradicted"
+    }
+
+    async fn validate(&self, _ctx: &VerificationContext) -> StageResult {
+        StageResult {
+            evidence: Vec::new(),
+            contradictions: vec![Contradiction {
+                claim: Claim {
+                    kind: ClaimKind::FilesChanged,
+                    description: "the claimed files were not found".to_string(),
+                    confidence: 0.9,
+                    source: ConfidenceSource::Derived(0.9),
+                },
+                evidence: Evidence {
+                    kind: EvidenceKind::FileExists,
+                    description: "nonexistent_file.rs is missing".to_string(),
+                    polarity: EvidencePolarity::Contradicts,
+                    confidence: 0.9,
+                },
+                severity: ContradictionSeverity::High,
+            }],
+            fatal: false,
+        }
+    }
+}
+
+fn contradicted_engine() -> VerificationEngine {
+    let mut engine = VerificationEngine::new();
+    engine.add(Box::new(AlwaysContradicted));
+    engine
+}
+
+fn contradicted_session_manager(dir: &std::path::Path) -> Arc<SessionManager> {
+    Arc::new(
+        SessionManager::new(default_session_dir(dir))
+            .with_verification_engine(contradicted_engine()),
+    )
+}
+
+/// The executor that evaluates a `session` expression inside an agent handler
+/// holds that agent's scoped tracer, so the session's warden signal must name
+/// the agent and carry its instance — not the adapter.
+#[tokio::test]
+async fn session_started_by_an_agent_names_its_owner_as_origin() {
+    let src = r#"
+fn main
+  result = session "code-review" agent "fake" prompt "check this" gives AgentResult
+  say result.plan
+"#;
+    let program = parse_source(src);
+    let temp = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentSignal>(8);
+    let session_mgr = contradicted_session_manager(temp.path());
+    session_mgr.set_warden_signal(tx);
+    session_mgr.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver {
+            events: vec![SessionDriverEvent::Completed {
+                result: agent_result_value(),
+            }],
+        }),
+    );
+
+    let owner = AgentIdentity::new("worker");
+    let tracer = Tracer::with_capture().scoped(owner.clone());
+    let executor =
+        TaskExecutor::new(program, mock_registry(), Some(tracer)).with_session_manager(session_mgr);
+    executor.run().await.unwrap();
+
+    let signal = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for the session's warden signal")
+        .expect("channel closed");
+    match signal {
+        AgentSignal::From { origin, signal } => {
+            assert_eq!(
+                origin, owner.instance_id,
+                "the session signal did not carry its owner's instance"
+            );
+            match *signal {
+                AgentSignal::Contradiction { agent_name, .. } => assert_eq!(
+                    agent_name, "worker",
+                    "the session signal named the adapter, not the owning agent"
+                ),
+                other => panic!("expected a contradiction, got {other:?}"),
+            }
+        }
+        other => panic!("expected an origin-tagged signal, got {other:?}"),
+    }
+}
+
+/// Without a scoped tracer there is no owner: the session keeps naming the
+/// adapter and sends its signal unwrapped, as before.
+#[tokio::test]
+async fn session_without_an_owner_keeps_its_unwrapped_signal() {
+    let src = r#"
+fn main
+  result = session "code-review" agent "fake" prompt "check this" gives AgentResult
+  say result.plan
+"#;
+    let program = parse_source(src);
+    let temp = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentSignal>(8);
+    let session_mgr = contradicted_session_manager(temp.path());
+    session_mgr.set_warden_signal(tx);
+    session_mgr.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver {
+            events: vec![SessionDriverEvent::Completed {
+                result: agent_result_value(),
+            }],
+        }),
+    );
+
+    let executor =
+        TaskExecutor::new(program, mock_registry(), None).with_session_manager(session_mgr);
+    executor.run().await.unwrap();
+
+    let signal = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for the session's warden signal")
+        .expect("channel closed");
+    match signal {
+        AgentSignal::Contradiction { agent_name, .. } => assert_eq!(agent_name, "fake"),
+        other => panic!("expected an unwrapped contradiction, got {other:?}"),
+    }
+}
+
+/// A session whose owning instance was replaced finishes later and must act on
+/// nothing: the signal is queued, the supervisor drops it, and the replacement
+/// keeps running with an untouched warden history.
+#[tokio::test]
+async fn session_completed_after_its_owner_was_replaced_acts_on_nothing() {
+    let fixture = session_warden_fixture().await;
+
+    // The owner this session names was already replaced: its instance id is not
+    // the live one under "worker".
+    let replaced = AgentIdentity::new("worker");
+    let live = fixture.live_instance_id().await;
+    assert_ne!(
+        replaced.instance_id, live,
+        "fixture: the replaced owner must differ from the live instance"
+    );
+    let config = SessionConfig::new("late-review", "fake");
+    let state = fixture
+        .sessions
+        .run_to_completion_owned(config, vec![], Some(replaced))
+        .await
+        .expect("session completes");
+    assert_eq!(state.status.as_str(), "done");
+    assert!(
+        state.contradiction_summary.is_some(),
+        "fixture: the session must have produced its contradiction signal"
+    );
+
+    // Shutdown is queued behind the session's signal, so the supervisor
+    // returning proves that signal was handled — and dropped.
+    fixture.signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), fixture.warden)
+        .await
+        .expect("the warden did not return")
+        .expect("warden task join");
+    assert!(result.is_ok(), "warden returned an error: {result:?}");
+
+    assert_eq!(
+        ward_actions(&fixture.tracer, "Contradiction"),
+        0,
+        "a replaced owner's session acted on the instance that inherited its name"
+    );
+    assert_eq!(
+        started_count(&fixture.tracer, "worker"),
+        1,
+        "the replacement was restarted by a replaced owner's session"
+    );
+}
+
+/// The control: the same session, started by the live instance, reaches the
+/// supervisor with its origin and produces its `ward_action`.
+#[tokio::test]
+async fn session_from_the_live_owner_acts_on_its_instance() {
+    let fixture = session_warden_fixture().await;
+
+    let mut owner = AgentIdentity::new("worker");
+    owner.instance_id = fixture.live_instance_id().await;
+    let config = SessionConfig::new("review", "fake");
+    fixture
+        .sessions
+        .run_to_completion_owned(config, vec![], Some(owner))
+        .await
+        .expect("session completes");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && started_count(&fixture.tracer, "worker") < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        ward_actions(&fixture.tracer, "Contradiction"),
+        1,
+        "the live owner's session never produced its ward_action"
+    );
+    assert_eq!(
+        started_count(&fixture.tracer, "worker"),
+        2,
+        "the live owner's session did not restart its instance"
+    );
+
+    let _ = fixture.signals.send(AgentSignal::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), fixture.warden).await;
+}
+
+/// A live warden-managed `worker` plus a session manager whose contradiction
+/// signal feeds the warden's own channel.
+struct SessionWarden {
+    _temp: tempfile::TempDir,
+    sessions: Arc<SessionManager>,
+    tracer: Tracer,
+    registry: forge::runtime::instance_registry::SharedInstanceRegistry,
+    signals: tokio::sync::mpsc::Sender<AgentSignal>,
+    warden: tokio::task::JoinHandle<Result<(), forge::runtime::executor::RuntimeError>>,
+}
+
+impl SessionWarden {
+    /// The instance id currently managed under "worker".
+    async fn live_instance_id(&self) -> uuid::Uuid {
+        self.registry
+            .read()
+            .await
+            .find_by_name("worker")
+            .first()
+            .expect("the managed worker is registered")
+            .instance_id
+    }
+}
+
+async fn session_warden_fixture() -> SessionWarden {
+    let program = parse_source(
+        r#"
+agent worker
+  subscribe ping
+
+warden boss
+  manages [worker]
+  on contradiction: restart, self
+"#,
+    );
+    let warden_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Warden(decl) => Some(decl.clone()),
+            _ => None,
+        })
+        .expect("fixture program declares a warden");
+    let tracer = Tracer::with_capture();
+    let mut runtime =
+        WardedRuntime::new(warden_decl, &program, mock_registry(), Some(tracer.clone()));
+    let temp = tempfile::tempdir().unwrap();
+    let session_mgr = contradicted_session_manager(temp.path());
+    session_mgr.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver {
+            events: vec![SessionDriverEvent::Completed {
+                result: agent_result_value(),
+            }],
+        }),
+    );
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    session_mgr.set_warden_signal(signals.clone());
+    runtime.spawn_all().await.unwrap();
+    let warden = tokio::spawn(async move { runtime.run().await });
+    SessionWarden {
+        _temp: temp,
+        sessions: session_mgr,
+        tracer,
+        registry,
+        signals,
+        warden,
+    }
+}
+
+fn ward_actions(tracer: &Tracer, failure_type: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| {
+            name == "ward_action" && v["failure_type"].as_str() == Some(failure_type)
+        })
+        .count()
+}
+
+fn started_count(tracer: &Tracer, agent: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == agent)
+        .count()
 }

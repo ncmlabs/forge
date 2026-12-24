@@ -159,6 +159,43 @@ pub enum AgentSignal {
     /// System shutdown: stop every managed agent and leave the supervision
     /// loop without treating it as a failure.
     Shutdown,
+    /// A signal a process sent about itself, tagged with the instance that
+    /// sent it (#679). The warden drops it once that instance is no longer
+    /// the current one under the inner signal's name; an unwrapped signal is
+    /// an external injection and targets the current instance.
+    From {
+        origin: Uuid,
+        signal: Box<AgentSignal>,
+    },
+}
+
+impl AgentSignal {
+    /// The agent this signal is about, if it names one.
+    pub fn agent_name(&self) -> Option<&str> {
+        match self {
+            AgentSignal::Stuck { agent_name }
+            | AgentSignal::Timeout { agent_name }
+            | AgentSignal::Crash { agent_name }
+            | AgentSignal::Hallucination { agent_name, .. }
+            | AgentSignal::Contradiction { agent_name, .. }
+            | AgentSignal::BudgetExceeded { agent_name, .. } => Some(agent_name),
+            AgentSignal::Shutdown | AgentSignal::From { .. } => None,
+        }
+    }
+
+    /// The failure kind this signal names, as traces spell it (#679). `None`
+    /// for a signal with no subject: shutdown, or a nested wrapper.
+    pub fn failure_kind(&self) -> Option<&'static str> {
+        Some(match self {
+            AgentSignal::Timeout { .. } => "timeout",
+            AgentSignal::Stuck { .. } => "stuck",
+            AgentSignal::Hallucination { .. } => "hallucination",
+            AgentSignal::Contradiction { .. } => "contradiction",
+            AgentSignal::BudgetExceeded { .. } => "budget",
+            AgentSignal::Crash { .. } => "crash",
+            AgentSignal::Shutdown | AgentSignal::From { .. } => return None,
+        })
+    }
 }
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────
@@ -718,6 +755,15 @@ impl AgentProcess {
         &self.identity
     }
 
+    /// Tag a signal this process sends about itself with its own instance, so
+    /// the warden can drop it once this instance has been replaced (#679).
+    fn self_signal(&self, signal: AgentSignal) -> AgentSignal {
+        AgentSignal::From {
+            origin: self.identity.instance_id,
+            signal: Box::new(signal),
+        }
+    }
+
     /// Attach an already-acquired live identity claim (#601).
     pub fn with_live_claim(mut self, claim: LiveStateClaim) -> Self {
         self.live_claim = Some(claim);
@@ -1001,9 +1047,9 @@ impl AgentProcess {
             Err(_elapsed) => {
                 // Handler timed out — signal warden
                 if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(AgentSignal::Timeout {
+                    let _ = tx.try_send(self.self_signal(AgentSignal::Timeout {
                         agent_name: self.decl.name.node.clone(),
-                    });
+                    }));
                 }
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
@@ -1014,12 +1060,14 @@ impl AgentProcess {
                         None,
                     );
                 }
-                return Err(RuntimeError::Unsupported(format!(
-                    "agent '{}' handler '{}' timed out after {}s",
-                    self.decl.name.node,
-                    event,
-                    handler_timeout.as_secs()
-                )));
+                // Typed so the supervisor can classify this failure as
+                // `Timeout` if it sees the exit before the queued signal
+                // (#679).
+                return Err(RuntimeError::HandlerTimeout {
+                    agent: self.decl.name.node.clone(),
+                    handler: event.to_string(),
+                    seconds: handler_timeout.as_secs(),
+                });
             }
         };
 
@@ -1057,14 +1105,27 @@ impl AgentProcess {
         // Ensures both survive across CLI invocations (forge send / binary/run).
         self.persist_state()?;
 
-        // Check stuck detection and execute stuck policy if needed
-        let is_stuck = self.context.lock().unwrap().stuck_detector.is_stuck();
+        // Check stuck detection and execute stuck policy if needed. One
+        // dispatch can satisfy both detectors at once; the more specific
+        // hallucination wins the warden signal, so the supervisor hears about
+        // one failure of one instance instead of a second signal that is stale
+        // by the time it is read (#679). The local stuck policy body still
+        // runs.
+        let (is_stuck, is_hallucinating) = {
+            let ctx = self.context.lock().unwrap();
+            (
+                ctx.stuck_detector.is_stuck(),
+                ctx.stuck_detector.is_hallucinating(),
+            )
+        };
         if is_stuck {
             // Signal warden if attached
-            if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(AgentSignal::Stuck {
-                    agent_name: self.decl.name.node.clone(),
-                });
+            if !is_hallucinating {
+                if let Some(ref tx) = self.warden_tx {
+                    let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
+                        agent_name: self.decl.name.node.clone(),
+                    }));
+                }
             }
             if let Some(ref policy) = self.decl.stuck_policy {
                 // Re-bind memory for stuck policy body
@@ -1088,18 +1149,12 @@ impl AgentProcess {
         }
 
         // Check hallucination detection — repeated very low confidence responses
-        let is_hallucinating = self
-            .context
-            .lock()
-            .unwrap()
-            .stuck_detector
-            .is_hallucinating();
         if is_hallucinating {
             if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(AgentSignal::Hallucination {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
                     agent_name: self.decl.name.node.clone(),
                     detail: format!("repeated low confidence responses in handler '{}'", event),
-                });
+                }));
             }
         }
 

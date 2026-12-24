@@ -13,11 +13,12 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
-use forge::runtime::agent::{AgentProcess, AgentSignal};
+use forge::runtime::agent::{AgentProcess, AgentSignal, TurnRecord};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::warded::WardedRuntime;
 use forge::runtime::warden::*;
+use forge::tracer::AgentIdentity;
 
 fn sp<T>(node: T) -> Spanned<T> {
     Spanned::new(node, Span { start: 0, end: 0 })
@@ -1287,6 +1288,24 @@ fn stuck_escalate_policy() -> WardPolicy {
     }
 }
 
+fn stuck_restart_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Stuck),
+        response: sp(WardResponse::Restart),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
+fn hallucination_escalate_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Hallucination),
+        response: sp(WardResponse::Escalate),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
 /// True once a supervision snapshot lists `agent` as degraded. The warden
 /// traces that snapshot after `stop_agent` returns, so it also means the stop
 /// finished.
@@ -1763,4 +1782,673 @@ async fn observed_instance_always_has_its_subscription() {
         }
         spawn.await.unwrap().unwrap();
     }
+}
+
+// ── Issue #679: failure signals carry their origin instance ────────────────
+
+/// `ward_action` traces for one failure type.
+fn ward_actions(tracer: &forge::tracer::Tracer, failure_type: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| {
+            name == "ward_action" && v["failure_type"].as_str() == Some(failure_type)
+        })
+        .count()
+}
+
+/// The instance ids of one managed agent, in start order (#677 traces them).
+fn instance_ids(tracer: &forge::tracer::Tracer, agent: &str) -> Vec<String> {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == agent)
+        .filter_map(|(_, v)| v["instance_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The instance currently managed under `name`.
+async fn current_instance_id(
+    registry: &forge::runtime::instance_registry::SharedInstanceRegistry,
+    name: &str,
+) -> uuid::Uuid {
+    registry
+        .read()
+        .await
+        .find_by_name(name)
+        .first()
+        .map(|instance| instance.instance_id)
+        .unwrap_or_else(|| panic!("no managed instance named {name}"))
+}
+
+/// Wait (bounded) until `agent` has been started `count` times.
+async fn wait_for_started(tracer: &forge::tracer::Tracer, agent: &str, count: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && started_count(tracer, agent) < count {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        started_count(tracer, agent) >= count,
+        "agent '{agent}' never reached {count} instances"
+    );
+}
+
+/// A signal an instance sent about itself must not act once that instance has
+/// been replaced: the replacement is not restarted and the replaced instance's
+/// failure is not counted against it.
+#[tokio::test]
+async fn stale_origin_signal_does_not_restart_the_replacement() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let snapshots: forge::runtime::warded::SharedWardenSnapshots =
+        Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    )
+    .with_shared_snapshots(snapshots.clone());
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let replaced = current_instance_id(&registry, "worker").await;
+
+    // Control: the same signal unwrapped acts on the current instance.
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+
+    let ids = instance_ids(&tracer, "worker");
+    assert_eq!(ids.len(), 2, "expected one restart, got {ids:?}");
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(
+        ids[1],
+        current_instance_id(&registry, "worker").await.to_string()
+    );
+
+    // The replaced instance's own signal: queue it, then fence with shutdown so
+    // the supervisor returning proves the stale signal was handled — and dropped.
+    signals
+        .send(AgentSignal::From {
+            origin: replaced,
+            signal: Box::new(AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("the warden did not return after shutdown")
+        .expect("warden task join");
+    assert!(result.is_ok(), "warden returned an error: {result:?}");
+
+    assert_eq!(
+        ward_actions(&tracer, "Crash"),
+        1,
+        "the replaced instance's signal acted on the replacement"
+    );
+    assert_eq!(
+        instance_ids(&tracer, "worker").len(),
+        2,
+        "the replaced instance's signal started another instance"
+    );
+    // The dropped signal is named in the trace: kind, sender, replacement (#679).
+    let drops: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "stale_signal_dropped")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(drops.len(), 1, "expected one traced drop, got {drops:?}");
+    assert_eq!(drops[0]["warden"], "boss");
+    assert_eq!(drops[0]["agent"], "worker");
+    assert_eq!(drops[0]["signal"], "crash");
+    assert_eq!(drops[0]["origin"], replaced.to_string());
+    assert_eq!(drops[0]["current_instance_id"], ids[1]);
+    let snapshots = snapshots.read().await;
+    let snapshot = snapshots
+        .iter()
+        .find(|snapshot| snapshot.name == "boss")
+        .expect("the warden's snapshot");
+    assert_eq!(
+        snapshot.retry_counts.get("worker:Crash"),
+        Some(&1),
+        "the replaced instance's signal counted a retry against the replacement"
+    );
+}
+
+/// Control: the same wrapped signal with the live instance as origin acts.
+#[tokio::test]
+async fn current_origin_signal_restarts_its_instance() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let current = current_instance_id(&registry, "worker").await;
+    signals
+        .send(AgentSignal::From {
+            origin: current,
+            signal: Box::new(AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+    assert_eq!(
+        instance_ids(&tracer, "worker").len(),
+        2,
+        "the wrapped signal with the live origin restarted the instance"
+    );
+    warden.abort();
+}
+
+/// A provider whose first call never resolves — so the calling handler sits
+/// inside its timeout — and whose later calls answer normally, so an agent
+/// restarted after a timeout does not time out again.
+struct PendingOnceProvider {
+    inner: MockProvider,
+    calls: Mutex<usize>,
+    entered: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl LLMProvider for PendingOnceProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let call = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if call == 1 {
+            self.entered.store(true, Ordering::SeqCst);
+            return std::future::pending::<Result<CompletionResponse, ProviderError>>().await;
+        }
+        self.inner.complete(request).await
+    }
+}
+
+fn timeout_restart_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Timeout),
+        response: sp(WardResponse::Restart),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
+/// Wait (bounded) for one `ward_action` of `failure_type`.
+async fn wait_for_ward_action(tracer: &forge::tracer::Tracer, failure_type: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && ward_actions(tracer, failure_type) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        ward_actions(tracer, failure_type) > 0,
+        "no {failure_type} ward_action arrived"
+    );
+}
+
+/// The supervisor acts on a wrapped timeout signal while its origin is still
+/// the instance under that name.
+#[tokio::test]
+async fn wrapped_timeout_signal_from_the_live_instance_produces_its_ward_action() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![timeout_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let current = current_instance_id(&registry, "worker").await;
+    signals
+        .send(AgentSignal::From {
+            origin: current,
+            signal: Box::new(AgentSignal::Timeout {
+                agent_name: "worker".to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+
+    wait_for_ward_action(&tracer, "Timeout").await;
+    assert_eq!(ward_actions(&tracer, "Timeout"), 1);
+    assert_eq!(
+        instance_ids(&tracer, "worker").len(),
+        2,
+        "the timed-out instance was not restarted"
+    );
+    warden.abort();
+}
+
+/// The same agent with its blocking `reason` call in `on start`, so the
+/// handler runs without publishing anything. The `ping` subscription stays:
+/// it keeps the instance's inbox open, so a restarted instance keeps running
+/// after its start handler returns.
+fn blocking_on_start_agent(name: &str) -> AgentDecl {
+    let mut decl = blocking_agent(name);
+    let mut handler = decl.handlers.remove(0);
+    handler.node.event = sp("start".to_string());
+    decl.handlers = vec![handler];
+    decl.subscriptions
+        .retain(|subscription| subscription.node.event_name.node == "ping");
+    decl
+}
+
+/// A handler timeout names the instance that timed out: the signal the agent
+/// hands its supervisor is wrapped with its own live instance id (#679).
+#[tokio::test(start_paused = true)]
+async fn handler_timeout_signal_carries_its_origin_instance() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut registry = ProviderRegistry::new("pending");
+    registry.register(
+        "pending",
+        Arc::new(PendingOnceProvider {
+            inner: MockProvider::new("pending"),
+            calls: Mutex::new(0),
+            entered: entered.clone(),
+        }),
+    );
+
+    let tracer = forge::tracer::Tracer::with_capture();
+    let identity = AgentIdentity::new("worker");
+    let decl = blocking_on_start_agent("worker");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let mut agent = AgentProcess::new_with_identity(
+        identity.clone(),
+        decl.clone(),
+        None,
+        Arc::new(registry),
+        Some(tracer.clone()),
+        make_program(vec![TopLevel::Agent(Box::new(decl))]),
+        None,
+        None,
+        None,
+    )
+    .with_warden_signal(tx);
+
+    // The paused clock advances to the handler's own timeout while the agent
+    // waits on the provider: the signal is queued before `run` gives up.
+    let result = agent.run().await;
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "the handler never reached the provider"
+    );
+    // The typed error keeps the message this failure carried before (#679), so
+    // the supervisor can classify it as a timeout and no string assertion
+    // changes.
+    let err = result.expect_err("a timed-out handler must fail the run");
+    assert_eq!(
+        err.to_string(),
+        "agent 'worker' handler 'start' timed out after 60s"
+    );
+    assert!(
+        matches!(
+            err,
+            forge::runtime::executor::RuntimeError::HandlerTimeout { .. }
+        ),
+        "the timeout is not a typed error: {err:?}"
+    );
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .any(|(name, v)| name == "HandlerCompleted" && v["status"] == "timeout"),
+        "the handler did not end by timeout"
+    );
+
+    match rx
+        .try_recv()
+        .expect("the timed-out handler never signalled")
+    {
+        AgentSignal::From { origin, signal } => {
+            assert_eq!(
+                origin, identity.instance_id,
+                "the timeout signal names another instance as its origin"
+            );
+            match *signal {
+                AgentSignal::Timeout { agent_name } => assert_eq!(agent_name, "worker"),
+                other => panic!("expected a timeout signal, got {other:?}"),
+            }
+        }
+        other => panic!("the timeout signal was not wrapped with its origin: {other:?}"),
+    }
+}
+
+/// What one round of the handler-timeout scenario produced.
+struct TimeoutOutcome {
+    timeout_actions: usize,
+    crash_actions: usize,
+    starts: usize,
+    worker_running: bool,
+    /// Wrapped signals the supervisor read after the instance they came from
+    /// was gone: exit-first rounds carry one, signal-first rounds none (#679).
+    stale_drops: usize,
+}
+
+/// One real handler-timeout scenario, run to completion: a managed `worker`
+/// whose `on start` provider call never resolves on its first call (so the
+/// handler exceeds its timeout) beside a live `sibling`, supervised by a
+/// warden whose only policy is `on timeout: restart`.
+async fn timeout_round() -> TimeoutOutcome {
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut providers = ProviderRegistry::new("pending");
+    providers.register(
+        "pending",
+        Arc::new(PendingOnceProvider {
+            inner: MockProvider::new("pending"),
+            calls: Mutex::new(0),
+            entered: entered.clone(),
+        }),
+    );
+    let program = make_program(vec![
+        TopLevel::Agent(Box::new(blocking_on_start_agent("worker"))),
+        TopLevel::Agent(Box::new(ping_agent("sibling"))),
+    ]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["worker", "sibling"],
+            vec![timeout_restart_policy()],
+            None,
+        ),
+        &program,
+        Arc::new(providers),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let timed_out = current_instance_id(&registry, "worker").await;
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // The worker is inside its provider call, so its handler timeout is the
+    // only thing the clock can fire. The supervisor's poll loop never lets a
+    // paused runtime idle, so these waits yield instead of sleeping (a paused
+    // `sleep` would never resolve); they are bounded by real time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !entered.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "the worker never entered its start handler"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+
+    // The action precedes the restart it asked for, so waiting for the
+    // replacement covers both; the fence below proves what else was queued.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && started_count(&tracer, "worker") < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "the timed-out worker was not restarted"
+    );
+    assert_ne!(
+        current_instance_id(&registry, "worker").await,
+        timed_out,
+        "the restarted worker kept the timed-out instance"
+    );
+    let worker_running = !registry.read().await.find_by_name("worker").is_empty();
+
+    // Shutdown is queued behind whatever the round still carries, so the
+    // supervisor returning proves every queued signal was handled.
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor task join");
+    assert!(
+        result.is_ok(),
+        "the supervisor returned an error: {result:?}"
+    );
+
+    TimeoutOutcome {
+        timeout_actions: ward_actions(&tracer, "Timeout"),
+        crash_actions: ward_actions(&tracer, "Crash"),
+        starts: started_count(&tracer, "worker"),
+        worker_running,
+        stale_drops: tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, v)| name == "stale_signal_dropped" && v["agent"] == "worker")
+            .count(),
+    }
+}
+
+/// A handler timeout reaches the timeout policy in either delivery order: the
+/// supervisor may read the queued `Timeout` signal first, or the agent's exit
+/// first (and then the queued signal is stale). That order is a scheduler coin
+/// flip, so the scenario is repeated: every round must end the same way —
+/// exactly one timeout action, no crash action, the worker running again — and
+/// the rounds must show both orders, or the test proved only one of them.
+#[tokio::test(start_paused = true)]
+async fn handler_timeout_acts_once_in_either_delivery_order() {
+    let mut signal_first = 0;
+    let mut exit_first = 0;
+    for round in 0..20 {
+        let outcome = timeout_round().await;
+        assert!(
+            outcome.stale_drops <= 1,
+            "round {round}: {} stale signals for one dispatch",
+            outcome.stale_drops
+        );
+        if outcome.stale_drops == 1 {
+            exit_first += 1;
+        } else {
+            signal_first += 1;
+        }
+        assert_eq!(
+            outcome.timeout_actions, 1,
+            "round {round}: the timeout was acted on {} times, not once",
+            outcome.timeout_actions
+        );
+        assert_eq!(
+            outcome.crash_actions, 0,
+            "round {round}: the timeout was also classified as a crash"
+        );
+        assert_eq!(
+            outcome.starts, 2,
+            "round {round}: the worker was not restarted exactly once"
+        );
+        assert!(
+            outcome.worker_running,
+            "round {round}: the worker is not running after its restart"
+        );
+    }
+    assert!(
+        signal_first > 0 && exit_first > 0,
+        "the scenario only ever took one delivery order: signal-first {signal_first}, \
+         exit-first {exit_first}"
+    );
+}
+
+// ── One dispatch that trips both detectors signals once (#679) ──────────────
+
+/// A live worker with a `ping` subscription (so its inbox stays open) whose
+/// `ping` handler only says something: a handler that records no turn, so the
+/// detector state a test places is the state the dispatch sees.
+fn stuck_and_ping_agent(name: &str) -> AgentDecl {
+    let mut decl = ping_agent(name);
+    decl.stuck_policy = Some(sp(StuckPolicy {
+        turns: None,
+        body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+            TemplatePart::Text("local stuck policy ran".to_string()),
+        )]))))],
+    }));
+    decl
+}
+
+/// True once the trace holds a `say` of `text`.
+fn said(tracer: &forge::tracer::Tracer, text: &str) -> bool {
+    tracer
+        .captured_log()
+        .iter()
+        .any(|(name, v)| name == "say" && v["text"] == text)
+}
+
+/// One dispatch into a live managed `worker` whose stuck detector already holds
+/// six turns of one repeated response at `confidence` — past the default
+/// threshold of three, and `is_stuck` on similarity either way. The trace is
+/// returned once the supervisor handled the dispatch and its run ended.
+async fn detector_dispatch_scenario(confidence: f32, expect: &str) -> forge::tracer::Tracer {
+    let program = make_program(vec![TopLevel::Agent(Box::new(stuck_and_ping_agent(
+        "worker",
+    )))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["worker"],
+            vec![stuck_restart_policy(), hallucination_escalate_policy()],
+            None,
+        ),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && registry.read().await.find_by_name("worker").is_empty()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let context = registry
+        .read()
+        .await
+        .find_by_name("worker")
+        .first()
+        .and_then(|instance| instance.context.clone())
+        .expect("the live worker registered no context");
+    for _ in 0..6 {
+        context
+            .lock()
+            .unwrap()
+            .stuck_detector
+            .record_turn(TurnRecord {
+                response_text: "the same answer".to_string(),
+                confidence,
+                memory_hash: 7,
+            });
+    }
+
+    publish_event(&bus, "ping").await;
+    wait_for_ward_action(&tracer, expect).await;
+
+    // The fence: shutdown is queued behind whatever the dispatch still carries,
+    // so the supervisor returning proves nothing else was acted on.
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor task join")
+        .expect("the supervisor returned an error");
+    tracer
+}
+
+/// Stuck and hallucinating in the same dispatch is one failure of one instance,
+/// and the more specific failure reaches the supervisor: one hallucination
+/// action, no stuck action — while the agent's own stuck policy body still runs.
+#[tokio::test]
+async fn one_dispatch_that_is_stuck_and_hallucinating_signals_once() {
+    let tracer = detector_dispatch_scenario(0.1, "Hallucination").await;
+
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        1,
+        "the dispatch did not produce exactly one hallucination action"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the stuck signal was not skipped, so the supervisor acted twice"
+    );
+    let actions: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "ward_action")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(actions.len(), 1, "one dispatch produced {actions:?}");
+    assert_eq!(actions[0]["response"], "Escalate");
+    assert_eq!(actions[0]["failure_type"], "Hallucination");
+    assert!(
+        said(&tracer, "local stuck policy ran"),
+        "the winning hallucination signal skipped the agent's own stuck policy"
+    );
+}
+
+/// The control: the same dispatch with confident turns is stuck alone, so the
+/// stuck policy still restarts the worker.
+#[tokio::test]
+async fn one_dispatch_that_is_stuck_alone_signals_stuck() {
+    let tracer = detector_dispatch_scenario(0.9, "Stuck").await;
+
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        1,
+        "the dispatch did not produce exactly one stuck action"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        0,
+        "a confident dispatch was reported as hallucinating"
+    );
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "the stuck worker was not restarted"
+    );
+    assert!(
+        said(&tracer, "local stuck policy ran"),
+        "the agent's own stuck policy did not run"
+    );
 }
