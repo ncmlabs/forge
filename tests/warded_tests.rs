@@ -1933,14 +1933,17 @@ async fn current_origin_signal_restarts_its_instance() {
     warden.abort();
 }
 
-/// A provider whose call never resolves, so the handler sits inside its timeout.
-struct PendingProvider {
+/// A provider whose first call never resolves — so the calling handler sits
+/// inside its timeout — and whose later calls answer normally, so an agent
+/// restarted after a timeout does not time out again.
+struct PendingOnceProvider {
     inner: MockProvider,
-    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    calls: Mutex<usize>,
+    entered: Arc<AtomicBool>,
 }
 
 #[async_trait]
-impl LLMProvider for PendingProvider {
+impl LLMProvider for PendingOnceProvider {
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -1951,12 +1954,18 @@ impl LLMProvider for PendingProvider {
 
     async fn complete(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        if let Some(tx) = self.entered.lock().unwrap().take() {
-            let _ = tx.send(());
+        let call = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if call == 1 {
+            self.entered.store(true, Ordering::SeqCst);
+            return std::future::pending::<Result<CompletionResponse, ProviderError>>().await;
         }
-        std::future::pending::<Result<CompletionResponse, ProviderError>>().await
+        self.inner.complete(request).await
     }
 }
 
@@ -2020,13 +2029,16 @@ async fn wrapped_timeout_signal_from_the_live_instance_produces_its_ward_action(
 }
 
 /// The same agent with its blocking `reason` call in `on start`, so the
-/// handler runs without an event bus.
+/// handler runs without publishing anything. The `ping` subscription stays:
+/// it keeps the instance's inbox open, so a restarted instance keeps running
+/// after its start handler returns.
 fn blocking_on_start_agent(name: &str) -> AgentDecl {
     let mut decl = blocking_agent(name);
     let mut handler = decl.handlers.remove(0);
     handler.node.event = sp("start".to_string());
     decl.handlers = vec![handler];
-    decl.subscriptions = vec![];
+    decl.subscriptions
+        .retain(|subscription| subscription.node.event_name.node == "ping");
     decl
 }
 
@@ -2034,13 +2046,14 @@ fn blocking_on_start_agent(name: &str) -> AgentDecl {
 /// hands its supervisor is wrapped with its own live instance id (#679).
 #[tokio::test(start_paused = true)]
 async fn handler_timeout_signal_carries_its_origin_instance() {
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(AtomicBool::new(false));
     let mut registry = ProviderRegistry::new("pending");
     registry.register(
         "pending",
-        Arc::new(PendingProvider {
+        Arc::new(PendingOnceProvider {
             inner: MockProvider::new("pending"),
-            entered: Mutex::new(Some(entered_tx)),
+            calls: Mutex::new(0),
+            entered: entered.clone(),
         }),
     );
 
@@ -2064,10 +2077,25 @@ async fn handler_timeout_signal_carries_its_origin_instance() {
     // The paused clock advances to the handler's own timeout while the agent
     // waits on the provider: the signal is queued before `run` gives up.
     let result = agent.run().await;
-    entered_rx
-        .await
-        .expect("the handler never reached the provider");
-    assert!(result.is_err(), "a timed-out handler must fail the run");
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "the handler never reached the provider"
+    );
+    // The typed error keeps the message this failure carried before (#679), so
+    // the supervisor can classify it as a timeout and no string assertion
+    // changes.
+    let err = result.expect_err("a timed-out handler must fail the run");
+    assert_eq!(
+        err.to_string(),
+        "agent 'worker' handler 'start' timed out after 60s"
+    );
+    assert!(
+        matches!(
+            err,
+            forge::runtime::executor::RuntimeError::HandlerTimeout { .. }
+        ),
+        "the timeout is not a typed error: {err:?}"
+    );
     assert!(
         tracer
             .captured_log()
@@ -2091,5 +2119,131 @@ async fn handler_timeout_signal_carries_its_origin_instance() {
             }
         }
         other => panic!("the timeout signal was not wrapped with its origin: {other:?}"),
+    }
+}
+
+/// What one round of the handler-timeout scenario produced.
+struct TimeoutOutcome {
+    timeout_actions: usize,
+    crash_actions: usize,
+    starts: usize,
+    worker_running: bool,
+}
+
+/// One real handler-timeout scenario, run to completion: a managed `worker`
+/// whose `on start` provider call never resolves on its first call (so the
+/// handler exceeds its timeout) beside a live `sibling`, supervised by a
+/// warden whose only policy is `on timeout: restart`.
+async fn timeout_round() -> TimeoutOutcome {
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut providers = ProviderRegistry::new("pending");
+    providers.register(
+        "pending",
+        Arc::new(PendingOnceProvider {
+            inner: MockProvider::new("pending"),
+            calls: Mutex::new(0),
+            entered: entered.clone(),
+        }),
+    );
+    let program = make_program(vec![
+        TopLevel::Agent(Box::new(blocking_on_start_agent("worker"))),
+        TopLevel::Agent(Box::new(ping_agent("sibling"))),
+    ]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["worker", "sibling"],
+            vec![timeout_restart_policy()],
+            None,
+        ),
+        &program,
+        Arc::new(providers),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let timed_out = current_instance_id(&registry, "worker").await;
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    // The worker is inside its provider call, so its handler timeout is the
+    // only thing the clock can fire. The supervisor's poll loop never lets a
+    // paused runtime idle, so these waits yield instead of sleeping (a paused
+    // `sleep` would never resolve); they are bounded by real time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !entered.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "the worker never entered its start handler"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+
+    // The action precedes the restart it asked for, so waiting for the
+    // replacement covers both; the fence below proves what else was queued.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && started_count(&tracer, "worker") < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "the timed-out worker was not restarted"
+    );
+    assert_ne!(
+        current_instance_id(&registry, "worker").await,
+        timed_out,
+        "the restarted worker kept the timed-out instance"
+    );
+    let worker_running = !registry.read().await.find_by_name("worker").is_empty();
+
+    // Shutdown is queued behind whatever the round still carries, so the
+    // supervisor returning proves every queued signal was handled.
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor task join");
+    assert!(
+        result.is_ok(),
+        "the supervisor returned an error: {result:?}"
+    );
+
+    TimeoutOutcome {
+        timeout_actions: ward_actions(&tracer, "Timeout"),
+        crash_actions: ward_actions(&tracer, "Crash"),
+        starts: started_count(&tracer, "worker"),
+        worker_running,
+    }
+}
+
+/// A handler timeout reaches the timeout policy in either delivery order: the
+/// supervisor may read the queued `Timeout` signal first, or the agent's exit
+/// first (and then the queued signal is stale). That order is a scheduler coin
+/// flip, so the scenario is repeated and every round must end the same way —
+/// exactly one timeout action, no crash action, the worker running again.
+#[tokio::test(start_paused = true)]
+async fn handler_timeout_acts_once_in_either_delivery_order() {
+    for round in 0..20 {
+        let outcome = timeout_round().await;
+        assert_eq!(
+            outcome.timeout_actions, 1,
+            "round {round}: the timeout was acted on {} times, not once",
+            outcome.timeout_actions
+        );
+        assert_eq!(
+            outcome.crash_actions, 0,
+            "round {round}: the timeout was also classified as a crash"
+        );
+        assert_eq!(
+            outcome.starts, 2,
+            "round {round}: the worker was not restarted exactly once"
+        );
+        assert!(
+            outcome.worker_running,
+            "round {round}: the worker is not running after its restart"
+        );
     }
 }

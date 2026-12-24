@@ -78,6 +78,18 @@ pub enum RuntimeError {
     #[error("agent '{agent}': a second live instance cannot share stored state")]
     DuplicateAgentState { agent: String },
 
+    /// A handler exceeded its timeout (#679). Typed so the supervisor
+    /// classifies the failure as `Timeout` even when it observes the agent's
+    /// exit before the queued `Timeout` signal, instead of reading it as a
+    /// crash. The message matches the text this error carried as
+    /// `Unsupported`.
+    #[error("agent '{agent}' handler '{handler}' timed out after {seconds}s")]
+    HandlerTimeout {
+        agent: String,
+        handler: String,
+        seconds: u64,
+    },
+
     // Control flow — not a real error, used to propagate `give` values
     #[error("give signal (internal)")]
     GiveSignal(ConfidentValue, Option<u16>, Option<String>),

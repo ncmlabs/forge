@@ -713,10 +713,22 @@ impl WardedRuntime {
                             {
                                 return Ok(());
                             }
+                            // A handler that exceeded its timeout is a Timeout
+                            // failure whether the supervisor reads it here or
+                            // from the queued signal (#679): the completion
+                            // path and the signal path trace the same action,
+                            // so either delivery order produces exactly one.
+                            let (failure_type, detail) = match &runtime_err {
+                                RuntimeError::HandlerTimeout { .. } => (
+                                    FailureType::Timeout,
+                                    "handler execution timed out".to_string(),
+                                ),
+                                _ => (FailureType::Crash, format!("{:?}", runtime_err)),
+                            };
                             let fs = FailureSignal {
                                 agent_name: name,
-                                failure_type: FailureType::Crash,
-                                detail: format!("{:?}", runtime_err),
+                                failure_type,
+                                detail,
                             };
                             self.handle_signal(fs).await?;
                         }

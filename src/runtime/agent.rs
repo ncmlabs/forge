@@ -1046,12 +1046,14 @@ impl AgentProcess {
                         None,
                     );
                 }
-                return Err(RuntimeError::Unsupported(format!(
-                    "agent '{}' handler '{}' timed out after {}s",
-                    self.decl.name.node,
-                    event,
-                    handler_timeout.as_secs()
-                )));
+                // Typed so the supervisor can classify this failure as
+                // `Timeout` if it sees the exit before the queued signal
+                // (#679).
+                return Err(RuntimeError::HandlerTimeout {
+                    agent: self.decl.name.node.clone(),
+                    handler: event.to_string(),
+                    seconds: handler_timeout.as_secs(),
+                });
             }
         };
 
