@@ -18,6 +18,7 @@ use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::warded::WardedRuntime;
 use forge::runtime::warden::*;
+use forge::tracer::AgentIdentity;
 
 fn sp<T>(node: T) -> Spanned<T> {
     Spanned::new(node, Span { start: 0, end: 0 })
@@ -1762,5 +1763,333 @@ async fn observed_instance_always_has_its_subscription() {
             tokio::task::yield_now().await;
         }
         spawn.await.unwrap().unwrap();
+    }
+}
+
+// ── Issue #679: failure signals carry their origin instance ────────────────
+
+/// `ward_action` traces for one failure type.
+fn ward_actions(tracer: &forge::tracer::Tracer, failure_type: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| {
+            name == "ward_action" && v["failure_type"].as_str() == Some(failure_type)
+        })
+        .count()
+}
+
+/// The instance ids of one managed agent, in start order (#677 traces them).
+fn instance_ids(tracer: &forge::tracer::Tracer, agent: &str) -> Vec<String> {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == agent)
+        .filter_map(|(_, v)| v["instance_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The instance currently managed under `name`.
+async fn current_instance_id(
+    registry: &forge::runtime::instance_registry::SharedInstanceRegistry,
+    name: &str,
+) -> uuid::Uuid {
+    registry
+        .read()
+        .await
+        .find_by_name(name)
+        .first()
+        .map(|instance| instance.instance_id)
+        .unwrap_or_else(|| panic!("no managed instance named {name}"))
+}
+
+/// Wait (bounded) until `agent` has been started `count` times.
+async fn wait_for_started(tracer: &forge::tracer::Tracer, agent: &str, count: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && started_count(tracer, agent) < count {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        started_count(tracer, agent) >= count,
+        "agent '{agent}' never reached {count} instances"
+    );
+}
+
+/// A signal an instance sent about itself must not act once that instance has
+/// been replaced: the replacement is not restarted and the replaced instance's
+/// failure is not counted against it.
+#[tokio::test]
+async fn stale_origin_signal_does_not_restart_the_replacement() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let snapshots: forge::runtime::warded::SharedWardenSnapshots =
+        Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    )
+    .with_shared_snapshots(snapshots.clone());
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let replaced = current_instance_id(&registry, "worker").await;
+
+    // Control: the same signal unwrapped acts on the current instance.
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+
+    let ids = instance_ids(&tracer, "worker");
+    assert_eq!(ids.len(), 2, "expected one restart, got {ids:?}");
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(
+        ids[1],
+        current_instance_id(&registry, "worker").await.to_string()
+    );
+
+    // The replaced instance's own signal: queue it, then fence with shutdown so
+    // the supervisor returning proves the stale signal was handled — and dropped.
+    signals
+        .send(AgentSignal::From {
+            origin: replaced,
+            signal: Box::new(AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("the warden did not return after shutdown")
+        .expect("warden task join");
+    assert!(result.is_ok(), "warden returned an error: {result:?}");
+
+    assert_eq!(
+        ward_actions(&tracer, "Crash"),
+        1,
+        "the replaced instance's signal acted on the replacement"
+    );
+    assert_eq!(
+        instance_ids(&tracer, "worker").len(),
+        2,
+        "the replaced instance's signal started another instance"
+    );
+    let snapshots = snapshots.read().await;
+    let snapshot = snapshots
+        .iter()
+        .find(|snapshot| snapshot.name == "boss")
+        .expect("the warden's snapshot");
+    assert_eq!(
+        snapshot.retry_counts.get("worker:Crash"),
+        Some(&1),
+        "the replaced instance's signal counted a retry against the replacement"
+    );
+}
+
+/// Control: the same wrapped signal with the live instance as origin acts.
+#[tokio::test]
+async fn current_origin_signal_restarts_its_instance() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let current = current_instance_id(&registry, "worker").await;
+    signals
+        .send(AgentSignal::From {
+            origin: current,
+            signal: Box::new(AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+    assert_eq!(
+        instance_ids(&tracer, "worker").len(),
+        2,
+        "the wrapped signal with the live origin restarted the instance"
+    );
+    warden.abort();
+}
+
+/// A provider whose call never resolves, so the handler sits inside its timeout.
+struct PendingProvider {
+    inner: MockProvider,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[async_trait]
+impl LLMProvider for PendingProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        std::future::pending::<Result<CompletionResponse, ProviderError>>().await
+    }
+}
+
+fn timeout_restart_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Timeout),
+        response: sp(WardResponse::Restart),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
+/// Wait (bounded) for one `ward_action` of `failure_type`.
+async fn wait_for_ward_action(tracer: &forge::tracer::Tracer, failure_type: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && ward_actions(tracer, failure_type) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        ward_actions(tracer, failure_type) > 0,
+        "no {failure_type} ward_action arrived"
+    );
+}
+
+/// The supervisor acts on a wrapped timeout signal while its origin is still
+/// the instance under that name.
+#[tokio::test]
+async fn wrapped_timeout_signal_from_the_live_instance_produces_its_ward_action() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![timeout_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let current = current_instance_id(&registry, "worker").await;
+    signals
+        .send(AgentSignal::From {
+            origin: current,
+            signal: Box::new(AgentSignal::Timeout {
+                agent_name: "worker".to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+
+    wait_for_ward_action(&tracer, "Timeout").await;
+    assert_eq!(ward_actions(&tracer, "Timeout"), 1);
+    assert_eq!(
+        instance_ids(&tracer, "worker").len(),
+        2,
+        "the timed-out instance was not restarted"
+    );
+    warden.abort();
+}
+
+/// The same agent with its blocking `reason` call in `on start`, so the
+/// handler runs without an event bus.
+fn blocking_on_start_agent(name: &str) -> AgentDecl {
+    let mut decl = blocking_agent(name);
+    let mut handler = decl.handlers.remove(0);
+    handler.node.event = sp("start".to_string());
+    decl.handlers = vec![handler];
+    decl.subscriptions = vec![];
+    decl
+}
+
+/// A handler timeout names the instance that timed out: the signal the agent
+/// hands its supervisor is wrapped with its own live instance id (#679).
+#[tokio::test(start_paused = true)]
+async fn handler_timeout_signal_carries_its_origin_instance() {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let mut registry = ProviderRegistry::new("pending");
+    registry.register(
+        "pending",
+        Arc::new(PendingProvider {
+            inner: MockProvider::new("pending"),
+            entered: Mutex::new(Some(entered_tx)),
+        }),
+    );
+
+    let tracer = forge::tracer::Tracer::with_capture();
+    let identity = AgentIdentity::new("worker");
+    let decl = blocking_on_start_agent("worker");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let mut agent = AgentProcess::new_with_identity(
+        identity.clone(),
+        decl.clone(),
+        None,
+        Arc::new(registry),
+        Some(tracer.clone()),
+        make_program(vec![TopLevel::Agent(Box::new(decl))]),
+        None,
+        None,
+        None,
+    )
+    .with_warden_signal(tx);
+
+    // The paused clock advances to the handler's own timeout while the agent
+    // waits on the provider: the signal is queued before `run` gives up.
+    let result = agent.run().await;
+    entered_rx
+        .await
+        .expect("the handler never reached the provider");
+    assert!(result.is_err(), "a timed-out handler must fail the run");
+    assert!(
+        tracer
+            .captured_log()
+            .iter()
+            .any(|(name, v)| name == "HandlerCompleted" && v["status"] == "timeout"),
+        "the handler did not end by timeout"
+    );
+
+    match rx
+        .try_recv()
+        .expect("the timed-out handler never signalled")
+    {
+        AgentSignal::From { origin, signal } => {
+            assert_eq!(
+                origin, identity.instance_id,
+                "the timeout signal names another instance as its origin"
+            );
+            match *signal {
+                AgentSignal::Timeout { agent_name } => assert_eq!(agent_name, "worker"),
+                other => panic!("expected a timeout signal, got {other:?}"),
+            }
+        }
+        other => panic!("the timeout signal was not wrapped with its origin: {other:?}"),
     }
 }

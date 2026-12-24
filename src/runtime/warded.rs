@@ -603,8 +603,16 @@ impl WardedRuntime {
                     {
                         return Ok(());
                     }
+                    let Some(signal) = signal else { break };
+                    // Origin gate (#679): a signal an instance sent about
+                    // itself acts only while that instance is still the one
+                    // under its name. A nested wrapper is dropped rather than
+                    // unwrapped again; unwrapped injections pass through.
+                    let Some(signal) = self.origin_checked(signal) else {
+                        continue;
+                    };
                     match signal {
-                        Some(AgentSignal::Stuck { agent_name }) => {
+                        AgentSignal::Stuck { agent_name } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Stuck,
@@ -612,7 +620,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Timeout { agent_name }) => {
+                        AgentSignal::Timeout { agent_name } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Timeout,
@@ -620,7 +628,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Hallucination { agent_name, detail }) => {
+                        AgentSignal::Hallucination { agent_name, detail } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Hallucination,
@@ -628,7 +636,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Contradiction { agent_name, detail, severity }) => {
+                        AgentSignal::Contradiction { agent_name, detail, severity } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Contradiction,
@@ -636,7 +644,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::BudgetExceeded { agent_name, detail }) => {
+                        AgentSignal::BudgetExceeded { agent_name, detail } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Budget,
@@ -644,7 +652,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Crash { agent_name }) => {
+                        AgentSignal::Crash { agent_name } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Crash,
@@ -652,13 +660,14 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Shutdown) => {
+                        AgentSignal::Shutdown => {
                             let names: Vec<String> = self.agents.keys().cloned().collect();
                             self.stop_agents(&names).await;
                             self.update_shared_snapshot().await;
                             break;
                         }
-                        None => break,
+                        // Nested wrappers never unwrap again (#679).
+                        AgentSignal::From { .. } => {}
                     }
                 }
                 // Poll for completed agent tasks
@@ -760,6 +769,18 @@ impl WardedRuntime {
                 .run_owner
                 .as_ref()
                 .is_some_and(|owner| owner.is_stopped())
+    }
+
+    /// A wrapped signal survives only when its origin is still the instance
+    /// managed under the inner signal's name (#679). Unwrapped signals and
+    /// signals whose origin is current pass through unchanged; a signal with
+    /// no subject (shutdown, a nested wrapper) is dropped.
+    fn origin_checked(&self, signal: AgentSignal) -> Option<AgentSignal> {
+        let AgentSignal::From { origin, signal } = signal else {
+            return Some(signal);
+        };
+        let current = self.agents.get(signal.agent_name()?)?;
+        (current.instance_id == origin).then_some(*signal)
     }
 
     /// Handle a failure signal: resolve policy, execute response, apply scope.

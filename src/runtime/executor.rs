@@ -1008,7 +1008,10 @@ impl TaskExecutor {
             let _ = tx.send(event);
         });
 
-        let run_fut = manager.run_to_completion(config, vec![listener]);
+        // The session runs on behalf of the agent whose scoped tracer reached
+        // this executor (#679); its warden signals name that instance as origin.
+        let owner = self.tracer.as_ref().and_then(|t| t.identity()).cloned();
+        let run_fut = manager.run_to_completion_owned(config, vec![listener], owner);
         tokio::pin!(run_fut);
 
         let result = loop {

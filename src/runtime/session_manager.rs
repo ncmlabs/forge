@@ -21,7 +21,7 @@ use crate::runtime::agent::AgentSignal;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventPayload, SharedEventBus};
 use crate::runtime::verification::{ContradictionSeverity, VerificationResult};
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 pub type SessionId = String;
 pub type ListenerId = String;
@@ -271,6 +271,10 @@ struct SessionEntry {
     state: SessionState,
     local_listeners: Vec<SessionListener>,
     live: Option<LiveSession>,
+    /// The agent instance this invocation runs on behalf of (#679); its warden
+    /// signals carry that instance as origin. `None` — no scoped tracer — keeps
+    /// the historical behaviour of naming the adapter.
+    owner: Option<AgentIdentity>,
 }
 
 struct SessionManagerInner {
@@ -432,7 +436,7 @@ impl SessionManager {
     }
 
     pub async fn spawn(&self, config: SessionConfig) -> Result<SessionId, String> {
-        self.spawn_with_listeners(config, Vec::new()).await
+        self.spawn_with_listeners(config, Vec::new(), None).await
     }
 
     pub async fn run_to_completion(
@@ -440,7 +444,23 @@ impl SessionManager {
         config: SessionConfig,
         local_listeners: Vec<SessionListener>,
     ) -> Result<SessionState, String> {
-        let id = self.spawn_with_listeners(config, local_listeners).await?;
+        self.run_to_completion_owned(config, local_listeners, None)
+            .await
+    }
+
+    /// Run a session on behalf of `owner` — the agent instance whose scoped
+    /// tracer evaluated the `session` expression (#679). The session's warden
+    /// signals then name that agent and instance instead of the adapter, so a
+    /// session that finishes after its owner was replaced acts on nothing.
+    pub async fn run_to_completion_owned(
+        &self,
+        config: SessionConfig,
+        local_listeners: Vec<SessionListener>,
+        owner: Option<AgentIdentity>,
+    ) -> Result<SessionState, String> {
+        let id = self
+            .spawn_with_listeners(config, local_listeners, owner)
+            .await?;
         self.wait(&id).await
     }
 
@@ -448,6 +468,7 @@ impl SessionManager {
         &self,
         config: SessionConfig,
         local_listeners: Vec<SessionListener>,
+        owner: Option<AgentIdentity>,
     ) -> Result<SessionId, String> {
         let session_id = Uuid::new_v4().to_string();
         let state = SessionState::new(session_id.clone(), config.clone());
@@ -474,6 +495,7 @@ impl SessionManager {
                     state: state.clone(),
                     local_listeners,
                     live: None,
+                    owner,
                 },
             );
             driver
@@ -720,6 +742,7 @@ impl SessionManager {
                 state,
                 local_listeners: Vec::new(),
                 live: None,
+                owner: None,
             });
     }
 
@@ -998,7 +1021,7 @@ impl SessionManager {
             }
         });
 
-        let (snapshot, notify) = {
+        let (snapshot, notify, owner) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -1008,8 +1031,9 @@ impl SessionManager {
             entry.state.contradiction_summary = contradiction_summary.clone();
             entry.state.updated_at = Utc::now();
             let notify = entry.live.as_ref().map(|live| live.notify.clone());
+            let owner = entry.owner.clone();
             entry.live = None;
-            (entry.state.clone(), notify)
+            (entry.state.clone(), notify, owner)
         };
 
         let _ = self.persist_state(&snapshot);
@@ -1035,16 +1059,28 @@ impl SessionManager {
             });
 
             // Signal warden for contradiction handling.
-            // Use the agent name from config (not session UUID) so the warden
-            // can match it to its managed agent list.
-            let agent_name = snapshot.config.agent.clone();
-            self.send_warden_signal(AgentSignal::Contradiction {
+            // With an owner (#679) the signal names the agent that started the
+            // session and carries its instance, so a replaced origin cannot
+            // act on the instance that inherited the name. Without one, the
+            // adapter name still targets the current instance.
+            let (agent_name, origin) = match &owner {
+                Some(owner) => (owner.agent.clone(), Some(owner.instance_id)),
+                None => (snapshot.config.agent.clone(), None),
+            };
+            let signal = AgentSignal::Contradiction {
                 agent_name,
                 detail: format!(
                     "{} contradiction(s) detected ({} high severity)",
                     summary.count, summary.high_severity_count
                 ),
                 severity: summary.max_severity.clone(),
+            };
+            self.send_warden_signal(match origin {
+                Some(origin) => AgentSignal::From {
+                    origin,
+                    signal: Box::new(signal),
+                },
+                None => signal,
             });
         }
 

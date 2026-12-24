@@ -159,6 +159,29 @@ pub enum AgentSignal {
     /// System shutdown: stop every managed agent and leave the supervision
     /// loop without treating it as a failure.
     Shutdown,
+    /// A signal a process sent about itself, tagged with the instance that
+    /// sent it (#679). The warden drops it once that instance is no longer
+    /// the current one under the inner signal's name; an unwrapped signal is
+    /// an external injection and targets the current instance.
+    From {
+        origin: Uuid,
+        signal: Box<AgentSignal>,
+    },
+}
+
+impl AgentSignal {
+    /// The agent this signal is about, if it names one.
+    pub fn agent_name(&self) -> Option<&str> {
+        match self {
+            AgentSignal::Stuck { agent_name }
+            | AgentSignal::Timeout { agent_name }
+            | AgentSignal::Crash { agent_name }
+            | AgentSignal::Hallucination { agent_name, .. }
+            | AgentSignal::Contradiction { agent_name, .. }
+            | AgentSignal::BudgetExceeded { agent_name, .. } => Some(agent_name),
+            AgentSignal::Shutdown | AgentSignal::From { .. } => None,
+        }
+    }
 }
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────
@@ -718,6 +741,15 @@ impl AgentProcess {
         &self.identity
     }
 
+    /// Tag a signal this process sends about itself with its own instance, so
+    /// the warden can drop it once this instance has been replaced (#679).
+    fn self_signal(&self, signal: AgentSignal) -> AgentSignal {
+        AgentSignal::From {
+            origin: self.identity.instance_id,
+            signal: Box::new(signal),
+        }
+    }
+
     /// Attach an already-acquired live identity claim (#601).
     pub fn with_live_claim(mut self, claim: LiveStateClaim) -> Self {
         self.live_claim = Some(claim);
@@ -1001,9 +1033,9 @@ impl AgentProcess {
             Err(_elapsed) => {
                 // Handler timed out — signal warden
                 if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(AgentSignal::Timeout {
+                    let _ = tx.try_send(self.self_signal(AgentSignal::Timeout {
                         agent_name: self.decl.name.node.clone(),
-                    });
+                    }));
                 }
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
@@ -1062,9 +1094,9 @@ impl AgentProcess {
         if is_stuck {
             // Signal warden if attached
             if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(AgentSignal::Stuck {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
                     agent_name: self.decl.name.node.clone(),
-                });
+                }));
             }
             if let Some(ref policy) = self.decl.stuck_policy {
                 // Re-bind memory for stuck policy body
@@ -1096,10 +1128,10 @@ impl AgentProcess {
             .is_hallucinating();
         if is_hallucinating {
             if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(AgentSignal::Hallucination {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
                     agent_name: self.decl.name.node.clone(),
                     detail: format!("repeated low confidence responses in handler '{}'", event),
-                });
+                }));
             }
         }
 
