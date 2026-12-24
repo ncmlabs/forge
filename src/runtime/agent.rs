@@ -1091,14 +1091,27 @@ impl AgentProcess {
         // Ensures both survive across CLI invocations (forge send / binary/run).
         self.persist_state()?;
 
-        // Check stuck detection and execute stuck policy if needed
-        let is_stuck = self.context.lock().unwrap().stuck_detector.is_stuck();
+        // Check stuck detection and execute stuck policy if needed. One
+        // dispatch can satisfy both detectors at once; the more specific
+        // hallucination wins the warden signal, so the supervisor hears about
+        // one failure of one instance instead of a second signal that is stale
+        // by the time it is read (#679). The local stuck policy body still
+        // runs.
+        let (is_stuck, is_hallucinating) = {
+            let ctx = self.context.lock().unwrap();
+            (
+                ctx.stuck_detector.is_stuck(),
+                ctx.stuck_detector.is_hallucinating(),
+            )
+        };
         if is_stuck {
             // Signal warden if attached
-            if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
-                    agent_name: self.decl.name.node.clone(),
-                }));
+            if !is_hallucinating {
+                if let Some(ref tx) = self.warden_tx {
+                    let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
+                        agent_name: self.decl.name.node.clone(),
+                    }));
+                }
             }
             if let Some(ref policy) = self.decl.stuck_policy {
                 // Re-bind memory for stuck policy body
@@ -1122,12 +1135,6 @@ impl AgentProcess {
         }
 
         // Check hallucination detection — repeated very low confidence responses
-        let is_hallucinating = self
-            .context
-            .lock()
-            .unwrap()
-            .stuck_detector
-            .is_hallucinating();
         if is_hallucinating {
             if let Some(ref tx) = self.warden_tx {
                 let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {

@@ -13,7 +13,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
-use forge::runtime::agent::{AgentProcess, AgentSignal};
+use forge::runtime::agent::{AgentProcess, AgentSignal, TurnRecord};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::warded::WardedRuntime;
@@ -1288,6 +1288,24 @@ fn stuck_escalate_policy() -> WardPolicy {
     }
 }
 
+fn stuck_restart_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Stuck),
+        response: sp(WardResponse::Restart),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
+fn hallucination_escalate_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Hallucination),
+        response: sp(WardResponse::Escalate),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
 /// True once a supervision snapshot lists `agent` as degraded. The warden
 /// traces that snapshot after `stop_agent` returns, so it also means the stop
 /// finished.
@@ -2246,4 +2264,152 @@ async fn handler_timeout_acts_once_in_either_delivery_order() {
             "round {round}: the worker is not running after its restart"
         );
     }
+}
+
+// ── One dispatch that trips both detectors signals once (#679) ──────────────
+
+/// A live worker with a `ping` subscription (so its inbox stays open) whose
+/// `ping` handler only says something: a handler that records no turn, so the
+/// detector state a test places is the state the dispatch sees.
+fn stuck_and_ping_agent(name: &str) -> AgentDecl {
+    let mut decl = ping_agent(name);
+    decl.stuck_policy = Some(sp(StuckPolicy {
+        turns: None,
+        body: vec![sp(Stmt::Say(sp(Expr::Template(vec![sp(
+            TemplatePart::Text("local stuck policy ran".to_string()),
+        )]))))],
+    }));
+    decl
+}
+
+/// True once the trace holds a `say` of `text`.
+fn said(tracer: &forge::tracer::Tracer, text: &str) -> bool {
+    tracer
+        .captured_log()
+        .iter()
+        .any(|(name, v)| name == "say" && v["text"] == text)
+}
+
+/// One dispatch into a live managed `worker` whose stuck detector already holds
+/// six turns of one repeated response at `confidence` — past the default
+/// threshold of three, and `is_stuck` on similarity either way. The trace is
+/// returned once the supervisor handled the dispatch and its run ended.
+async fn detector_dispatch_scenario(confidence: f32, expect: &str) -> forge::tracer::Tracer {
+    let program = make_program(vec![TopLevel::Agent(Box::new(stuck_and_ping_agent(
+        "worker",
+    )))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["worker"],
+            vec![stuck_restart_policy(), hallucination_escalate_policy()],
+            None,
+        ),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let bus = runtime.event_bus().clone();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let warden = tokio::spawn(async move { runtime.run().await });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && registry.read().await.find_by_name("worker").is_empty()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let context = registry
+        .read()
+        .await
+        .find_by_name("worker")
+        .first()
+        .and_then(|instance| instance.context.clone())
+        .expect("the live worker registered no context");
+    for _ in 0..6 {
+        context
+            .lock()
+            .unwrap()
+            .stuck_detector
+            .record_turn(TurnRecord {
+                response_text: "the same answer".to_string(),
+                confidence,
+                memory_hash: 7,
+            });
+    }
+
+    publish_event(&bus, "ping").await;
+    wait_for_ward_action(&tracer, expect).await;
+
+    // The fence: shutdown is queued behind whatever the dispatch still carries,
+    // so the supervisor returning proves nothing else was acted on.
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), warden)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor task join")
+        .expect("the supervisor returned an error");
+    tracer
+}
+
+/// Stuck and hallucinating in the same dispatch is one failure of one instance,
+/// and the more specific failure reaches the supervisor: one hallucination
+/// action, no stuck action — while the agent's own stuck policy body still runs.
+#[tokio::test]
+async fn one_dispatch_that_is_stuck_and_hallucinating_signals_once() {
+    let tracer = detector_dispatch_scenario(0.1, "Hallucination").await;
+
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        1,
+        "the dispatch did not produce exactly one hallucination action"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the stuck signal was not skipped, so the supervisor acted twice"
+    );
+    let actions: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "ward_action")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(actions.len(), 1, "one dispatch produced {actions:?}");
+    assert_eq!(actions[0]["response"], "Escalate");
+    assert_eq!(actions[0]["failure_type"], "Hallucination");
+    assert!(
+        said(&tracer, "local stuck policy ran"),
+        "the winning hallucination signal skipped the agent's own stuck policy"
+    );
+}
+
+/// The control: the same dispatch with confident turns is stuck alone, so the
+/// stuck policy still restarts the worker.
+#[tokio::test]
+async fn one_dispatch_that_is_stuck_alone_signals_stuck() {
+    let tracer = detector_dispatch_scenario(0.9, "Stuck").await;
+
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        1,
+        "the dispatch did not produce exactly one stuck action"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        0,
+        "a confident dispatch was reported as hallucinating"
+    );
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "the stuck worker was not restarted"
+    );
+    assert!(
+        said(&tracer, "local stuck policy ran"),
+        "the agent's own stuck policy did not run"
+    );
 }
