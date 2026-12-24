@@ -151,9 +151,9 @@ async fn agent_emit_reaches_sse_broadcast_like_forge_serve() {
         .collect();
 
     let find_emit = |source: &str, name: &str| {
-        parsed
-            .iter()
-            .find(|v| v["event"] == name && v["source_agent"] == source)
+        parsed.iter().find(|v| {
+            v["event"] == "event_emit" && v["event_name"] == name && v["source_agent"] == source
+        })
     };
 
     let ping = find_emit("endpoint", "Ping").unwrap_or_else(|| {
@@ -179,7 +179,11 @@ async fn agent_emit_reaches_sse_broadcast_like_forge_serve() {
     // bus has a tracer.
     let ping_count = parsed
         .iter()
-        .filter(|v| v["event"] == "Ping" && v["source_agent"] == "endpoint")
+        .filter(|v| {
+            v["event"] == "event_emit"
+                && v["event_name"] == "Ping"
+                && v["source_agent"] == "endpoint"
+        })
         .count();
     assert_eq!(
         ping_count, 1,
