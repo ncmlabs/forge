@@ -329,9 +329,9 @@ impl KnowledgeStore {
         let mut result_parts = Vec::new();
         let mut tokens_used = 0;
         let mut best_score = 0.0_f32;
-        let mut returned: Vec<(usize, f32)> = Vec::new();
+        let mut first_returned: Option<usize> = None;
 
-        for (idx, score) in &scores {
+        for (pos, (idx, score)) in scores.iter().enumerate() {
             let entry = &self.entries[*idx];
             let entry_tokens = estimate_tokens(&entry.content);
             let separator_cost = if result_parts.is_empty() {
@@ -344,32 +344,32 @@ impl KnowledgeStore {
                 continue;
             }
 
+            first_returned.get_or_insert(pos);
             result_parts.push(entry.content.clone());
             tokens_used += separator_cost + entry_tokens;
             best_score = best_score.max(*score);
-            returned.push((*idx, *score));
 
             // Update access metadata
             self.entries[*idx].last_accessed = Utc::now();
             self.entries[*idx].access_count += 1;
         }
 
-        if result_parts.is_empty() {
+        let Some(p) = first_returned else {
             return ConfidentValue {
                 value: Value::Text(String::new()),
                 confidence: 0.0,
                 source: ConfidenceSource::KnowledgeRecall(0.0),
             };
-        }
+        };
 
         // Compute confidence from the first entry actually returned: a
-        // higher-scoring entry skipped as too large must not inflate it.
+        // better-placed entry skipped as too large must not inflate it.
         // Raw TF-IDF scores depend on corpus size and document length, making them
         // poor direct confidence values. Instead, measure what fraction of query terms
         // actually appear in the first returned entry — this directly answers "how well does
         // this entry match what was asked?"
         let confidence = if !query_terms.is_empty() {
-            let best_idx = returned[0].0;
+            let best_idx = scores[p].0;
             let best_doc_terms: std::collections::HashSet<String> =
                 tokenize(&self.entries[best_idx].content)
                     .into_iter()
@@ -382,15 +382,16 @@ impl KnowledgeStore {
             let coverage = matched as f32 / query_set.len() as f32;
 
             // Bonus for score separation: if the first returned entry is
-            // clearly better than the second returned one, the match is more
+            // clearly better than its next competitor in score order — whether
+            // that competitor was returned or skipped — the match is more
             // decisive
-            let separation_bonus = if returned.len() >= 2 && returned[1].1 > 0.0 {
-                let ratio = returned[0].1 / returned[1].1;
-                ((ratio - 1.0) * 0.1).clamp(0.0, 0.15)
-            } else if returned.len() == 1 {
-                0.1 // single match gets a small bonus
-            } else {
-                0.0
+            let separation_bonus = match scores.get(p + 1) {
+                Some((_, next)) if *next > 0.0 => {
+                    let ratio = scores[p].1 / *next;
+                    ((ratio - 1.0) * 0.1).clamp(0.0, 0.15)
+                }
+                None => 0.1, // single match gets a small bonus
+                Some(_) => 0.0,
             };
 
             (coverage + separation_bonus).clamp(0.0, 1.0)
@@ -916,6 +917,32 @@ mod tests {
         let exported = store.export_entries();
         assert_eq!(exported[0].access_count, 0);
         assert_eq!(exported[1].access_count, 1);
+    }
+
+    #[test]
+    fn test_skipped_tie_is_not_counted_as_separation() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        // The oversized entry ties the small hit on score but is skipped as too
+        // large. The tie must not read as separation, and confidence must
+        // describe the first entry actually returned.
+        store.learn_direct("alpha beta");
+        store.learn_direct(&"alpha beta ".repeat(1000));
+        store.learn_direct("alpha gamma");
+
+        let result = store.recall("alpha beta delta", 2000);
+        assert_eq!(format!("{}", result.value), "alpha beta\n---\nalpha gamma");
+        assert!(
+            (result.confidence - 2.0 / 3.0).abs() < 1e-6,
+            "expected 2/3 coverage with no separation bonus, got {}",
+            result.confidence
+        );
     }
 
     #[test]
