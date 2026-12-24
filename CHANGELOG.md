@@ -230,6 +230,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Roadmap reset to v0.3 — Agent-Native FORGE (#473). The previous roadmap is
   archived at `docs/archive/roadmap-v3.md`. The generator/toolkit, WASM and
   dev-system tracks are deprecated (see roadmap).
+- Dependency batch (#667): clap 4.6.7, pest and pest_derive 2.9.3, chrono
+  0.4.45, dirs 7 (also in the manifests `forge init` generates) and tower-http
+  0.7.1. tower-http 0.7 relaxed the CORS `Vary` defaults
+  (tower-rs/tower-http#674): the HTTP server no longer sends the three-header
+  `Vary` for the wildcard CORS config and sends `vary: origin` for a configured
+  origin list; the `Access-Control-Allow-*` headers are unchanged.
 
 ### Removed
 - Fixture static assets orphaned by the static-serving removal (#485 cleanup):
@@ -306,6 +312,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or a mock config. A recording that names any other provider still requires
   that provider to be configured, and a missing, malformed or exhausted
   recording stays a fixture error with exit 1 and no provider request (#606).
+- Trace frames reserve the root `event` and `ts_ms` fields for the trace kind
+  and timestamp; payload application event names are now written as
+  `event_name` in `pool_send`, `event_emit`, `event_delivered` and
+  `event_delivery_failed`, so a delivery failure for `Item` serializes as
+  `"event":"event_delivery_failed","event_name":"Item"` (#607).
 - A pool now waits (bounded to 3 seconds) for its aborted workers to stop
   before returning, so foreground commands run by losing workers are killed
   and reaped before a successful run exits (#664).

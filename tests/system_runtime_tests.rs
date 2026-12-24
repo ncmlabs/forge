@@ -285,7 +285,7 @@ async fn start_gate_subscribes_every_agent_before_on_start() {
         // subscriber's binding, which is the bug.
         let kickoff: Vec<u64> = log
             .iter()
-            .filter(|(name, v)| name == "event_emit" && v["event"] == "Kickoff")
+            .filter(|(name, v)| name == "event_emit" && v["event_name"] == "Kickoff")
             .map(|(_, v)| v["subscribers"].as_u64().unwrap_or(0))
             .collect();
         assert!(
@@ -973,7 +973,7 @@ async fn retiring_from_an_event_handler_leaves_no_stale_subscription() {
         .filter(|(name, v)| {
             name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
         })
-        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .map(|(_, v)| v["event_name"].as_str().unwrap_or_default().to_string())
         .collect();
 
     assert!(

@@ -21,8 +21,13 @@ fn parse_and_build(source: &str) -> TaskExecutor {
 
 /// Spawn a server on a random port and return the base URL.
 async fn spawn_server(source: &str) -> String {
+    spawn_server_with(source, None).await
+}
+
+/// Spawn a server with an explicit `ServerConfig` on a random port.
+async fn spawn_server_with(source: &str, config: Option<&ServerConfig>) -> String {
     let executor = parse_and_build(source);
-    let server = ForgeServer::new(executor, None);
+    let server = ForgeServer::new(executor, config);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -204,6 +209,104 @@ async fn server_config_custom() {
     };
     assert_eq!(config.host_or_default(), "0.0.0.0");
     assert_eq!(config.port_or_default(), 8080);
+}
+
+// ── CORS response headers (issue #667) ──────────────────────────
+
+/// One CORS response header, `None` when absent.
+fn cors_header(resp: &reqwest::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .map(|v| v.to_str().expect("header is not valid UTF-8").to_string())
+}
+
+/// Records the CORS headers of a preflight and of a simple request, for the
+/// wildcard config and for a configured origin list.
+///
+/// tower-http 0.7 relaxed the `Vary` defaults (tower-rs/tower-http#674): `Vary`
+/// now carries only the request headers whose CORS response headers are
+/// actually request-dependent. With `Any` origins/methods/headers nothing is
+/// request-dependent, so the three-header default
+/// (`origin, access-control-request-method, access-control-request-headers`)
+/// that 0.6 always sent is gone; with an origin list only `origin` is sent.
+#[tokio::test]
+async fn cors_headers_for_preflight_and_simple_request() {
+    let client = reqwest::Client::new();
+
+    // Wildcard config (no `cors_origins`).
+    let base = spawn_server(HELLO_SERVER).await;
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/hello"))
+        .header("origin", "http://example.com")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "content-type")
+        .send()
+        .await
+        .expect("preflight failed");
+    assert_eq!(preflight.status(), 200);
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-methods").as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-headers").as_deref(),
+        Some("*")
+    );
+    assert_eq!(cors_header(&preflight, "vary"), None);
+
+    let simple = client
+        .get(format!("{base}/hello?name=world"))
+        .header("origin", "http://example.com")
+        .send()
+        .await
+        .expect("simple request failed");
+    assert_eq!(simple.status(), 200);
+    assert_eq!(
+        cors_header(&simple, "access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    assert_eq!(cors_header(&simple, "access-control-allow-methods"), None);
+    assert_eq!(cors_header(&simple, "access-control-allow-headers"), None);
+    assert_eq!(cors_header(&simple, "vary"), None);
+
+    // Configured origin list: the request origin is echoed, not `*`.
+    let config = ServerConfig {
+        host: None,
+        port: None,
+        cors_origins: Some(vec!["http://allowed.example".to_string()]),
+        removed_static: None,
+        webhook_secrets: None,
+    };
+    let base = spawn_server_with(HELLO_SERVER, Some(&config)).await;
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/hello"))
+        .header("origin", "http://allowed.example")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .expect("preflight failed");
+    assert_eq!(preflight.status(), 200);
+    assert_eq!(
+        cors_header(&preflight, "access-control-allow-origin").as_deref(),
+        Some("http://allowed.example")
+    );
+    assert_eq!(cors_header(&preflight, "vary").as_deref(), Some("origin"));
+
+    let disallowed = client
+        .get(format!("{base}/hello?name=world"))
+        .header("origin", "http://other.example")
+        .send()
+        .await
+        .expect("simple request failed");
+    assert_eq!(disallowed.status(), 200);
+    assert_eq!(
+        cors_header(&disallowed, "access-control-allow-origin"),
+        None
+    );
 }
 
 const MULTI_ENDPOINT_SERVER: &str = r#"#! boundary: server
