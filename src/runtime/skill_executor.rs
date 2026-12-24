@@ -292,8 +292,9 @@ impl SkillExecutor {
         user: &str,
         default_confidence: &f32,
     ) -> Result<ConfidentValue, SkillError> {
+        let request_id = Tracer::new_request_id();
         if let Some(ref tracer) = self.tracer {
-            tracer.llm_request("skill", user);
+            tracer.llm_request(&request_id, "skill", user);
         }
 
         let request = CompletionRequest::simple(user).with_system(system.to_string());
@@ -306,6 +307,7 @@ impl SkillExecutor {
         let confidence = response.estimate_confidence().min(*default_confidence);
         if let Some(ref tracer) = self.tracer {
             tracer.llm_response(&LLMResponseInfo {
+                request_id: &request_id,
                 operation: "skill",
                 provider: &response.provider_name,
                 model: &response.model_used,
@@ -336,8 +338,9 @@ impl SkillExecutor {
         let mut prompt = initial_prompt.to_string();
 
         for turn in 0..self.max_turns {
+            let request_id = Tracer::new_request_id();
             if let Some(ref tracer) = self.tracer {
-                tracer.llm_request("skill_tool", &prompt);
+                tracer.llm_request(&request_id, "skill_tool", &prompt);
             }
 
             let request = CompletionRequest::simple(&prompt)
@@ -352,6 +355,7 @@ impl SkillExecutor {
             if let Some(ref tracer) = self.tracer {
                 let confidence = response.estimate_confidence().min(*default_confidence);
                 tracer.llm_response(&LLMResponseInfo {
+                    request_id: &request_id,
                     operation: "skill_tool",
                     provider: &response.provider_name,
                     model: &response.model_used,

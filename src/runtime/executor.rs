@@ -3033,7 +3033,9 @@ impl TaskExecutor {
                                     // Trace the response first, then record usage so a
                                     // crossing budget event follows it (#602).
                                     if let Some(ref tracer) = self.tracer {
+                                        let request_id = Tracer::new_request_id();
                                         tracer.llm_response(&LLMResponseInfo {
+                                            request_id: &request_id,
                                             operation: "embed",
                                             provider: provider.name(),
                                             model: &resp.model_used,
@@ -3131,7 +3133,9 @@ impl TaskExecutor {
                                         };
 
                                     if let Some(ref tracer) = self.tracer {
+                                        let request_id = Tracer::new_request_id();
                                         tracer.llm_response(&LLMResponseInfo {
+                                            request_id: &request_id,
                                             operation: "search",
                                             provider: provider.name(),
                                             model: &resp.model_used,
@@ -3920,9 +3924,10 @@ impl TaskExecutor {
                     let prompt = self.eval_expr(&reason.prompt, env).await?;
                     let prompt_text = format!("{}", prompt.value);
                     let phase = reason.phase.as_ref().map(|s| s.node.clone());
+                    let request_id = Tracer::new_request_id();
 
                     if let Some(ref tracer) = self.tracer {
-                        tracer.llm_request("reason", &prompt_text);
+                        tracer.llm_request(&request_id, "reason", &prompt_text);
                     }
 
                     let request = CompletionRequest::simple(&prompt_text);
@@ -3952,6 +3957,7 @@ impl TaskExecutor {
                     let confidence = response.estimate_confidence();
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
+                            request_id: &request_id,
                             operation: "reason",
                             provider: &response.provider_name,
                             model: &response.model_used,
@@ -3986,9 +3992,10 @@ impl TaskExecutor {
                     input.value,
                 );
                     let phase = classify.phase.as_ref().map(|s| s.node.clone());
+                    let request_id = Tracer::new_request_id();
 
                     if let Some(ref tracer) = self.tracer {
-                        tracer.llm_request("classify", &prompt);
+                        tracer.llm_request(&request_id, "classify", &prompt);
                     }
 
                     let request = CompletionRequest::simple(&prompt).with_temperature(0.0);
@@ -4013,6 +4020,7 @@ impl TaskExecutor {
                     let confidence = response.estimate_confidence();
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
+                            request_id: &request_id,
                             operation: "classify",
                             provider: &response.provider_name,
                             model: &response.model_used,
