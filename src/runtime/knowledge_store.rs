@@ -286,6 +286,11 @@ impl KnowledgeStore {
 
     // ── Recall (TF-IDF search) ─────────────────────────────
 
+    /// Recall matching entries within `token_budget` estimated tokens
+    /// (`ceil(UTF-8 bytes / 4)`). Entries are returned whole or skipped,
+    /// never clipped, and the `"\n---\n"` separator joining returned
+    /// entries counts toward the budget; if nothing fits, the empty
+    /// result (confidence 0.0) is returned.
     pub fn recall(&mut self, query: &str, token_budget: usize) -> ConfidentValue {
         if self.entries.is_empty() {
             return ConfidentValue {
@@ -316,7 +321,11 @@ impl KnowledgeStore {
         // Sort by score descending
         scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Collect entries within token budget
+        // Collect entries within token budget, skipping (never clipping)
+        // any entry that does not fit the remaining budget so later,
+        // smaller entries may still be included.
+        const SEPARATOR: &str = "\n---\n";
+        let separator_tokens = estimate_tokens(SEPARATOR);
         let mut result_parts = Vec::new();
         let mut tokens_used = 0;
         let mut best_score = 0.0_f32;
@@ -324,13 +333,18 @@ impl KnowledgeStore {
         for (idx, score) in &scores {
             let entry = &self.entries[*idx];
             let entry_tokens = estimate_tokens(&entry.content);
+            let separator_cost = if result_parts.is_empty() {
+                0
+            } else {
+                separator_tokens
+            };
 
-            if tokens_used + entry_tokens > token_budget && !result_parts.is_empty() {
-                break;
+            if tokens_used + separator_cost + entry_tokens > token_budget {
+                continue;
             }
 
             result_parts.push(entry.content.clone());
-            tokens_used += entry_tokens;
+            tokens_used += separator_cost + entry_tokens;
             best_score = best_score.max(*score);
 
             // Update access metadata
@@ -379,7 +393,7 @@ impl KnowledgeStore {
         } else {
             best_score.clamp(0.0, 1.0)
         };
-        let text = result_parts.join("\n---\n");
+        let text = result_parts.join(SEPARATOR);
 
         self.save();
 
@@ -843,5 +857,73 @@ mod tests {
         assert!(result.confidence > 0.0);
         let text = format!("{}", result.value);
         assert!(text.contains("Rust"));
+    }
+
+    #[test]
+    fn test_oversized_first_hit_alone_returns_empty() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        // 9,014 bytes: 2,254 estimated tokens, over a 2,000 budget.
+        let oversized = format!("sample {}ENDMARK", "abcdefgh ".repeat(1000));
+        assert_eq!(estimate_tokens(&oversized), 2254);
+        store.learn_direct(&oversized);
+
+        let result = store.recall("sample", 2000);
+        assert_eq!(result.confidence, 0.0);
+        assert_eq!(format!("{}", result.value), "");
+        assert_eq!(store.export_entries()[0].access_count, 0);
+    }
+
+    #[test]
+    fn test_oversized_best_hit_skipped_for_smaller_hit() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        // Repeated term gives this oversized entry the best score.
+        store.learn_direct(&"sample ".repeat(1500));
+        store.learn_direct("sample tiny");
+
+        let result = store.recall("sample", 2000);
+        assert_eq!(format!("{}", result.value), "sample tiny");
+        assert!(result.confidence > 0.0);
+        let exported = store.export_entries();
+        assert_eq!(exported[0].access_count, 0);
+        assert_eq!(exported[1].access_count, 1);
+    }
+
+    #[test]
+    fn test_two_entries_fit_together_within_budget() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        store.learn_direct("alpha beta gamma");
+        store.learn_direct("alpha delta");
+
+        // 4 + 3 entry tokens + 2 for the "\n---\n" separator = 9.
+        let result = store.recall("alpha", 9);
+        let text = format!("{}", result.value);
+        assert!(text.contains("alpha beta gamma"), "got: {text}");
+        assert!(text.contains("alpha delta"), "got: {text}");
+        assert!(estimate_tokens(&text) <= 9, "got: {text}");
+
+        // One token less and the separator pushes the second entry over.
+        let result = store.recall("alpha", 8);
+        assert_eq!(format!("{}", result.value), "alpha delta");
     }
 }

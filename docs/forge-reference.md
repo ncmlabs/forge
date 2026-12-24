@@ -3041,6 +3041,8 @@ exportable agent tutor
 
 `recall "query"` searches the agent knowledge store and returns an uncertain value:
 
+Recall returns entries whole or skips them, never clipped: an entry that does not fit the remaining recall token target (2,000 estimated tokens, `ceil(UTF-8 bytes / 4)`) is skipped, and the separator joining returned entries counts toward the target. If nothing fits, the result is empty.
+
 ```forge
 task answer_from_memory
   needs question: Text

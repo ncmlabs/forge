@@ -300,6 +300,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `recall` now enforces its 2,000-estimated-token target for the first hit too (#604): an entry that does not fit the remaining budget is skipped whole (never clipped) so later, smaller entries may still be returned, the separator joining entries counts toward the budget, and a recall where nothing fits returns the empty result. Access metadata is updated only for entries actually returned.
 - A pool now waits (bounded to 3 seconds) for its aborted workers to stop
   before returning, so foreground commands run by losing workers are killed
   and reaped before a successful run exits (#664).
