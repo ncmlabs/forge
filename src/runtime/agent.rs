@@ -1107,11 +1107,10 @@ impl AgentProcess {
         self.persist_state()?;
 
         // Check stuck detection and execute stuck policy if needed. One
-        // dispatch can satisfy both detectors at once; the more specific
-        // hallucination wins the warden signal, so the supervisor hears about
-        // one failure of one instance instead of a second signal that is stale
-        // by the time it is read (#679). The local stuck policy body still
-        // runs.
+        // dispatch can satisfy both detectors at once; both signals are sent
+        // in specificity order (Hallucination, then Stuck) before the local
+        // stuck policy body runs. The supervisor's origin check drops the
+        // second signal if the first replaced the instance (#679).
         let (is_stuck, is_hallucinating) = {
             let ctx = self.context.lock().unwrap();
             (
@@ -1119,14 +1118,20 @@ impl AgentProcess {
                 ctx.stuck_detector.is_hallucinating(),
             )
         };
+        if is_hallucinating {
+            if let Some(ref tx) = self.warden_tx {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
+                    agent_name: self.decl.name.node.clone(),
+                    detail: format!("repeated low confidence responses in handler '{}'", event),
+                }));
+            }
+        }
         if is_stuck {
             // Signal warden if attached
-            if !is_hallucinating {
-                if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
-                        agent_name: self.decl.name.node.clone(),
-                    }));
-                }
+            if let Some(ref tx) = self.warden_tx {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
+                    agent_name: self.decl.name.node.clone(),
+                }));
             }
             if let Some(ref policy) = self.decl.stuck_policy {
                 // Re-bind memory for stuck policy body
@@ -1146,16 +1151,6 @@ impl AgentProcess {
                     }
                     Err(e) => return Err(e),
                 }
-            }
-        }
-
-        // Check hallucination detection — repeated very low confidence responses
-        if is_hallucinating {
-            if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
-                    agent_name: self.decl.name.node.clone(),
-                    detail: format!("repeated low confidence responses in handler '{}'", event),
-                }));
             }
         }
 

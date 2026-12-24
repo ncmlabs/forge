@@ -1307,6 +1307,15 @@ fn hallucination_escalate_policy() -> WardPolicy {
     }
 }
 
+fn hallucination_restart_policy() -> WardPolicy {
+    WardPolicy {
+        failure_type: sp(FailureType::Hallucination),
+        response: sp(WardResponse::Restart),
+        scope: sp(WardScope::This),
+        after_clauses: vec![],
+    }
+}
+
 /// True once a supervision snapshot lists `agent` as degraded. The warden
 /// traces that snapshot after `stop_agent` returns, so it also means the stop
 /// finished.
@@ -2334,18 +2343,17 @@ fn said(tracer: &forge::tracer::Tracer, text: &str) -> bool {
 /// six turns of one repeated response at `confidence` — past the default
 /// threshold of three, and `is_stuck` on similarity either way. The trace is
 /// returned once the supervisor handled the dispatch and its run ended.
-async fn detector_dispatch_scenario(confidence: f32, expect: &str) -> forge::tracer::Tracer {
+async fn detector_dispatch_scenario(
+    confidence: f32,
+    expect: &str,
+    policies: Vec<WardPolicy>,
+) -> forge::tracer::Tracer {
     let program = make_program(vec![TopLevel::Agent(Box::new(stuck_and_ping_agent(
         "worker",
     )))]);
     let tracer = forge::tracer::Tracer::with_capture();
     let mut runtime = WardedRuntime::new(
-        test_warden(
-            "boss",
-            vec!["worker"],
-            vec![stuck_restart_policy(), hallucination_escalate_policy()],
-            None,
-        ),
+        test_warden("boss", vec!["worker"], policies, None),
         &program,
         mock_registry(),
         Some(tracer.clone()),
@@ -2357,11 +2365,27 @@ async fn detector_dispatch_scenario(confidence: f32, expect: &str) -> forge::tra
     let warden = tokio::spawn(async move { runtime.run().await });
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline
-        && registry.read().await.find_by_name("worker").is_empty()
-    {
+    while std::time::Instant::now() < deadline {
+        let start_completed = tracer.captured_log().iter().any(|(name, v)| {
+            name == "HandlerCompleted"
+                && v["agent"] == "worker"
+                && v["handler"] == "start"
+                && v["status"] == "success"
+        });
+        if start_completed && !registry.read().await.find_by_name("worker").is_empty() {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    assert!(
+        tracer.captured_log().iter().any(|(name, v)| {
+            name == "HandlerCompleted"
+                && v["agent"] == "worker"
+                && v["handler"] == "start"
+                && v["status"] == "success"
+        }),
+        "worker start handler did not complete before detector injection"
+    );
     let context = registry
         .read()
         .await
@@ -2400,7 +2424,12 @@ async fn detector_dispatch_scenario(confidence: f32, expect: &str) -> forge::tra
 /// action, no stuck action — while the agent's own stuck policy body still runs.
 #[tokio::test]
 async fn one_dispatch_that_is_stuck_and_hallucinating_signals_once() {
-    let tracer = detector_dispatch_scenario(0.1, "Hallucination").await;
+    let tracer = detector_dispatch_scenario(
+        0.1,
+        "Hallucination",
+        vec![stuck_restart_policy(), hallucination_escalate_policy()],
+    )
+    .await;
 
     assert_eq!(
         ward_actions(&tracer, "Hallucination"),
@@ -2431,7 +2460,12 @@ async fn one_dispatch_that_is_stuck_and_hallucinating_signals_once() {
 /// stuck policy still restarts the worker.
 #[tokio::test]
 async fn one_dispatch_that_is_stuck_alone_signals_stuck() {
-    let tracer = detector_dispatch_scenario(0.9, "Stuck").await;
+    let tracer = detector_dispatch_scenario(
+        0.9,
+        "Stuck",
+        vec![stuck_restart_policy(), hallucination_escalate_policy()],
+    )
+    .await;
 
     assert_eq!(
         ward_actions(&tracer, "Stuck"),
@@ -2452,6 +2486,82 @@ async fn one_dispatch_that_is_stuck_alone_signals_stuck() {
         said(&tracer, "local stuck policy ran"),
         "the agent's own stuck policy did not run"
     );
+}
+
+/// Both detectors with only a stuck policy: the unhandled hallucination signal
+/// takes no action, and the stuck signal restarts the worker once.
+#[tokio::test]
+async fn both_detectors_with_only_stuck_policy_restart_worker() {
+    let tracer = detector_dispatch_scenario(0.1, "Stuck", vec![stuck_restart_policy()]).await;
+
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        1,
+        "the dispatch did not produce exactly one stuck action"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        0,
+        "an unconfigured hallucination policy must take no action"
+    );
+    let actions: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "ward_action")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(actions.len(), 1, "one dispatch produced {actions:?}");
+    assert_eq!(actions[0]["failure_type"], "Stuck");
+    assert_eq!(actions[0]["response"], "Restart");
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "the stuck worker was not replaced"
+    );
+}
+
+/// Both detectors with only a hallucination policy: the hallucination signal
+/// restarts the worker, and the stuck signal from the replaced instance is
+/// dropped as stale.
+#[tokio::test]
+async fn both_detectors_with_only_hallucination_policy_replace_worker() {
+    let tracer =
+        detector_dispatch_scenario(0.1, "Hallucination", vec![hallucination_restart_policy()])
+            .await;
+
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        1,
+        "the dispatch did not produce exactly one hallucination action"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the stale stuck signal must not act on the replacement"
+    );
+    let actions: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "ward_action")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(actions.len(), 1, "one dispatch produced {actions:?}");
+    assert_eq!(actions[0]["failure_type"], "Hallucination");
+    assert_eq!(actions[0]["response"], "Restart");
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "the worker was not replaced"
+    );
+    let stale: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "stale_signal_dropped")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(stale.len(), 1, "expected one stale drop, got {stale:?}");
+    assert_eq!(stale[0]["agent"], "worker");
+    assert_eq!(stale[0]["signal"], "stuck");
 }
 
 // ── Issue #680: restart lineage and `ward_action` identity ─────────────────
