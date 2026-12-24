@@ -12,12 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `llm_request`, `llm_response`, `AgentStarted`, `HandlerStarted`,
   `HandlerCompleted`, `AgentShutdown`, `agent_state_restored` and `ward_action`
   carry `agent`, `instance_id`, `attempt` and, on supervised replacements,
-  `previous_instance_id`; `llm_request`/`llm_response` pair by `request_id`
-  across `reason`, `classify`, `embed`, `search` and skill calls, keeping
-  prompt bodies out of the trace. A new instance is attempt 1; a supervised
-  recreation (or a scope sibling, from its own lineage) is attempt + 1 with
-  `previous_instance_id`, while a refused spawn or released name does not
-  advance lineage; `ward_action` names the failed instance and stale wrapped
+  `previous_instance_id`; successful calls pair `llm_request`/`llm_response` by
+  `request_id` across `reason`, `classify`, `embed`, `search` and skill calls,
+  while a failed or cancelled provider call leaves its `llm_request` without a
+  response, keeping prompt bodies out of the trace. A new instance is attempt
+  1; a supervised recreation (or a scope sibling, from its own lineage) is
+  attempt + 1 with `previous_instance_id`, while a refused spawn or released
+  name does not advance lineage; `ward_action` names the failed instance and
+  stale wrapped
   failure signals are traced as `stale_signal_dropped`. Tasks, flow stages,
   pool task workers and skills inherit the executing agent's identity; pool
   agents and spawned children start fresh. `data.summary` gains

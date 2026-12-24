@@ -1521,12 +1521,13 @@ carry its own `agent` field. The lifecycle and LLM events name the process that
 emitted them; `ward_action` is emitted with the identity of the instance that
 failed, so it lands in that instance's summary row and attempt.
 
-Every LLM call emits an `llm_request` and a matching `llm_response` with the
-same `request_id` (a fresh UUID string) and `operation` (`reason`, `classify`,
-`skill`, `skill_tool`, `embed`, `search`). This includes embedding and search
-calls. `llm_request` records `prompt_len`, never the prompt text;
-`llm_response` records provider, model, tokens, cost, confidence and, for
-routed calls, `phase`. Prompt bodies stay out of the trace.
+Every successful LLM call emits an `llm_request` and a matching `llm_response`
+with the same `request_id` (a fresh UUID string) and `operation` (`reason`,
+`classify`, `skill`, `skill_tool`, `embed`, `search`); a failed or cancelled
+provider call leaves its `llm_request` without a response. This includes
+embedding and search calls. `llm_request` records `prompt_len`, never the
+prompt text; `llm_response` records provider, model, tokens, cost, confidence
+and, for routed calls, `phase`. Prompt bodies stay out of the trace.
 
 Lineage rules:
 
