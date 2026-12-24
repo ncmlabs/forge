@@ -790,3 +790,509 @@ system pair
     );
 }
 
+// ── Case 4: inheritance for tasks/pool tasks; new identities for pool/spawn ─
+
+#[tokio::test]
+async fn task_called_from_agent_inherits_agent_identity() {
+    let tracer = Tracer::with_capture();
+    let runtime = system_runtime(
+        r#"use
+  llm.reason
+
+task ask
+  needs prompt: Text
+  gives Text
+  do
+    answer = reason "task probe {prompt}"
+    give answer
+
+agent caller
+  on start
+    result = ask("go")
+    say result
+
+system s
+  use
+    c: caller
+"#,
+        mock_registry(),
+        tracer.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system should finish")
+        .expect("system should succeed");
+
+    let started = frames(&tracer, "AgentStarted");
+    let caller = started
+        .iter()
+        .find(|frame| frame["agent"] == "caller")
+        .expect("caller AgentStarted");
+    let caller_id = caller["instance_id"].as_str().expect("caller id");
+    let requests = frames(&tracer, "llm_request");
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    for frame in requests.iter().chain(responses.iter()) {
+        assert_eq!(frame["agent"], "caller", "{frame}");
+        assert_eq!(frame["instance_id"], caller_id, "{frame}");
+        assert_eq!(frame["attempt"], 1, "{frame}");
+    }
+    let calls = frames(&tracer, "task_call");
+    let returns = frames(&tracer, "task_return");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["task"], "ask");
+    assert_eq!(returns.len(), 1, "{returns:?}");
+    assert_eq!(returns[0]["task"], "ask");
+    assert_eq!(returns[0]["success"], true);
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.by_agent[0].identity.agent, "caller");
+    assert_eq!(snapshot.by_agent[0].bucket.llm_calls, 1);
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
+}
+
+#[tokio::test]
+async fn pool_task_workers_called_from_agent_inherit_agent_identity() {
+    let tracer = Tracer::with_capture();
+    let runtime = system_runtime(
+        r#"use
+  llm.reason
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    answer = reason "pool task probe {input}"
+    give answer
+
+agent caller
+  on start
+    result = workers.send("run", "go")
+    say result
+
+pool workers
+  workers: Worker * 2
+  strategy: all
+
+system s
+  use
+    c: caller
+"#,
+        mock_registry(),
+        tracer.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system should finish")
+        .expect("system should succeed");
+
+    let caller = frames(&tracer, "AgentStarted")
+        .into_iter()
+        .find(|frame| frame["agent"] == "caller")
+        .expect("caller AgentStarted");
+    let caller_id = caller["instance_id"].as_str().expect("caller id");
+    let requests = frames(&tracer, "llm_request");
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    for frame in requests.iter().chain(responses.iter()) {
+        assert_eq!(frame["agent"], "caller", "{frame}");
+        assert_eq!(frame["instance_id"], caller_id, "{frame}");
+        assert_eq!(frame["attempt"], 1, "{frame}");
+    }
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.by_agent[0].identity.agent, "caller");
+    assert_eq!(snapshot.by_agent[0].bucket.llm_calls, 2);
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
+}
+
+#[tokio::test]
+async fn pool_agents_get_new_identities() {
+    let tracer = Tracer::with_capture();
+    let runtime = system_runtime(
+        r#"use
+  llm.reason
+
+agent Worker
+  on run
+    result = reason "pool agent probe"
+    give result
+
+agent caller
+  on start
+    result = workers.send("run", "go")
+    say result
+
+pool workers
+  workers: Worker * 2
+  strategy: all
+
+system s
+  use
+    c: caller
+"#,
+        mock_registry(),
+        tracer.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system should finish")
+        .expect("system should succeed");
+
+    let started = frames(&tracer, "AgentStarted");
+    let caller = started
+        .iter()
+        .find(|frame| frame["agent"] == "caller")
+        .expect("caller AgentStarted");
+    let caller_id = caller["instance_id"].as_str().expect("caller id");
+
+    let requests = frames(&tracer, "llm_request");
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    let mut pool_instance_ids = HashSet::new();
+    for frame in requests.iter().chain(responses.iter()) {
+        assert_eq!(frame["agent"], "Worker", "{frame}");
+        assert_eq!(frame["attempt"], 1, "{frame}");
+        assert!(
+            frame.get("previous_instance_id").is_none(),
+            "a pool agent starts its own lineage: {frame}"
+        );
+        assert_ne!(
+            frame["instance_id"], caller_id,
+            "a pool agent must not inherit the caller's instance id: {frame}"
+        );
+        pool_instance_ids.insert(
+            frame["instance_id"]
+                .as_str()
+                .expect("pool agent instance_id")
+                .to_string(),
+        );
+    }
+    assert_eq!(
+        pool_instance_ids.len(),
+        2,
+        "each pool agent gets its own instance id"
+    );
+
+    let snapshot = tracer.stats().snapshot();
+    let worker_rows: Vec<_> = snapshot
+        .by_agent
+        .iter()
+        .filter(|row| row.identity.agent == "Worker")
+        .collect();
+    assert_eq!(worker_rows.len(), 2, "{snapshot:?}");
+    for row in &worker_rows {
+        assert_eq!(row.identity.attempt, 1);
+        assert!(row.identity.previous_instance_id.is_none());
+        assert_eq!(row.bucket.llm_calls, 1);
+        assert!(
+            pool_instance_ids.contains(&row.identity.instance_id.to_string()),
+            "summary row must name the traced pool agent: {row:?}"
+        );
+        assert_ne!(
+            row.identity.instance_id.to_string(),
+            caller_id,
+            "pool agent row reused the caller's identity"
+        );
+    }
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawned_child_gets_new_identity_and_matches_registry_id() {
+    let tracer = Tracer::with_capture();
+    let (providers, entered_rx, release_tx) = gated_registry();
+    let program = parse_program(
+        r#"use
+  llm.reason
+
+agent child
+  on start
+    result = reason "child probe"
+    say result
+
+agent parent
+  on start
+    spawn child as "c"
+
+system s
+  use
+    p: parent
+"#,
+    );
+    let decl = system_decl_for(&program);
+    let runtime = SystemRuntime::new(&decl, &program, providers, Some(tracer.clone()), None)
+        .expect("system runtime builds");
+    let registry = runtime.instance_registry().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("child never reached its provider")
+        .expect("entered channel");
+
+    let started = frames(&tracer, "AgentStarted");
+    let child = started
+        .iter()
+        .find(|frame| frame["agent"] == "child")
+        .expect("child AgentStarted");
+    let parent = started
+        .iter()
+        .find(|frame| frame["agent"] == "parent")
+        .expect("parent AgentStarted");
+    let child_id = child["instance_id"].as_str().expect("child id");
+    let parent_id = parent["instance_id"].as_str().expect("parent id");
+    assert_ne!(child_id, parent_id, "child reused the parent instance id");
+    assert_eq!(child["attempt"], 1);
+    assert!(
+        child.get("previous_instance_id").is_none(),
+        "a spawned child starts its own lineage: {child}"
+    );
+
+    let registered = registry.read().await.find_by_name("child");
+    assert_eq!(registered.len(), 1, "expected one registered child");
+    assert_eq!(
+        registered[0].instance_id.to_string(),
+        child_id,
+        "registry id must equal the traced child instance_id"
+    );
+
+    release_tx
+        .send(())
+        .expect("release the gated child provider");
+    tokio::time::timeout(Duration::from_secs(5), system)
+        .await
+        .expect("system should finish after child release")
+        .expect("system task join")
+        .expect("system should succeed");
+
+    let requests = frames(&tracer, "llm_request");
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    for frame in requests.iter().chain(responses.iter()) {
+        assert_eq!(frame["agent"], "child", "{frame}");
+        assert_eq!(frame["instance_id"], child_id, "{frame}");
+        assert_eq!(frame["attempt"], 1, "{frame}");
+    }
+}
+
+// ── Case 5: restart lineage and stale queued failure ────────────────────────
+
+const RESTART_SOURCE: &str = r#"event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger
+    say missing_variable
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system s
+  use
+    w: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_lineage_and_stale_queued_failure_drop_without_ward_action() {
+    let program = parse_program(RESTART_SOURCE);
+    let warden = warden_decl_for(&program, "boss");
+    let tracer = Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(warden, &program, mock_registry(), Some(tracer.clone()));
+    runtime.spawn_all().await.expect("spawn worker");
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let first = registered_instance_id(&registry, "worker").await;
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    wait_until("first worker attempt", || {
+        started_count(&tracer, "worker") >= 1
+    })
+    .await;
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .expect("send crash");
+    wait_until("worker replacement", || {
+        started_count(&tracer, "worker") >= 2
+    })
+    .await;
+    let second = registered_instance_id(&registry, "worker").await;
+    assert_ne!(second, first, "restart kept the first instance id");
+
+    let lineage = lineage(&tracer, "worker");
+    assert_eq!(lineage.len(), 2, "{lineage:?}");
+    assert_eq!(lineage[0].1, 1);
+    assert_eq!(lineage[0].2, None);
+    assert_eq!(
+        lineage[0].0,
+        first.to_string(),
+        "first AgentStarted must name the first registry id"
+    );
+    assert_eq!(lineage[1].1, 2, "{lineage:?}");
+    assert_eq!(
+        lineage[1].2.as_deref(),
+        Some(first.to_string().as_str()),
+        "replacement must name its predecessor: {lineage:?}"
+    );
+    assert_eq!(lineage[1].0, second.to_string());
+    assert_eq!(
+        frames(&tracer, "AgentStarted")
+            .iter()
+            .filter(|frame| frame["agent"] == "worker")
+            .filter(|frame| frame["attempt"] == 2)
+            .count(),
+        1,
+        "exactly one replacement AgentStarted"
+    );
+
+    // A failure queued by the replaced instance must be dropped, not acted on.
+    signals
+        .send(AgentSignal::From {
+            origin: first,
+            signal: Box::new(AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            }),
+        })
+        .await
+        .expect("send stale signal");
+    signals
+        .send(AgentSignal::Shutdown)
+        .await
+        .expect("send shutdown");
+    let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+        .await
+        .expect("supervisor did not return after shutdown")
+        .expect("supervisor task join");
+    assert!(result.is_ok(), "supervisor returned an error: {result:?}");
+
+    let drops = frames(&tracer, "stale_signal_dropped");
+    assert_eq!(drops.len(), 1, "expected one stale drop: {drops:?}");
+    assert_eq!(drops[0]["warden"], "boss");
+    assert_eq!(drops[0]["agent"], "worker");
+    assert_eq!(drops[0]["signal"], "crash");
+    assert_eq!(drops[0]["origin"], first.to_string());
+    assert_eq!(drops[0]["current_instance_id"], second.to_string());
+
+    let actions = frames(&tracer, "ward_action");
+    assert_eq!(
+        actions.len(),
+        1,
+        "a stale queued failure must not add a ward_action: {actions:?}"
+    );
+    assert_eq!(actions[0]["failure_type"], "Crash");
+    assert_eq!(actions[0]["instance_id"], first.to_string());
+    assert_eq!(actions[0]["attempt"], 1);
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "the stale failure started another instance"
+    );
+}
+
+const SCOPE_ALL_SOURCE: &str = r#"event Trigger
+  n: Number
+
+agent crasher
+  subscribe Trigger
+  on Trigger
+    say missing_variable
+
+agent sibling
+  subscribe Trigger
+  on Trigger
+    say "sibling"
+
+warden boss
+  manages [crasher, sibling]
+  on crash: restart, all
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system scope_all
+  use
+    c: crasher
+    s: sibling
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_all_restart_advances_each_siblings_lineage() {
+    let program = parse_program(SCOPE_ALL_SOURCE);
+    let warden = warden_decl_for(&program, "boss");
+    let tracer = Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(warden, &program, mock_registry(), Some(tracer.clone()));
+    runtime.spawn_all().await.expect("spawn agents");
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    wait_until("both first attempts started", || {
+        started_count(&tracer, "crasher") >= 1 && started_count(&tracer, "sibling") >= 1
+    })
+    .await;
+    let first_crasher = lineage(&tracer, "crasher")[0].0.clone();
+    let first_sibling = lineage(&tracer, "sibling")[0].0.clone();
+
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "crasher".to_string(),
+        })
+        .await
+        .expect("send crash");
+    wait_until("both scope-all replacements started", || {
+        started_count(&tracer, "crasher") >= 2 && started_count(&tracer, "sibling") >= 2
+    })
+    .await;
+    signals
+        .send(AgentSignal::Shutdown)
+        .await
+        .expect("send shutdown");
+    let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+        .await
+        .expect("supervisor did not return after shutdown")
+        .expect("supervisor task join");
+    assert!(result.is_ok(), "supervisor returned an error: {result:?}");
+
+    for (agent, first) in [("crasher", first_crasher), ("sibling", first_sibling)] {
+        let l = lineage(&tracer, agent);
+        assert_eq!(l.len(), 2, "{agent}: one scope-all restart: {l:?}");
+        assert_eq!(l[0].1, 1, "{agent}: {l:?}");
+        assert_eq!(l[0].2, None, "{agent}: {l:?}");
+        assert_eq!(l[1].1, 2, "{agent}: {l:?}");
+        assert_eq!(
+            l[1].2.as_deref(),
+            Some(first.as_str()),
+            "{agent}: replacement must chain to its own predecessor: {l:?}"
+        );
+        assert_ne!(l[1].0, first, "{agent}: replacement reused instance id");
+    }
+    let actions = frames(&tracer, "ward_action");
+    assert_eq!(
+        actions.len(),
+        1,
+        "scope siblings added a warden event: {actions:?}"
+    );
+    assert_eq!(actions[0]["failure_type"], "Crash");
+    assert_eq!(actions[0]["scope"], "All");
+}
+
