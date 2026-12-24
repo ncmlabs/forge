@@ -1350,7 +1350,7 @@ async fn escalated_agent_leaves_no_subscription_and_no_dead_delivery() {
         .filter(|(name, v)| {
             name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
         })
-        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .map(|(_, v)| v["event_name"].as_str().unwrap_or_default().to_string())
         .collect();
 
     assert!(
@@ -1433,7 +1433,7 @@ async fn scope_all_restart_leaves_one_subscription_per_event_for_a_bystander() {
         .filter(|(name, v)| {
             name == "event_delivery_failed" && v["reason"] == "subscriber disconnected"
         })
-        .map(|(_, v)| v["event"].as_str().unwrap_or_default().to_string())
+        .map(|(_, v)| v["event_name"].as_str().unwrap_or_default().to_string())
         .collect();
 
     assert!(
