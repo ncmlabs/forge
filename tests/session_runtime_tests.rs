@@ -579,7 +579,7 @@ fn contradicted_session_manager(dir: &std::path::Path) -> Arc<SessionManager> {
 /// holds that agent's scoped tracer, so the session's warden signal must name
 /// the agent and carry its instance — not the adapter.
 #[tokio::test]
-async fn session_started_by_an_agent_names_its_owner_as_origin() {
+async fn session_evaluated_by_executor_with_scoped_tracer_names_its_owner_as_origin() {
     let src = r#"
 fn main
   result = session "code-review" agent "fake" prompt "check this" gives AgentResult
