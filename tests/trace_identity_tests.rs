@@ -1296,3 +1296,355 @@ async fn scope_all_restart_advances_each_siblings_lineage() {
     assert_eq!(actions[0]["scope"], "All");
 }
 
+// ── Case 6: reconciliation scenarios ────────────────────────────────────────
+
+#[tokio::test]
+async fn summary_reconciles_outside_agent_only() {
+    let tracer = Tracer::with_capture();
+    let program = parse_program(
+        r#"use
+  llm.reason
+
+fn main
+  answer = reason "outside only probe"
+  say answer
+"#,
+    );
+    let executor =
+        TaskExecutor::new(program, priced_registry(), Some(tracer.clone())).with_stdout_echo(false);
+    executor.run().await.expect("outside reason run");
+
+    let doc = assert_summary_reconciles(&tracer);
+    assert!(doc["by_agent"].as_array().unwrap().is_empty(), "{doc}");
+    assert_eq!(doc["outside_agent"]["llm_calls"], 1, "{doc}");
+    assert!(
+        doc["outside_agent"]["tokens_in"].as_u64().unwrap() > 0,
+        "{doc}"
+    );
+    assert!(
+        doc["outside_agent"]["tokens_out"].as_u64().unwrap() > 0,
+        "{doc}"
+    );
+    assert!(
+        doc["outside_agent"]["cost_usd"].as_f64().unwrap() > 0.0,
+        "{doc}"
+    );
+    assert_eq!(doc["llm_calls"].as_u64(), Some(1), "{doc}");
+}
+
+#[tokio::test]
+async fn summary_reconciles_agent_with_zero_calls() {
+    let tracer = Tracer::with_capture();
+    let program = parse_program(
+        r#"agent worker
+  on start
+    say "hi"
+
+fn main
+  spawn worker as "w"
+"#,
+    );
+    let executor =
+        TaskExecutor::new(program, mock_registry(), Some(tracer.clone())).with_stdout_echo(false);
+    executor.run().await.expect("zero-call agent run");
+
+    let doc = assert_summary_reconciles(&tracer);
+    let rows = doc["by_agent"].as_array().expect("by_agent rows");
+    assert_eq!(rows.len(), 1, "{doc}");
+    assert_eq!(rows[0]["agent"], "worker");
+    assert_eq!(rows[0]["llm_calls"], 0);
+    assert_eq!(rows[0]["tokens_in"], 0);
+    assert_eq!(rows[0]["tokens_out"], 0);
+    assert_eq!(rows[0]["cost_usd"], 0.0);
+    assert_eq!(rows[0]["warden_events"], 0);
+    assert_eq!(doc["llm_calls"].as_u64(), Some(0), "{doc}");
+}
+
+#[tokio::test]
+async fn summary_reconciles_embedding_only() {
+    let tracer = Tracer::with_capture();
+    let program = parse_program(
+        r#"use
+  data.embed
+
+fn main
+  id = data.embed("embedding-only content")
+  say id
+"#,
+    );
+    let embedding: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider);
+    let index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let executor = TaskExecutor::new(program, mock_registry(), Some(tracer.clone()))
+        .with_embeddings(embedding, index)
+        .with_stdout_echo(false);
+    executor.run().await.expect("embedding-only run");
+
+    let doc = assert_summary_reconciles(&tracer);
+    assert!(doc["by_agent"].as_array().unwrap().is_empty(), "{doc}");
+    assert_eq!(doc["outside_agent"]["llm_calls"], 1, "{doc}");
+    assert!(
+        doc["outside_agent"]["tokens_in"].as_u64().unwrap() > 0,
+        "{doc}"
+    );
+    assert_eq!(doc["outside_agent"]["tokens_out"], 0, "{doc}");
+    assert!(
+        doc["outside_agent"]["cost_usd"].as_f64().unwrap() > 0.0,
+        "{doc}"
+    );
+    assert!(
+        doc["confidence"].is_null(),
+        "embedding placeholder confidence must not be pooled: {doc}"
+    );
+    assert!(doc["outside_agent"]["confidence"].is_null(), "{doc}");
+}
+
+#[tokio::test]
+async fn summary_reconciles_budget_crossing_run() {
+    let tracer = Tracer::with_capture();
+    let program = parse_program(
+        r#"use
+  llm.reason
+
+agent worker
+  on start
+    answer = reason "budget crossing probe"
+    say answer
+
+system s
+  use
+    w: worker
+"#,
+    );
+    let tracker = CostTracker::new(Some(0.0001), 100);
+    let executor = TaskExecutor::new(program, priced_registry(), Some(tracer.clone()))
+        .with_cost_tracker(tracker)
+        .with_stdout_echo(false);
+    let err = executor
+        .run()
+        .await
+        .expect_err("the crossing call must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    let doc = assert_summary_reconciles(&tracer);
+    let rows = doc["by_agent"].as_array().expect("by_agent rows");
+    assert_eq!(rows.len(), 1, "{doc}");
+    assert_eq!(rows[0]["agent"], "worker");
+    assert_eq!(rows[0]["llm_calls"], 1);
+    assert!(rows[0]["cost_usd"].as_f64().unwrap() > 0.0001, "{doc}");
+    let budget_events = frames(&tracer, "budget_exceeded");
+    assert_eq!(budget_events.len(), 1, "{budget_events:?}");
+}
+
+const FAILED_ATTEMPT_SOURCE: &str = r#"use
+  llm.reason
+
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on start
+    answer = reason "failed attempt boot probe"
+    say answer
+  on Trigger
+    say missing_variable
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system guarded
+  use
+    w: worker
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_reconciles_run_with_failed_attempt() {
+    let program = parse_program(FAILED_ATTEMPT_SOURCE);
+    let warden = warden_decl_for(&program, "boss");
+    let tracer = Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(warden, &program, priced_registry(), Some(tracer.clone()));
+    runtime.spawn_all().await.expect("spawn worker");
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger").await;
+
+    wait_until("failed attempt and replacement both called the LLM", || {
+        started_count(&tracer, "worker") >= 2 && frames(&tracer, "llm_response").len() >= 2
+    })
+    .await;
+    signals
+        .send(AgentSignal::Shutdown)
+        .await
+        .expect("send shutdown");
+    let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+        .await
+        .expect("supervisor did not return after shutdown")
+        .expect("supervisor task join");
+    assert!(result.is_ok(), "supervisor returned an error: {result:?}");
+
+    let doc = assert_summary_reconciles(&tracer);
+    let rows = doc["by_agent"].as_array().expect("by_agent rows");
+    assert_eq!(rows.len(), 2, "{doc}");
+    assert_eq!(rows[0]["agent"], "worker");
+    assert_eq!(rows[0]["attempt"], 1);
+    assert_eq!(rows[1]["agent"], "worker");
+    assert_eq!(rows[1]["attempt"], 2);
+    assert_eq!(rows[0]["llm_calls"], 1, "{doc}");
+    assert_eq!(rows[1]["llm_calls"], 1, "{doc}");
+    assert_eq!(rows[0]["warden_events"], 1, "{doc}");
+    assert_eq!(rows[1]["warden_events"], 0, "{doc}");
+    assert_eq!(doc["outside_agent"]["warden_events"], 0, "{doc}");
+    assert_eq!(doc["warden_events"].as_u64(), Some(1), "{doc}");
+}
+
+// ── Case 7: pooled run confidence ───────────────────────────────────────────
+
+#[tokio::test]
+async fn run_confidence_pools_samples_across_agents() {
+    let providers = mock_registry_with(Arc::new(
+        MockProvider::new("mock")
+            .with_response("hedge", "i think unclear")
+            .with_response("certain", "certain")
+            .with_default("fallback"),
+    ));
+    let tracer = Tracer::with_capture();
+    let runtime = system_runtime(
+        r#"use
+  llm.reason
+
+agent worker
+  on start
+    first = reason "hedge sample one"
+    second = reason "hedge sample two"
+    say first
+    say second
+
+agent outsider
+  on start
+    answer = reason "certain sample"
+    say answer
+
+system s
+  use
+    w: worker
+    o: outsider
+"#,
+        providers,
+        tracer.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system should finish")
+        .expect("system should succeed");
+
+    let summary = RunSummary::collect(&tracer.stats().snapshot());
+    let doc = serde_json::to_value(&summary).expect("serialize summary");
+    let rows = doc["by_agent"].as_array().expect("by_agent rows");
+    assert_eq!(rows.len(), 2, "{doc}");
+    let worker = rows
+        .iter()
+        .find(|row| row["agent"] == "worker")
+        .expect("worker row");
+    let outsider = rows
+        .iter()
+        .find(|row| row["agent"] == "outsider")
+        .expect("outsider row");
+    assert_eq!(worker["llm_calls"], 2, "{doc}");
+    assert_eq!(outsider["llm_calls"], 1, "{doc}");
+
+    let worker_p50 = worker["confidence"]["p50"].as_f64().expect("worker p50");
+    let outsider_p50 = outsider["confidence"]["p50"]
+        .as_f64()
+        .expect("outsider p50");
+    assert!(
+        worker_p50 < outsider_p50,
+        "fixture must separate row confidences: {doc}"
+    );
+    let pooled_p50 = doc["confidence"]["p50"].as_f64().expect("run p50");
+    let median_of_medians = (worker_p50 + outsider_p50) / 2.0;
+    assert!(
+        (pooled_p50 - worker_p50).abs() < 1e-6,
+        "run confidence must be the pooled median ({worker_p50}), not {pooled_p50}: {doc}"
+    );
+    assert!(
+        (pooled_p50 - median_of_medians).abs() > 0.01,
+        "test must distinguish pooled median {pooled_p50} from median-of-medians {median_of_medians}: {doc}"
+    );
+    assert_eq!(
+        doc["confidence"]["min"].as_f64(),
+        Some(worker_p50),
+        "run min is the pooled minimum: {doc}"
+    );
+}
+
+// ── Case 8: no prompt text anywhere in the trace ────────────────────────────
+
+const TRACE_MARKER: &str = "UNIQUE_TRACE_MARKER_684_NEVER_IN_TRACE";
+
+#[tokio::test]
+async fn prompt_skill_input_and_embedded_content_never_appear_in_trace() {
+    let skill_dir = create_llm_skill("echo", &["Read"]);
+    let providers = mock_registry_with(Arc::new(
+        MockProvider::new("mock").with_default("ordinary response"),
+    ));
+    let tracer = Tracer::with_capture();
+    let skill_executor = Arc::new(
+        SkillExecutor::new(providers.clone(), skill_registry_for(&skill_dir))
+            .with_tracer(Arc::new(tracer.clone())),
+    );
+    let embedding: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider);
+    let index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let source = format!(
+        r#"use
+  llm.reason
+  skill.echo.invoke
+  data.embed
+
+fn main
+  first = reason "{TRACE_MARKER} reason prompt"
+  second = skill.echo.invoke("{TRACE_MARKER} skill input")
+  id = data.embed("{TRACE_MARKER} embedded content")
+  say "done"
+"#
+    );
+    let executor = TaskExecutor::new(parse_program(&source), providers, Some(tracer.clone()))
+        .with_skill_executor(skill_executor)
+        .with_embeddings(embedding, index)
+        .with_stdout_echo(false);
+    executor.run().await.expect("program should run");
+
+    let requests = frames(&tracer, "llm_request");
+    let operations: HashSet<String> = requests
+        .iter()
+        .filter_map(|frame| frame["operation"].as_str().map(str::to_string))
+        .collect();
+    for operation in ["reason", "skill", "embed"] {
+        assert!(
+            operations.contains(operation),
+            "missing {operation} request: {requests:?}"
+        );
+    }
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(frames(&tracer, "llm_response").len(), 3);
+
+    let log = tracer.captured_log();
+    assert!(!log.is_empty(), "trace must contain frames");
+    for (event, frame) in &log {
+        assert!(
+            !frame.to_string().contains(TRACE_MARKER),
+            "{event} leaked the marker into the trace: {frame}"
+        );
+    }
+}
+
