@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Fixture format version written by `save` and required by `load`.
 const VERSION: u32 = 1;
+/// Registry name of the built-in mock provider (#606).
+pub const MOCK_PROVIDER: &str = "mock";
 /// Prompt characters kept for human eyes in `prompt_preview` (not part of the key).
 const PREVIEW_CHARS: usize = 120;
 /// Prompt characters quoted in a replay-miss error.
@@ -45,6 +47,20 @@ pub fn default_path(program: &Path) -> PathBuf {
     let mut name = program.as_os_str().to_os_string();
     name.push(".fixtures.json");
     PathBuf::from(name)
+}
+
+/// #606 — `true` when replay mode is active and the recording needs no provider
+/// configuration: every recorded call names the mock provider (an empty
+/// recording makes no call, so it is vacuously all-mock). A recording that
+/// cannot be read comes back as the fixture error, never as a live provider.
+pub fn replay_is_all_mock() -> Result<bool, ProviderError> {
+    match mode() {
+        Some(FixtureMode::Replay(path)) => Ok(load(path)?
+            .calls
+            .iter()
+            .all(|call| call.provider == MOCK_PROVIDER)),
+        _ => Ok(false),
+    }
 }
 
 // ── File format ──────────────────────────────────────────────────────────────
