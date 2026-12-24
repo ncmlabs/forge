@@ -4,15 +4,22 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+    ToolCallRequest,
+};
 use forge::runtime::confidence::ConfidentValue;
 use forge::runtime::executor::TaskExecutor;
+use forge::runtime::skill_executor::SkillExecutor;
 use forge::runtime::skill_loader::SkillLoader;
 use forge::runtime::skill_registry::SkillRegistry;
 use forge::tracer::Tracer;
 use forge::types::ConfidenceSource;
+use tokio::sync::Barrier;
 
 // ── Helpers ──────────────────────────────────────────────────────
 
@@ -40,6 +47,70 @@ fn create_temp_skill(name: &str, description: &str, body: &str) -> tempfile::Tem
     )
     .unwrap();
     dir
+}
+
+/// Create a legacy (LLM-backed) skill whose `allowed-tools` gives the skill
+/// executor a chosen tool set: `Read` yields no callable tools (simple
+/// completion), `Bash` yields the `bash_exec` tool (agentic tool loop).
+fn create_llm_skill(name: &str, allowed_tools: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join(name);
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let tools: String = allowed_tools
+        .iter()
+        .map(|tool| format!("  - {tool}\n"))
+        .collect();
+    let mut file = std::fs::File::create(skill_dir.join("SKILL.md")).unwrap();
+    write!(
+        file,
+        "---\nname: {name}\ndescription: LLM-backed test skill\ntimeout: 30\nallowed-tools:\n{tools}---\n\nDo the requested work.\n"
+    )
+    .unwrap();
+    dir
+}
+
+fn registry_for_dir(dir: &tempfile::TempDir) -> Arc<std::sync::Mutex<SkillRegistry>> {
+    let mut registry = SkillRegistry::new();
+    for skill in SkillLoader::load_from_dirs(&[dir.path().to_path_buf()]) {
+        registry.register(skill);
+    }
+    Arc::new(std::sync::Mutex::new(registry))
+}
+
+/// Provider that holds every completion until both concurrent callers have
+/// arrived, guaranteeing the two skill invocations overlap.
+struct BarrierProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    barrier: Arc<Barrier>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for BarrierProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.barrier.wait().await;
+        Ok(CompletionResponse {
+            content: format!("done: {}", request.prompt),
+            tool_calls: Vec::new(),
+            tokens_in: 4,
+            tokens_out: 2,
+            latency_ms: 1,
+            model_used: "barrier-model".to_string(),
+            provider_name: self.name.clone(),
+            cost_usd: 0.0,
+        })
+    }
 }
 
 fn create_typed_temp_skill(name: &str, body: &str) -> tempfile::TempDir {
@@ -1251,4 +1322,308 @@ fn main
         "sure branch must not fire when skill failed, got: {:?}",
         outputs
     );
+}
+
+// ── Trace identity: skills inherit the calling agent (#682) ────────────────
+
+fn build_agent_system(
+    source: &str,
+    providers: Arc<ProviderRegistry>,
+    skill_executor: Arc<SkillExecutor>,
+    tracer: &Tracer,
+) -> forge::runtime::system::SystemRuntime {
+    let program = forge::parser::parse(source).expect("program should parse");
+    TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_skill_executor(skill_executor)
+        .build_system_runtime()
+        .expect("system should build")
+        .expect("program should declare a system")
+}
+
+fn llm_frames(tracer: &Tracer) -> Vec<(String, serde_json::Value)> {
+    tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == "llm_request" || name == "llm_response")
+        .collect()
+}
+
+#[tokio::test]
+async fn agent_skill_llm_frames_carry_the_calling_agent_identity() {
+    let skill_dir = create_llm_skill("echo", &["Read"]);
+    let providers = mock_registry(MockProvider::new("mock").with_default("skill result"));
+    let skill_executor = Arc::new(SkillExecutor::new(
+        providers.clone(),
+        registry_for_dir(&skill_dir),
+    ));
+    let tracer = Tracer::with_capture();
+    let runtime = build_agent_system(
+        r#"
+use
+  skill.echo.invoke
+
+agent worker
+  on start
+    result = skill.echo.invoke("hello")
+    say result
+
+system s
+  use
+    w: worker
+"#,
+        providers,
+        skill_executor,
+        &tracer,
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system should finish")
+        .expect("system should succeed");
+
+    let frames = llm_frames(&tracer);
+    assert_eq!(
+        frames.len(),
+        2,
+        "one simple completion emits a request and a response: {frames:?}"
+    );
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 1, "expected one agent bucket");
+    let agent = &snapshot.by_agent[0];
+    for (name, frame) in &frames {
+        assert_eq!(
+            frame["instance_id"],
+            agent.identity.instance_id.to_string(),
+            "{name} must carry the calling agent's instance_id: {frame}"
+        );
+        assert_eq!(
+            frame["attempt"], agent.identity.attempt,
+            "{name} must carry the calling agent's attempt: {frame}"
+        );
+        assert_eq!(frame["agent"], "worker");
+    }
+    assert_eq!(agent.bucket.llm_calls, 1);
+    assert_eq!(
+        snapshot.outside_agent.llm_calls, 0,
+        "an agent's skill call must not be counted outside the agent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_agents_keep_their_own_skill_attribution() {
+    let skill_dir = create_llm_skill("shared", &["Read"]);
+    let barrier = Arc::new(Barrier::new(2));
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(BarrierProvider {
+            name: "mock".to_string(),
+            caps: ProviderCapabilities::default(),
+            barrier,
+        }),
+    );
+    let providers = Arc::new(registry);
+    let skill_executor = Arc::new(SkillExecutor::new(
+        providers.clone(),
+        registry_for_dir(&skill_dir),
+    ));
+    let tracer = Tracer::with_capture();
+    let runtime = build_agent_system(
+        r#"
+use
+  skill.shared.invoke
+
+agent alpha
+  on start
+    result = skill.shared.invoke("from-alpha")
+    say result
+
+agent beta
+  on start
+    result = skill.shared.invoke("from-beta")
+    say result
+
+system pair
+  use
+    a: alpha
+    b: beta
+"#,
+        providers,
+        skill_executor,
+        &tracer,
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("both concurrent skill calls should complete without deadlock")
+        .expect("system should succeed");
+
+    let log = tracer.captured_log();
+    let requests: std::collections::HashMap<String, serde_json::Value> = log
+        .iter()
+        .filter(|(name, _)| name == "llm_request")
+        .map(|(_, frame)| {
+            (
+                frame["request_id"].as_str().unwrap().to_string(),
+                frame.clone(),
+            )
+        })
+        .collect();
+    let responses: Vec<&serde_json::Value> = log
+        .iter()
+        .filter(|(name, _)| name == "llm_response")
+        .map(|(_, frame)| frame)
+        .collect();
+    assert_eq!(requests.len(), 2, "both agents must request the skill LLM");
+    assert_eq!(responses.len(), 2, "every request must have a response");
+
+    let mut request_instances = Vec::new();
+    for request in requests.values() {
+        request_instances.push(request["instance_id"].as_str().unwrap().to_string());
+    }
+    request_instances.sort();
+    request_instances.dedup();
+    assert_eq!(
+        request_instances.len(),
+        2,
+        "the two agents must be distinct instances"
+    );
+
+    for response in &responses {
+        let request_id = response["request_id"].as_str().unwrap();
+        let request = requests
+            .get(request_id)
+            .unwrap_or_else(|| panic!("response for unknown request {request_id}: {response}"));
+        assert_eq!(
+            response["instance_id"], request["instance_id"],
+            "response must carry the identity of the agent that made request {request_id}"
+        );
+        assert_eq!(response["agent"], request["agent"]);
+        assert_eq!(response["attempt"], request["attempt"]);
+    }
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 2);
+    for agent in &snapshot.by_agent {
+        assert_eq!(
+            agent.bucket.llm_calls, 1,
+            "each agent bucket must count its own skill call"
+        );
+    }
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
+}
+
+#[tokio::test]
+async fn skill_from_main_has_no_identity_and_counts_outside_agent() {
+    let skill_dir = create_llm_skill("echo", &["Read"]);
+    let providers = mock_registry(MockProvider::new("mock").with_default("from main"));
+    let skill_executor = Arc::new(SkillExecutor::new(
+        providers.clone(),
+        registry_for_dir(&skill_dir),
+    ));
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(
+        r#"
+use
+  skill.echo.invoke
+
+fn main
+  result = skill.echo.invoke("hello")
+  say result
+"#,
+    )
+    .expect("program should parse");
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_skill_executor(skill_executor)
+        .with_stdout_echo(false);
+
+    executor.run().await.expect("main should succeed");
+
+    let frames = llm_frames(&tracer);
+    assert_eq!(frames.len(), 2);
+    for (name, frame) in &frames {
+        assert!(
+            frame.get("instance_id").is_none(),
+            "{name} outside an agent must not carry instance_id: {frame}"
+        );
+        assert!(
+            frame.get("attempt").is_none(),
+            "{name} outside an agent must not carry attempt: {frame}"
+        );
+    }
+    let snapshot = tracer.stats().snapshot();
+    assert!(snapshot.by_agent.is_empty());
+    assert_eq!(snapshot.outside_agent.llm_calls, 1);
+}
+
+#[tokio::test]
+async fn agent_tool_loop_skill_attributes_every_turn() {
+    let skill_dir = create_llm_skill("loopy", &["Bash"]);
+    let bash_tool_call = ToolCallRequest {
+        id: "call_1".to_string(),
+        name: "bash_exec".to_string(),
+        arguments: serde_json::json!({"command": "echo hi"}),
+    };
+    let mock = MockProvider::new("mock")
+        .with_responses_sequence(vec![
+            String::new(),
+            String::new(),
+            "final answer".to_string(),
+        ])
+        .with_tool_call_sequence(vec![vec![bash_tool_call.clone()], vec![bash_tool_call]]);
+    let providers = mock_registry(mock);
+    let skill_executor = Arc::new(SkillExecutor::new(
+        providers.clone(),
+        registry_for_dir(&skill_dir),
+    ));
+    let tracer = Tracer::with_capture();
+    let runtime = build_agent_system(
+        r#"
+use
+  skill.loopy.invoke
+
+agent worker
+  on start
+    result = skill.loopy.invoke("go")
+    say result
+
+system s
+  use
+    w: worker
+"#,
+        providers,
+        skill_executor,
+        &tracer,
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system should finish")
+        .expect("system should succeed");
+
+    let frames = llm_frames(&tracer);
+    let requests = frames
+        .iter()
+        .filter(|(name, _)| name == "llm_request")
+        .count();
+    let responses = frames
+        .iter()
+        .filter(|(name, _)| name == "llm_response")
+        .count();
+    assert_eq!(requests, 3, "two tool turns plus the final turn");
+    assert_eq!(responses, 3);
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 1);
+    let agent = &snapshot.by_agent[0];
+    for (name, frame) in &frames {
+        assert_eq!(
+            frame["instance_id"],
+            agent.identity.instance_id.to_string(),
+            "{name} must carry the agent identity on every tool-loop turn: {frame}"
+        );
+        assert_eq!(frame["attempt"], agent.identity.attempt);
+    }
+    assert_eq!(agent.bucket.llm_calls, 3);
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
 }
