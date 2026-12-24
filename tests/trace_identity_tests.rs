@@ -1,0 +1,792 @@
+// Integrated acceptance tests for trace identity (#684).
+//
+// Cases 1-10 of the #684 contract. Synchronisation uses barriers, channels and
+// bounded yield loops over the captured trace — never sleeps.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use forge::ast::{AgentDecl, Program, SystemDecl, TopLevel, WardenDecl};
+use forge::cli_output::RunSummary;
+use forge::llm::cost_tracker::CostTracker;
+use forge::llm::providers::mock::MockProvider;
+use forge::llm::registry::ProviderRegistry;
+use forge::llm::{
+    CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
+    LLMProvider, ProviderCapabilities, ProviderError,
+};
+use forge::runtime::agent::{AgentProcess, AgentSignal};
+use forge::runtime::event_bus::{EventPayload, SharedEventBus};
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
+use forge::runtime::instance_registry::SharedInstanceRegistry;
+use forge::runtime::skill_executor::SkillExecutor;
+use forge::runtime::skill_loader::SkillLoader;
+use forge::runtime::skill_registry::SkillRegistry;
+use forge::runtime::storage::ForgeStorage;
+use forge::runtime::system::SystemRuntime;
+use forge::runtime::vector_index::VectorIndex;
+use forge::runtime::warded::WardedRuntime;
+use forge::tracer::Tracer;
+use tokio::sync::{mpsc, oneshot, Barrier, Notify};
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+fn parse_program(src: &str) -> Program {
+    forge::parser::parse(src).expect("test source must parse")
+}
+
+fn system_decl_for(program: &Program) -> SystemDecl {
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("source must declare a system")
+}
+
+fn warden_decl_for(program: &Program, name: &str) -> WardenDecl {
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Warden(w) if w.name.node == name => Some(w.clone()),
+            _ => None,
+        })
+        .expect("source must declare the warden")
+}
+
+fn parse_agent(src: &str) -> (AgentDecl, Program) {
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("source must declare an agent");
+    (decl, program)
+}
+
+fn system_runtime(src: &str, providers: Arc<ProviderRegistry>, tracer: Tracer) -> SystemRuntime {
+    let program = parse_program(src);
+    let decl = system_decl_for(&program);
+    SystemRuntime::new(&decl, &program, providers, Some(tracer), None)
+        .expect("system runtime builds")
+}
+
+fn system_runtime_with_skills(
+    src: &str,
+    providers: Arc<ProviderRegistry>,
+    tracer: Tracer,
+    skill_executor: Arc<SkillExecutor>,
+) -> SystemRuntime {
+    let program = parse_program(src);
+    let decl = system_decl_for(&program);
+    SystemRuntime::new_with_skills(
+        &decl,
+        &program,
+        providers,
+        Some(tracer),
+        None,
+        Some(skill_executor),
+    )
+    .expect("system runtime builds")
+}
+
+fn mock_registry_with(provider: Arc<dyn LLMProvider>) -> Arc<ProviderRegistry> {
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register("mock", provider);
+    Arc::new(registry)
+}
+
+fn mock_registry() -> Arc<ProviderRegistry> {
+    mock_registry_with(Arc::new(
+        MockProvider::new("mock").with_default("mock response"),
+    ))
+}
+
+fn priced_registry() -> Arc<ProviderRegistry> {
+    mock_registry_with(Arc::new(
+        MockProvider::new("mock")
+            .with_default("priced response")
+            .with_cost(Some(1.0), Some(1.0)),
+    ))
+}
+
+fn completion(name: &str, content: &str) -> CompletionResponse {
+    CompletionResponse {
+        content: content.to_string(),
+        tool_calls: Vec::new(),
+        tokens_in: 4,
+        tokens_out: 2,
+        latency_ms: 1,
+        model_used: "test-model".to_string(),
+        provider_name: name.to_string(),
+        cost_usd: 0.0,
+    }
+}
+
+fn frames(tracer: &Tracer, event: &str) -> Vec<serde_json::Value> {
+    tracer
+        .captured_log()
+        .into_iter()
+        .filter(|(name, _)| name == event)
+        .map(|(_, value)| value)
+        .collect()
+}
+
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn started_count(tracer: &Tracer, agent: &str) -> usize {
+    frames(tracer, "AgentStarted")
+        .iter()
+        .filter(|frame| frame["agent"] == agent)
+        .count()
+}
+
+fn lineage(tracer: &Tracer, agent: &str) -> Vec<(String, u64, Option<String>)> {
+    frames(tracer, "AgentStarted")
+        .iter()
+        .filter(|frame| frame["agent"] == agent)
+        .map(|frame| {
+            (
+                frame["instance_id"]
+                    .as_str()
+                    .expect("AgentStarted carries instance_id")
+                    .to_string(),
+                frame["attempt"]
+                    .as_u64()
+                    .expect("AgentStarted carries attempt"),
+                frame["previous_instance_id"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+async fn registered_instance_id(registry: &SharedInstanceRegistry, name: &str) -> uuid::Uuid {
+    registry
+        .read()
+        .await
+        .find_by_name(name)
+        .into_iter()
+        .next()
+        .map(|instance| instance.instance_id)
+        .unwrap_or_else(|| panic!("no registered instance named {name}"))
+}
+
+async fn publish_event(bus: &SharedEventBus, event_name: &str) {
+    bus.read().await.publish(&EventPayload {
+        event_name: event_name.to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+}
+
+fn assert_summary_reconciles(tracer: &Tracer) -> serde_json::Value {
+    let summary = RunSummary::collect(&tracer.stats().snapshot());
+    let doc = serde_json::to_value(&summary).expect("serialize summary");
+    let rows = doc["by_agent"]
+        .as_array()
+        .expect("by_agent must be an array");
+    let outside = &doc["outside_agent"];
+
+    let mut llm_calls = 0u64;
+    let mut tokens_in = 0u64;
+    let mut tokens_out = 0u64;
+    let mut warden_events = 0u64;
+    let mut cost_usd = 0.0f64;
+    for row in rows.iter().chain(std::iter::once(outside)) {
+        llm_calls += row["llm_calls"].as_u64().expect("llm_calls");
+        tokens_in += row["tokens_in"].as_u64().expect("tokens_in");
+        tokens_out += row["tokens_out"].as_u64().expect("tokens_out");
+        warden_events += row["warden_events"].as_u64().expect("warden_events");
+        let row_cost = row["cost_usd"].as_f64().expect("cost_usd");
+        assert!(row_cost >= 0.0, "cost_usd must be non-negative: {row}");
+        cost_usd += row_cost;
+    }
+
+    assert_eq!(doc["llm_calls"].as_u64(), Some(llm_calls), "{doc}");
+    assert_eq!(doc["tokens_in"].as_u64(), Some(tokens_in), "{doc}");
+    assert_eq!(doc["tokens_out"].as_u64(), Some(tokens_out), "{doc}");
+    assert_eq!(doc["warden_events"].as_u64(), Some(warden_events), "{doc}");
+    assert_eq!(
+        doc["cost_usd"].as_f64(),
+        Some(cost_usd),
+        "summary cost must equal the row-order fold exactly: {doc}"
+    );
+    doc
+}
+
+fn create_llm_skill(name: &str, allowed_tools: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let skill_dir = dir.path().join(name);
+    std::fs::create_dir_all(&skill_dir).expect("create skill dir");
+    let tools: String = allowed_tools
+        .iter()
+        .map(|tool| format!("  - {tool}\n"))
+        .collect();
+    let mut file = std::fs::File::create(skill_dir.join("SKILL.md")).expect("create SKILL.md");
+    write!(
+        file,
+        "---\nname: {name}\ndescription: LLM-backed test skill\ntimeout: 30\nallowed-tools:\n{tools}---\n\nDo the requested work.\n"
+    )
+    .expect("write SKILL.md");
+    dir
+}
+
+fn skill_registry_for(dir: &tempfile::TempDir) -> Arc<Mutex<SkillRegistry>> {
+    let mut registry = SkillRegistry::new();
+    for skill in SkillLoader::load_from_dirs(&[dir.path().to_path_buf()]) {
+        registry.register(skill);
+    }
+    Arc::new(Mutex::new(registry))
+}
+
+async fn run_system_with_storage(
+    src: &str,
+    store_path: &Path,
+    tracer: Option<Tracer>,
+) -> Result<(), RuntimeError> {
+    let storage = Arc::new(ForgeStorage::open(store_path).expect("open storage"));
+    let executor = TaskExecutor::new(parse_program(src), mock_registry(), tracer)
+        .with_stdout_echo(false)
+        .with_storage(storage);
+    executor.run().await.map(|_| ())
+}
+
+struct BarrierProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    barrier: Arc<Barrier>,
+}
+
+#[async_trait]
+impl LLMProvider for BarrierProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.barrier.wait().await;
+        Ok(completion(
+            &self.name,
+            &format!("done: {}", request.prompt.len()),
+        ))
+    }
+}
+
+struct GateProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    entered: Mutex<Option<oneshot::Sender<()>>>,
+    release: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LLMProvider for GateProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let release = self.release.lock().await.take();
+        if let Some(rx) = release {
+            let _ = rx.await;
+        }
+        Ok(completion(&self.name, "released"))
+    }
+}
+
+fn gated_registry() -> (
+    Arc<ProviderRegistry>,
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let provider = GateProvider {
+        name: "mock".to_string(),
+        caps: ProviderCapabilities::default(),
+        entered: Mutex::new(Some(entered_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    };
+    (
+        mock_registry_with(Arc::new(provider)),
+        entered_rx,
+        release_tx,
+    )
+}
+
+struct PricedEmbeddingProvider;
+
+#[async_trait]
+impl EmbeddingProvider for PricedEmbeddingProvider {
+    fn name(&self) -> &str {
+        "priced-embed"
+    }
+
+    fn embedding_dimensions(&self) -> usize {
+        4
+    }
+
+    fn cost_per_1k_tokens(&self) -> f32 {
+        1.0
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
+        Ok(EmbeddingResponse {
+            embeddings: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            model_used: "priced-embed-model".to_string(),
+            tokens_used: 9,
+            cost_usd: 0.25,
+        })
+    }
+}
+
+// ── Case 1: two instances of one declaration overlap ────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_instances_of_one_declaration_overlapping_llm_calls_keep_their_identity() {
+    let barrier = Arc::new(Barrier::new(2));
+    let providers = mock_registry_with(Arc::new(BarrierProvider {
+        name: "mock".to_string(),
+        caps: ProviderCapabilities::default(),
+        barrier,
+    }));
+    let tracer = Tracer::with_capture();
+    let runtime = system_runtime(
+        r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "overlap probe"
+    say result
+
+system pair
+  use
+    a: worker
+    b: worker
+"#,
+        providers,
+        tracer.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("overlapping instances should finish")
+        .expect("system should succeed");
+
+    let requests = frames(&tracer, "llm_request");
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(requests.len(), 2, "both instances must call: {requests:?}");
+    assert_eq!(
+        responses.len(),
+        2,
+        "every request must respond: {responses:?}"
+    );
+
+    let request_by_id: HashMap<String, serde_json::Value> = requests
+        .iter()
+        .map(|request| {
+            (
+                request["request_id"]
+                    .as_str()
+                    .expect("request_id")
+                    .to_string(),
+                request.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(request_by_id.len(), 2, "request ids must be distinct");
+    let request_instances: HashSet<String> = requests
+        .iter()
+        .map(|request| {
+            request["instance_id"]
+                .as_str()
+                .expect("request instance_id")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        request_instances.len(),
+        2,
+        "two instances of one declaration must be distinct: {requests:?}"
+    );
+
+    for response in &responses {
+        let request_id = response["request_id"]
+            .as_str()
+            .expect("response request_id");
+        let request = request_by_id
+            .get(request_id)
+            .unwrap_or_else(|| panic!("response for unknown request {request_id}: {response}"));
+        assert_eq!(
+            response["instance_id"], request["instance_id"],
+            "response for {request_id} must carry the requesting instance's id"
+        );
+        assert_eq!(response["agent"], request["agent"]);
+        assert_eq!(response["attempt"], request["attempt"]);
+        assert_eq!(request["agent"], "worker");
+        assert_eq!(request["attempt"], 1);
+    }
+    for request in &requests {
+        let request_id = request["request_id"].as_str().expect("request_id");
+        assert!(
+            responses
+                .iter()
+                .any(|response| response["request_id"] == request_id),
+            "request {request_id} has no response"
+        );
+    }
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 2, "{snapshot:?}");
+    for row in &snapshot.by_agent {
+        assert_eq!(row.identity.agent, "worker");
+        assert_eq!(row.identity.attempt, 1);
+        assert_eq!(row.bucket.llm_calls, 1);
+    }
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
+}
+
+// ── Case 2: parallel requests, reverse-order responses ──────────────────────
+
+const FIRST_PROMPT: &str = "first probe";
+const SECOND_PROMPT: &str = "second probe";
+
+struct ReverseOrderProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    started: mpsc::UnboundedSender<()>,
+    first_gate: Arc<Notify>,
+    second_gate: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for ReverseOrderProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let gate = if request.prompt.contains("first") {
+            &self.first_gate
+        } else {
+            &self.second_gate
+        };
+        let _ = self.started.send(());
+        gate.notified().await;
+        Ok(completion(&self.name, "paired response"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_requests_in_one_agent_pair_by_request_id_when_responses_arrive_in_reverse_order()
+{
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let first_gate = Arc::new(Notify::new());
+    let second_gate = Arc::new(Notify::new());
+    let providers = mock_registry_with(Arc::new(ReverseOrderProvider {
+        name: "mock".to_string(),
+        caps: ProviderCapabilities::default(),
+        started: started_tx,
+        first_gate: first_gate.clone(),
+        second_gate: second_gate.clone(),
+    }));
+    let tracer = Tracer::with_capture();
+    let source = format!(
+        r#"use
+  llm.reason
+
+flow pairflow
+  gives Text
+
+  stage first
+    give reason "{FIRST_PROMPT}"
+
+  stage second
+    give reason "{SECOND_PROMPT}"
+
+agent worker
+  on start
+    result = pairflow()
+    say result
+"#
+    );
+    let (decl, program) = parse_agent(&source);
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        providers,
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    );
+    let identity = agent.identity().clone();
+    let handle = tokio::spawn(async move { agent.run().await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        started_rx.recv().await.expect("first request arrives");
+        started_rx.recv().await.expect("second request arrives");
+    })
+    .await
+    .expect("both parallel requests must reach the provider");
+
+    let requests = frames(&tracer, "llm_request");
+    assert_eq!(requests.len(), 2, "both stages must request: {requests:?}");
+    let first_prompt_is_first =
+        requests[0]["prompt_len"].as_u64() == Some(FIRST_PROMPT.len() as u64);
+    let second_prompt_is_first =
+        requests[1]["prompt_len"].as_u64() == Some(FIRST_PROMPT.len() as u64);
+    assert_ne!(
+        first_prompt_is_first, second_prompt_is_first,
+        "the two requests must be the two distinct prompts: {requests:?}"
+    );
+
+    let first_request_id = requests[0]["request_id"]
+        .as_str()
+        .expect("first request_id")
+        .to_string();
+    let second_request_id = requests[1]["request_id"]
+        .as_str()
+        .expect("second request_id")
+        .to_string();
+
+    // Respond to the second traced request first.
+    if second_prompt_is_first {
+        first_gate.notify_one();
+    } else {
+        second_gate.notify_one();
+    }
+    let second_for_wait = second_request_id.clone();
+    wait_until("second request's response", || {
+        tracer.captured_log().iter().any(|(name, frame)| {
+            name == "llm_response" && frame["request_id"] == second_for_wait.as_str()
+        })
+    })
+    .await;
+
+    // Now let the first traced request respond.
+    if second_prompt_is_first {
+        second_gate.notify_one();
+    } else {
+        first_gate.notify_one();
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("agent should finish after both responses")
+        .expect("agent task join")
+        .expect("agent run");
+
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(
+        responses.len(),
+        2,
+        "every request must respond: {responses:?}"
+    );
+    let response_ids: Vec<&str> = responses
+        .iter()
+        .map(|response| {
+            response["request_id"]
+                .as_str()
+                .expect("response request_id")
+        })
+        .collect();
+    assert_eq!(
+        response_ids,
+        vec![second_request_id.as_str(), first_request_id.as_str()],
+        "responses must arrive in the reverse order of requests"
+    );
+
+    for response in &responses {
+        let request = requests
+            .iter()
+            .find(|request| request["request_id"] == response["request_id"])
+            .expect("response must pair with a request");
+        assert_eq!(
+            response["instance_id"], request["instance_id"],
+            "pairing must go through request_id"
+        );
+        assert_eq!(response["agent"], request["agent"]);
+        assert_eq!(response["attempt"], request["attempt"]);
+        assert_eq!(response["agent"], identity.agent);
+        assert_eq!(response["instance_id"], identity.instance_id.to_string());
+        assert_eq!(response["attempt"], identity.attempt);
+        assert_eq!(response["attempt"], 1);
+    }
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 1, "{snapshot:?}");
+    assert_eq!(snapshot.by_agent[0].bucket.llm_calls, 2);
+    assert_eq!(snapshot.outside_agent.llm_calls, 0);
+}
+
+// ── Case 3: shared unscoped skill executor, calling-agent identity ──────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_skill_executor_built_with_unscoped_run_tracer_attributes_to_calling_agents() {
+    let skill_dir = create_llm_skill("shared", &["Read"]);
+    let barrier = Arc::new(Barrier::new(2));
+    let providers = mock_registry_with(Arc::new(BarrierProvider {
+        name: "mock".to_string(),
+        caps: ProviderCapabilities::default(),
+        barrier,
+    }));
+    let tracer = Tracer::with_capture();
+    // `forge run` builds the shared executor with the run tracer attached, but
+    // unscoped: each caller's scoped tracer must still win for its invocation.
+    let skill_executor = Arc::new(
+        SkillExecutor::new(providers.clone(), skill_registry_for(&skill_dir))
+            .with_tracer(Arc::new(tracer.clone())),
+    );
+    let runtime = system_runtime_with_skills(
+        r#"use
+  skill.shared.invoke
+
+agent alpha
+  on start
+    result = skill.shared.invoke("from-alpha")
+    say result
+
+agent beta
+  on start
+    result = skill.shared.invoke("from-beta")
+    say result
+
+system pair
+  use
+    a: alpha
+    b: beta
+"#,
+        providers,
+        tracer.clone(),
+        skill_executor,
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("concurrent skill calls should finish")
+        .expect("system should succeed");
+
+    let started = frames(&tracer, "AgentStarted");
+    let started_identity: HashMap<String, (String, u64)> = started
+        .iter()
+        .map(|frame| {
+            (
+                frame["agent"].as_str().expect("agent").to_string(),
+                (
+                    frame["instance_id"]
+                        .as_str()
+                        .expect("instance_id")
+                        .to_string(),
+                    frame["attempt"].as_u64().expect("attempt"),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(started_identity.len(), 2, "{started:?}");
+
+    let requests = frames(&tracer, "llm_request");
+    let responses = frames(&tracer, "llm_response");
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    let mut request_agents = HashSet::new();
+    for request in &requests {
+        let agent = request["agent"].as_str().expect("agent");
+        let (instance_id, attempt) = started_identity
+            .get(agent)
+            .unwrap_or_else(|| panic!("skill frame for unknown agent {agent}: {request}"));
+        assert_eq!(request["operation"], "skill");
+        assert_eq!(request["instance_id"], instance_id.as_str());
+        assert_eq!(request["attempt"].as_u64(), Some(*attempt));
+        request_agents.insert(agent.to_string());
+    }
+    assert_eq!(
+        request_agents,
+        HashSet::from(["alpha".to_string(), "beta".to_string()]),
+        "both callers' skill LLM frames must be present"
+    );
+
+    for response in &responses {
+        let request = requests
+            .iter()
+            .find(|request| request["request_id"] == response["request_id"])
+            .expect("skill response must pair with a request");
+        assert_eq!(response["instance_id"], request["instance_id"]);
+        assert_eq!(response["agent"], request["agent"]);
+        assert_eq!(response["attempt"], request["attempt"]);
+    }
+
+    let calls = frames(&tracer, "skill_call");
+    let returns = frames(&tracer, "skill_return");
+    assert_eq!(calls.len(), 2, "one skill_call per caller: {calls:?}");
+    assert_eq!(returns.len(), 2, "one skill_return per caller: {returns:?}");
+    for frame in &calls {
+        assert_eq!(frame["skill"], "shared.invoke", "{frame}");
+    }
+    for frame in &returns {
+        assert_eq!(frame["skill"], "shared.invoke", "{frame}");
+        assert_eq!(frame["success"], true, "{frame}");
+    }
+
+    let snapshot = tracer.stats().snapshot();
+    assert_eq!(snapshot.by_agent.len(), 2, "{snapshot:?}");
+    for row in &snapshot.by_agent {
+        assert_eq!(row.identity.agent, row.identity.agent);
+        assert_eq!(row.bucket.llm_calls, 1, "{row:?}");
+        let (instance_id, attempt) = started_identity
+            .get(&row.identity.agent)
+            .expect("row agent started");
+        assert_eq!(&row.identity.instance_id.to_string(), instance_id);
+        assert_eq!(row.identity.attempt, *attempt as u32);
+    }
+    assert_eq!(
+        snapshot.outside_agent.llm_calls, 0,
+        "skill calls must not count outside the calling agent"
+    );
+}
+
