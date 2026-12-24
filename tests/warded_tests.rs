@@ -16,7 +16,8 @@ use forge::llm::{
 use forge::runtime::agent::{AgentProcess, AgentSignal, TurnRecord};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::instance_registry::InstanceRegistry;
-use forge::runtime::warded::WardedRuntime;
+use forge::runtime::task_owner::RunOwner;
+use forge::runtime::warded::{AgentBlueprint, WardedRuntime};
 use forge::runtime::warden::*;
 use forge::tracer::AgentIdentity;
 
@@ -2825,4 +2826,108 @@ async fn a_restart_counts_its_warden_event_on_the_failing_instance() {
         "an intervention was counted outside an agent: {snapshot:?}"
     );
     assert_eq!(snapshot.total().warden_events, 1, "{snapshot:?}");
+}
+
+/// A refused spawn leaves no lineage entry: the next admitted instance is still
+/// a first attempt and names no predecessor that never started (#680 review).
+#[tokio::test]
+async fn a_refused_spawn_does_not_advance_the_lineage() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(ping_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    let sealed = RunOwner::new();
+    sealed.seal();
+    runtime.set_run_owner(sealed);
+    runtime
+        .spawn_all()
+        .await
+        .expect_err("a sealed run owner must refuse the spawn");
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        0,
+        "the refused spawn started an instance"
+    );
+
+    runtime.set_run_owner(RunOwner::new());
+    runtime.spawn_all().await.unwrap();
+    wait_for_started(&tracer, "worker", 1).await;
+
+    let lineage = lineage(&tracer, "worker");
+    assert_eq!(lineage.len(), 1, "{lineage:?}");
+    assert_eq!(
+        lineage[0].1, 1,
+        "the refused spawn advanced the lineage: {lineage:?}"
+    );
+    assert_eq!(
+        lineage[0].2, None,
+        "the first admitted instance names a predecessor that never started: {lineage:?}"
+    );
+}
+
+/// A released name starts a fresh lineage: adopted again, its next spawn is a
+/// first attempt that names no instance from before the release (#680 review).
+#[tokio::test]
+async fn a_released_name_starts_a_new_lineage_when_adopted_again() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    wait_for_started(&tracer, "worker", 1).await;
+
+    runtime.release("worker");
+    runtime.adopt(
+        "worker",
+        AgentBlueprint {
+            decl: crashing_agent("worker"),
+            states: None,
+            program: program.clone(),
+            registry: mock_registry(),
+            tracer: Some(tracer.clone()),
+            skill_executor: None,
+            shared_knowledge_store: None,
+        },
+    );
+
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&tracer, "worker", 2).await;
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor task join")
+        .expect("the supervisor returned an error");
+
+    let lineage = lineage(&tracer, "worker");
+    assert_eq!(lineage.len(), 2, "{lineage:?}");
+    assert_ne!(
+        lineage[0].0, lineage[1].0,
+        "the restart reused the first instance id"
+    );
+    assert_eq!(
+        lineage[1].1, 1,
+        "a re-adopted name continued the lineage release should have cleared: {lineage:?}"
+    );
+    assert_eq!(
+        lineage[1].2, None,
+        "a re-adopted name names a predecessor from before the release: {lineage:?}"
+    );
 }

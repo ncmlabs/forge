@@ -384,14 +384,17 @@ impl WardedRuntime {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
 
+        // Candidate identity for this spawn: it enters the lineage only once the
+        // instance is admitted into supervision, with `self.agents` (both
+        // branches below), so a refused or cancelled spawn leaves no
+        // predecessor that never started (#680 review).
         let identity = match self.lineage.get(name) {
             Some(previous) => AgentIdentity::replacement_of(previous),
             None => AgentIdentity::new(name),
         };
-        self.lineage.insert(name.to_string(), identity.clone());
 
         let mut process = AgentProcess::new_with_identity(
-            identity,
+            identity.clone(),
             blueprint.decl.clone(),
             blueprint.states.as_ref(),
             blueprint.registry.clone(),
@@ -454,6 +457,7 @@ impl WardedRuntime {
             };
             drop(bus_guard);
             drop(registry);
+            self.lineage.insert(name.to_string(), identity);
             self.agents.insert(
                 name.to_string(),
                 ManagedAgent {
@@ -479,6 +483,7 @@ impl WardedRuntime {
 
         let handle = tokio::spawn(async move { process.run().await });
 
+        self.lineage.insert(name.to_string(), identity);
         self.agents.insert(
             name.to_string(),
             ManagedAgent {
@@ -991,6 +996,10 @@ impl WardedRuntime {
     pub fn release(&mut self, name: &str) {
         self.warden.release(name);
         self.blueprints.remove(name);
+        // The next spawn of this name is a fresh first instance (#680 review):
+        // a released name can be adopted again later, and a replacement must
+        // name an instance that actually preceded it.
+        self.lineage.remove(name);
     }
 
     /// Wire a shared knowledge store into all blueprints that declare knowledge.
