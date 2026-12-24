@@ -173,9 +173,8 @@ impl Envelope {
     }
 }
 
-/// End-of-run economics and trust signals (#479), built from the run's cost
-/// trace snapshot: `data.summary` in JSON mode, one
-/// stderr line in human mode.
+/// End-of-run economics and trust signals (#479), built from the run's trace
+/// snapshot: `data.summary` in JSON mode, one stderr line in human mode.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
     pub llm_calls: u64,

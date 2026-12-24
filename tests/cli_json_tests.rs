@@ -455,10 +455,11 @@ fn run_json_summary_zero_llm_agent_has_zero_rows() {
     }
     assert_eq!(outside["cost_usd"], 0.0, "{doc}");
     assert!(outside["confidence"].is_null(), "{doc}");
-    for row in summary["by_agent"]
+    let rows = summary["by_agent"]
         .as_array()
-        .expect("by_agent must be an array")
-    {
+        .expect("by_agent must be an array");
+    assert_eq!(rows.len(), 1, "one spawned zero-call agent row: {doc}");
+    for row in rows {
         for key in ["llm_calls", "tokens_in", "tokens_out", "warden_events"] {
             assert_eq!(row[key], 0, "zero-call agent row.{key}: {doc}");
         }

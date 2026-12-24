@@ -2287,12 +2287,15 @@ async fn run_program(
     let session_mgr =
         forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
-    let mut executor =
-        forge::runtime::executor::TaskExecutor::new(program, Arc::clone(&providers), Some(tracer))
-            .with_config(config_clone)
-            .with_command_manager(cmd_mgr)
-            .with_stdout_echo(!out.json)
-            .with_cost_tracker(cost_tracker.clone());
+    let mut executor = forge::runtime::executor::TaskExecutor::new(
+        program,
+        Arc::clone(&providers),
+        Some(tracer.clone()),
+    )
+    .with_config(config_clone)
+    .with_command_manager(cmd_mgr)
+    .with_stdout_echo(!out.json)
+    .with_cost_tracker(cost_tracker.clone());
     if let Some(storage) = run_storage {
         executor = executor.with_storage(storage);
     }
@@ -2314,11 +2317,7 @@ async fn run_program(
             if !out.json {
                 eprintln!("runtime error: {}", e);
             }
-            let summary = run_summary(
-                executor
-                    .tracer()
-                    .expect("run executor always carries a tracer"),
-            );
+            let summary = run_summary(&tracer);
             summary.report(out);
             let env =
                 run_error_envelope(command, &fname, executor.outputs(), e.to_string(), &summary)
@@ -2345,11 +2344,7 @@ async fn run_program(
     }
 
     let output = executor.outputs();
-    let summary = run_summary(
-        executor
-            .tracer()
-            .expect("run executor always carries a tracer"),
-    );
+    let summary = run_summary(&tracer);
     summary.report(out);
     let env = run_envelope(command, &fname, output, cached_result, &summary)
         .with_warnings(warnings.clone());
@@ -2489,7 +2484,7 @@ async fn run_manifest(
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
-        Some(tracer),
+        Some(tracer.clone()),
     )
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
@@ -2516,11 +2511,7 @@ async fn run_manifest(
             if !out.json {
                 eprintln!("runtime error: {}", e);
             }
-            let summary = run_summary(
-                executor
-                    .tracer()
-                    .expect("run executor always carries a tracer"),
-            );
+            let summary = run_summary(&tracer);
             summary.report(out);
             let env =
                 run_error_envelope(command, &fname, executor.outputs(), e.to_string(), &summary)
@@ -2529,11 +2520,7 @@ async fn run_manifest(
         }
     }
 
-    let summary = run_summary(
-        executor
-            .tracer()
-            .expect("run executor always carries a tracer"),
-    );
+    let summary = run_summary(&tracer);
     summary.report(out);
     let env = run_envelope(command, &fname, executor.outputs(), cached_result, &summary)
         .with_warnings(warnings.clone());

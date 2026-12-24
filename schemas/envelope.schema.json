@@ -200,7 +200,7 @@
           }
         },
         "outside_agent": {
-          "description": "Metrics for LLM calls and warden events made outside any agent (for example from `fn main`).",
+          "description": "Metrics for LLM calls and warden events not attributed to an agent instance (for example from `fn main`).",
           "type": "object",
           "required": [
             "llm_calls",
