@@ -221,9 +221,14 @@ fn cors_header(resp: &reqwest::Response, name: &str) -> Option<String> {
 }
 
 /// Records the CORS headers of a preflight and of a simple request, for the
-/// wildcard config and for a configured origin list. tower-http 0.7 relaxed
-/// the `Vary` defaults (tower-rs/tower-http#674), so this test is the
-/// reference for what a bump changes.
+/// wildcard config and for a configured origin list.
+///
+/// tower-http 0.7 relaxed the `Vary` defaults (tower-rs/tower-http#674): `Vary`
+/// now carries only the request headers whose CORS response headers are
+/// actually request-dependent. With `Any` origins/methods/headers nothing is
+/// request-dependent, so the three-header default
+/// (`origin, access-control-request-method, access-control-request-headers`)
+/// that 0.6 always sent is gone; with an origin list only `origin` is sent.
 #[tokio::test]
 async fn cors_headers_for_preflight_and_simple_request() {
     let client = reqwest::Client::new();
@@ -251,10 +256,7 @@ async fn cors_headers_for_preflight_and_simple_request() {
         cors_header(&preflight, "access-control-allow-headers").as_deref(),
         Some("*")
     );
-    assert_eq!(
-        cors_header(&preflight, "vary").as_deref(),
-        Some("origin, access-control-request-method, access-control-request-headers")
-    );
+    assert_eq!(cors_header(&preflight, "vary"), None);
 
     let simple = client
         .get(format!("{base}/hello?name=world"))
@@ -269,10 +271,7 @@ async fn cors_headers_for_preflight_and_simple_request() {
     );
     assert_eq!(cors_header(&simple, "access-control-allow-methods"), None);
     assert_eq!(cors_header(&simple, "access-control-allow-headers"), None);
-    assert_eq!(
-        cors_header(&simple, "vary").as_deref(),
-        Some("origin, access-control-request-method, access-control-request-headers")
-    );
+    assert_eq!(cors_header(&simple, "vary"), None);
 
     // Configured origin list: the request origin is echoed, not `*`.
     let config = ServerConfig {
@@ -295,10 +294,7 @@ async fn cors_headers_for_preflight_and_simple_request() {
         cors_header(&preflight, "access-control-allow-origin").as_deref(),
         Some("http://allowed.example")
     );
-    assert_eq!(
-        cors_header(&preflight, "vary").as_deref(),
-        Some("origin, access-control-request-method, access-control-request-headers")
-    );
+    assert_eq!(cors_header(&preflight, "vary").as_deref(), Some("origin"));
 
     let disallowed = client
         .get(format!("{base}/hello?name=world"))
