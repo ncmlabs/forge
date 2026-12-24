@@ -97,6 +97,9 @@ impl RunStats {
     /// (its `confidence` feeds the spread), and a warden event is an actual
     /// intervention (`ward_action`).
     fn record(&self, event: &str, data: &serde_json::Value, identity: Option<&AgentIdentity>) {
+        if identity.is_none() && !matches!(event, "llm_response" | "ward_action") {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         let bucket = inner.bucket_mut(identity);
         match event {
@@ -1312,8 +1315,10 @@ mod tests {
     fn snapshot_tracks_interleaved_identities_and_folds_total_in_order() {
         let tracer = Tracer::counting();
         let stats = tracer.stats();
-        let alpha_a = AgentIdentity::new("alpha");
-        let alpha_b = AgentIdentity::new("alpha");
+        let mut alpha_a = AgentIdentity::new("alpha");
+        alpha_a.instance_id = Uuid::from_u128(1);
+        let mut alpha_b = AgentIdentity::new("alpha");
+        alpha_b.instance_id = Uuid::from_u128(2);
         let beta = AgentIdentity::new("beta");
         let alpha_a_tracer = tracer.scoped(alpha_a.clone());
         let alpha_b_tracer = tracer.scoped(alpha_b.clone());
@@ -1363,25 +1368,31 @@ mod tests {
             0.75_f32 as f64 + 0.25_f32 as f64
         );
 
-        let mut expected = Bucket::default();
-        for agent in &snapshot.by_agent {
-            expected.llm_calls += agent.bucket.llm_calls;
-            expected.tokens_in += agent.bucket.tokens_in;
-            expected.tokens_out += agent.bucket.tokens_out;
-            expected.cost_usd += agent.bucket.cost_usd;
-            expected
-                .confidences
-                .extend_from_slice(&agent.bucket.confidences);
-            expected.warden_events += agent.bucket.warden_events;
-        }
-        expected.llm_calls += snapshot.outside_agent.llm_calls;
-        expected.tokens_in += snapshot.outside_agent.tokens_in;
-        expected.tokens_out += snapshot.outside_agent.tokens_out;
-        expected.cost_usd += snapshot.outside_agent.cost_usd;
-        expected
-            .confidences
-            .extend_from_slice(&snapshot.outside_agent.confidences);
-        expected.warden_events += snapshot.outside_agent.warden_events;
+        let expected = Bucket {
+            llm_calls: 8,
+            tokens_in: 204,
+            tokens_out: 52,
+            cost_usd: 0.25_f32 as f64
+                + 0.125_f32 as f64
+                + 0.125_f32 as f64
+                + 0.0625_f32 as f64
+                + 0.5_f32 as f64
+                + 1.0_f32 as f64
+                + 0.75_f32 as f64
+                + 0.25_f32 as f64,
+            // Confidences are f32 values widened to f64 in snapshot order.
+            confidences: vec![
+                0.800000011920929,
+                0.8999999761581421,
+                0.699999988079071,
+                0.20000000298023224,
+                0.6000000238418579,
+                0.5,
+                0.4000000059604645,
+                0.30000001192092896,
+            ],
+            warden_events: 0,
+        };
 
         assert_eq!(snapshot.total(), expected);
         assert_eq!(snapshot.total().llm_calls, stats.llm_calls());
@@ -1408,44 +1419,538 @@ mod tests {
 
         let snapshot = stats.snapshot();
         let total = snapshot.total();
-        let mut expected = Bucket::default();
-        for agent in &snapshot.by_agent {
-            expected.llm_calls += agent.bucket.llm_calls;
-            expected.tokens_in += agent.bucket.tokens_in;
-            expected.tokens_out += agent.bucket.tokens_out;
-            expected.cost_usd += agent.bucket.cost_usd;
-            expected
-                .confidences
-                .extend_from_slice(&agent.bucket.confidences);
-            expected.warden_events += agent.bucket.warden_events;
-        }
-        expected.llm_calls += snapshot.outside_agent.llm_calls;
-        expected.tokens_in += snapshot.outside_agent.tokens_in;
-        expected.tokens_out += snapshot.outside_agent.tokens_out;
-        expected.cost_usd += snapshot.outside_agent.cost_usd;
-        expected
-            .confidences
-            .extend_from_slice(&snapshot.outside_agent.confidences);
-        expected.warden_events += snapshot.outside_agent.warden_events;
+        let expected_one = 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64;
+        let expected = Bucket {
+            llm_calls: 1000,
+            tokens_in: 1000,
+            tokens_out: 1000,
+            cost_usd: expected_one + expected_one,
+            confidences: vec![0.5; 1000],
+            warden_events: 0,
+        };
 
         assert_eq!(total, expected);
         assert_eq!(total.llm_calls, 1000);
         assert_eq!(total.tokens_in, 1000);
         assert_eq!(total.tokens_out, 1000);
-        let expected_one = (0..500).fold(0.0_f64, |acc, _| acc + 0.0001_f32 as f64);
         assert_eq!(bucket_for(&snapshot, &first).cost_usd, expected_one);
         assert_eq!(bucket_for(&snapshot, &second).cost_usd, expected_one);
     }
 
     #[test]
     fn negative_and_nan_charges_do_not_reduce_cost() {
-        let tracer = Tracer::counting();
+        let tracer = Tracer::with_capture();
         let stats = tracer.stats();
         let identity = AgentIdentity::new("alpha");
         let scoped = tracer.scoped(identity.clone());
 
         scoped.llm_response(&response_with_cost(-1.0, 10, 4, 0.5));
         scoped.llm_response(&response_with_cost(f32::NAN, 12, 6, 0.6));
+
+        let log = scoped.captured_log();
+        assert_eq!(log[0].1["cost_usd"].as_f64(), Some(-1.0));
+        assert!(log[1].1["cost_usd"].is_null());
+        assert_eq!(log[1].1["tokens_in"], 12);
+        assert_eq!(log[1].1["tokens_out"], 6);
 
         let snapshot = stats.snapshot();
         let bucket = bucket_for(&snapshot, &identity);
