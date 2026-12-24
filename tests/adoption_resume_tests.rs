@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use forge::ast::{Program, TopLevel};
+use forge::ast::{Program, SystemDecl, TopLevel};
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent::AgentProcess;
@@ -14,6 +14,7 @@ use forge::runtime::event_bus::{EventBus, EventPayload};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::storage::ForgeStorage;
+use forge::runtime::system::SystemRuntime;
 use forge::runtime::warded::{AgentBlueprint, WardedRuntime};
 use forge::tracer::Tracer;
 
@@ -37,6 +38,17 @@ fn warden_decl_for(program: &Program, name: &str) -> forge::ast::WardenDecl {
             _ => None,
         })
         .expect("warden decl")
+}
+
+fn system_decl_for(program: &Program) -> SystemDecl {
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("system decl")
 }
 
 async fn run_with_storage(
@@ -394,6 +406,72 @@ async fn terminal_lifecycle_state_survives_restore() {
             .iter()
             .any(|line| line == "restored lifecycle=closed count=1"),
         "terminal lifecycle state must survive restore, got {outputs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_spawn_of_restored_agent_traces_no_restore_or_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let (result, _) = run_with_storage(TERMINAL_RUN1, &store_path, None).await;
+    result.expect("run 1 should persist state");
+
+    // A normal start still traces the restore once and creates one row.
+    let normal = Tracer::with_capture();
+    let (result, outputs) =
+        run_with_storage(TERMINAL_RUN2, &store_path, Some(normal.clone())).await;
+    result.expect("normal resume should succeed");
+    assert!(
+        outputs
+            .iter()
+            .any(|line| line == "restored lifecycle=closed count=1"),
+        "normal resume must restore state, got {outputs:?}"
+    );
+    assert_eq!(
+        restored_events(&normal).len(),
+        1,
+        "a normal start must trace agent_state_restored once"
+    );
+    assert_eq!(
+        normal.stats().snapshot().by_agent.len(),
+        1,
+        "a normal start must create the worker's summary row"
+    );
+
+    // A refused spawn never runs: neither the restore frame nor its row exists.
+    let program = parse_program(TERMINAL_RUN2);
+    let decl = system_decl_for(&program);
+    let storage = Arc::new(ForgeStorage::open(&store_path).expect("open storage"));
+    let refused = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &decl,
+        &program,
+        mock_providers(),
+        Some(refused.clone()),
+        None,
+    )
+    .expect("system runtime builds")
+    .with_shared_storage(storage);
+    let owner = runtime.run_owner().clone();
+    owner.seal();
+
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), runtime.start())
+        .await
+        .expect("a refused start must return")
+        .expect_err("a stopped owner must refuse the spawn");
+    assert!(
+        err.to_string().contains("spawn refused"),
+        "expected the stopped-run refusal, got {err:?}"
+    );
+    assert!(
+        restored_events(&refused).is_empty(),
+        "a refused spawn traced a restore: {:?}",
+        restored_events(&refused)
+    );
+    assert!(
+        refused.stats().snapshot().by_agent.is_empty(),
+        "a refused spawn left a by_agent row: {:?}",
+        refused.stats().snapshot().by_agent
     );
 }
 

@@ -468,6 +468,12 @@ pub struct AgentProcess {
     /// Storage read/parse failure recorded at construction (#601); `run()`
     /// returns it instead of silently starting fresh.
     startup_error: Option<RuntimeError>,
+    /// Memory keys and lifecycle state restored from storage at construction
+    /// (#601); `run()` traces them immediately before `AgentStarted` so a
+    /// refused spawn leaves no restore event or summary row.
+    restored_memory_keys: Vec<String>,
+    restored_lifecycle: Option<String>,
+    state_restore_traced: bool,
     /// Live identity held in shared storage while this agent is alive (#601).
     live_claim: Option<LiveStateClaim>,
     /// Run owner that tracks blocking cleanup work for this agent (#613, #637).
@@ -605,17 +611,6 @@ impl AgentProcess {
             }
             sm
         });
-        if startup_error.is_none()
-            && (!memory_restored_keys.is_empty() || lifecycle_restored.is_some())
-        {
-            if let Some(t) = tracer.as_ref() {
-                t.agent_state_restored(
-                    &decl.name.node,
-                    &memory_restored_keys,
-                    lifecycle_restored.as_deref(),
-                );
-            }
-        }
         let timer_manager = TimerManager::new(&decl.timers);
         let stuck_threshold = decl
             .stuck_policy
@@ -738,6 +733,9 @@ impl AgentProcess {
             shared_output: None,
             start_gate: None,
             startup_error,
+            restored_memory_keys: memory_restored_keys,
+            restored_lifecycle: lifecycle_restored,
+            state_restore_traced: false,
             live_claim: None,
             run_owner: None,
             armed_for_run: false,
@@ -1384,6 +1382,19 @@ impl AgentProcess {
             self.cleanup_resources();
             self.trace_error_exit();
             return Err(spawn_refused());
+        }
+
+        if !self.state_restore_traced
+            && (!self.restored_memory_keys.is_empty() || self.restored_lifecycle.is_some())
+        {
+            if let Some(t) = self.executor.tracer() {
+                t.agent_state_restored(
+                    &self.decl.name.node,
+                    &self.restored_memory_keys,
+                    self.restored_lifecycle.as_deref(),
+                );
+            }
+            self.state_restore_traced = true;
         }
 
         // Emit AgentStarted lifecycle event (issue #255)
