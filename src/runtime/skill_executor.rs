@@ -114,6 +114,20 @@ impl SkillExecutor {
         method: &str,
         args: &HashMap<String, ConfidentValue>,
     ) -> Result<ConfidentValue, SkillError> {
+        self.execute_with_tracer(skill_name, method, args, self.tracer.as_deref())
+            .await
+    }
+
+    /// Execute a skill by name using the caller's tracer for every event of
+    /// this invocation (#682). The shared executor holds no per-caller state,
+    /// so concurrent callers each keep their own tracer (and identity).
+    pub async fn execute_with_tracer(
+        &self,
+        skill_name: &str,
+        method: &str,
+        args: &HashMap<String, ConfidentValue>,
+        tracer: Option<&Tracer>,
+    ) -> Result<ConfidentValue, SkillError> {
         let skill = {
             let registry = self.skill_registry.lock().unwrap();
             registry
@@ -137,15 +151,15 @@ impl SkillExecutor {
             });
         }
 
-        if let Some(ref tracer) = self.tracer {
+        if let Some(tracer) = tracer {
             tracer.skill_call(&format!("{}.{}", skill_name, method));
         }
 
         let start = std::time::Instant::now();
-        let result = self.execute_with_skill(&skill, method, args).await;
+        let result = self.execute_with_skill(&skill, method, args, tracer).await;
         let elapsed = start.elapsed();
 
-        if let Some(ref tracer) = self.tracer {
+        if let Some(tracer) = tracer {
             tracer.skill_return(
                 &format!("{}.{}", skill_name, method),
                 result.is_ok(),
@@ -161,6 +175,7 @@ impl SkillExecutor {
         skill: &LoadedSkill,
         method: &str,
         args: &HashMap<String, ConfidentValue>,
+        tracer: Option<&Tracer>,
     ) -> Result<ConfidentValue, SkillError> {
         if let Some(executor) = skill
             .manifest
@@ -198,6 +213,7 @@ impl SkillExecutor {
                     &system_prompt,
                     &user_prompt,
                     &skill.manifest.default_confidence,
+                    tracer,
                 )
                 .await;
         }
@@ -210,6 +226,7 @@ impl SkillExecutor {
                 &user_prompt,
                 &tools,
                 &skill.manifest.default_confidence,
+                tracer,
             )
             .await
         })
@@ -291,9 +308,10 @@ impl SkillExecutor {
         system: &str,
         user: &str,
         default_confidence: &f32,
+        tracer: Option<&Tracer>,
     ) -> Result<ConfidentValue, SkillError> {
         let request_id = Tracer::new_request_id();
-        if let Some(ref tracer) = self.tracer {
+        if let Some(tracer) = tracer {
             tracer.llm_request(&request_id, "skill", user);
         }
 
@@ -305,7 +323,7 @@ impl SkillExecutor {
             .map_err(Self::map_provider_error)?;
 
         let confidence = response.estimate_confidence().min(*default_confidence);
-        if let Some(ref tracer) = self.tracer {
+        if let Some(tracer) = tracer {
             tracer.llm_response(&LLMResponseInfo {
                 request_id: &request_id,
                 operation: "skill",
@@ -334,12 +352,13 @@ impl SkillExecutor {
         initial_prompt: &str,
         tools: &[ToolDefinition],
         default_confidence: &f32,
+        tracer: Option<&Tracer>,
     ) -> Result<ConfidentValue, SkillError> {
         let mut prompt = initial_prompt.to_string();
 
         for turn in 0..self.max_turns {
             let request_id = Tracer::new_request_id();
-            if let Some(ref tracer) = self.tracer {
+            if let Some(tracer) = tracer {
                 tracer.llm_request(&request_id, "skill_tool", &prompt);
             }
 
@@ -352,7 +371,7 @@ impl SkillExecutor {
                 .await
                 .map_err(Self::map_provider_error)?;
 
-            if let Some(ref tracer) = self.tracer {
+            if let Some(tracer) = tracer {
                 let confidence = response.estimate_confidence().min(*default_confidence);
                 tracer.llm_response(&LLMResponseInfo {
                     request_id: &request_id,
@@ -915,7 +934,7 @@ mod tests {
         .with_cost_tracker(tracker.clone());
 
         executor
-            .simple_completion("system prompt", "user prompt", &1.0)
+            .simple_completion("system prompt", "user prompt", &1.0, None)
             .await
             .expect("mock completion should succeed");
 
@@ -940,7 +959,7 @@ mod tests {
             )),
         );
         executor
-            .simple_completion("system prompt", "user prompt", &1.0)
+            .simple_completion("system prompt", "user prompt", &1.0, None)
             .await
             .expect("mock completion should succeed");
     }
