@@ -329,6 +329,7 @@ impl KnowledgeStore {
         let mut result_parts = Vec::new();
         let mut tokens_used = 0;
         let mut best_score = 0.0_f32;
+        let mut returned: Vec<(usize, f32)> = Vec::new();
 
         for (idx, score) in &scores {
             let entry = &self.entries[*idx];
@@ -346,6 +347,7 @@ impl KnowledgeStore {
             result_parts.push(entry.content.clone());
             tokens_used += separator_cost + entry_tokens;
             best_score = best_score.max(*score);
+            returned.push((*idx, *score));
 
             // Update access metadata
             self.entries[*idx].last_accessed = Utc::now();
@@ -360,13 +362,14 @@ impl KnowledgeStore {
             };
         }
 
-        // Compute confidence from query term coverage in the best-matching document.
+        // Compute confidence from the first entry actually returned: a
+        // higher-scoring entry skipped as too large must not inflate it.
         // Raw TF-IDF scores depend on corpus size and document length, making them
         // poor direct confidence values. Instead, measure what fraction of query terms
-        // actually appear in the best result — this directly answers "how well does
+        // actually appear in the first returned entry — this directly answers "how well does
         // this entry match what was asked?"
         let confidence = if !query_terms.is_empty() {
-            let best_idx = scores[0].0;
+            let best_idx = returned[0].0;
             let best_doc_terms: std::collections::HashSet<String> =
                 tokenize(&self.entries[best_idx].content)
                     .into_iter()
@@ -378,12 +381,13 @@ impl KnowledgeStore {
                 .count();
             let coverage = matched as f32 / query_set.len() as f32;
 
-            // Bonus for score separation: if the best result is clearly better
-            // than the second-best, the match is more decisive
-            let separation_bonus = if scores.len() >= 2 && scores[1].1 > 0.0 {
-                let ratio = scores[0].1 / scores[1].1;
+            // Bonus for score separation: if the first returned entry is
+            // clearly better than the second returned one, the match is more
+            // decisive
+            let separation_bonus = if returned.len() >= 2 && returned[1].1 > 0.0 {
+                let ratio = returned[0].1 / returned[1].1;
                 ((ratio - 1.0) * 0.1).clamp(0.0, 0.15)
-            } else if scores.len() == 1 {
+            } else if returned.len() == 1 {
                 0.1 // single match gets a small bonus
             } else {
                 0.0
@@ -890,13 +894,25 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        // Repeated term gives this oversized entry the best score.
-        store.learn_direct(&"sample ".repeat(1500));
+        // Repeated terms give this oversized entry the best score, and it
+        // covers both query terms — the small entry only covers "sample".
+        store.learn_direct(&"sample zebra ".repeat(1500));
         store.learn_direct("sample tiny");
 
-        let result = store.recall("sample", 2000);
+        let result = store.recall("sample zebra", 2000);
         assert_eq!(format!("{}", result.value), "sample tiny");
-        assert!(result.confidence > 0.0);
+        // Confidence must describe the returned entry only: it must equal
+        // what the small entry alone gives in a store holding only it.
+        let solo_path = tmp
+            .path()
+            .join("solo_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut solo = KnowledgeStore::new(&solo_path, Some(100), None);
+        solo.learn_direct("sample tiny");
+        let solo_result = solo.recall("sample zebra", 2000);
+        assert_eq!(format!("{}", solo_result.value), "sample tiny");
+        assert_eq!(result.confidence, solo_result.confidence);
         let exported = store.export_entries();
         assert_eq!(exported[0].access_count, 0);
         assert_eq!(exported[1].access_count, 1);
