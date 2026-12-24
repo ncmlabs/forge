@@ -786,13 +786,27 @@ impl WardedRuntime {
     /// A wrapped signal survives only when its origin is still the instance
     /// managed under the inner signal's name (#679). Unwrapped signals and
     /// signals whose origin is current pass through unchanged; a signal with
-    /// no subject (shutdown, a nested wrapper) is dropped.
+    /// no subject (shutdown, a nested wrapper) is dropped. Every drop is
+    /// traced, so a signal that never reached a policy is visible (#679).
     fn origin_checked(&self, signal: AgentSignal) -> Option<AgentSignal> {
         let AgentSignal::From { origin, signal } = signal else {
             return Some(signal);
         };
-        let current = self.agents.get(signal.agent_name()?)?;
-        (current.instance_id == origin).then_some(*signal)
+        let agent_name = signal.agent_name();
+        let current = agent_name.and_then(|name| self.agents.get(name));
+        if current.is_some_and(|instance| instance.instance_id == origin) {
+            return Some(*signal);
+        }
+        if let Some(tracer) = self.warden.tracer() {
+            tracer.stale_signal_dropped(
+                &self.warden.decl.name.node,
+                agent_name,
+                signal.failure_kind(),
+                origin,
+                current.map(|instance| instance.instance_id),
+            );
+        }
+        None
     }
 
     /// Handle a failure signal: resolve policy, execute response, apply scope.

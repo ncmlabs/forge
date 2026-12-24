@@ -1902,6 +1902,19 @@ async fn stale_origin_signal_does_not_restart_the_replacement() {
         2,
         "the replaced instance's signal started another instance"
     );
+    // The dropped signal is named in the trace: kind, sender, replacement (#679).
+    let drops: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "stale_signal_dropped")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(drops.len(), 1, "expected one traced drop, got {drops:?}");
+    assert_eq!(drops[0]["warden"], "boss");
+    assert_eq!(drops[0]["agent"], "worker");
+    assert_eq!(drops[0]["signal"], "crash");
+    assert_eq!(drops[0]["origin"], replaced.to_string());
+    assert_eq!(drops[0]["current_instance_id"], ids[1]);
     let snapshots = snapshots.read().await;
     let snapshot = snapshots
         .iter()
@@ -2146,6 +2159,9 @@ struct TimeoutOutcome {
     crash_actions: usize,
     starts: usize,
     worker_running: bool,
+    /// Wrapped signals the supervisor read after the instance they came from
+    /// was gone: exit-first rounds carry one, signal-first rounds none (#679).
+    stale_drops: usize,
 }
 
 /// One real handler-timeout scenario, run to completion: a managed `worker`
@@ -2234,18 +2250,36 @@ async fn timeout_round() -> TimeoutOutcome {
         crash_actions: ward_actions(&tracer, "Crash"),
         starts: started_count(&tracer, "worker"),
         worker_running,
+        stale_drops: tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, v)| name == "stale_signal_dropped" && v["agent"] == "worker")
+            .count(),
     }
 }
 
 /// A handler timeout reaches the timeout policy in either delivery order: the
 /// supervisor may read the queued `Timeout` signal first, or the agent's exit
 /// first (and then the queued signal is stale). That order is a scheduler coin
-/// flip, so the scenario is repeated and every round must end the same way —
-/// exactly one timeout action, no crash action, the worker running again.
+/// flip, so the scenario is repeated: every round must end the same way —
+/// exactly one timeout action, no crash action, the worker running again — and
+/// the rounds must show both orders, or the test proved only one of them.
 #[tokio::test(start_paused = true)]
 async fn handler_timeout_acts_once_in_either_delivery_order() {
+    let mut signal_first = 0;
+    let mut exit_first = 0;
     for round in 0..20 {
         let outcome = timeout_round().await;
+        assert!(
+            outcome.stale_drops <= 1,
+            "round {round}: {} stale signals for one dispatch",
+            outcome.stale_drops
+        );
+        if outcome.stale_drops == 1 {
+            exit_first += 1;
+        } else {
+            signal_first += 1;
+        }
         assert_eq!(
             outcome.timeout_actions, 1,
             "round {round}: the timeout was acted on {} times, not once",
@@ -2264,6 +2298,11 @@ async fn handler_timeout_acts_once_in_either_delivery_order() {
             "round {round}: the worker is not running after its restart"
         );
     }
+    assert!(
+        signal_first > 0 && exit_first > 0,
+        "the scenario only ever took one delivery order: signal-first {signal_first}, \
+         exit-first {exit_first}"
+    );
 }
 
 // ── One dispatch that trips both detectors signals once (#679) ──────────────

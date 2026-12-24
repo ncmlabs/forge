@@ -182,6 +182,20 @@ impl AgentSignal {
             AgentSignal::Shutdown | AgentSignal::From { .. } => None,
         }
     }
+
+    /// The failure kind this signal names, as traces spell it (#679). `None`
+    /// for a signal with no subject: shutdown, or a nested wrapper.
+    pub fn failure_kind(&self) -> Option<&'static str> {
+        Some(match self {
+            AgentSignal::Timeout { .. } => "timeout",
+            AgentSignal::Stuck { .. } => "stuck",
+            AgentSignal::Hallucination { .. } => "hallucination",
+            AgentSignal::Contradiction { .. } => "contradiction",
+            AgentSignal::BudgetExceeded { .. } => "budget",
+            AgentSignal::Crash { .. } => "crash",
+            AgentSignal::Shutdown | AgentSignal::From { .. } => return None,
+        })
+    }
 }
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────

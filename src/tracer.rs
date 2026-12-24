@@ -1032,6 +1032,31 @@ impl Tracer {
         );
     }
 
+    /// A wrapped signal was dropped because the instance that sent it is no
+    /// longer the instance managed under its name (#679): the action it asked
+    /// for would have applied to a replacement's failure, or to nobody. The
+    /// signal names no agent or kind only when it has no subject at all
+    /// (shutdown, a nested wrapper).
+    pub fn stale_signal_dropped(
+        &self,
+        warden: &str,
+        agent: Option<&str>,
+        signal: Option<&str>,
+        origin: Uuid,
+        current_instance_id: Option<Uuid>,
+    ) {
+        self.emit(
+            "stale_signal_dropped",
+            serde_json::json!({
+                "warden": warden,
+                "agent": agent,
+                "signal": signal,
+                "origin": origin.to_string(),
+                "current_instance_id": current_instance_id.map(|id| id.to_string()),
+            }),
+        );
+    }
+
     // ── Agent lifecycle tracing (issue #255) ───────────────────────────────
 
     /// Restored agent memory and/or lifecycle state from storage (#601).
