@@ -3043,13 +3043,16 @@ impl TaskExecutor {
                                         model: None,
                                     };
                                     self.ensure_embedding_budget()?;
+                                    let request_id = Tracer::new_request_id();
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_request(&request_id, "embed", &content);
+                                    }
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.embed: {e}"))
                                     })?;
                                     // Trace the response first, then record usage so a
                                     // crossing budget event follows it (#602).
                                     if let Some(ref tracer) = self.tracer {
-                                        let request_id = Tracer::new_request_id();
                                         tracer.llm_response(&LLMResponseInfo {
                                             request_id: &request_id,
                                             operation: "embed",
@@ -3132,6 +3135,10 @@ impl TaskExecutor {
                                         model: None,
                                     };
                                     self.ensure_embedding_budget()?;
+                                    let request_id = Tracer::new_request_id();
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_request(&request_id, "search", &query);
+                                    }
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
@@ -3149,7 +3156,6 @@ impl TaskExecutor {
                                         };
 
                                     if let Some(ref tracer) = self.tracer {
-                                        let request_id = Tracer::new_request_id();
                                         tracer.llm_response(&LLMResponseInfo {
                                             request_id: &request_id,
                                             operation: "search",
