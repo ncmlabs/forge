@@ -418,6 +418,7 @@ fn run_json_summary_of_a_zero_llm_program_is_zero() {
     assert_exit(&output, 0);
     let doc = parse_stdout(&output);
     let summary = &doc["data"]["summary"];
+    assert_eq!(summary["by_agent"], serde_json::json!([]), "{doc}");
     assert_eq!(summary["llm_calls"], 0);
     assert_eq!(summary["tokens_in"], 0);
     assert_eq!(summary["tokens_out"], 0);
@@ -427,6 +428,43 @@ fn run_json_summary_of_a_zero_llm_program_is_zero() {
         summary["confidence"].is_null(),
         "no calls → no confidence spread: {doc}"
     );
+    let outside = &summary["outside_agent"];
+    assert_eq!(outside["llm_calls"], 0, "{doc}");
+    assert_eq!(outside["tokens_in"], 0, "{doc}");
+    assert_eq!(outside["tokens_out"], 0, "{doc}");
+    assert_eq!(outside["cost_usd"], 0.0, "{doc}");
+    assert_eq!(outside["warden_events"], 0, "{doc}");
+    assert!(outside["confidence"].is_null(), "{doc}");
+}
+
+#[test]
+fn run_json_summary_zero_llm_agent_has_zero_rows() {
+    // A run with an agent but no LLM call keeps the bucket visible with zeroes;
+    // outside_agent stays zero and confidence stays null.
+    let output = forge_env(
+        &["run", "--json", "tests/fixtures/spawn_child_say.forge"],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    let summary = &doc["data"]["summary"];
+    assert!(summary["confidence"].is_null(), "{doc}");
+    let outside = &summary["outside_agent"];
+    for key in ["llm_calls", "tokens_in", "tokens_out", "warden_events"] {
+        assert_eq!(outside[key], 0, "outside_agent.{key} must be zero: {doc}");
+    }
+    assert_eq!(outside["cost_usd"], 0.0, "{doc}");
+    assert!(outside["confidence"].is_null(), "{doc}");
+    for row in summary["by_agent"]
+        .as_array()
+        .expect("by_agent must be an array")
+    {
+        for key in ["llm_calls", "tokens_in", "tokens_out", "warden_events"] {
+            assert_eq!(row[key], 0, "zero-call agent row.{key}: {doc}");
+        }
+        assert_eq!(row["cost_usd"], 0.0, "{doc}");
+        assert!(row["confidence"].is_null(), "{doc}");
+    }
 }
 
 #[test]
@@ -477,6 +515,228 @@ fn run_json_summary_bills_skill_llm_calls() {
         cost,
         doc["cost"].as_f64().unwrap(),
         "data.summary.cost_usd must match the envelope cost: {doc}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_json_summary_splits_by_agent_and_outside_agent() {
+    let dir = temp_dir("summary-by-agent");
+    let config = priced_mock_config(&dir);
+    let program = dir.join("by_agent.forge");
+    std::fs::write(
+        &program,
+        r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "agent prompt"
+    say result
+
+fn main
+  spawn worker as "w"
+  outside = reason "outside prompt"
+  say outside
+"#,
+    )
+    .expect("write agent + outside program");
+
+    let output = forge_env(
+        &["run", "--json", program.to_str().unwrap()],
+        &[("FORGE_CONFIG", &config)],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    let summary = &doc["data"]["summary"];
+    let rows = summary["by_agent"].as_array().expect("by_agent array");
+    assert_eq!(rows.len(), 1, "one agent incarnation: {doc}");
+    let row = &rows[0];
+    assert_eq!(row["agent"], "worker", "{doc}");
+    assert!(
+        uuid::Uuid::parse_str(row["instance_id"].as_str().expect("instance_id")).is_ok(),
+        "instance_id must be a UUID string: {doc}"
+    );
+    assert_eq!(row["attempt"], 1, "{doc}");
+    assert!(
+        row.get("previous_instance_id").is_none(),
+        "the summary omits previous_instance_id: {doc}"
+    );
+    assert_eq!(row["llm_calls"], 1, "{doc}");
+    assert!(row["tokens_in"].as_u64().unwrap() > 0, "{doc}");
+    assert!(row["tokens_out"].as_u64().unwrap() > 0, "{doc}");
+    assert!(row["cost_usd"].as_f64().unwrap() > 0.0, "{doc}");
+    assert!(row["confidence"]["p50"].is_number(), "{doc}");
+    assert!(row["confidence"]["min"].is_number(), "{doc}");
+
+    let outside = &summary["outside_agent"];
+    assert_eq!(outside["llm_calls"], 1, "{doc}");
+    assert!(outside["tokens_in"].as_u64().unwrap() > 0, "{doc}");
+    assert!(outside["tokens_out"].as_u64().unwrap() > 0, "{doc}");
+    assert!(outside["cost_usd"].as_f64().unwrap() > 0.0, "{doc}");
+    assert!(outside["confidence"]["p50"].is_number(), "{doc}");
+    assert!(outside["confidence"]["min"].is_number(), "{doc}");
+    assert!(outside.get("agent").is_none(), "{doc}");
+    assert!(outside.get("instance_id").is_none(), "{doc}");
+    assert!(outside.get("attempt").is_none(), "{doc}");
+
+    // Fold the rows in published order, then outside_agent: every integer
+    // total must match exactly and cost must reproduce the same f64 sum.
+    let mut llm_calls = 0u64;
+    let mut tokens_in = 0u64;
+    let mut tokens_out = 0u64;
+    let mut warden_events = 0u64;
+    let mut cost_usd = 0.0f64;
+    for row in rows.iter().chain(std::iter::once(outside)) {
+        llm_calls += row["llm_calls"].as_u64().unwrap();
+        tokens_in += row["tokens_in"].as_u64().unwrap();
+        tokens_out += row["tokens_out"].as_u64().unwrap();
+        warden_events += row["warden_events"].as_u64().unwrap();
+        let row_cost = row["cost_usd"].as_f64().unwrap();
+        assert!(row_cost >= 0.0, "cost_usd must be non-negative: {row}");
+        cost_usd += row_cost;
+    }
+    assert_eq!(summary["llm_calls"].as_u64(), Some(llm_calls), "{doc}");
+    assert_eq!(summary["tokens_in"].as_u64(), Some(tokens_in), "{doc}");
+    assert_eq!(summary["tokens_out"].as_u64(), Some(tokens_out), "{doc}");
+    assert_eq!(
+        summary["warden_events"].as_u64(),
+        Some(warden_events),
+        "{doc}"
+    );
+    assert_eq!(
+        summary["cost_usd"].as_f64().unwrap(),
+        cost_usd,
+        "summary cost must equal the row-order f64 fold exactly: {doc}"
+    );
+    assert_eq!(
+        summary["cost_usd"].as_f64().unwrap(),
+        doc["cost"].as_f64().unwrap(),
+        "the envelope cost stays summary.cost_usd: {doc}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_json_replay_summary_is_zero_spend_and_pools_confidence() {
+    let dir = temp_dir("replay-summary");
+    let config = priced_mock_config(&dir);
+    let program = dir.join("replay_summary.forge");
+    std::fs::write(
+        &program,
+        r#"use
+  llm.reason
+
+agent worker
+  on start
+    first = reason "worker first prompt"
+    second = reason "worker second prompt"
+    say first
+    say second
+
+fn main
+  spawn worker as "w"
+  outside = reason "outside prompt"
+  say outside
+"#,
+    )
+    .expect("write replay program");
+    let fixtures = dir.join("replay_summary.fixtures.json");
+    let fixtures_arg = fixtures.to_string_lossy().to_string();
+
+    let recorded = forge_env(
+        &[
+            "run",
+            "--json",
+            program.to_str().unwrap(),
+            "--record",
+            &fixtures_arg,
+        ],
+        &[("FORGE_CONFIG", &config)],
+    );
+    assert_exit(&recorded, 0);
+
+    // Give the worker two low-confidence samples and the outside call one
+    // high-confidence sample. The pooled median (0.69) differs from the median
+    // of the per-agent medians ((0.69 + 0.85) / 2 = 0.77).
+    let mut fixture: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixtures).expect("read fixture"))
+            .expect("parse fixture");
+    let calls = fixture["calls"].as_array_mut().expect("fixture calls");
+    assert_eq!(calls.len(), 3, "worker x2 + outside x1: {fixture}");
+    for call in calls {
+        let preview = call["prompt_preview"].as_str().unwrap_or_default();
+        let content = if preview.contains("worker") {
+            "i think unclear"
+        } else {
+            "certain"
+        };
+        call["response"]["content"] = serde_json::json!(content);
+    }
+    std::fs::write(&fixtures, serde_json::to_string_pretty(&fixture).unwrap())
+        .expect("write mutated fixture");
+
+    let output = forge_env(
+        &[
+            "test",
+            "--json",
+            program.to_str().unwrap(),
+            "--fixtures",
+            &fixtures_arg,
+        ],
+        &[("FORGE_CONFIG", &config)],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    let summary = &doc["data"]["summary"];
+    let rows = summary["by_agent"].as_array().expect("by_agent array");
+    assert_eq!(rows.len(), 1, "one agent row: {doc}");
+    let worker = &rows[0];
+    assert_eq!(worker["agent"], "worker", "{doc}");
+    assert_eq!(worker["llm_calls"], 2, "{doc}");
+    assert_eq!(summary["outside_agent"]["llm_calls"], 1, "{doc}");
+    assert_eq!(summary["llm_calls"], 3, "{doc}");
+
+    // Replay spends nothing in the totals, in every printed row, and outside.
+    for row in rows
+        .iter()
+        .chain(std::iter::once(&summary["outside_agent"]))
+    {
+        assert_eq!(row["tokens_in"], 0, "replay must report zero tokens: {row}");
+        assert_eq!(
+            row["tokens_out"], 0,
+            "replay must report zero tokens: {row}"
+        );
+        assert_eq!(row["cost_usd"], 0.0, "replay must spend zero: {row}");
+        assert!(row["cost_usd"].as_f64().unwrap() >= 0.0, "{row}");
+    }
+    assert_eq!(summary["tokens_in"], 0, "{doc}");
+    assert_eq!(summary["tokens_out"], 0, "{doc}");
+    assert_eq!(summary["cost_usd"], 0.0, "{doc}");
+    assert_eq!(doc["cost"], 0.0, "{doc}");
+
+    let worker_p50 = worker["confidence"]["p50"].as_f64().expect("worker p50");
+    let outside_p50 = summary["outside_agent"]["confidence"]["p50"]
+        .as_f64()
+        .expect("outside p50");
+    let pooled_p50 = summary["confidence"]["p50"].as_f64().expect("run p50");
+    let median_of_medians = (worker_p50 + outside_p50) / 2.0;
+    assert!(
+        worker_p50 < outside_p50,
+        "fixture must separate row confidences: {doc}"
+    );
+    assert!(
+        (pooled_p50 - worker_p50).abs() < 1e-6,
+        "run confidence must be the pooled median ({worker_p50}), not {pooled_p50}: {doc}"
+    );
+    assert!(
+        (pooled_p50 - median_of_medians).abs() > 0.01,
+        "test must distinguish pooled median {pooled_p50} from median-of-medians {median_of_medians}: {doc}"
+    );
+    assert_eq!(
+        summary["confidence"]["min"].as_f64(),
+        Some(worker_p50),
+        "run min is the pooled minimum: {doc}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1460,4 +1720,133 @@ fn asset_call_is_an_e160_with_the_removal_help() {
         "`asset()` was removed in v0.3 with static file serving (see CHANGELOG, #485)"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── #683 — broken provider charges stay non-negative and schema-valid ────────
+
+mod broken_charges {
+    use async_trait::async_trait;
+    use forge::cli_output::{Envelope, RunSummary};
+    use forge::llm::cost_tracker::CostTracker;
+    use forge::llm::providers::mock::MockProvider;
+    use forge::llm::registry::ProviderRegistry;
+    use forge::llm::{
+        CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+    };
+    use forge::runtime::executor::TaskExecutor;
+    use forge::tracer::Tracer;
+    use std::sync::Arc;
+
+    /// A priced mock whose completion reports a caller-chosen charge, including
+    /// broken accounting values (`-1.0`, `NaN`, `inf`). Mirrors the broken-charge
+    /// provider pattern from `tests/adoption_budget_tests.rs`.
+    struct BrokenChargeProvider {
+        name: String,
+        inner: MockProvider,
+        charge: f32,
+    }
+
+    #[async_trait]
+    impl LLMProvider for BrokenChargeProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.inner.capabilities()
+        }
+
+        async fn complete(
+            &self,
+            req: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            let mut response = self.inner.complete(req).await?;
+            response.cost_usd = self.charge;
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_cost_is_non_negative_and_schema_valid_for_broken_charges() {
+        let program = forge::parser::parse(
+            "use\n  llm.reason\n\nfn main\n  answer = reason \"broken charge\"\n  say answer\n",
+        )
+        .expect("parse program");
+        let schema = forge::cli_schema::envelope_for("run").expect("run schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile run schema");
+
+        for charge in [-1.0f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut registry = ProviderRegistry::new("broken");
+            registry.register(
+                "broken",
+                Arc::new(BrokenChargeProvider {
+                    name: "broken".to_string(),
+                    inner: MockProvider::new("broken")
+                        .with_default("mock response")
+                        .with_cost(Some(1.0), Some(1.0)),
+                    charge,
+                }),
+            );
+            let providers = Arc::new(registry);
+            let tracer = Tracer::counting();
+            let executor = TaskExecutor::new(program.clone(), providers, Some(tracer.clone()))
+                .with_cost_tracker(CostTracker::new(None, 100))
+                .with_stdout_echo(false);
+            executor.run().await.unwrap_or_else(|e| {
+                panic!("broken charge {charge} must not fail without a budget: {e}")
+            });
+
+            let summary = RunSummary::collect(&tracer.stats().snapshot());
+            let summary_json = serde_json::to_value(&summary).expect("serialize summary");
+            assert_eq!(
+                summary_json["cost_usd"].as_f64(),
+                Some(0.0),
+                "broken charge {charge} must contribute no spend: {summary_json}"
+            );
+            assert!(
+                summary_json["outside_agent"]["cost_usd"]
+                    .as_f64()
+                    .is_some_and(|cost| cost >= 0.0),
+                "outside_agent cost must be non-negative: {summary_json}"
+            );
+            for row in summary_json["by_agent"].as_array().expect("by_agent array") {
+                assert!(
+                    row["cost_usd"].as_f64().is_some_and(|cost| cost >= 0.0),
+                    "agent row cost must be non-negative: {summary_json}"
+                );
+            }
+            assert!(
+                summary_json["tokens_in"]
+                    .as_u64()
+                    .is_some_and(|tokens| tokens > 0),
+                "tokens still count when the charge is broken: {summary_json}"
+            );
+            assert!(
+                summary_json["llm_calls"].as_u64().unwrap() >= 1,
+                "the call is still traced: {summary_json}"
+            );
+
+            let envelope = Envelope::success(
+                "run",
+                serde_json::json!({
+                    "file": "broken.forge",
+                    "output": [],
+                    "result": serde_json::Value::Null,
+                    "summary": summary_json,
+                }),
+                "broken charge",
+            )
+            .with_cost(summary.cost_usd);
+            let doc = serde_json::to_value(&envelope).expect("serialize envelope");
+            let errors: Vec<String> = validator
+                .iter_errors(&doc)
+                .map(|error| format!("{error} at {}", error.instance_path()))
+                .collect();
+            assert!(
+                errors.is_empty(),
+                "broken charge {charge} output must validate:\n{}\n{doc:#?}",
+                errors.join("\n")
+            );
+        }
+    }
 }

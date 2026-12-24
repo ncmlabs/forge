@@ -174,18 +174,55 @@ impl Envelope {
 }
 
 /// End-of-run economics and trust signals (#479), built from the run's cost
-/// tracker and the trace-event counters: `data.summary` in JSON mode, one
+/// trace snapshot: `data.summary` in JSON mode, one
 /// stderr line in human mode.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
     pub llm_calls: u64,
-    pub tokens_in: u32,
-    pub tokens_out: u32,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
     pub cost_usd: f64,
     /// `null` when the run made no LLM call — there is no spread to show.
     pub confidence: Option<ConfidenceSummary>,
     pub warden_events: u64,
+    pub by_agent: Vec<AgentSummary>,
+    pub outside_agent: BucketSummary,
     pub duration_ms: u64,
+}
+
+/// One agent incarnation's slice of the run summary, in snapshot order.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentSummary {
+    pub agent: String,
+    pub instance_id: String,
+    pub attempt: u32,
+    #[serde(flatten)]
+    pub metrics: BucketSummary,
+}
+
+/// Metrics shared by one agent row and the `outside_agent` bucket.
+#[derive(Debug, Clone, Serialize)]
+pub struct BucketSummary {
+    pub llm_calls: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cost_usd: f64,
+    pub confidence: Option<ConfidenceSummary>,
+    pub warden_events: u64,
+}
+
+impl BucketSummary {
+    fn of(bucket: &crate::tracer::Bucket) -> Self {
+        Self {
+            llm_calls: bucket.llm_calls,
+            tokens_in: bucket.tokens_in,
+            tokens_out: bucket.tokens_out,
+            cost_usd: bucket.cost_usd,
+            confidence: (!bucket.confidences.is_empty())
+                .then(|| ConfidenceSummary::of(&bucket.confidences)),
+            warden_events: bucket.warden_events,
+        }
+    }
 }
 
 /// Spread of a run's LLM confidences (Principle I: the spread is shown, not
@@ -215,20 +252,30 @@ impl ConfidenceSummary {
 }
 
 impl RunSummary {
-    /// Collect the run's counters. `stats` is the tracer's counter sink, so
-    /// spawned children and pool workers are already folded in.
-    pub fn collect(
-        cost: &crate::llm::cost_tracker::CostSummary,
-        stats: &crate::tracer::RunStats,
-    ) -> Self {
-        let confidences = stats.confidences();
+    /// Collect the run's counters from one snapshot. The snapshot already
+    /// includes spawned children and pool workers; total confidence is pooled
+    /// from every sample rather than composed from bucket percentiles.
+    pub fn collect(snapshot: &crate::tracer::RunSnapshot) -> Self {
+        let total = snapshot.total();
         Self {
-            llm_calls: stats.llm_calls(),
-            tokens_in: cost.total_tokens_in,
-            tokens_out: cost.total_tokens_out,
-            cost_usd: cost.total_cost_usd as f64,
-            confidence: (!confidences.is_empty()).then(|| ConfidenceSummary::of(&confidences)),
-            warden_events: stats.warden_events(),
+            llm_calls: total.llm_calls,
+            tokens_in: total.tokens_in,
+            tokens_out: total.tokens_out,
+            cost_usd: total.cost_usd,
+            confidence: (!total.confidences.is_empty())
+                .then(|| ConfidenceSummary::of(&total.confidences)),
+            warden_events: total.warden_events,
+            by_agent: snapshot
+                .by_agent
+                .iter()
+                .map(|row| AgentSummary {
+                    agent: row.identity.agent.clone(),
+                    instance_id: row.identity.instance_id.to_string(),
+                    attempt: row.identity.attempt,
+                    metrics: BucketSummary::of(&row.bucket),
+                })
+                .collect(),
+            outside_agent: BucketSummary::of(&snapshot.outside_agent),
             duration_ms: elapsed_ms(),
         }
     }
@@ -280,7 +327,7 @@ impl RunSummary {
 }
 
 /// Token counts stay exact below 1000 and use one decimal in `k` above it.
-fn tokens(total: u32) -> String {
+fn tokens(total: u64) -> String {
     if total >= 1000 {
         format!("{:.1}k", total as f64 / 1000.0)
     } else {
@@ -710,6 +757,15 @@ mod tests {
             cost_usd: 0.041,
             confidence,
             warden_events,
+            by_agent: Vec::new(),
+            outside_agent: BucketSummary {
+                llm_calls,
+                tokens_in: 20_000,
+                tokens_out: 11_200,
+                cost_usd: 0.041,
+                confidence,
+                warden_events,
+            },
             duration_ms: 3400,
         }
     }
@@ -753,20 +809,25 @@ mod tests {
 
     #[test]
     fn run_summary_collect_folds_cost_and_counters() {
-        let cost = crate::llm::cost_tracker::CostSummary {
-            total_tokens_in: 100,
-            total_tokens_out: 50,
-            total_cost_usd: 0.0012,
-            budget_usd: None,
+        let snapshot = crate::tracer::RunSnapshot {
+            by_agent: Vec::new(),
+            outside_agent: crate::tracer::Bucket {
+                tokens_in: 100,
+                tokens_out: 50,
+                cost_usd: 0.0012,
+                ..Default::default()
+            },
         };
-        let stats = crate::tracer::RunStats::default();
-        let summary = RunSummary::collect(&cost, &stats);
+        let summary = RunSummary::collect(&snapshot);
         assert_eq!(summary.llm_calls, 0);
         assert_eq!(summary.tokens_in, 100);
         assert_eq!(summary.tokens_out, 50);
         assert!((summary.cost_usd - 0.0012).abs() < 1e-9);
         assert!(summary.confidence.is_none(), "no calls, no spread");
         assert_eq!(summary.warden_events, 0);
+        assert!(summary.by_agent.is_empty());
+        assert_eq!(summary.outside_agent.tokens_in, 100);
+        assert!(summary.outside_agent.confidence.is_none());
     }
 
     #[test]
