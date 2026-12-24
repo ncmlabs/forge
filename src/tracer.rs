@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 type TraceLog = Vec<(String, serde_json::Value)>;
 
@@ -65,6 +66,34 @@ impl RunStats {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub agent: String,
+    pub instance_id: Uuid,
+    pub attempt: u32,
+    pub previous_instance_id: Option<Uuid>,
+}
+
+impl AgentIdentity {
+    pub fn new(agent: &str) -> Self {
+        Self {
+            agent: agent.to_string(),
+            instance_id: Uuid::new_v4(),
+            attempt: 1,
+            previous_instance_id: None,
+        }
+    }
+
+    pub fn replacement_of(prev: &AgentIdentity) -> Self {
+        Self {
+            agent: prev.agent.clone(),
+            instance_id: Uuid::new_v4(),
+            attempt: prev.attempt + 1,
+            previous_instance_id: Some(prev.instance_id),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Tracer {
     start: Instant,
@@ -74,6 +103,7 @@ pub struct Tracer {
     stats: Arc<RunStats>,
     /// Write events to stderr. `false` only for [`Tracer::counting`].
     stderr: bool,
+    identity: Option<Arc<AgentIdentity>>,
 }
 
 impl Default for Tracer {
@@ -91,6 +121,7 @@ pub struct LLMResponseInfo<'a> {
     pub cost_usd: f32,
     pub confidence: f32,
     pub agent_name: Option<&'a str>,
+    pub request_id: &'a str,
     /// Routing phase declared at the call-site (#361). Drives the per-phase
     /// slices in `cost_aggregator`. None for bare `reason`/`classify` calls.
     pub phase: Option<&'a str>,
@@ -104,6 +135,7 @@ impl Tracer {
             live_tx: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
+            identity: None,
         }
     }
 
@@ -115,6 +147,7 @@ impl Tracer {
             live_tx: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
+            identity: None,
         }
     }
 
@@ -126,6 +159,7 @@ impl Tracer {
             live_tx: Some(tx),
             stats: Arc::new(RunStats::default()),
             stderr: true,
+            identity: None,
         }
     }
 
@@ -139,7 +173,24 @@ impl Tracer {
             live_tx: None,
             stats: Arc::new(RunStats::default()),
             stderr: false,
+            identity: None,
         }
+    }
+
+    /// Clone this tracer with an agent identity attached to the listed event
+    /// kinds. Capture, live stream and statistics are shared with the parent.
+    pub fn scoped(&self, identity: AgentIdentity) -> Tracer {
+        let mut tracer = self.clone();
+        tracer.identity = Some(Arc::new(identity));
+        tracer
+    }
+
+    pub fn identity(&self) -> Option<&AgentIdentity> {
+        self.identity.as_deref()
+    }
+
+    pub fn new_request_id() -> String {
+        Uuid::new_v4().to_string()
     }
 
     /// The run-summary counters this tracer feeds, shared with its clones.
@@ -170,13 +221,41 @@ impl Tracer {
     }
 
     fn emit(&self, event: &str, data: serde_json::Value) {
-        self.stats.record(event, &data);
         // Root keys are reserved for the trace kind and timestamp, so a
         // payload field can never overwrite them (#607).
         let mut obj = match data {
             serde_json::Value::Object(map) => serde_json::Value::Object(map),
             _ => serde_json::json!({}),
         };
+        if let serde_json::Value::Object(ref mut root) = obj {
+            if let Some(ref identity) = self.identity {
+                if matches!(
+                    event,
+                    "llm_request"
+                        | "llm_response"
+                        | "AgentStarted"
+                        | "HandlerStarted"
+                        | "HandlerCompleted"
+                        | "AgentShutdown"
+                        | "agent_state_restored"
+                        | "ward_action"
+                ) {
+                    root.insert("agent".to_string(), serde_json::json!(identity.agent));
+                    root.insert(
+                        "instance_id".to_string(),
+                        serde_json::json!(identity.instance_id.to_string()),
+                    );
+                    root.insert("attempt".to_string(), serde_json::json!(identity.attempt));
+                    if let Some(previous) = identity.previous_instance_id {
+                        root.insert(
+                            "previous_instance_id".to_string(),
+                            serde_json::json!(previous.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        self.stats.record(event, &obj);
         if let serde_json::Value::Object(ref mut root) = obj {
             root.insert("ts_ms".to_string(), serde_json::json!(self.ts_ms()));
             root.insert("event".to_string(), serde_json::json!(event));
@@ -192,10 +271,11 @@ impl Tracer {
         }
     }
 
-    pub fn llm_request(&self, operation: &str, prompt: &str) {
+    pub fn llm_request(&self, request_id: &str, operation: &str, prompt: &str) {
         self.emit(
             "llm_request",
             serde_json::json!({
+                "request_id": request_id,
                 "operation": operation,
                 "prompt_len": prompt.len(),
             }),
@@ -204,6 +284,7 @@ impl Tracer {
 
     pub fn llm_response(&self, info: &LLMResponseInfo) {
         let mut data = serde_json::json!({
+            "request_id": info.request_id,
             "operation": info.operation,
             "provider": info.provider,
             "model": info.model,
@@ -928,6 +1009,7 @@ mod tests {
 
     fn response(confidence: f32) -> LLMResponseInfo<'static> {
         LLMResponseInfo {
+            request_id: "test-request",
             operation: "reason",
             provider: "mock",
             model: "mock-model",
@@ -944,7 +1026,7 @@ mod tests {
     fn run_stats_fold_trace_events() {
         let tracer = Tracer::counting();
         let stats = tracer.stats();
-        tracer.llm_request("reason", "why");
+        tracer.llm_request("req-1", "reason", "why");
         tracer.llm_response(&response(0.8));
         tracer.llm_response(&response(0.4));
         tracer.ward_action("guard", "worker", "timeout", "restart", "agent", 1);
@@ -1007,5 +1089,90 @@ mod tests {
         let custom = &log[1].1;
         assert_eq!(custom["event"], "custom_event");
         assert!(custom["ts_ms"].is_u64());
+    }
+
+    #[test]
+    fn scoped_tracers_keep_identity_separate_and_share_sinks() {
+        let parent = Tracer::with_capture();
+        let alpha = parent.scoped(AgentIdentity::new("alpha"));
+        let beta = parent.scoped(AgentIdentity::new("beta"));
+        let alpha_id = alpha.identity().unwrap().clone();
+        let beta_id = beta.identity().unwrap().clone();
+
+        alpha.llm_response(&response(0.8));
+        beta.llm_response(&response(0.6));
+        parent.llm_response(&response(0.4));
+
+        let log = parent.captured_log();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].1["agent"], "alpha");
+        assert_eq!(log[0].1["instance_id"], alpha_id.instance_id.to_string());
+        assert_eq!(log[0].1["attempt"], 1);
+        assert_eq!(log[1].1["agent"], "beta");
+        assert_eq!(log[1].1["instance_id"], beta_id.instance_id.to_string());
+        assert_eq!(log[1].1["attempt"], 1);
+        assert!(log[2].1.get("agent").is_none());
+        assert!(log[2].1.get("instance_id").is_none());
+        assert!(log[2].1.get("attempt").is_none());
+
+        assert!(Arc::ptr_eq(&parent.stats(), &alpha.stats()));
+        assert!(Arc::ptr_eq(&parent.stats(), &beta.stats()));
+        assert_eq!(parent.stats().llm_calls(), 3);
+    }
+
+    #[test]
+    fn replacement_carries_previous_instance_id_only_when_present() {
+        let first = AgentIdentity::new("worker");
+        let replacement = AgentIdentity::replacement_of(&first);
+        assert_eq!(replacement.agent, first.agent);
+        assert_eq!(replacement.attempt, 2);
+        assert_eq!(replacement.previous_instance_id, Some(first.instance_id));
+        assert_ne!(replacement.instance_id, first.instance_id);
+
+        let tracer = Tracer::with_capture();
+        let first_tracer = tracer.scoped(first.clone());
+        let replacement_tracer = tracer.scoped(replacement.clone());
+        first_tracer.llm_response(&response(0.7));
+        replacement_tracer.llm_response(&response(0.7));
+
+        let log = tracer.captured_log();
+        assert!(log[0].1.get("previous_instance_id").is_none());
+        assert_eq!(
+            log[1].1["previous_instance_id"],
+            first.instance_id.to_string()
+        );
+        assert_eq!(log[1].1["instance_id"], replacement.instance_id.to_string());
+        assert_eq!(log[1].1["attempt"], 2);
+    }
+
+    #[test]
+    fn llm_request_and_response_share_request_id_without_prompt_text() {
+        let tracer = Tracer::with_capture();
+        let prompt = "secret prompt text";
+        let request_id = Tracer::new_request_id();
+        tracer.llm_request(&request_id, "reason", prompt);
+        tracer.llm_response(&LLMResponseInfo {
+            request_id: &request_id,
+            ..response(0.9)
+        });
+
+        let log = tracer.captured_log();
+        assert_eq!(log[0].1["request_id"], request_id);
+        assert_eq!(log[0].1["prompt_len"], prompt.len());
+        assert_eq!(log[1].1["request_id"], request_id);
+        for (_, frame) in &log {
+            assert!(!frame.to_string().contains(prompt));
+        }
+    }
+
+    #[test]
+    fn non_listed_event_from_scoped_tracer_has_no_identity_fields() {
+        let tracer = Tracer::with_capture().scoped(AgentIdentity::new("alpha"));
+        tracer.say("hello");
+        let frame = &tracer.captured_log()[0].1;
+        assert!(frame.get("agent").is_none());
+        assert!(frame.get("instance_id").is_none());
+        assert!(frame.get("attempt").is_none());
+        assert!(frame.get("previous_instance_id").is_none());
     }
 }
