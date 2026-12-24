@@ -292,7 +292,7 @@ impl AgentLifecycle {
             // completion can still take the registry to close detached tracking.
             // (b) Keep the lock that was waited for and try the other without
             // blocking, so concurrent admissions cannot livelock re-trying.
-            let instance_id = Uuid::new_v4();
+            let instance_id = process.identity().instance_id;
             process = process
                 .with_instance_id(instance_id)
                 .with_run_owner(owner.clone());
@@ -376,7 +376,11 @@ impl AgentLifecycle {
         // Subscribe to the bus BEFORE spawning the run loop. `with_event_bus`
         // holds the bus write lock while inserting subscribers, so once it
         // returns the agent is observable to any future `publish`.
-        process = process.with_event_bus(self.event_bus.clone()).await;
+        let instance_id = process.identity().instance_id;
+        process = process
+            .with_instance_id(instance_id)
+            .with_event_bus(self.event_bus.clone())
+            .await;
 
         let context_ref = process.context().clone();
         // Spawn-to-registry handoff (#624 decisions 5, 6, 7, 8): hold the
@@ -388,7 +392,7 @@ impl AgentLifecycle {
         if self.is_terminated() {
             return Err(AgentLifecycleError::Terminated(alias.to_string()));
         }
-        let instance_id = registry.register_with_context(&agent_name, Some(alias), context_ref);
+        registry.register_with_id_with_context(instance_id, &agent_name, Some(alias), context_ref);
         let cleanup = InstanceCleanupGuard::new(task_registry, instance_id, None);
         let handle = tokio::spawn(async move {
             let mut cleanup = cleanup;

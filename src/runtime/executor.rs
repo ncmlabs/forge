@@ -2217,11 +2217,10 @@ impl TaskExecutor {
                     // Identity before subscription (plan decision 5): the child
                     // is admitted under the id the run owner and the bus both
                     // know (#639).
-                    let instance_id = uuid::Uuid::new_v4();
+                    let instance_id = child_process.identity().instance_id;
+                    child_process = child_process.with_instance_id(instance_id);
                     if let Some(ref owner) = owner {
-                        child_process = child_process
-                            .with_instance_id(instance_id)
-                            .with_run_owner(owner.clone());
+                        child_process = child_process.with_run_owner(owner.clone());
                     }
                     if let Some(claim) = live_claim {
                         child_process = child_process.with_live_claim(claim);
@@ -2404,8 +2403,9 @@ impl TaskExecutor {
                                 Some(ref ir) => Some(ir.write().await),
                                 None => None,
                             };
-                            let instance_id = registry.as_mut().map(|registry| {
-                                registry.register_with_worktree(
+                            let registered_id = registry.as_mut().map(|registry| {
+                                registry.register_with_id_with_worktree(
+                                    instance_id,
                                     template_name,
                                     alias,
                                     isolate_branch.clone(),
@@ -2418,10 +2418,11 @@ impl TaskExecutor {
                             if let Some(ref mut registry) = registry {
                                 registry.track_detached(handle);
                             }
-                            instance_id
+                            registered_id
                         } else {
-                            let instance_id = if let Some(ref ir) = self.instance_registry {
-                                let id = ir.write().await.register_with_worktree(
+                            let registered_id = if let Some(ref ir) = self.instance_registry {
+                                let id = ir.write().await.register_with_id_with_worktree(
+                                    instance_id,
                                     template_name,
                                     alias,
                                     isolate_branch.clone(),
@@ -2435,7 +2436,7 @@ impl TaskExecutor {
                                 .with_stdout_echo(self.stdout_echo)
                                 .with_cost_tracker_opt(self.cost_tracker.clone());
                             child_process.run().await?;
-                            instance_id
+                            registered_id
                         }
                     };
 

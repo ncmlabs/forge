@@ -598,7 +598,7 @@ impl SystemRuntime {
         // Admission (#640 decision 5 and 6): identity before subscription, then
         // the registry write guard, then the bus write guard, then subscribe,
         // register, own and spawn with no suspension point after the guards.
-        let instance_id = Uuid::new_v4();
+        let instance_id = process.identity().instance_id;
         let owner = self.run_owner.clone();
         process = process
             .with_instance_id(instance_id)

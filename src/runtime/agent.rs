@@ -18,7 +18,7 @@ use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
 use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::{TimerEngine, TimerFired};
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 // ── Timer Manager ────────────────────────────────────────────────────────────
 
@@ -401,6 +401,8 @@ pub struct AgentProcess {
     context: Arc<Mutex<AgentContext>>,
     executor: TaskExecutor,
     event_bus: Option<SharedEventBus>,
+    /// Identity this process owns from construction (#677).
+    identity: AgentIdentity,
     /// Instance identity the supervisor registered for this process, used to
     /// unsubscribe only this instance from the bus (#576).
     instance_id: Option<Uuid>,
@@ -472,6 +474,33 @@ impl AgentProcess {
         instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
         shared_knowledge_store: Option<SharedKnowledgeStore>,
     ) -> Self {
+        Self::new_with_identity(
+            AgentIdentity::new(&decl.name.node),
+            decl,
+            states,
+            registry,
+            tracer,
+            program,
+            storage,
+            instance_registry,
+            shared_knowledge_store,
+        )
+    }
+
+    /// Create a new agent process with a caller-supplied identity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_identity(
+        identity: AgentIdentity,
+        decl: AgentDecl,
+        states: Option<&StatesDecl>,
+        registry: Arc<ProviderRegistry>,
+        tracer: Option<Tracer>,
+        program: Program,
+        storage: Option<crate::runtime::storage::SharedStorage>,
+        instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
+        shared_knowledge_store: Option<SharedKnowledgeStore>,
+    ) -> Self {
+        let tracer = tracer.map(|t| t.scoped(identity.clone()));
         let mut startup_error: Option<RuntimeError> = None;
         let mut memory_restored_keys: Vec<String> = Vec::new();
         let mut lifecycle_restored: Option<String> = None;
@@ -659,6 +688,7 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
+            identity,
             instance_id: None,
             event_inbox: None,
             event_filters: HashMap::new(),
@@ -681,6 +711,11 @@ impl AgentProcess {
     /// site can reject before spawning.
     pub fn take_startup_error(&mut self) -> Option<RuntimeError> {
         self.startup_error.take()
+    }
+
+    /// The identity this process owns from construction (#677).
+    pub fn identity(&self) -> &AgentIdentity {
+        &self.identity
     }
 
     /// Attach an already-acquired live identity claim (#601).
@@ -1089,6 +1124,7 @@ impl AgentProcess {
     /// Subscriptions are registered with this token so stopping one instance of
     /// a declaration leaves other instances subscribed (#576).
     pub fn with_instance_id(mut self, instance_id: Uuid) -> Self {
+        debug_assert_eq!(instance_id, self.identity.instance_id);
         self.instance_id = Some(instance_id);
         self
     }
