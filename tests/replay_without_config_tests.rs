@@ -195,6 +195,36 @@ fn an_explicit_mock_config_still_replays() {
 }
 
 #[test]
+fn environment_overrides_still_fail_an_all_mock_replay() {
+    let home = tempfile::tempdir().expect("home");
+    let cwd = tempfile::tempdir().expect("cwd");
+
+    // No config, but a stale env override: the fixture fallback must land on
+    // the same env-override step every other config load uses.
+    let output = forge(home.path(), cwd.path())
+        .env("FORGE_STATIC_ROOT", "/tmp")
+        .args(["test"])
+        .arg(verification())
+        .arg("--json")
+        .output()
+        .expect("forge test");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a stale override must fail the replay: {}",
+        stderr_of(&output)
+    );
+    let env = envelope(&output);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("FORGE_STATIC_ROOT"),
+        "{env}"
+    );
+}
+
+#[test]
 fn an_all_mock_recording_ignores_ambient_provider_configuration() {
     let home = tempfile::tempdir().expect("home");
     let cwd = tempfile::tempdir().expect("cwd");

@@ -2178,7 +2178,11 @@ async fn run_program(
             let no_config_found =
                 matches!(e, forge::config::ConfigError::NoConfigurationFound { .. });
             if no_config_found && forge::llm::fixtures::replay_is_all_mock()? {
-                forge::config::ForgeConfig::default_mock_config()
+                // The same overrides every other load path applies: a stale
+                // FORGE_STATIC_ROOT or invalid FORGE_BUDGET still fails.
+                forge::config::ForgeConfig::apply_env_overrides(
+                    forge::config::ForgeConfig::default_mock_config(),
+                )?
             } else {
                 return Err(anyhow::anyhow!("{e}"));
             }

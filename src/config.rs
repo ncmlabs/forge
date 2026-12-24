@@ -441,7 +441,10 @@ impl ForgeConfig {
         }
     }
 
-    fn apply_env_overrides(mut config: ForgeConfig) -> Result<ForgeConfig, ConfigError> {
+    /// Apply the `FORGE_*` environment overrides to an already-loaded config.
+    /// Public so the #606 fixture-replay fallback lands on the same path as
+    /// every other load, rather than skipping these checks.
+    pub fn apply_env_overrides(mut config: ForgeConfig) -> Result<ForgeConfig, ConfigError> {
         // FORGE_STATIC_ROOT left core with static file serving (#485). A stale
         // variable must fail every loading path, never be silently ignored.
         if std::env::var_os("FORGE_STATIC_ROOT").is_some() {
