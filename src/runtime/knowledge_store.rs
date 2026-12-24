@@ -286,6 +286,11 @@ impl KnowledgeStore {
 
     // ── Recall (TF-IDF search) ─────────────────────────────
 
+    /// Recall matching entries within `token_budget` estimated tokens
+    /// (`ceil(UTF-8 bytes / 4)`). Entries are returned whole or skipped,
+    /// never clipped, and the `"\n---\n"` separator joining returned
+    /// entries counts toward the budget; if nothing fits, the empty
+    /// result (confidence 0.0) is returned.
     pub fn recall(&mut self, query: &str, token_budget: usize) -> ConfidentValue {
         if self.entries.is_empty() {
             return ConfidentValue {
@@ -316,21 +321,32 @@ impl KnowledgeStore {
         // Sort by score descending
         scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Collect entries within token budget
+        // Collect entries within token budget, skipping (never clipping)
+        // any entry that does not fit the remaining budget so later,
+        // smaller entries may still be included.
+        const SEPARATOR: &str = "\n---\n";
+        let separator_tokens = estimate_tokens(SEPARATOR);
         let mut result_parts = Vec::new();
         let mut tokens_used = 0;
         let mut best_score = 0.0_f32;
+        let mut first_returned: Option<usize> = None;
 
-        for (idx, score) in &scores {
+        for (pos, (idx, score)) in scores.iter().enumerate() {
             let entry = &self.entries[*idx];
             let entry_tokens = estimate_tokens(&entry.content);
+            let separator_cost = if result_parts.is_empty() {
+                0
+            } else {
+                separator_tokens
+            };
 
-            if tokens_used + entry_tokens > token_budget && !result_parts.is_empty() {
-                break;
+            if tokens_used + separator_cost + entry_tokens > token_budget {
+                continue;
             }
 
+            first_returned.get_or_insert(pos);
             result_parts.push(entry.content.clone());
-            tokens_used += entry_tokens;
+            tokens_used += separator_cost + entry_tokens;
             best_score = best_score.max(*score);
 
             // Update access metadata
@@ -338,21 +354,22 @@ impl KnowledgeStore {
             self.entries[*idx].access_count += 1;
         }
 
-        if result_parts.is_empty() {
+        let Some(p) = first_returned else {
             return ConfidentValue {
                 value: Value::Text(String::new()),
                 confidence: 0.0,
                 source: ConfidenceSource::KnowledgeRecall(0.0),
             };
-        }
+        };
 
-        // Compute confidence from query term coverage in the best-matching document.
+        // Compute confidence from the first entry actually returned: a
+        // better-placed entry skipped as too large must not inflate it.
         // Raw TF-IDF scores depend on corpus size and document length, making them
         // poor direct confidence values. Instead, measure what fraction of query terms
-        // actually appear in the best result — this directly answers "how well does
+        // actually appear in the first returned entry — this directly answers "how well does
         // this entry match what was asked?"
         let confidence = if !query_terms.is_empty() {
-            let best_idx = scores[0].0;
+            let best_idx = scores[p].0;
             let best_doc_terms: std::collections::HashSet<String> =
                 tokenize(&self.entries[best_idx].content)
                     .into_iter()
@@ -364,22 +381,24 @@ impl KnowledgeStore {
                 .count();
             let coverage = matched as f32 / query_set.len() as f32;
 
-            // Bonus for score separation: if the best result is clearly better
-            // than the second-best, the match is more decisive
-            let separation_bonus = if scores.len() >= 2 && scores[1].1 > 0.0 {
-                let ratio = scores[0].1 / scores[1].1;
-                ((ratio - 1.0) * 0.1).clamp(0.0, 0.15)
-            } else if scores.len() == 1 {
-                0.1 // single match gets a small bonus
-            } else {
-                0.0
+            // Bonus for score separation: if the first returned entry is
+            // clearly better than its next competitor in score order — whether
+            // that competitor was returned or skipped — the match is more
+            // decisive
+            let separation_bonus = match scores.get(p + 1) {
+                Some((_, next)) if *next > 0.0 => {
+                    let ratio = scores[p].1 / *next;
+                    ((ratio - 1.0) * 0.1).clamp(0.0, 0.15)
+                }
+                None => 0.1, // single match gets a small bonus
+                Some(_) => 0.0,
             };
 
             (coverage + separation_bonus).clamp(0.0, 1.0)
         } else {
             best_score.clamp(0.0, 1.0)
         };
-        let text = result_parts.join("\n---\n");
+        let text = result_parts.join(SEPARATOR);
 
         self.save();
 
@@ -843,5 +862,111 @@ mod tests {
         assert!(result.confidence > 0.0);
         let text = format!("{}", result.value);
         assert!(text.contains("Rust"));
+    }
+
+    #[test]
+    fn test_oversized_first_hit_alone_returns_empty() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        // 9,014 bytes: 2,254 estimated tokens, over a 2,000 budget.
+        let oversized = format!("sample {}ENDMARK", "abcdefgh ".repeat(1000));
+        assert_eq!(estimate_tokens(&oversized), 2254);
+        store.learn_direct(&oversized);
+
+        let result = store.recall("sample", 2000);
+        assert_eq!(result.confidence, 0.0);
+        assert_eq!(format!("{}", result.value), "");
+        assert_eq!(store.export_entries()[0].access_count, 0);
+    }
+
+    #[test]
+    fn test_oversized_best_hit_skipped_for_smaller_hit() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        // Repeated terms give this oversized entry the best score, and it
+        // covers both query terms — the small entry only covers "sample".
+        store.learn_direct(&"sample zebra ".repeat(1500));
+        store.learn_direct("sample tiny");
+
+        let result = store.recall("sample zebra", 2000);
+        assert_eq!(format!("{}", result.value), "sample tiny");
+        // Confidence must describe the returned entry only: it must equal
+        // what the small entry alone gives in a store holding only it.
+        let solo_path = tmp
+            .path()
+            .join("solo_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut solo = KnowledgeStore::new(&solo_path, Some(100), None);
+        solo.learn_direct("sample tiny");
+        let solo_result = solo.recall("sample zebra", 2000);
+        assert_eq!(format!("{}", solo_result.value), "sample tiny");
+        assert_eq!(result.confidence, solo_result.confidence);
+        let exported = store.export_entries();
+        assert_eq!(exported[0].access_count, 0);
+        assert_eq!(exported[1].access_count, 1);
+    }
+
+    #[test]
+    fn test_skipped_tie_is_not_counted_as_separation() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        // The oversized entry ties the small hit on score but is skipped as too
+        // large. The tie must not read as separation, and confidence must
+        // describe the first entry actually returned.
+        store.learn_direct("alpha beta");
+        store.learn_direct(&"alpha beta ".repeat(1000));
+        store.learn_direct("alpha gamma");
+
+        let result = store.recall("alpha beta delta", 2000);
+        assert_eq!(format!("{}", result.value), "alpha beta\n---\nalpha gamma");
+        assert!(
+            (result.confidence - 2.0 / 3.0).abs() < 1e-6,
+            "expected 2/3 coverage with no separation bonus, got {}",
+            result.confidence
+        );
+    }
+
+    #[test]
+    fn test_two_entries_fit_together_within_budget() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        store.learn_direct("alpha beta gamma");
+        store.learn_direct("alpha delta");
+
+        // 4 + 3 entry tokens + 2 for the "\n---\n" separator = 9.
+        let result = store.recall("alpha", 9);
+        let text = format!("{}", result.value);
+        assert!(text.contains("alpha beta gamma"), "got: {text}");
+        assert!(text.contains("alpha delta"), "got: {text}");
+        assert!(estimate_tokens(&text) <= 9, "got: {text}");
+
+        // One token less and the separator pushes the second entry over.
+        let result = store.recall("alpha", 8);
+        assert_eq!(format!("{}", result.value), "alpha delta");
     }
 }
