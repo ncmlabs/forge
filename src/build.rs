@@ -270,7 +270,7 @@ forge = {forge_dep}
 tokio = {{ version = "1", features = ["full"] }}
 clap = {{ version = "4", features = ["derive"] }}
 anyhow = "1"
-dirs = "6"
+dirs = "7"
 reqwest = {{ version = "0.12", features = ["json"] }}
 serde_json = "1"
 "#,
