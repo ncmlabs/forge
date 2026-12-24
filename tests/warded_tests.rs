@@ -16,7 +16,8 @@ use forge::llm::{
 use forge::runtime::agent::{AgentProcess, AgentSignal, TurnRecord};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::instance_registry::InstanceRegistry;
-use forge::runtime::warded::WardedRuntime;
+use forge::runtime::task_owner::RunOwner;
+use forge::runtime::warded::{AgentBlueprint, WardedRuntime};
 use forge::runtime::warden::*;
 use forge::tracer::AgentIdentity;
 
@@ -2450,5 +2451,483 @@ async fn one_dispatch_that_is_stuck_alone_signals_stuck() {
     assert!(
         said(&tracer, "local stuck policy ran"),
         "the agent's own stuck policy did not run"
+    );
+}
+
+// ── Issue #680: restart lineage and `ward_action` identity ─────────────────
+
+/// The `AgentStarted` lineage of one managed agent, in start order:
+/// (instance_id, attempt, previous_instance_id).
+fn lineage(tracer: &forge::tracer::Tracer, agent: &str) -> Vec<(String, u64, Option<String>)> {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "AgentStarted" && v["agent"] == agent)
+        .map(|(_, v)| {
+            (
+                v["instance_id"]
+                    .as_str()
+                    .expect("AgentStarted carries its instance_id")
+                    .to_string(),
+                v["attempt"]
+                    .as_u64()
+                    .expect("AgentStarted carries its attempt"),
+                v["previous_instance_id"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// The single `ward_action` of `failure_type` as (`instance_id`, `attempt`).
+fn ward_action_identity(tracer: &forge::tracer::Tracer, failure_type: &str) -> (String, u64) {
+    let actions: Vec<serde_json::Value> = tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| name == "ward_action" && v["failure_type"] == failure_type)
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(
+        actions.len(),
+        1,
+        "expected one {failure_type} action: {actions:?}"
+    );
+    (
+        actions[0]["instance_id"]
+            .as_str()
+            .expect("a scoped ward_action carries its instance_id")
+            .to_string(),
+        actions[0]["attempt"]
+            .as_u64()
+            .expect("a scoped ward_action carries its attempt"),
+    )
+}
+
+/// One supervised `worker` (`crashing_agent`) under a warden with `policies`,
+/// driven in the background.
+struct SupervisedWorker {
+    tracer: forge::tracer::Tracer,
+    registry: forge::runtime::instance_registry::SharedInstanceRegistry,
+    bus: SharedEventBus,
+    signals: tokio::sync::mpsc::Sender<AgentSignal>,
+    supervisor: tokio::task::JoinHandle<Result<(), forge::runtime::executor::RuntimeError>>,
+}
+
+impl SupervisedWorker {
+    /// The instance currently managed under `worker`.
+    async fn current(&self) -> uuid::Uuid {
+        current_instance_id(&self.registry, "worker").await
+    }
+
+    /// Queue `Shutdown` behind everything the round still carries, wait for
+    /// the supervisor and hand back the tracer: the trace is complete once it
+    /// returns.
+    async fn shutdown(self) -> forge::tracer::Tracer {
+        self.signals.send(AgentSignal::Shutdown).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.supervisor)
+            .await
+            .expect("the supervisor did not return after shutdown")
+            .expect("supervisor task join")
+            .expect("the supervisor returned an error");
+        self.tracer
+    }
+}
+
+async fn supervised_worker(policies: Vec<WardPolicy>) -> SupervisedWorker {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], policies, None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    SupervisedWorker {
+        tracer,
+        registry,
+        bus,
+        signals,
+        supervisor,
+    }
+}
+
+/// Every supervised recreation chains to the instance it replaced: two
+/// restarts produce attempts 1, 2, 3, each replacement naming its predecessor.
+#[tokio::test]
+async fn a_restart_chains_each_new_instance_to_its_predecessor() {
+    let scenario = supervised_worker(vec![crash_restart_policy()]).await;
+
+    for instances in 2..=3 {
+        scenario
+            .signals
+            .send(AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            })
+            .await
+            .unwrap();
+        wait_for_started(&scenario.tracer, "worker", instances).await;
+    }
+    let tracer = scenario.shutdown().await;
+
+    let lineage = lineage(&tracer, "worker");
+    assert_eq!(lineage.len(), 3, "expected two restarts: {lineage:?}");
+    assert_eq!(lineage[0].1, 1, "{lineage:?}");
+    assert_eq!(
+        lineage[0].2, None,
+        "a first instance has no predecessor: {lineage:?}"
+    );
+    assert_eq!(lineage[1].1, 2, "{lineage:?}");
+    assert_eq!(
+        lineage[1].2.as_deref(),
+        Some(lineage[0].0.as_str()),
+        "the first restart did not chain to the first instance: {lineage:?}"
+    );
+    assert_eq!(lineage[2].1, 3, "{lineage:?}");
+    assert_eq!(
+        lineage[2].2.as_deref(),
+        Some(lineage[1].0.as_str()),
+        "the second restart did not chain to the second instance: {lineage:?}"
+    );
+}
+
+/// The `ward_action` of one restart names the affected, pre-intervention
+/// instance — attempt 1 — in both delivery orders: the supervisor reads the
+/// failure signal first (the instance is still live) or the agent's exit first
+/// (the completion path already removed it).
+#[tokio::test]
+async fn ward_action_names_the_failing_instance_in_both_delivery_orders() {
+    // Signal first: the injected crash reaches the supervisor while the
+    // instance is live, so nothing was removed before the decision was traced.
+    let scenario = supervised_worker(vec![crash_restart_policy()]).await;
+    let first = scenario.current().await;
+    scenario
+        .signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&scenario.tracer, "worker", 2).await;
+    let tracer = scenario.shutdown().await;
+    assert_eq!(
+        ward_action_identity(&tracer, "Crash"),
+        (first.to_string(), 1),
+        "the signal-first action lost the instance that failed"
+    );
+
+    // Exit first: the handler fails, the completion path forgets the instance
+    // and only then reads the failure.
+    let scenario = supervised_worker(vec![crash_restart_policy()]).await;
+    let first = scenario.current().await;
+    publish_trigger(&scenario.bus).await;
+    wait_for_started(&scenario.tracer, "worker", 2).await;
+    let tracer = scenario.shutdown().await;
+    assert_eq!(
+        ward_action_identity(&tracer, "Crash"),
+        (first.to_string(), 1),
+        "the exit-first action lost the instance that exited"
+    );
+}
+
+/// A `scope: all` restart advances every sibling's own lineage by one, and the
+/// one failure still produces exactly one `ward_action`.
+#[tokio::test]
+async fn a_scope_all_restart_advances_every_siblings_own_lineage() {
+    let program = make_program(vec![
+        TopLevel::Agent(Box::new(crashing_agent("crasher"))),
+        TopLevel::Agent(Box::new(ping_agent("sibling"))),
+    ]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden(
+            "boss",
+            vec!["crasher", "sibling"],
+            vec![crash_restart_all_policy()],
+            None,
+        ),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    wait_for_started(&tracer, "crasher", 1).await;
+    wait_for_started(&tracer, "sibling", 1).await;
+    let first: Vec<(String, String)> = ["crasher", "sibling"]
+        .iter()
+        .map(|agent| {
+            let lineage = lineage(&tracer, agent);
+            assert_eq!(lineage[0].1, 1, "{agent}: {lineage:?}");
+            (agent.to_string(), lineage[0].0.clone())
+        })
+        .collect();
+
+    // Both instances are live: the crasher's crash signal is injected, so the
+    // scope sibling is up to be restarted by the scope.
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "crasher".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&tracer, "crasher", 2).await;
+    wait_for_started(&tracer, "sibling", 2).await;
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor task join")
+        .expect("the supervisor returned an error");
+
+    for (agent, first) in first {
+        let lineage = lineage(&tracer, &agent);
+        assert_eq!(lineage.len(), 2, "{agent}: one scope restart: {lineage:?}");
+        assert_eq!(lineage[1].1, 2, "{agent}: {lineage:?}");
+        assert_eq!(
+            lineage[1].2.as_deref(),
+            Some(first.as_str()),
+            "{agent}: the scope restart did not chain to its own instance: {lineage:?}"
+        );
+    }
+    assert_eq!(
+        ward_actions(&tracer, "Crash"),
+        1,
+        "the scope siblings added a warden event"
+    );
+}
+
+/// Mixed failure types on one agent advance one lineage, independently of the
+/// per-type retry counters: timeout then crash give attempts 1, 2, 3, and each
+/// action names the instance it was decided against.
+#[tokio::test]
+async fn mixed_failure_types_advance_one_lineage() {
+    let scenario = supervised_worker(vec![timeout_restart_policy(), crash_restart_policy()]).await;
+
+    scenario
+        .signals
+        .send(AgentSignal::Timeout {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&scenario.tracer, "worker", 2).await;
+    publish_trigger(&scenario.bus).await;
+    wait_for_started(&scenario.tracer, "worker", 3).await;
+    let tracer = scenario.shutdown().await;
+
+    let lineage = lineage(&tracer, "worker");
+    assert_eq!(lineage.len(), 3, "{lineage:?}");
+    assert_eq!(
+        lineage
+            .iter()
+            .map(|(_, attempt, _)| *attempt)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "{lineage:?}"
+    );
+    assert_eq!(
+        lineage[1].2.as_deref(),
+        Some(lineage[0].0.as_str()),
+        "{lineage:?}"
+    );
+    assert_eq!(
+        lineage[2].2.as_deref(),
+        Some(lineage[1].0.as_str()),
+        "{lineage:?}"
+    );
+    assert_eq!(
+        ward_action_identity(&tracer, "Timeout"),
+        (lineage[0].0.clone(), 1),
+        "the timeout action lost the instance that timed out"
+    );
+    assert_eq!(
+        ward_action_identity(&tracer, "Crash"),
+        (lineage[1].0.clone(), 2),
+        "the crash action lost the instance that crashed"
+    );
+}
+
+/// The instance registry and the trace agree on the instance id before and
+/// after a restart.
+#[tokio::test]
+async fn the_registry_holds_the_traced_instance_before_and_after_a_restart() {
+    let scenario = supervised_worker(vec![crash_restart_policy()]).await;
+
+    wait_for_started(&scenario.tracer, "worker", 1).await;
+    let first = scenario.current().await;
+    assert_eq!(
+        lineage(&scenario.tracer, "worker")[0].0,
+        first.to_string(),
+        "the registry id and the traced instance id differ before the restart"
+    );
+
+    scenario
+        .signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&scenario.tracer, "worker", 2).await;
+
+    let second = scenario.current().await;
+    assert_ne!(second, first, "the restart kept the registry entry");
+    assert_eq!(
+        lineage(&scenario.tracer, "worker")[1].0,
+        second.to_string(),
+        "the registry id and the traced instance id differ after the restart"
+    );
+    scenario.shutdown().await;
+}
+
+/// After a restart the summary holds two rows: the failing instance carries the
+/// one warden event, its replacement none, and no intervention lands outside an
+/// agent.
+#[tokio::test]
+async fn a_restart_counts_its_warden_event_on_the_failing_instance() {
+    let scenario = supervised_worker(vec![crash_restart_policy()]).await;
+    let stats = scenario.tracer.stats();
+
+    scenario
+        .signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&scenario.tracer, "worker", 2).await;
+    scenario.shutdown().await;
+
+    let snapshot = stats.snapshot();
+    let rows: Vec<_> = snapshot
+        .by_agent
+        .iter()
+        .filter(|row| row.identity.agent == "worker")
+        .collect();
+    assert_eq!(rows.len(), 2, "expected one row per instance: {snapshot:?}");
+    assert_eq!(rows[0].identity.attempt, 1, "{snapshot:?}");
+    assert_eq!(rows[1].identity.attempt, 2, "{snapshot:?}");
+    assert_eq!(
+        rows[0].bucket.warden_events, 1,
+        "the failing instance did not carry its warden event: {snapshot:?}"
+    );
+    assert_eq!(
+        rows[1].bucket.warden_events, 0,
+        "the replacement counted its predecessor's warden event: {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.outside_agent.warden_events, 0,
+        "an intervention was counted outside an agent: {snapshot:?}"
+    );
+    assert_eq!(snapshot.total().warden_events, 1, "{snapshot:?}");
+}
+
+/// A refused spawn leaves no lineage entry: the next admitted instance is still
+/// a first attempt and names no predecessor that never started (#680 review).
+#[tokio::test]
+async fn a_refused_spawn_does_not_advance_the_lineage() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(ping_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+
+    let sealed = RunOwner::new();
+    sealed.seal();
+    runtime.set_run_owner(sealed);
+    runtime
+        .spawn_all()
+        .await
+        .expect_err("a sealed run owner must refuse the spawn");
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        0,
+        "the refused spawn started an instance"
+    );
+
+    runtime.set_run_owner(RunOwner::new());
+    runtime.spawn_all().await.unwrap();
+    wait_for_started(&tracer, "worker", 1).await;
+
+    let lineage = lineage(&tracer, "worker");
+    assert_eq!(lineage.len(), 1, "{lineage:?}");
+    assert_eq!(
+        lineage[0].1, 1,
+        "the refused spawn advanced the lineage: {lineage:?}"
+    );
+    assert_eq!(
+        lineage[0].2, None,
+        "the first admitted instance names a predecessor that never started: {lineage:?}"
+    );
+}
+
+/// A released name starts a fresh lineage: adopted again, its next spawn is a
+/// first attempt that names no instance from before the release (#680 review).
+#[tokio::test]
+async fn a_released_name_starts_a_new_lineage_when_adopted_again() {
+    let program = make_program(vec![TopLevel::Agent(Box::new(crashing_agent("worker")))]);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        test_warden("boss", vec!["worker"], vec![crash_restart_policy()], None),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    wait_for_started(&tracer, "worker", 1).await;
+
+    runtime.release("worker");
+    runtime.adopt(
+        "worker",
+        AgentBlueprint {
+            decl: crashing_agent("worker"),
+            states: None,
+            program: program.clone(),
+            registry: mock_registry(),
+            tracer: Some(tracer.clone()),
+            skill_executor: None,
+            shared_knowledge_store: None,
+        },
+    );
+
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    wait_for_started(&tracer, "worker", 2).await;
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor task join")
+        .expect("the supervisor returned an error");
+
+    let lineage = lineage(&tracer, "worker");
+    assert_eq!(lineage.len(), 2, "{lineage:?}");
+    assert_ne!(
+        lineage[0].0, lineage[1].0,
+        "the restart reused the first instance id"
+    );
+    assert_eq!(
+        lineage[1].1, 1,
+        "a re-adopted name continued the lineage release should have cleared: {lineage:?}"
+    );
+    assert_eq!(
+        lineage[1].2, None,
+        "a re-adopted name names a predecessor from before the release: {lineage:?}"
     );
 }

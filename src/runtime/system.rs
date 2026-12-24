@@ -600,9 +600,7 @@ impl SystemRuntime {
         // register, own and spawn with no suspension point after the guards.
         let instance_id = process.identity().instance_id;
         let owner = self.run_owner.clone();
-        process = process
-            .with_instance_id(instance_id)
-            .with_run_owner(owner.clone());
+        process = process.with_identity_token().with_run_owner(owner.clone());
         let context_ref = process.context().clone();
 
         let mut registry = self.instance_registry.write().await;

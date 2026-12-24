@@ -2233,7 +2233,7 @@ impl TaskExecutor {
                     // is admitted under the id the run owner and the bus both
                     // know (#639).
                     let instance_id = child_process.identity().instance_id;
-                    child_process = child_process.with_instance_id(instance_id);
+                    child_process = child_process.with_identity_token();
                     if let Some(ref owner) = owner {
                         child_process = child_process.with_run_owner(owner.clone());
                     }

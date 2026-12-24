@@ -293,9 +293,7 @@ impl AgentLifecycle {
             // (b) Keep the lock that was waited for and try the other without
             // blocking, so concurrent admissions cannot livelock re-trying.
             let instance_id = process.identity().instance_id;
-            process = process
-                .with_instance_id(instance_id)
-                .with_run_owner(owner.clone());
+            process = process.with_identity_token().with_run_owner(owner.clone());
             let context_ref = process.context().clone();
             let task_registry = self.instance_registry.clone();
             let lifecycle = self.clone();
@@ -378,7 +376,7 @@ impl AgentLifecycle {
         // returns the agent is observable to any future `publish`.
         let instance_id = process.identity().instance_id;
         process = process
-            .with_instance_id(instance_id)
+            .with_identity_token()
             .with_event_bus(self.event_bus.clone())
             .await;
 
