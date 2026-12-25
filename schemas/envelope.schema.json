@@ -110,7 +110,7 @@
     },
     "run_summary": {
       "title": "RunSummary",
-      "description": "End-of-run economics and trust signals (#479/#683): `data.summary` on `run`, `trace` and `test`. Every field comes from one trace snapshot, with spawned children and pool workers folded in. Totals are the fold of `by_agent` rows in order plus `outside_agent`; run `confidence` is pooled from all sample values, not composed from per-row percentiles.",
+      "description": "End-of-run economics and trust signals (#479/#683): `data.summary` on `run`, `trace` and `test`. Counters come from one trace snapshot, with spawned children and pool workers folded in; `duration_ms` is wall-clock time. Totals are the fold of `by_agent` rows in order plus `outside_agent`; run `confidence` is pooled from all sample values, not composed from per-row percentiles.",
       "type": "object",
       "required": [
         "llm_calls",
@@ -181,7 +181,7 @@
               "tokens_out": { "type": "integer", "minimum": 0 },
               "cost_usd": { "type": "number", "minimum": 0 },
               "confidence": {
-                "description": "Median (`p50`) and minimum of this row's non-embedding LLM confidences; `null` when the row has no confidence sample.",
+                "description": "Median (`p50`) and minimum of this row's LLM confidences, excluding embedding and search samples; `null` when the row has no confidence sample.",
                 "oneOf": [
                   { "type": "null" },
                   {

@@ -468,6 +468,11 @@ pub struct AgentProcess {
     /// Storage read/parse failure recorded at construction (#601); `run()`
     /// returns it instead of silently starting fresh.
     startup_error: Option<RuntimeError>,
+    /// Memory keys and lifecycle state restored from storage at construction
+    /// (#601); `run()` traces them immediately before `AgentStarted` so a
+    /// refused spawn leaves no restore event or summary row.
+    restored_memory_keys: Vec<String>,
+    restored_lifecycle: Option<String>,
     /// Live identity held in shared storage while this agent is alive (#601).
     live_claim: Option<LiveStateClaim>,
     /// Run owner that tracks blocking cleanup work for this agent (#613, #637).
@@ -605,17 +610,6 @@ impl AgentProcess {
             }
             sm
         });
-        if startup_error.is_none()
-            && (!memory_restored_keys.is_empty() || lifecycle_restored.is_some())
-        {
-            if let Some(t) = tracer.as_ref() {
-                t.agent_state_restored(
-                    &decl.name.node,
-                    &memory_restored_keys,
-                    lifecycle_restored.as_deref(),
-                );
-            }
-        }
         let timer_manager = TimerManager::new(&decl.timers);
         let stuck_threshold = decl
             .stuck_policy
@@ -738,6 +732,8 @@ impl AgentProcess {
             shared_output: None,
             start_gate: None,
             startup_error,
+            restored_memory_keys: memory_restored_keys,
+            restored_lifecycle: lifecycle_restored,
             live_claim: None,
             run_owner: None,
             armed_for_run: false,
@@ -1107,11 +1103,11 @@ impl AgentProcess {
         self.persist_state()?;
 
         // Check stuck detection and execute stuck policy if needed. One
-        // dispatch can satisfy both detectors at once; the more specific
-        // hallucination wins the warden signal, so the supervisor hears about
-        // one failure of one instance instead of a second signal that is stale
-        // by the time it is read (#679). The local stuck policy body still
-        // runs.
+        // dispatch can satisfy both detectors at once; Hallucination is sent
+        // first, then Stuck, both before the local stuck policy body, as Stuck
+        // always was. A warden action that replaces the instance can stop that
+        // body part-way. The supervisor's origin check drops the second signal
+        // if the first replaced the instance (#679).
         let (is_stuck, is_hallucinating) = {
             let ctx = self.context.lock().unwrap();
             (
@@ -1119,14 +1115,20 @@ impl AgentProcess {
                 ctx.stuck_detector.is_hallucinating(),
             )
         };
+        if is_hallucinating {
+            if let Some(ref tx) = self.warden_tx {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
+                    agent_name: self.decl.name.node.clone(),
+                    detail: format!("repeated low confidence responses in handler '{}'", event),
+                }));
+            }
+        }
         if is_stuck {
             // Signal warden if attached
-            if !is_hallucinating {
-                if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
-                        agent_name: self.decl.name.node.clone(),
-                    }));
-                }
+            if let Some(ref tx) = self.warden_tx {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
+                    agent_name: self.decl.name.node.clone(),
+                }));
             }
             if let Some(ref policy) = self.decl.stuck_policy {
                 // Re-bind memory for stuck policy body
@@ -1146,16 +1148,6 @@ impl AgentProcess {
                     }
                     Err(e) => return Err(e),
                 }
-            }
-        }
-
-        // Check hallucination detection — repeated very low confidence responses
-        if is_hallucinating {
-            if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
-                    agent_name: self.decl.name.node.clone(),
-                    detail: format!("repeated low confidence responses in handler '{}'", event),
-                }));
             }
         }
 
@@ -1389,6 +1381,16 @@ impl AgentProcess {
             self.cleanup_resources();
             self.trace_error_exit();
             return Err(spawn_refused());
+        }
+
+        if !self.restored_memory_keys.is_empty() || self.restored_lifecycle.is_some() {
+            if let Some(t) = self.executor.tracer() {
+                t.agent_state_restored(
+                    &self.decl.name.node,
+                    &self.restored_memory_keys,
+                    self.restored_lifecycle.as_deref(),
+                );
+            }
         }
 
         // Emit AgentStarted lifecycle event (issue #255)

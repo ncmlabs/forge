@@ -776,7 +776,10 @@ system pair
     let snapshot = tracer.stats().snapshot();
     assert_eq!(snapshot.by_agent.len(), 2, "{snapshot:?}");
     for row in &snapshot.by_agent {
-        assert_eq!(row.identity.agent, row.identity.agent);
+        assert!(
+            started_identity.contains_key(&row.identity.agent),
+            "summary row names an agent that did not start: {row:?}"
+        );
         assert_eq!(row.bucket.llm_calls, 1, "{row:?}");
         let (instance_id, attempt) = started_identity
             .get(&row.identity.agent)
@@ -1777,6 +1780,23 @@ async fn restored_process_state_frame_carries_identity() {
     assert_eq!(
         restored["memory_keys_restored"],
         serde_json::json!(["count", "note"])
+    );
+    let log = tracer.captured_log();
+    let restored_pos = log
+        .iter()
+        .position(|(name, frame)| {
+            name == "agent_state_restored" && frame["instance_id"] == worker_started["instance_id"]
+        })
+        .expect("agent_state_restored frame position");
+    let started_pos = log
+        .iter()
+        .position(|(name, frame)| {
+            name == "AgentStarted" && frame["instance_id"] == worker_started["instance_id"]
+        })
+        .expect("AgentStarted frame position");
+    assert!(
+        restored_pos < started_pos,
+        "agent_state_restored must precede AgentStarted: {restored_pos} >= {started_pos}"
     );
 }
 
