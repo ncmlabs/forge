@@ -473,7 +473,6 @@ pub struct AgentProcess {
     /// refused spawn leaves no restore event or summary row.
     restored_memory_keys: Vec<String>,
     restored_lifecycle: Option<String>,
-    state_restore_traced: bool,
     /// Live identity held in shared storage while this agent is alive (#601).
     live_claim: Option<LiveStateClaim>,
     /// Run owner that tracks blocking cleanup work for this agent (#613, #637).
@@ -735,7 +734,6 @@ impl AgentProcess {
             startup_error,
             restored_memory_keys: memory_restored_keys,
             restored_lifecycle: lifecycle_restored,
-            state_restore_traced: false,
             live_claim: None,
             run_owner: None,
             armed_for_run: false,
@@ -1105,10 +1103,11 @@ impl AgentProcess {
         self.persist_state()?;
 
         // Check stuck detection and execute stuck policy if needed. One
-        // dispatch can satisfy both detectors at once; both signals are sent
-        // in specificity order (Hallucination, then Stuck) before the local
-        // stuck policy body runs. The supervisor's origin check drops the
-        // second signal if the first replaced the instance (#679).
+        // dispatch can satisfy both detectors at once; Hallucination is sent
+        // first, then Stuck, both before the local stuck policy body, as Stuck
+        // always was. A warden action that replaces the instance can stop that
+        // body part-way. The supervisor's origin check drops the second signal
+        // if the first replaced the instance (#679).
         let (is_stuck, is_hallucinating) = {
             let ctx = self.context.lock().unwrap();
             (
@@ -1384,9 +1383,7 @@ impl AgentProcess {
             return Err(spawn_refused());
         }
 
-        if !self.state_restore_traced
-            && (!self.restored_memory_keys.is_empty() || self.restored_lifecycle.is_some())
-        {
+        if !self.restored_memory_keys.is_empty() || self.restored_lifecycle.is_some() {
             if let Some(t) = self.executor.tracer() {
                 t.agent_state_restored(
                     &self.decl.name.node,
@@ -1394,7 +1391,6 @@ impl AgentProcess {
                     self.restored_lifecycle.as_deref(),
                 );
             }
-            self.state_restore_traced = true;
         }
 
         // Emit AgentStarted lifecycle event (issue #255)

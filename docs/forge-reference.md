@@ -1442,10 +1442,12 @@ warning: agent '<name>' declares persistent memory but no storage is configured;
 With storage enabled, agent memory and lifecycle state are restored by
 declaration name and written after each handler completes and when the agent
 retires, so a later run (whether `forge run`, `forge trace`, or a compiled
-executable) resumes the stored state. Restored values are traced with one
-`agent_state_restored` event. Pool agents are stateless for storage: pool
-workers neither restore nor persist agent state. Not restored: the instruction
-position inside a handler, inbox contents, timers, and schedule lease state.
+executable) resumes the stored state. `agent_state_restored` is emitted once
+when the instance is admitted, immediately before `AgentStarted`; a refused
+spawn emits neither a restore event nor a summary row. Pool agents are
+stateless for storage: pool workers neither restore nor persist agent state.
+Not restored: the instruction position inside a handler, inbox contents,
+timers, and schedule lease state.
 With storage enabled, `forge run` validates stored state when the system
 starts and at each handler checkpoint; a corrupt value or a second live
 instance of a stateful declaration found there fails the run with an error
@@ -1515,6 +1517,10 @@ events are stamped with those fields:
 - `AgentStarted`, `HandlerStarted`, `HandlerCompleted`, `AgentShutdown`
 - `agent_state_restored`
 - `ward_action`
+
+`agent_state_restored` is emitted once when the instance is admitted,
+immediately before `AgentStarted`; a refused spawn emits neither a restore
+event nor a summary row.
 
 Other events are not stamped with the identity triple; a payload may still
 carry its own `agent` field. The lifecycle and LLM events name the process that
@@ -2387,6 +2393,11 @@ warden <name>
 | `contradiction` | Agent output contradicted a verified claim or prior state |
 | `budget` | Agent exceeded its token or cost budget |
 | `timeout` | Agent did not respond within the allowed time |
+
+When one dispatch trips both the stuck and hallucination detectors, the warden
+receives `Hallucination` then `Stuck`; if the first action replaces the instance
+the second is dropped (`stale_signal_dropped`), otherwise both policies are
+consulted.
 
 Budget exhaustion is always terminal: regardless of the declared `on budget`
 response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the

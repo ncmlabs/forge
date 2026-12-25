@@ -1781,6 +1781,23 @@ async fn restored_process_state_frame_carries_identity() {
         restored["memory_keys_restored"],
         serde_json::json!(["count", "note"])
     );
+    let log = tracer.captured_log();
+    let restored_pos = log
+        .iter()
+        .position(|(name, frame)| {
+            name == "agent_state_restored" && frame["instance_id"] == worker_started["instance_id"]
+        })
+        .expect("agent_state_restored frame position");
+    let started_pos = log
+        .iter()
+        .position(|(name, frame)| {
+            name == "AgentStarted" && frame["instance_id"] == worker_started["instance_id"]
+        })
+        .expect("AgentStarted frame position");
+    assert!(
+        restored_pos < started_pos,
+        "agent_state_restored must precede AgentStarted: {restored_pos} >= {started_pos}"
+    );
 }
 
 // ── Case 10: real `reason` call site pairs request_id ───────────────────────
