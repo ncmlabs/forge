@@ -18,7 +18,7 @@ use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
 use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::{TimerEngine, TimerFired};
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 // ── Timer Manager ────────────────────────────────────────────────────────────
 
@@ -159,6 +159,43 @@ pub enum AgentSignal {
     /// System shutdown: stop every managed agent and leave the supervision
     /// loop without treating it as a failure.
     Shutdown,
+    /// A signal a process sent about itself, tagged with the instance that
+    /// sent it (#679). The warden drops it once that instance is no longer
+    /// the current one under the inner signal's name; an unwrapped signal is
+    /// an external injection and targets the current instance.
+    From {
+        origin: Uuid,
+        signal: Box<AgentSignal>,
+    },
+}
+
+impl AgentSignal {
+    /// The agent this signal is about, if it names one.
+    pub fn agent_name(&self) -> Option<&str> {
+        match self {
+            AgentSignal::Stuck { agent_name }
+            | AgentSignal::Timeout { agent_name }
+            | AgentSignal::Crash { agent_name }
+            | AgentSignal::Hallucination { agent_name, .. }
+            | AgentSignal::Contradiction { agent_name, .. }
+            | AgentSignal::BudgetExceeded { agent_name, .. } => Some(agent_name),
+            AgentSignal::Shutdown | AgentSignal::From { .. } => None,
+        }
+    }
+
+    /// The failure kind this signal names, as traces spell it (#679). `None`
+    /// for a signal with no subject: shutdown, or a nested wrapper.
+    pub fn failure_kind(&self) -> Option<&'static str> {
+        Some(match self {
+            AgentSignal::Timeout { .. } => "timeout",
+            AgentSignal::Stuck { .. } => "stuck",
+            AgentSignal::Hallucination { .. } => "hallucination",
+            AgentSignal::Contradiction { .. } => "contradiction",
+            AgentSignal::BudgetExceeded { .. } => "budget",
+            AgentSignal::Crash { .. } => "crash",
+            AgentSignal::Shutdown | AgentSignal::From { .. } => return None,
+        })
+    }
 }
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────
@@ -401,9 +438,12 @@ pub struct AgentProcess {
     context: Arc<Mutex<AgentContext>>,
     executor: TaskExecutor,
     event_bus: Option<SharedEventBus>,
-    /// Instance identity the supervisor registered for this process, used to
-    /// unsubscribe only this instance from the bus (#576).
-    instance_id: Option<Uuid>,
+    /// Identity this process owns from construction (#677).
+    identity: AgentIdentity,
+    /// Subscribe on the bus under the identity's instance id, so stopping one
+    /// instance of a declaration leaves other instances subscribed (#576).
+    /// `false` for a process no supervisor registered (#680).
+    bus_token: bool,
     /// One ordered inbox per agent (#575): every subscription — declared,
     /// schedule, correlate — delivers into this receiver, in publish order.
     /// Dropped on shutdown so the bus can forget the agent (#576).
@@ -428,6 +468,11 @@ pub struct AgentProcess {
     /// Storage read/parse failure recorded at construction (#601); `run()`
     /// returns it instead of silently starting fresh.
     startup_error: Option<RuntimeError>,
+    /// Memory keys and lifecycle state restored from storage at construction
+    /// (#601); `run()` traces them immediately before `AgentStarted` so a
+    /// refused spawn leaves no restore event or summary row.
+    restored_memory_keys: Vec<String>,
+    restored_lifecycle: Option<String>,
     /// Live identity held in shared storage while this agent is alive (#601).
     live_claim: Option<LiveStateClaim>,
     /// Run owner that tracks blocking cleanup work for this agent (#613, #637).
@@ -472,6 +517,33 @@ impl AgentProcess {
         instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
         shared_knowledge_store: Option<SharedKnowledgeStore>,
     ) -> Self {
+        Self::new_with_identity(
+            AgentIdentity::new(&decl.name.node),
+            decl,
+            states,
+            registry,
+            tracer,
+            program,
+            storage,
+            instance_registry,
+            shared_knowledge_store,
+        )
+    }
+
+    /// Create a new agent process with a caller-supplied identity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_identity(
+        identity: AgentIdentity,
+        decl: AgentDecl,
+        states: Option<&StatesDecl>,
+        registry: Arc<ProviderRegistry>,
+        tracer: Option<Tracer>,
+        program: Program,
+        storage: Option<crate::runtime::storage::SharedStorage>,
+        instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
+        shared_knowledge_store: Option<SharedKnowledgeStore>,
+    ) -> Self {
+        let tracer = tracer.map(|t| t.scoped(identity.clone()));
         let mut startup_error: Option<RuntimeError> = None;
         let mut memory_restored_keys: Vec<String> = Vec::new();
         let mut lifecycle_restored: Option<String> = None;
@@ -538,17 +610,6 @@ impl AgentProcess {
             }
             sm
         });
-        if startup_error.is_none()
-            && (!memory_restored_keys.is_empty() || lifecycle_restored.is_some())
-        {
-            if let Some(t) = tracer.as_ref() {
-                t.agent_state_restored(
-                    &decl.name.node,
-                    &memory_restored_keys,
-                    lifecycle_restored.as_deref(),
-                );
-            }
-        }
         let timer_manager = TimerManager::new(&decl.timers);
         let stuck_threshold = decl
             .stuck_policy
@@ -659,7 +720,8 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
-            instance_id: None,
+            identity,
+            bus_token: false,
             event_inbox: None,
             event_filters: HashMap::new(),
             timer_engine,
@@ -670,6 +732,8 @@ impl AgentProcess {
             shared_output: None,
             start_gate: None,
             startup_error,
+            restored_memory_keys: memory_restored_keys,
+            restored_lifecycle: lifecycle_restored,
             live_claim: None,
             run_owner: None,
             armed_for_run: false,
@@ -681,6 +745,20 @@ impl AgentProcess {
     /// site can reject before spawning.
     pub fn take_startup_error(&mut self) -> Option<RuntimeError> {
         self.startup_error.take()
+    }
+
+    /// The identity this process owns from construction (#677).
+    pub fn identity(&self) -> &AgentIdentity {
+        &self.identity
+    }
+
+    /// Tag a signal this process sends about itself with its own instance, so
+    /// the warden can drop it once this instance has been replaced (#679).
+    fn self_signal(&self, signal: AgentSignal) -> AgentSignal {
+        AgentSignal::From {
+            origin: self.identity.instance_id,
+            signal: Box::new(signal),
+        }
     }
 
     /// Attach an already-acquired live identity claim (#601).
@@ -966,9 +1044,9 @@ impl AgentProcess {
             Err(_elapsed) => {
                 // Handler timed out — signal warden
                 if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(AgentSignal::Timeout {
+                    let _ = tx.try_send(self.self_signal(AgentSignal::Timeout {
                         agent_name: self.decl.name.node.clone(),
-                    });
+                    }));
                 }
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
@@ -979,12 +1057,14 @@ impl AgentProcess {
                         None,
                     );
                 }
-                return Err(RuntimeError::Unsupported(format!(
-                    "agent '{}' handler '{}' timed out after {}s",
-                    self.decl.name.node,
-                    event,
-                    handler_timeout.as_secs()
-                )));
+                // Typed so the supervisor can classify this failure as
+                // `Timeout` if it sees the exit before the queued signal
+                // (#679).
+                return Err(RuntimeError::HandlerTimeout {
+                    agent: self.decl.name.node.clone(),
+                    handler: event.to_string(),
+                    seconds: handler_timeout.as_secs(),
+                });
             }
         };
 
@@ -1022,14 +1102,33 @@ impl AgentProcess {
         // Ensures both survive across CLI invocations (forge send / binary/run).
         self.persist_state()?;
 
-        // Check stuck detection and execute stuck policy if needed
-        let is_stuck = self.context.lock().unwrap().stuck_detector.is_stuck();
+        // Check stuck detection and execute stuck policy if needed. One
+        // dispatch can satisfy both detectors at once; Hallucination is sent
+        // first, then Stuck, both before the local stuck policy body, as Stuck
+        // always was. A warden action that replaces the instance can stop that
+        // body part-way. The supervisor's origin check drops the second signal
+        // if the first replaced the instance (#679).
+        let (is_stuck, is_hallucinating) = {
+            let ctx = self.context.lock().unwrap();
+            (
+                ctx.stuck_detector.is_stuck(),
+                ctx.stuck_detector.is_hallucinating(),
+            )
+        };
+        if is_hallucinating {
+            if let Some(ref tx) = self.warden_tx {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
+                    agent_name: self.decl.name.node.clone(),
+                    detail: format!("repeated low confidence responses in handler '{}'", event),
+                }));
+            }
+        }
         if is_stuck {
             // Signal warden if attached
             if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(AgentSignal::Stuck {
+                let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
                     agent_name: self.decl.name.node.clone(),
-                });
+                }));
             }
             if let Some(ref policy) = self.decl.stuck_policy {
                 // Re-bind memory for stuck policy body
@@ -1052,22 +1151,6 @@ impl AgentProcess {
             }
         }
 
-        // Check hallucination detection — repeated very low confidence responses
-        let is_hallucinating = self
-            .context
-            .lock()
-            .unwrap()
-            .stuck_detector
-            .is_hallucinating();
-        if is_hallucinating {
-            if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(AgentSignal::Hallucination {
-                    agent_name: self.decl.name.node.clone(),
-                    detail: format!("repeated low confidence responses in handler '{}'", event),
-                });
-            }
-        }
-
         Ok(result)
     }
 
@@ -1084,12 +1167,13 @@ impl AgentProcess {
         self
     }
 
-    /// Attach the instance ID the supervisor registered for this process.
-    ///
-    /// Subscriptions are registered with this token so stopping one instance of
-    /// a declaration leaves other instances subscribed (#576).
-    pub fn with_instance_id(mut self, instance_id: Uuid) -> Self {
-        self.instance_id = Some(instance_id);
+    /// Subscribe this process under its identity's instance id (#680), so the
+    /// identity is the single source of the bus token, the registry id and the
+    /// trace id alike. Callers that register the instance with a supervisor
+    /// call this before subscribing; a standalone process (`forge agent`, a
+    /// generated runtime) keeps its tokenless subscription.
+    pub fn with_identity_token(mut self) -> Self {
+        self.bus_token = true;
         self
     }
 
@@ -1165,20 +1249,16 @@ impl AgentProcess {
             // The bus never evaluates filters — that is agent-side — so
             // the registered one only feeds subscription introspection.
             let bus_filter = name_filters.iter().flatten().next().cloned();
-            match self.instance_id {
-                Some(instance_id) => bus_guard.subscribe_instance_into(
+            if self.bus_token {
+                bus_guard.subscribe_instance_into(
                     event_name,
                     &self.decl.name.node,
-                    instance_id,
+                    self.identity.instance_id,
                     bus_filter,
                     tx.clone(),
-                ),
-                None => bus_guard.subscribe_into(
-                    event_name,
-                    &self.decl.name.node,
-                    bus_filter,
-                    tx.clone(),
-                ),
+                );
+            } else {
+                bus_guard.subscribe_into(event_name, &self.decl.name.node, bus_filter, tx.clone());
             }
         }
         // Every live sender belongs to the bus now: dropping ours lets the
@@ -1301,6 +1381,16 @@ impl AgentProcess {
             self.cleanup_resources();
             self.trace_error_exit();
             return Err(spawn_refused());
+        }
+
+        if !self.restored_memory_keys.is_empty() || self.restored_lifecycle.is_some() {
+            if let Some(t) = self.executor.tracer() {
+                t.agent_state_restored(
+                    &self.decl.name.node,
+                    &self.restored_memory_keys,
+                    self.restored_lifecycle.as_deref(),
+                );
+            }
         }
 
         // Emit AgentStarted lifecycle event (issue #255)
