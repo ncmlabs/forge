@@ -617,6 +617,8 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as f:
     summary = json.load(f)["data"]["summary"]
 events = []
+ward_actions = []
+identity_events = []
 with open(sys.argv[2], encoding="utf-8") as f:
     for line in f:
         line = line.strip()
@@ -626,11 +628,25 @@ with open(sys.argv[2], encoding="utf-8") as f:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if event.get("event") == "llm_response":
-            events.append(event)
-calls = len(events)
-tokens_in = sum(int(event.get("tokens_in", 0)) for event in events)
-tokens_out = sum(int(event.get("tokens_out", 0)) for event in events)
+        events.append(event)
+        kind = event.get("event")
+        if kind == "ward_action":
+            ward_actions.append(event)
+        if kind in {
+            "llm_request",
+            "llm_response",
+            "AgentStarted",
+            "HandlerStarted",
+            "HandlerCompleted",
+            "AgentShutdown",
+            "agent_state_restored",
+            "ward_action",
+        }:
+            identity_events.append(event)
+    responses = [event for event in events if event.get("event") == "llm_response"]
+calls = len(responses)
+tokens_in = sum(int(event.get("tokens_in", 0)) for event in responses)
+tokens_out = sum(int(event.get("tokens_out", 0)) for event in responses)
 print(f"trace_calls={calls} summary_llm_calls={summary['llm_calls']}")
 print(f"trace_tokens_in={tokens_in} summary_tokens_in={summary['tokens_in']}")
 print(f"trace_tokens_out={tokens_out} summary_tokens_out={summary['tokens_out']}")
@@ -643,6 +659,117 @@ if (
     or tokens_out == 0
 ):
     print("fresh team usage mismatch or zero tokens")
+    sys.exit(1)
+
+rows = summary.get("by_agent")
+outside = summary.get("outside_agent")
+row_keys = {
+    "agent",
+    "instance_id",
+    "attempt",
+    "llm_calls",
+    "tokens_in",
+    "tokens_out",
+    "cost_usd",
+    "confidence",
+    "warden_events",
+}
+outside_keys = {
+    "llm_calls",
+    "tokens_in",
+    "tokens_out",
+    "cost_usd",
+    "confidence",
+    "warden_events",
+}
+if (
+    not isinstance(rows, list)
+    or not isinstance(outside, dict)
+    or any(not isinstance(row, dict) or set(row) != row_keys for row in rows)
+    or set(outside) != outside_keys
+):
+    print(f"unexpected summary buckets: rows={rows!r} outside={outside!r}")
+    sys.exit(1)
+
+buckets = rows + [outside]
+folded = {
+    key: sum(int(bucket[key]) for bucket in buckets)
+    for key in ["llm_calls", "tokens_in", "tokens_out", "warden_events"]
+}
+folded_cost = 0.0
+for bucket in buckets:
+    folded_cost += float(bucket["cost_usd"])
+reconciles = (
+    folded["llm_calls"] == summary["llm_calls"]
+    and folded["tokens_in"] == summary["tokens_in"]
+    and folded["tokens_out"] == summary["tokens_out"]
+    and folded["warden_events"] == summary["warden_events"]
+    and folded_cost == float(summary["cost_usd"])
+)
+print(f"by_agent_rows={len(rows)} outside_llm_calls={outside['llm_calls']}")
+print(f"by_agent_warden_events={folded['warden_events']} reconciles={reconciles}")
+if not reconciles or len(rows) != 6:
+    print(f"per-agent reconciliation failed: folded={folded} cost={folded_cost}")
+    sys.exit(1)
+
+implementer_rows = {
+    row["attempt"]: row for row in rows if row.get("agent") == "implementer"
+}
+if set(implementer_rows) != {1, 2}:
+    print(f"implementer must have attempts 1 and 2: {implementer_rows!r}")
+    sys.exit(1)
+first_id = implementer_rows[1]["instance_id"]
+second_id = implementer_rows[2]["instance_id"]
+first_events = [
+    event
+    for event in identity_events
+    if event.get("agent") == "implementer" and event.get("attempt") == 1
+]
+second_events = [
+    event
+    for event in identity_events
+    if event.get("agent") == "implementer" and event.get("attempt") == 2
+]
+lineage_ok = (
+    isinstance(first_id, str)
+    and isinstance(second_id, str)
+    and first_id != second_id
+    and bool(first_events)
+    and bool(second_events)
+    and all(
+        event.get("instance_id") == first_id
+        and "previous_instance_id" not in event
+        for event in first_events
+    )
+    and all(
+        event.get("instance_id") == second_id
+        and event.get("previous_instance_id") == first_id
+        for event in second_events
+    )
+)
+ward_actions_for_implementer = [
+    event for event in ward_actions if event.get("agent") == "implementer"
+]
+ward_action_ok = (
+    len(ward_actions_for_implementer) == 1
+    and ward_actions_for_implementer[0].get("attempt") == 1
+    and ward_actions_for_implementer[0].get("instance_id") == first_id
+    and "previous_instance_id" not in ward_actions_for_implementer[0]
+    and implementer_rows[1]["warden_events"] == 1
+    and implementer_rows[2]["warden_events"] == 0
+)
+print(f"implementer_attempts={sorted(implementer_rows)}")
+print(f"implementer_attempt_2_previous_matches={lineage_ok}")
+print(
+    "ward_action_implementer_attempt="
+    f"{ward_actions_for_implementer[0].get('attempt') if ward_actions_for_implementer else None} "
+    f"ward_action_first_instance={ward_action_ok}"
+)
+if not lineage_ok:
+    print("restarted implementer lineage does not match attempt 1")
+    sys.exit(1)
+if not ward_action_ok:
+    print(f"ward_action does not carry the first implementer instance: {ward_actions_for_implementer!r}")
     sys.exit(1)
 PY
 }

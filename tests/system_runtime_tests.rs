@@ -223,6 +223,67 @@ async fn system_spawns_agents_and_exits_cleanly() {
     assert!(result.is_ok(), "system start failed: {:?}", result);
 }
 
+const IDENTITY_SYSTEM: &str = "\
+event Ping
+  n: Number
+
+agent alpha
+  subscribe Ping
+
+  on Ping(n: Number)
+    say \"pong\"
+
+system identity_check
+  use
+    a: alpha
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_traced_instance_id_matches_registry() {
+    let (system_decl, program) = parse_system(IDENTITY_SYSTEM);
+    let providers = mock_providers();
+    let tracer = Tracer::with_capture();
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap();
+    let registry = runtime.instance_registry().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !tracer
+            .captured_log()
+            .iter()
+            .any(|(name, value)| name == "AgentStarted" && value["agent"] == "alpha")
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let log = tracer.captured_log();
+    let started = log
+        .iter()
+        .find(|(name, value)| name == "AgentStarted" && value["agent"] == "alpha")
+        .expect("alpha AgentStarted missing");
+    let traced_id = started.1["instance_id"]
+        .as_str()
+        .expect("AgentStarted carries instance_id")
+        .to_string();
+    let registered = registry.read().await.find_by_name("alpha");
+    assert_eq!(registered.len(), 1, "expected one live alpha instance");
+    assert_eq!(
+        registered[0].instance_id.to_string(),
+        traced_id,
+        "registry and trace disagree on the agent instance_id"
+    );
+
+    system.abort();
+}
+
 // ── Start gate Tests (#545) ──────────────────────────────────────────────────
 
 /// Build a system where `starter` (which emits `Kickoff` from `on start`) is

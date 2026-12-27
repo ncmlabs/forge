@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Trace identity and per-agent run summary (#605): trace frames for
+  `llm_request`, `llm_response`, `AgentStarted`, `HandlerStarted`,
+  `HandlerCompleted`, `AgentShutdown`, `agent_state_restored` and `ward_action`
+  carry `agent`, `instance_id`, `attempt` and, on supervised replacements,
+  `previous_instance_id`; successful calls pair `llm_request`/`llm_response` by
+  `request_id` across `reason`, `classify`, `embed`, `search` and skill calls,
+  while a failed or cancelled provider call leaves its `llm_request` without a
+  response, keeping prompt bodies out of the trace. A new instance is attempt
+  1; a supervised recreation (or a scope sibling, from its own lineage) is
+  attempt + 1 with `previous_instance_id`, while a refused spawn or released
+  name does not advance lineage; `ward_action` names the failed instance and
+  stale wrapped
+  failure signals are traced as `stale_signal_dropped`. Tasks, flow stages,
+  pool task workers and skills inherit the executing agent's identity; pool
+  agents and spawned children start fresh. `data.summary` gains
+  `by_agent: [{agent, instance_id, attempt, llm_calls, tokens_in, tokens_out,
+  cost_usd, confidence:{p50, min}|null, warden_events}]` and `outside_agent`
+  with the same metrics; rows plus `outside_agent` equal the totals for calls,
+  tokens, cost and warden events, while total confidence is pooled from all
+  samples. `forge agent`, `forge send` and generated runtimes produce no trace
+  or summary. Documented in `docs/forge-reference.md` §27.
 - Engineering-team proof command and report (#586, #574):
   `bash scripts/proof-engineering-team.sh` runs every fixture under
   `tests/fixtures/engineering_team/` twice in fresh temporary directories,
@@ -102,9 +123,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`12 LLM calls · 31.2k tok · $0.041 · confidence p50 0.86 / min 0.42 · 1
   warden event · 3.4s`, so program stdout stays clean) and `data.summary`
   (`{llm_calls, tokens_in, tokens_out, cost_usd, confidence:{p50, min}|null,
-  warden_events, duration_ms}`) in JSON mode. Counters come from the trace
-  events the runtime already emits, spawned children and pool workers included;
-  a zero-LLM run reports `0 LLM calls · 0 tok · $0.000` with no confidence
+  warden_events, by_agent, outside_agent, duration_ms}`) in JSON mode.
+  Counters come from the trace events the runtime already emits, spawned
+  children and pool workers included; `by_agent` rows plus `outside_agent`
+  reconcile to the totals and run confidence is pooled from all samples; a
+  zero-LLM run reports `0 LLM calls · 0 tok · $0.000` with no confidence
   spread, and `FORGE_LOG_LEVEL=quiet` silences the human line. Documented in
   `docs/forge-reference.md` §27.
 - Resolution checker (#496): `forge check` now rejects a plain call to an

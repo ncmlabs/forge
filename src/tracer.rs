@@ -2,12 +2,86 @@
 // Emits JSON trace events to stderr for accountability (Principle VIII).
 // See issue #9.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 type TraceLog = Vec<(String, serde_json::Value)>;
+
+/// Per-instance run statistics for one trace bucket.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Bucket {
+    pub llm_calls: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cost_usd: f64,
+    pub confidences: Vec<f64>,
+    pub warden_events: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentBucket {
+    pub identity: AgentIdentity,
+    pub bucket: Bucket,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunSnapshot {
+    pub by_agent: Vec<AgentBucket>,
+    pub outside_agent: Bucket,
+}
+
+impl RunSnapshot {
+    /// Fold every agent bucket in snapshot order, then the unscoped bucket.
+    pub fn total(&self) -> Bucket {
+        let mut total = Bucket::default();
+        for agent in &self.by_agent {
+            total.llm_calls += agent.bucket.llm_calls;
+            total.tokens_in += agent.bucket.tokens_in;
+            total.tokens_out += agent.bucket.tokens_out;
+            total.cost_usd += agent.bucket.cost_usd;
+            total
+                .confidences
+                .extend_from_slice(&agent.bucket.confidences);
+            total.warden_events += agent.bucket.warden_events;
+        }
+        total.llm_calls += self.outside_agent.llm_calls;
+        total.tokens_in += self.outside_agent.tokens_in;
+        total.tokens_out += self.outside_agent.tokens_out;
+        total.cost_usd += self.outside_agent.cost_usd;
+        total
+            .confidences
+            .extend_from_slice(&self.outside_agent.confidences);
+        total.warden_events += self.outside_agent.warden_events;
+        total
+    }
+}
+
+#[derive(Debug, Default)]
+struct RunStatsInner {
+    by_instance: HashMap<Uuid, AgentBucket>,
+    outside_agent: Bucket,
+}
+
+impl RunStatsInner {
+    fn bucket_mut(&mut self, identity: Option<&AgentIdentity>) -> &mut Bucket {
+        match identity {
+            Some(identity) => {
+                &mut self
+                    .by_instance
+                    .entry(identity.instance_id)
+                    .or_insert_with(|| AgentBucket {
+                        identity: identity.clone(),
+                        bucket: Bucket::default(),
+                    })
+                    .bucket
+            }
+            None => &mut self.outside_agent,
+        }
+    }
+}
 
 /// In-memory counters behind the end-of-run summary (#479). They are folded
 /// from the trace events themselves in [`Tracer::emit`] — there is no second
@@ -15,19 +89,35 @@ type TraceLog = Vec<(String, serde_json::Value)>;
 /// and pool workers contribute to the run they belong to.
 #[derive(Debug, Default)]
 pub struct RunStats {
-    llm_calls: AtomicU64,
-    confidences: Mutex<Vec<f64>>,
-    warden_events: AtomicU64,
+    inner: Mutex<RunStatsInner>,
 }
 
 impl RunStats {
     /// Fold one trace event into the counters: `llm_response` is one LLM call
     /// (its `confidence` feeds the spread), and a warden event is an actual
     /// intervention (`ward_action`).
-    fn record(&self, event: &str, data: &serde_json::Value) {
+    fn record(&self, event: &str, data: &serde_json::Value, identity: Option<&AgentIdentity>) {
+        if identity.is_none() && !matches!(event, "llm_response" | "ward_action") {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let bucket = inner.bucket_mut(identity);
         match event {
             "llm_response" => {
-                self.llm_calls.fetch_add(1, Ordering::Relaxed);
+                bucket.llm_calls += 1;
+                if let Some(tokens_in) = data.get("tokens_in").and_then(|v| v.as_u64()) {
+                    bucket.tokens_in += tokens_in;
+                }
+                if let Some(tokens_out) = data.get("tokens_out").and_then(|v| v.as_u64()) {
+                    bucket.tokens_out += tokens_out;
+                }
+                if let Some(cost) = data.get("cost_usd").and_then(|v| v.as_f64()) {
+                    // Same rule as `CostTracker::record_usage`: a non-finite or
+                    // non-positive charge is broken accounting, not spend.
+                    if cost.is_finite() && cost > 0.0 {
+                        bucket.cost_usd += cost;
+                    }
+                }
                 // Embeddings report no model confidence — their `1.0` is a
                 // placeholder, so they count as calls but must not flatter the
                 // spread (Principle I: the spread is honest).
@@ -37,7 +127,7 @@ impl RunStats {
                 );
                 if !embedding {
                     if let Some(confidence) = data.get("confidence").and_then(|c| c.as_f64()) {
-                        self.confidences.lock().unwrap().push(confidence);
+                        bucket.confidences.push(confidence);
                     }
                 }
             }
@@ -45,23 +135,73 @@ impl RunStats {
             // (`warded.rs`), not an intervention: counting it made a clean
             // warded run report `1 warden event` (#479 review).
             "ward_action" => {
-                self.warden_events.fetch_add(1, Ordering::Relaxed);
+                bucket.warden_events += 1;
             }
             _ => {}
         }
     }
 
+    /// Per-instance counters, sorted by `(agent, attempt, instance_id)`.
+    pub fn snapshot(&self) -> RunSnapshot {
+        let inner = self.inner.lock().unwrap();
+        let mut by_agent: Vec<AgentBucket> = inner.by_instance.values().cloned().collect();
+        by_agent.sort_by(|a, b| {
+            (
+                a.identity.agent.as_str(),
+                a.identity.attempt,
+                a.identity.instance_id,
+            )
+                .cmp(&(
+                    b.identity.agent.as_str(),
+                    b.identity.attempt,
+                    b.identity.instance_id,
+                ))
+        });
+        RunSnapshot {
+            by_agent,
+            outside_agent: inner.outside_agent.clone(),
+        }
+    }
+
     pub fn llm_calls(&self) -> u64 {
-        self.llm_calls.load(Ordering::Relaxed)
+        self.snapshot().total().llm_calls
     }
 
     pub fn warden_events(&self) -> u64 {
-        self.warden_events.load(Ordering::Relaxed)
+        self.snapshot().total().warden_events
     }
 
-    /// Confidence of every LLM call seen so far, in call order.
+    /// Confidence of every LLM call seen so far, in snapshot order.
     pub fn confidences(&self) -> Vec<f64> {
-        self.confidences.lock().unwrap().clone()
+        self.snapshot().total().confidences
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub agent: String,
+    pub instance_id: Uuid,
+    pub attempt: u32,
+    pub previous_instance_id: Option<Uuid>,
+}
+
+impl AgentIdentity {
+    pub fn new(agent: &str) -> Self {
+        Self {
+            agent: agent.to_string(),
+            instance_id: Uuid::new_v4(),
+            attempt: 1,
+            previous_instance_id: None,
+        }
+    }
+
+    pub fn replacement_of(prev: &AgentIdentity) -> Self {
+        Self {
+            agent: prev.agent.clone(),
+            instance_id: Uuid::new_v4(),
+            attempt: prev.attempt + 1,
+            previous_instance_id: Some(prev.instance_id),
+        }
     }
 }
 
@@ -74,6 +214,7 @@ pub struct Tracer {
     stats: Arc<RunStats>,
     /// Write events to stderr. `false` only for [`Tracer::counting`].
     stderr: bool,
+    identity: Option<Arc<AgentIdentity>>,
 }
 
 impl Default for Tracer {
@@ -91,6 +232,7 @@ pub struct LLMResponseInfo<'a> {
     pub cost_usd: f32,
     pub confidence: f32,
     pub agent_name: Option<&'a str>,
+    pub request_id: &'a str,
     /// Routing phase declared at the call-site (#361). Drives the per-phase
     /// slices in `cost_aggregator`. None for bare `reason`/`classify` calls.
     pub phase: Option<&'a str>,
@@ -104,6 +246,7 @@ impl Tracer {
             live_tx: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
+            identity: None,
         }
     }
 
@@ -115,6 +258,7 @@ impl Tracer {
             live_tx: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
+            identity: None,
         }
     }
 
@@ -126,6 +270,7 @@ impl Tracer {
             live_tx: Some(tx),
             stats: Arc::new(RunStats::default()),
             stderr: true,
+            identity: None,
         }
     }
 
@@ -139,7 +284,24 @@ impl Tracer {
             live_tx: None,
             stats: Arc::new(RunStats::default()),
             stderr: false,
+            identity: None,
         }
+    }
+
+    /// Clone this tracer with an agent identity attached to the listed event
+    /// kinds. Capture, live stream and statistics are shared with the parent.
+    pub fn scoped(&self, identity: AgentIdentity) -> Tracer {
+        let mut tracer = self.clone();
+        tracer.identity = Some(Arc::new(identity));
+        tracer
+    }
+
+    pub fn identity(&self) -> Option<&AgentIdentity> {
+        self.identity.as_deref()
+    }
+
+    pub fn new_request_id() -> String {
+        Uuid::new_v4().to_string()
     }
 
     /// The run-summary counters this tracer feeds, shared with its clones.
@@ -170,13 +332,42 @@ impl Tracer {
     }
 
     fn emit(&self, event: &str, data: serde_json::Value) {
-        self.stats.record(event, &data);
         // Root keys are reserved for the trace kind and timestamp, so a
         // payload field can never overwrite them (#607).
         let mut obj = match data {
             serde_json::Value::Object(map) => serde_json::Value::Object(map),
             _ => serde_json::json!({}),
         };
+        let identity = self.identity.as_deref().filter(|_| {
+            matches!(
+                event,
+                "llm_request"
+                    | "llm_response"
+                    | "AgentStarted"
+                    | "HandlerStarted"
+                    | "HandlerCompleted"
+                    | "AgentShutdown"
+                    | "agent_state_restored"
+                    | "ward_action"
+            )
+        });
+        if let serde_json::Value::Object(ref mut root) = obj {
+            if let Some(identity) = identity {
+                root.insert("agent".to_string(), serde_json::json!(identity.agent));
+                root.insert(
+                    "instance_id".to_string(),
+                    serde_json::json!(identity.instance_id.to_string()),
+                );
+                root.insert("attempt".to_string(), serde_json::json!(identity.attempt));
+                if let Some(previous) = identity.previous_instance_id {
+                    root.insert(
+                        "previous_instance_id".to_string(),
+                        serde_json::json!(previous.to_string()),
+                    );
+                }
+            }
+        }
+        self.stats.record(event, &obj, identity);
         if let serde_json::Value::Object(ref mut root) = obj {
             root.insert("ts_ms".to_string(), serde_json::json!(self.ts_ms()));
             root.insert("event".to_string(), serde_json::json!(event));
@@ -192,10 +383,11 @@ impl Tracer {
         }
     }
 
-    pub fn llm_request(&self, operation: &str, prompt: &str) {
+    pub fn llm_request(&self, request_id: &str, operation: &str, prompt: &str) {
         self.emit(
             "llm_request",
             serde_json::json!({
+                "request_id": request_id,
                 "operation": operation,
                 "prompt_len": prompt.len(),
             }),
@@ -204,6 +396,7 @@ impl Tracer {
 
     pub fn llm_response(&self, info: &LLMResponseInfo) {
         let mut data = serde_json::json!({
+            "request_id": info.request_id,
             "operation": info.operation,
             "provider": info.provider,
             "model": info.model,
@@ -839,6 +1032,31 @@ impl Tracer {
         );
     }
 
+    /// A wrapped signal was dropped because the instance that sent it is no
+    /// longer the instance managed under its name (#679): the action it asked
+    /// for would have applied to a replacement's failure, or to nobody. The
+    /// signal names no agent or kind only when it has no subject at all
+    /// (shutdown, a nested wrapper).
+    pub fn stale_signal_dropped(
+        &self,
+        warden: &str,
+        agent: Option<&str>,
+        signal: Option<&str>,
+        origin: Uuid,
+        current_instance_id: Option<Uuid>,
+    ) {
+        self.emit(
+            "stale_signal_dropped",
+            serde_json::json!({
+                "warden": warden,
+                "agent": agent,
+                "signal": signal,
+                "origin": origin.to_string(),
+                "current_instance_id": current_instance_id.map(|id| id.to_string()),
+            }),
+        );
+    }
+
     // ── Agent lifecycle tracing (issue #255) ───────────────────────────────
 
     /// Restored agent memory and/or lifecycle state from storage (#601).
@@ -928,6 +1146,7 @@ mod tests {
 
     fn response(confidence: f32) -> LLMResponseInfo<'static> {
         LLMResponseInfo {
+            request_id: "test-request",
             operation: "reason",
             provider: "mock",
             model: "mock-model",
@@ -940,11 +1159,34 @@ mod tests {
         }
     }
 
+    fn response_with_cost(
+        cost_usd: f32,
+        tokens_in: u32,
+        tokens_out: u32,
+        confidence: f32,
+    ) -> LLMResponseInfo<'static> {
+        LLMResponseInfo {
+            tokens_in,
+            tokens_out,
+            cost_usd,
+            ..response(confidence)
+        }
+    }
+
+    fn bucket_for<'a>(snapshot: &'a RunSnapshot, identity: &AgentIdentity) -> &'a Bucket {
+        snapshot
+            .by_agent
+            .iter()
+            .find(|agent| agent.identity.instance_id == identity.instance_id)
+            .map(|agent| &agent.bucket)
+            .expect("agent bucket present")
+    }
+
     #[test]
     fn run_stats_fold_trace_events() {
         let tracer = Tracer::counting();
         let stats = tracer.stats();
-        tracer.llm_request("reason", "why");
+        tracer.llm_request("req-1", "reason", "why");
         tracer.llm_response(&response(0.8));
         tracer.llm_response(&response(0.4));
         tracer.ward_action("guard", "worker", "timeout", "restart", "agent", 1);
@@ -1007,5 +1249,832 @@ mod tests {
         let custom = &log[1].1;
         assert_eq!(custom["event"], "custom_event");
         assert!(custom["ts_ms"].is_u64());
+    }
+
+    #[test]
+    fn scoped_tracers_keep_identity_separate_and_share_sinks() {
+        let parent = Tracer::with_capture();
+        let alpha = parent.scoped(AgentIdentity::new("alpha"));
+        let beta = parent.scoped(AgentIdentity::new("beta"));
+        let alpha_id = alpha.identity().unwrap().clone();
+        let beta_id = beta.identity().unwrap().clone();
+
+        alpha.llm_response(&response(0.8));
+        beta.llm_response(&response(0.6));
+        parent.llm_response(&response(0.4));
+
+        let log = parent.captured_log();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].1["agent"], "alpha");
+        assert_eq!(log[0].1["instance_id"], alpha_id.instance_id.to_string());
+        assert_eq!(log[0].1["attempt"], 1);
+        assert_eq!(log[1].1["agent"], "beta");
+        assert_eq!(log[1].1["instance_id"], beta_id.instance_id.to_string());
+        assert_eq!(log[1].1["attempt"], 1);
+        assert!(log[2].1.get("agent").is_none());
+        assert!(log[2].1.get("instance_id").is_none());
+        assert!(log[2].1.get("attempt").is_none());
+
+        assert!(Arc::ptr_eq(&parent.stats(), &alpha.stats()));
+        assert!(Arc::ptr_eq(&parent.stats(), &beta.stats()));
+        assert_eq!(parent.stats().llm_calls(), 3);
+    }
+
+    #[test]
+    fn replacement_carries_previous_instance_id_only_when_present() {
+        let first = AgentIdentity::new("worker");
+        let replacement = AgentIdentity::replacement_of(&first);
+        assert_eq!(replacement.agent, first.agent);
+        assert_eq!(replacement.attempt, 2);
+        assert_eq!(replacement.previous_instance_id, Some(first.instance_id));
+        assert_ne!(replacement.instance_id, first.instance_id);
+
+        let tracer = Tracer::with_capture();
+        let first_tracer = tracer.scoped(first.clone());
+        let replacement_tracer = tracer.scoped(replacement.clone());
+        first_tracer.llm_response(&response(0.7));
+        replacement_tracer.llm_response(&response(0.7));
+
+        let log = tracer.captured_log();
+        assert!(log[0].1.get("previous_instance_id").is_none());
+        assert_eq!(
+            log[1].1["previous_instance_id"],
+            first.instance_id.to_string()
+        );
+        assert_eq!(log[1].1["instance_id"], replacement.instance_id.to_string());
+        assert_eq!(log[1].1["attempt"], 2);
+    }
+
+    #[test]
+    fn llm_request_and_response_share_request_id_without_prompt_text() {
+        let tracer = Tracer::with_capture();
+        let prompt = "secret prompt text";
+        let request_id = Tracer::new_request_id();
+        tracer.llm_request(&request_id, "reason", prompt);
+        tracer.llm_response(&LLMResponseInfo {
+            request_id: &request_id,
+            ..response(0.9)
+        });
+
+        let log = tracer.captured_log();
+        assert_eq!(log[0].1["request_id"], request_id);
+        assert_eq!(log[0].1["prompt_len"], prompt.len());
+        assert_eq!(log[1].1["request_id"], request_id);
+        for (_, frame) in &log {
+            assert!(!frame.to_string().contains(prompt));
+        }
+    }
+
+    #[test]
+    fn non_listed_event_from_scoped_tracer_has_no_identity_fields() {
+        let tracer = Tracer::with_capture().scoped(AgentIdentity::new("alpha"));
+        tracer.say("hello");
+        let frame = &tracer.captured_log()[0].1;
+        assert!(frame.get("agent").is_none());
+        assert!(frame.get("instance_id").is_none());
+        assert!(frame.get("attempt").is_none());
+        assert!(frame.get("previous_instance_id").is_none());
+    }
+
+    #[test]
+    fn snapshot_tracks_interleaved_identities_and_folds_total_in_order() {
+        let tracer = Tracer::counting();
+        let stats = tracer.stats();
+        let mut alpha_a = AgentIdentity::new("alpha");
+        alpha_a.instance_id = Uuid::from_u128(1);
+        let mut alpha_b = AgentIdentity::new("alpha");
+        alpha_b.instance_id = Uuid::from_u128(2);
+        let beta = AgentIdentity::new("beta");
+        let alpha_a_tracer = tracer.scoped(alpha_a.clone());
+        let alpha_b_tracer = tracer.scoped(alpha_b.clone());
+        let beta_tracer = tracer.scoped(beta.clone());
+
+        alpha_a_tracer.llm_response(&response_with_cost(0.25, 10, 4, 0.8));
+        beta_tracer.llm_response(&response_with_cost(0.5, 20, 5, 0.6));
+        tracer.llm_response(&response_with_cost(0.75, 40, 7, 0.4));
+        alpha_b_tracer.llm_response(&response_with_cost(0.125, 30, 6, 0.7));
+        alpha_a_tracer.llm_response(&response_with_cost(0.125, 11, 3, 0.9));
+        beta_tracer.llm_response(&response_with_cost(1.0, 21, 8, 0.5));
+        tracer.llm_response(&response_with_cost(0.25, 41, 9, 0.3));
+        alpha_b_tracer.llm_response(&response_with_cost(0.0625, 31, 10, 0.2));
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.by_agent.len(), 3);
+        assert_eq!(snapshot.by_agent[0].identity.agent, "alpha");
+        assert_eq!(snapshot.by_agent[1].identity.agent, "alpha");
+        assert_eq!(snapshot.by_agent[2].identity.agent, "beta");
+        assert!(
+            snapshot.by_agent[0].identity.instance_id < snapshot.by_agent[1].identity.instance_id
+        );
+
+        let a = bucket_for(&snapshot, &alpha_a);
+        assert_eq!(a.llm_calls, 2);
+        assert_eq!(a.tokens_in, 21);
+        assert_eq!(a.tokens_out, 7);
+        assert_eq!(a.cost_usd, 0.25_f32 as f64 + 0.125_f32 as f64);
+
+        let b = bucket_for(&snapshot, &alpha_b);
+        assert_eq!(b.llm_calls, 2);
+        assert_eq!(b.tokens_in, 61);
+        assert_eq!(b.tokens_out, 16);
+        assert_eq!(b.cost_usd, 0.125_f32 as f64 + 0.0625_f32 as f64);
+
+        let beta_bucket = bucket_for(&snapshot, &beta);
+        assert_eq!(beta_bucket.llm_calls, 2);
+        assert_eq!(beta_bucket.tokens_in, 41);
+        assert_eq!(beta_bucket.tokens_out, 13);
+        assert_eq!(beta_bucket.cost_usd, 0.5_f32 as f64 + 1.0_f32 as f64);
+
+        assert_eq!(snapshot.outside_agent.llm_calls, 2);
+        assert_eq!(snapshot.outside_agent.tokens_in, 81);
+        assert_eq!(snapshot.outside_agent.tokens_out, 16);
+        assert_eq!(
+            snapshot.outside_agent.cost_usd,
+            0.75_f32 as f64 + 0.25_f32 as f64
+        );
+
+        let expected = Bucket {
+            llm_calls: 8,
+            tokens_in: 204,
+            tokens_out: 52,
+            cost_usd: 0.25_f32 as f64
+                + 0.125_f32 as f64
+                + 0.125_f32 as f64
+                + 0.0625_f32 as f64
+                + 0.5_f32 as f64
+                + 1.0_f32 as f64
+                + 0.75_f32 as f64
+                + 0.25_f32 as f64,
+            // Confidences are f32 values widened to f64 in snapshot order.
+            confidences: vec![
+                0.800000011920929,
+                0.8999999761581421,
+                0.699999988079071,
+                0.20000000298023224,
+                0.6000000238418579,
+                0.5,
+                0.4000000059604645,
+                0.30000001192092896,
+            ],
+            warden_events: 0,
+        };
+
+        assert_eq!(snapshot.total(), expected);
+        assert_eq!(snapshot.total().llm_calls, stats.llm_calls());
+        assert_eq!(snapshot.total().confidences.len(), 8);
+    }
+
+    #[test]
+    fn tiny_charges_fold_exactly() {
+        let tracer = Tracer::counting();
+        let stats = tracer.stats();
+        let first = AgentIdentity::new("first");
+        let second = AgentIdentity::new("second");
+        let first_tracer = tracer.scoped(first.clone());
+        let second_tracer = tracer.scoped(second.clone());
+
+        for i in 0..1000 {
+            let target = if i % 2 == 0 {
+                &first_tracer
+            } else {
+                &second_tracer
+            };
+            target.llm_response(&response_with_cost(0.0001, 1, 1, 0.5));
+        }
+
+        let snapshot = stats.snapshot();
+        let total = snapshot.total();
+        let expected_one = 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64
+            + 0.0001_f32 as f64;
+        let expected = Bucket {
+            llm_calls: 1000,
+            tokens_in: 1000,
+            tokens_out: 1000,
+            cost_usd: expected_one + expected_one,
+            confidences: vec![0.5; 1000],
+            warden_events: 0,
+        };
+
+        assert_eq!(total, expected);
+        assert_eq!(total.llm_calls, 1000);
+        assert_eq!(total.tokens_in, 1000);
+        assert_eq!(total.tokens_out, 1000);
+        assert_eq!(bucket_for(&snapshot, &first).cost_usd, expected_one);
+        assert_eq!(bucket_for(&snapshot, &second).cost_usd, expected_one);
+    }
+
+    #[test]
+    fn negative_and_nan_charges_do_not_reduce_cost() {
+        let tracer = Tracer::with_capture();
+        let stats = tracer.stats();
+        let identity = AgentIdentity::new("alpha");
+        let scoped = tracer.scoped(identity.clone());
+
+        scoped.llm_response(&response_with_cost(-1.0, 10, 4, 0.5));
+        scoped.llm_response(&response_with_cost(f32::NAN, 12, 6, 0.6));
+
+        let log = scoped.captured_log();
+        assert_eq!(log[0].1["cost_usd"].as_f64(), Some(-1.0));
+        assert!(log[1].1["cost_usd"].is_null());
+        assert_eq!(log[1].1["tokens_in"], 12);
+        assert_eq!(log[1].1["tokens_out"], 6);
+
+        let snapshot = stats.snapshot();
+        let bucket = bucket_for(&snapshot, &identity);
+        assert_eq!(bucket.llm_calls, 2);
+        assert_eq!(bucket.tokens_in, 22);
+        assert_eq!(bucket.tokens_out, 10);
+        assert_eq!(bucket.cost_usd, 0.0);
+        assert!(bucket.cost_usd >= 0.0);
+        assert_eq!(snapshot.total().cost_usd, 0.0);
+    }
+
+    #[test]
+    fn ward_actions_count_in_the_scoped_bucket_else_outside() {
+        let tracer = Tracer::counting();
+        let stats = tracer.stats();
+        let identity = AgentIdentity::new("alpha");
+        let scoped = tracer.scoped(identity.clone());
+
+        scoped.ward_action("guard", "worker", "timeout", "restart", "agent", 1);
+        scoped.ward_action("guard", "worker", "timeout", "restart", "agent", 2);
+        tracer.ward_action("guard", "worker", "timeout", "restart", "agent", 3);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(bucket_for(&snapshot, &identity).warden_events, 2);
+        assert_eq!(snapshot.outside_agent.warden_events, 1);
+        assert_eq!(stats.warden_events(), 3);
+    }
+
+    #[test]
+    fn scoped_agent_started_creates_a_zero_call_row() {
+        let tracer = Tracer::counting();
+        let stats = tracer.stats();
+        let identity = AgentIdentity::new("alpha");
+        let scoped = tracer.scoped(identity.clone());
+
+        scoped.agent_started("alpha", 42);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.by_agent.len(), 1);
+        assert_eq!(snapshot.by_agent[0].identity, identity);
+        assert_eq!(snapshot.by_agent[0].bucket, Bucket::default());
+        assert_eq!(snapshot.outside_agent, Bucket::default());
+        assert_eq!(stats.llm_calls(), 0);
+    }
+
+    #[test]
+    fn embed_and_search_count_calls_without_confidence() {
+        let tracer = Tracer::counting();
+        let stats = tracer.stats();
+        let identity = AgentIdentity::new("alpha");
+        let scoped = tracer.scoped(identity.clone());
+
+        for operation in ["embed", "search"] {
+            scoped.llm_response(&LLMResponseInfo {
+                operation,
+                confidence: 1.0,
+                cost_usd: 0.25,
+                ..response(1.0)
+            });
+        }
+
+        let snapshot = stats.snapshot();
+        let bucket = bucket_for(&snapshot, &identity);
+        assert_eq!(bucket.llm_calls, 2);
+        assert_eq!(bucket.tokens_in, 20);
+        assert_eq!(bucket.tokens_out, 8);
+        assert_eq!(bucket.cost_usd, 0.5);
+        assert!(bucket.confidences.is_empty());
+        assert!(stats.confidences().is_empty());
+    }
+
+    #[test]
+    fn scoped_tracer_stamps_identity_on_every_listed_kind() {
+        let tracer = Tracer::with_capture();
+        let identity = AgentIdentity::new("alpha");
+        let scoped = tracer.scoped(identity.clone());
+        let request_id = "req-1";
+
+        scoped.llm_request(request_id, "reason", "why");
+        scoped.llm_response(&LLMResponseInfo {
+            request_id,
+            ..response(0.8)
+        });
+        scoped.agent_started("alpha", 7);
+        scoped.handler_started("alpha", "handle");
+        scoped.handler_completed("alpha", "handle", "ok", 5, Some(0.8));
+        scoped.agent_shutdown("alpha", "done");
+        scoped.agent_state_restored("alpha", &[], Some("ready"));
+        scoped.ward_action("guard", "worker", "timeout", "restart", "agent", 1);
+
+        let log = scoped.captured_log();
+        assert_eq!(log.len(), 8);
+        let expected_agent = serde_json::json!(identity.agent);
+        let expected_instance_id = serde_json::json!(identity.instance_id.to_string());
+        let expected_attempt = serde_json::json!(identity.attempt);
+        for (event, frame) in &log {
+            assert_eq!(frame["agent"], expected_agent, "{event}");
+            assert_eq!(frame["instance_id"], expected_instance_id, "{event}");
+            assert_eq!(frame["attempt"], expected_attempt, "{event}");
+        }
     }
 }

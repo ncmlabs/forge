@@ -10,9 +10,11 @@ use forge::compose;
 use forge::config::{EmbeddingsConfig, ForgeConfig};
 use forge::llm::providers::mock::{MockEmbeddingProvider, MockProvider};
 use forge::llm::registry::ProviderRegistry;
+use forge::llm::{EmbeddingProvider, EmbeddingRequest, EmbeddingResponse, ProviderError};
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::vector_index::VectorIndex;
+use forge::tracer::Tracer;
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -98,6 +100,80 @@ fn mock_config_with_embeddings() -> ForgeConfig {
         cost_per_1k_tokens: None,
     });
     config
+}
+
+fn parse_program(src: &str) -> forge::ast::Program {
+    forge::parser::parse(src).expect("test program must parse")
+}
+
+fn assert_traced_request_and_response(
+    log: &[(String, serde_json::Value)],
+    operation: &str,
+    input: &str,
+) {
+    let requests: Vec<_> = log
+        .iter()
+        .filter(|(name, _)| name == "llm_request")
+        .collect();
+    let responses: Vec<_> = log
+        .iter()
+        .filter(|(name, _)| name == "llm_response")
+        .collect();
+    assert_eq!(requests.len(), 1, "expected one llm_request: {log:?}");
+    assert_eq!(responses.len(), 1, "expected one llm_response: {log:?}");
+    let request = &requests[0].1;
+    let response = &responses[0].1;
+    assert_eq!(request["operation"], operation);
+    assert_eq!(response["operation"], operation);
+    assert_eq!(request["request_id"], response["request_id"]);
+    assert_eq!(request["prompt_len"], input.len());
+    for (_, frame) in log {
+        assert!(
+            !frame.to_string().contains(input),
+            "trace frame leaked the input text: {frame}"
+        );
+    }
+}
+
+struct FailingEmbeddingProvider;
+
+#[async_trait::async_trait]
+impl EmbeddingProvider for FailingEmbeddingProvider {
+    fn name(&self) -> &str {
+        "failing-embed"
+    }
+
+    fn embedding_dimensions(&self) -> usize {
+        4
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
+        Err(ProviderError::Unavailable {
+            provider: self.name().to_string(),
+            reason: "intentional test failure".to_string(),
+        })
+    }
+}
+
+async fn capture_embed_run(
+    src: &str,
+    embed_provider: forge::llm::BoxedEmbeddingProvider,
+) -> (
+    Result<forge::runtime::confidence::ConfidentValue, forge::runtime::executor::RuntimeError>,
+    Vec<(String, serde_json::Value)>,
+) {
+    let tracer = Tracer::with_capture();
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let executor = TaskExecutor::new(
+        parse_program(src),
+        wiki_mock_registry(),
+        Some(tracer.clone()),
+    )
+    .with_config(mock_config_with_embeddings())
+    .with_embeddings(embed_provider, vector_index)
+    .with_stdout_echo(false);
+    let result = executor.run().await;
+    (result, tracer.captured_log())
 }
 
 /// Spawn wiki HTTP server with embeddings enabled on a random port.
@@ -251,6 +327,98 @@ async fn embed_mock_provider_unit_vectors() {
         "mock embeddings should be unit vectors, got norm {}",
         norm
     );
+}
+
+#[tokio::test]
+async fn embed_trace_shares_request_id_without_leaking_input() {
+    let input = "secret embed input";
+    let src = r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("secret embed input")
+  say id
+"#;
+    let provider: forge::llm::BoxedEmbeddingProvider =
+        Arc::new(MockEmbeddingProvider::new("mock", 4));
+    let (result, log) = capture_embed_run(src, provider).await;
+    result.expect("embed succeeds");
+    assert_traced_request_and_response(&log, "embed", input);
+}
+
+#[tokio::test]
+async fn search_trace_shares_request_id_without_leaking_input() {
+    let input = "secret search query";
+    let src = r#"
+use
+  data.search
+
+fn main
+  results = data.search("secret search query", 1)
+  say "done"
+"#;
+    let provider: forge::llm::BoxedEmbeddingProvider =
+        Arc::new(MockEmbeddingProvider::new("mock", 4));
+    let (result, log) = capture_embed_run(src, provider).await;
+    result.expect("search succeeds");
+    assert_traced_request_and_response(&log, "search", input);
+}
+
+#[tokio::test]
+async fn failing_embedding_provider_traces_request_without_response() {
+    let input = "secret failing input";
+    let cases = [
+        (
+            "embed",
+            r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("secret failing input")
+  say id
+"#,
+        ),
+        (
+            "search",
+            r#"
+use
+  data.search
+
+fn main
+  results = data.search("secret failing input", 1)
+  say "done"
+"#,
+        ),
+    ];
+
+    for (operation, src) in cases {
+        let provider: forge::llm::BoxedEmbeddingProvider = Arc::new(FailingEmbeddingProvider);
+        let (result, log) = capture_embed_run(src, provider).await;
+        result.expect_err("provider failure must fail the program");
+        let requests: Vec<_> = log
+            .iter()
+            .filter(|(name, _)| name == "llm_request")
+            .collect();
+        let responses: Vec<_> = log
+            .iter()
+            .filter(|(name, _)| name == "llm_response")
+            .collect();
+        assert_eq!(requests.len(), 1, "expected one llm_request: {log:?}");
+        assert!(
+            responses.is_empty(),
+            "failure must not emit llm_response: {log:?}"
+        );
+        assert_eq!(requests[0].1["operation"], operation);
+        assert_eq!(requests[0].1["prompt_len"], input.len());
+        for (_, frame) in &log {
+            assert!(
+                !frame.to_string().contains(input),
+                "trace frame leaked the input text: {frame}"
+            );
+        }
+    }
 }
 
 // ── HTTP Server Integration Tests ────────────────────────────────

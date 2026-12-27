@@ -23,7 +23,7 @@ use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 // ── Introspection Snapshot ─────────────────────────────────────────────────
 
@@ -69,6 +69,11 @@ pub struct ManagedAgent {
 pub struct WardedRuntime {
     pub warden: Warden,
     agents: HashMap<String, ManagedAgent>,
+    /// Last identity spawned per managed name (#680), kept across instance
+    /// removal: `remove_agents`, `poll_agents` and `forget_finished_instance`
+    /// drop the running instance, not its lineage, so every recreation chains
+    /// to the instance it replaced.
+    lineage: HashMap<String, AgentIdentity>,
     blueprints: HashMap<String, AgentBlueprint>,
     event_bus: SharedEventBus,
     instance_registry: SharedInstanceRegistry,
@@ -156,6 +161,7 @@ impl WardedRuntime {
         Self {
             warden: Warden::new(warden_decl, tracer),
             agents: HashMap::new(),
+            lineage: HashMap::new(),
             blueprints,
             event_bus,
             instance_registry,
@@ -229,6 +235,7 @@ impl WardedRuntime {
         Self {
             warden: Warden::new(warden_decl, tracer),
             agents: HashMap::new(),
+            lineage: HashMap::new(),
             blueprints,
             event_bus,
             instance_registry,
@@ -366,12 +373,28 @@ impl WardedRuntime {
     }
 
     /// Spawn a single agent by name.
+    ///
+    /// The first instance of a managed name is attempt 1; every later spawn is
+    /// a replacement of the last identity this warden built for that name
+    /// (#680) — a Restart/Replace/Nudge/Downgrade subject and each scope
+    /// sibling advance their own lineage independently of `RetryTracker`,
+    /// which counts failures per type.
     async fn spawn_one(&mut self, name: &str) -> Result<(), RuntimeError> {
         let blueprint = self.blueprints.get(name).ok_or_else(|| {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
 
-        let mut process = AgentProcess::new(
+        // Candidate identity for this spawn: it enters the lineage only once the
+        // instance is admitted into supervision, with `self.agents` (both
+        // branches below), so a refused or cancelled spawn leaves no
+        // predecessor that never started (#680 review).
+        let identity = match self.lineage.get(name) {
+            Some(previous) => AgentIdentity::replacement_of(previous),
+            None => AgentIdentity::new(name),
+        };
+
+        let mut process = AgentProcess::new_with_identity(
+            identity.clone(),
             blueprint.decl.clone(),
             blueprint.states.as_ref(),
             blueprint.registry.clone(),
@@ -405,10 +428,8 @@ impl WardedRuntime {
             // Admission under the system's run owner (#640 decisions 5 and 6):
             // identity before subscription, registry write guard then bus write
             // guard, and no suspension point after the guards are taken.
-            let instance_id = Uuid::new_v4();
-            process = process
-                .with_instance_id(instance_id)
-                .with_run_owner(owner.clone());
+            let instance_id = process.identity().instance_id;
+            process = process.with_identity_token().with_run_owner(owner.clone());
             let mut registry = self.instance_registry.write().await;
             if owner.is_stopped() {
                 return Err(spawn_refused());
@@ -436,6 +457,7 @@ impl WardedRuntime {
             };
             drop(bus_guard);
             drop(registry);
+            self.lineage.insert(name.to_string(), identity);
             self.agents.insert(
                 name.to_string(),
                 ManagedAgent {
@@ -450,16 +472,18 @@ impl WardedRuntime {
         // Lock order: instance registry, then event bus (no path takes them in
         // reverse). Keep the registry write guard until the subscriptions exist
         // so no observer sees a live instance before it is on the bus (#575).
+        let instance_id = process.identity().instance_id;
         let mut registry = self.instance_registry.write().await;
-        let instance_id = registry.register_with_context(name, None, context_ref);
+        registry.register_with_id_with_context(instance_id, name, None, context_ref);
         process = process
-            .with_instance_id(instance_id)
+            .with_identity_token()
             .with_event_bus(self.event_bus.clone())
             .await;
         drop(registry);
 
         let handle = tokio::spawn(async move { process.run().await });
 
+        self.lineage.insert(name.to_string(), identity);
         self.agents.insert(
             name.to_string(),
             ManagedAgent {
@@ -602,8 +626,16 @@ impl WardedRuntime {
                     {
                         return Ok(());
                     }
+                    let Some(signal) = signal else { break };
+                    // Origin gate (#679): a signal an instance sent about
+                    // itself acts only while that instance is still the one
+                    // under its name. A nested wrapper is dropped rather than
+                    // unwrapped again; unwrapped injections pass through.
+                    let Some(signal) = self.origin_checked(signal) else {
+                        continue;
+                    };
                     match signal {
-                        Some(AgentSignal::Stuck { agent_name }) => {
+                        AgentSignal::Stuck { agent_name } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Stuck,
@@ -611,7 +643,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Timeout { agent_name }) => {
+                        AgentSignal::Timeout { agent_name } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Timeout,
@@ -619,7 +651,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Hallucination { agent_name, detail }) => {
+                        AgentSignal::Hallucination { agent_name, detail } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Hallucination,
@@ -627,7 +659,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Contradiction { agent_name, detail, severity }) => {
+                        AgentSignal::Contradiction { agent_name, detail, severity } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Contradiction,
@@ -635,7 +667,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::BudgetExceeded { agent_name, detail }) => {
+                        AgentSignal::BudgetExceeded { agent_name, detail } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Budget,
@@ -643,7 +675,7 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Crash { agent_name }) => {
+                        AgentSignal::Crash { agent_name } => {
                             let fs = FailureSignal {
                                 agent_name,
                                 failure_type: FailureType::Crash,
@@ -651,13 +683,14 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
-                        Some(AgentSignal::Shutdown) => {
+                        AgentSignal::Shutdown => {
                             let names: Vec<String> = self.agents.keys().cloned().collect();
                             self.stop_agents(&names).await;
                             self.update_shared_snapshot().await;
                             break;
                         }
-                        None => break,
+                        // Nested wrappers never unwrap again (#679).
+                        AgentSignal::From { .. } => {}
                     }
                 }
                 // Poll for completed agent tasks
@@ -703,10 +736,22 @@ impl WardedRuntime {
                             {
                                 return Ok(());
                             }
+                            // A handler that exceeded its timeout is a Timeout
+                            // failure whether the supervisor reads it here or
+                            // from the queued signal (#679): the completion
+                            // path and the signal path trace the same action,
+                            // so either delivery order produces exactly one.
+                            let (failure_type, detail) = match &runtime_err {
+                                RuntimeError::HandlerTimeout { .. } => (
+                                    FailureType::Timeout,
+                                    "handler execution timed out".to_string(),
+                                ),
+                                _ => (FailureType::Crash, format!("{:?}", runtime_err)),
+                            };
                             let fs = FailureSignal {
                                 agent_name: name,
-                                failure_type: FailureType::Crash,
-                                detail: format!("{:?}", runtime_err),
+                                failure_type,
+                                detail,
                             };
                             self.handle_signal(fs).await?;
                         }
@@ -761,6 +806,32 @@ impl WardedRuntime {
                 .is_some_and(|owner| owner.is_stopped())
     }
 
+    /// A wrapped signal survives only when its origin is still the instance
+    /// managed under the inner signal's name (#679). Unwrapped signals and
+    /// signals whose origin is current pass through unchanged; a signal with
+    /// no subject (shutdown, a nested wrapper) is dropped. Every drop is
+    /// traced, so a signal that never reached a policy is visible (#679).
+    fn origin_checked(&self, signal: AgentSignal) -> Option<AgentSignal> {
+        let AgentSignal::From { origin, signal } = signal else {
+            return Some(signal);
+        };
+        let agent_name = signal.agent_name();
+        let current = agent_name.and_then(|name| self.agents.get(name));
+        if current.is_some_and(|instance| instance.instance_id == origin) {
+            return Some(*signal);
+        }
+        if let Some(tracer) = self.warden.tracer() {
+            tracer.stale_signal_dropped(
+                &self.warden.decl.name.node,
+                agent_name,
+                signal.failure_kind(),
+                origin,
+                current.map(|instance| instance.instance_id),
+            );
+        }
+        None
+    }
+
     /// Handle a failure signal: resolve policy, execute response, apply scope.
     async fn handle_signal(&mut self, signal: FailureSignal) -> Result<(), RuntimeError> {
         let agent_name = signal.agent_name.clone();
@@ -773,7 +844,12 @@ impl WardedRuntime {
             .unwrap_or(&[]);
 
         let now = self.timestamp_ms();
-        let action = self.warden.handle_failure(&signal, overrides, now);
+        // The subject is the lineage entry for this name (#680): the affected,
+        // pre-intervention instance, still known after the completion path
+        // already removed it from supervision.
+        let action =
+            self.warden
+                .handle_failure_for(&signal, overrides, now, self.lineage.get(&agent_name));
 
         if let Some(action) = action {
             if action.failure_type == FailureType::Budget {
@@ -920,6 +996,10 @@ impl WardedRuntime {
     pub fn release(&mut self, name: &str) {
         self.warden.release(name);
         self.blueprints.remove(name);
+        // The next spawn of this name is a fresh first instance (#680 review):
+        // a released name can be adopted again later, and a replacement must
+        // name an instance that actually preceded it.
+        self.lineage.remove(name);
     }
 
     /// Wire a shared knowledge store into all blueprints that declare knowledge.

@@ -114,6 +114,7 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | [#590](https://github.com/ncmlabs/forge/issues/590) | runtime: agent cleanup is skipped on early exits and for aborted agents | Done ✅ |
 | [#601](https://github.com/ncmlabs/forge/issues/601) | runtime: `forge run` resumes stored agent state when storage is opted into | Done ✅ |
 | [#602](https://github.com/ncmlabs/forge/issues/602) | runtime: configured run budget stops the run | Done ✅ |
+| [#605](https://github.com/ncmlabs/forge/issues/605) | trace: agent instance identity, request ids and per-agent run summary (slices #675–#685) | In progress |
 | [#609](https://github.com/ncmlabs/forge/issues/609) | proof: engineering-team proof asserts the fixed behaviour | Done ✅ |
 | [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when the retry cap trips (run ownership landed in #662; process-group kill remains in #643) | In progress |
 | [#615](https://github.com/ncmlabs/forge/issues/615) | runtime: resume checks on wake, correlation and signal-race paths | Open |

@@ -129,7 +129,7 @@ The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
 | Recall has a caller-chosen bound | gap | `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt` | Copy to a temporary `.forge` file and `forge check` | Exit 1 with `E001` parse error at `recall "{q}" limit 2` | #604 |
 | Corrected knowledge supersedes the old entry and scope is access control | gap | `tests/fixtures/engineering_team/knowledge/same-scope.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/same-scope.forge --json` | `supersede=none` (both the original and corrected text are returned); `scope=filter` (`project_id` is self-declared, not access control) | #604 |
 | Run usage matches the trace summary and replay spends nothing | CLI summary and accounting | `tests/fixtures/engineering_team/team.forge` | Team command above and `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge test tests/fixtures/engineering_team/team.forge --json` | Fresh run: 5 `llm_response` trace events sum to `tokens_in=25`, `tokens_out=15`, matching `data.summary` `llm_calls=5`, `tokens_in=25`, `tokens_out=15`; replay: `data.summary` reports `llm_calls=5`, `tokens_in=0`, `tokens_out=0`, `cost_usd=0` | — |
-| Cost, confidence and warden actions are attributable per role and attempt | gap | `tests/fixtures/engineering_team/team.forge` and `tests/fixtures/engineering_team/gaps/budget.forge` | Team command above and `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | Summary exposes `cost_usd`, `duration_ms`, `llm_calls`, `tokens_in`, `tokens_out` and confidence min/p50; trace carries `prompt_len` only, no agent instance identity or per-agent cost; warden actions are trace-only | #605, #603 |
+| Cost, confidence and warden actions are attributable per role and attempt | closed for attribution (#605); warden outcomes remain trace-only (#603) | `tests/fixtures/engineering_team/team.forge` and `tests/fixtures/engineering_team/gaps/budget.forge` | Team command above and `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | The team summary has 6 `by_agent` rows — auditor, coordinator, researcher, reviewer, implementer attempt 1 and implementer attempt 2 — plus `outside_agent`. Reviewer owns all 5 LLM calls (`tokens_in=25`, `tokens_out=15`, confidence p50/min 0.85), cost is $0.00, and implementer attempt 1 owns the one `ward_action`; implementer attempt 2 frames carry `previous_instance_id` of attempt 1, and the `ward_action` carries attempt 1's `instance_id`. Rows plus `outside_agent` (all zero) reconcile to the totals for calls, tokens, cost and warden events, and run confidence is pooled from all samples. Warden outcomes other than the trace `ward_action` remain unobservable to application code (#603). | #605 (open #603) |
 | `forge run` keeps and restores agent-state storage | language-enforced when storage is opted into | `tests/fixtures/engineering_team/recovery/resume.forge` and `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` and `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | With `FORGE_STORAGE_ROOT`, the first `forge run` restores stored send state (`RUN_RESTORED\|objective=O1\|verified=A2\|completions=1\|lifecycle_before=closed`), a second `forge run` restores what the first wrote (`RUN_RESTORED\|objective=X1\|verified=X2\|completions=2\|lifecycle_before=closed`), and the task board survives into a second `forge run` process (`ownership=T1:w1:done`, `ownership=T2:w2:expired`). Without a storage root both `forge run` processes start fresh (`RUN_RESTORED\|objective=\|verified=\|completions=0\|lifecycle_before=waiting`). Limit: restores memory and lifecycle only, checks at system start and handler checkpoints, one storage root per process (#615). | #601 |
 
 ## 4. What the language enforced and what the program had to do itself
@@ -173,7 +173,7 @@ Left to the program (an author can get any of these wrong):
 
 ## 5. Gaps, ordered by what blocks a real application first
 
-The five closed gaps (#577, #578, #579, #601 and #602) are no longer open;
+The six closed gaps (#577, #578, #579, #601, #602 and #605) are no longer open;
 their capability rows and remaining limits are in §3 and §6. The open gaps
 that remain are:
 
@@ -214,21 +214,14 @@ that remain are:
     `src/runtime/agent.rs` and `src/runtime/warded.rs`. Issue: #594. Smallest
     remedy: do not treat unchanged memory alone as stuck, and make `nudge` not
     restart the agent.
-7. **Trace events do not carry agent instance identity or per-agent cost.**
-    Evidence: the trace from `tests/fixtures/engineering_team/team.forge` and
-    `tests/fixtures/engineering_team/team.forge.fixtures.json`; `prompt_len` is
-    recorded, not prompt content, so "marker not in prompt" is shown from the
-    recorded fixture previews. Issue: #605. Smallest remedy: bind agent
-    instance and attempt identity, plus cost, to LLM trace events and the run
-    summary.
-8. **Replay with `forge test` still needs a configured mock provider.**
+7. **Replay with `forge test` still needs a configured mock provider.**
     Reproducers: `tests/fixtures/engineering_team/verification.forge` and
     `tests/fixtures/engineering_team/team.forge`. Issue: #606. Smallest
     remedy: let a fixture whose calls name `provider: mock` select the mock
     provider on replay without an external config or environment variable; the
     proof pins `ET/mock.config.toml` in `FORGE_CONFIG`, so replay does not need
     `FORGE_MOCK=1`.
-9. **An inbox holds 64 events, and a dropped event is traced but not reported
+8. **An inbox holds 64 events, and a dropped event is traced but not reported
     to the warden.** Evidence: `src/runtime/event_bus.rs`. Issue: #607.
     Smallest remedy: surface `event_delivery_failed` to the warden or fail the
     run, and make the capacity configurable.
@@ -253,6 +246,13 @@ that remain are:
     run (#623, #624); not covered: an agent woken under `forge serve` after its
     system finished, and agents spawned by pool workers. A `FORGE_CONFIG`
     path that does not exist is ignored (#625).
+  - **Trace identity and attribution:** only `forge run`, `forge trace` and
+    `forge test` emit run summaries (and traces when requested); `forge agent`,
+    `forge send` and generated runtimes (`forge build`) produce neither.
+    `previous_instance_id` appears on trace frames, not in `by_agent` summary
+    rows. Warden outcomes still appear only in the trace, not as events a
+    coordinator can observe (#603); the summary reports only the per-instance
+    `warden_events` count.
 - **One worked example.** Objective `O1`, packages `A`/`B`, revisions
   `A1`/`A2`/`B1`, and synthetic IDs cover one path through the design. The
   record's counts are specific to that path. A passing approval of a superseded
@@ -273,7 +273,8 @@ that remain are:
 - **What the record lines prove.** They show that the coordinator and auditor
   observed the same event sequence, that the check command really decided
   `check_passed`, that stale and duplicate rejections were counted, that trace
-  LLM usage sums match `data.summary`, and that one completion occurred.
+  LLM usage sums match `data.summary`, that `by_agent` rows plus
+  `outside_agent` reconcile to the totals, and that one completion occurred.
   `audit_matches_coordinator=true` is a comparison of
   two reconstructions from the same event stream, not an independent external
   oracle. The record does not prove that every future workflow will produce
@@ -324,13 +325,16 @@ that remain are:
   and write errors are silent (#589). Keep private scopes isolated outside the
   store until those gaps are addressed.
 - **Cost, confidence and supervision.** Run summaries are usable for mock-run
-  totals and confidence. A configured budget stops the run as a post-call stop
-  on calls FORGE makes itself; sessions and health checks are excluded (#617).
-  Per-agent/per-attempt attribution is unavailable, and warden outcomes are
-  trace-only: a coordinator can rely on recovery happening, but not on
-  observing or recording the escalation.
+  totals, pooled confidence and per-agent/per-attempt attribution (`by_agent`
+  rows plus `outside_agent` reconcile to the totals). A configured budget stops
+  the run as a post-call stop on calls FORGE makes itself; sessions and health
+  checks are excluded (#617). Warden outcomes remain trace-only (#603): a
+  coordinator can rely on recovery happening, and trace `ward_action` frames
+  name the failed instance, but it cannot observe or record the escalation as
+  an event.
 - **Overall path for a small team.** Usable now for a proof-of-concept team
   orchestration or a real application with deterministic gate strictness,
   terminal retry caps, opt-in storage/resume and a shared run budget, within
   the stated limits. The remaining adoption blockers are knowledge provenance
-  and bounds, observable warden outcomes and attribution (#603–#607).
+  and bounds, observable warden outcomes, replay configuration and inbox
+  overflow reporting (#603, #604, #606, #607).

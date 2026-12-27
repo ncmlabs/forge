@@ -606,6 +606,32 @@ fn run_output_matches_its_schema() {
 }
 
 #[test]
+fn run_output_with_populated_by_agent_matches_its_schema() {
+    let output = forge_env(&["run", "--json", "tests/fixtures/system_say.forge"], MOCK);
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    let rows = doc["data"]["summary"]["by_agent"]
+        .as_array()
+        .expect("by_agent array");
+    assert!(
+        !rows.is_empty(),
+        "fixture must produce at least one agent row: {doc}"
+    );
+
+    let schema = parse_stdout(&forge(&["schema", "run"]));
+    let validator = jsonschema::validator_for(&schema).expect("compile run schema");
+    let errors: Vec<String> = validator
+        .iter_errors(&doc)
+        .map(|error| format!("{error} at {}", error.instance_path()))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "run output with agent rows does not match `forge schema run`:\n{}\n{doc:#?}",
+        errors.join("\n")
+    );
+}
+
+#[test]
 fn trace_output_matches_its_schema() {
     assert_validates(
         "trace",

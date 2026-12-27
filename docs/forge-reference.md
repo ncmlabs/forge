@@ -1442,10 +1442,12 @@ warning: agent '<name>' declares persistent memory but no storage is configured;
 With storage enabled, agent memory and lifecycle state are restored by
 declaration name and written after each handler completes and when the agent
 retires, so a later run (whether `forge run`, `forge trace`, or a compiled
-executable) resumes the stored state. Restored values are traced with one
-`agent_state_restored` event. Pool agents are stateless for storage: pool
-workers neither restore nor persist agent state. Not restored: the instruction
-position inside a handler, inbox contents, timers, and schedule lease state.
+executable) resumes the stored state. `agent_state_restored` is emitted once
+when the instance is admitted, immediately before `AgentStarted`; a refused
+spawn emits neither a restore event nor a summary row. Pool agents are
+stateless for storage: pool workers neither restore nor persist agent state.
+Not restored: the instruction position inside a handler, inbox contents,
+timers, and schedule lease state.
 With storage enabled, `forge run` validates stored state when the system
 starts and at each handler checkpoint; a corrupt value or a second live
 instance of a stateful declaration found there fails the run with an error
@@ -1503,6 +1505,62 @@ the elapsed milliseconds since the run started. Both root keys are reserved; an
 application event name in a payload (`pool_send`, `event_emit`, `event_delivered`,
 `event_delivery_failed`) is written as `event_name`, so a payload cannot
 overwrite the trace kind.
+
+#### Trace identity and lineage
+
+An identity-bearing trace frame carries `agent` (the agent declaration name),
+`instance_id` (the runtime instance UUID) and `attempt` (the incarnation
+number), plus `previous_instance_id` for a replacement instance. Only these
+events are stamped with those fields:
+
+- `llm_request`, `llm_response`
+- `AgentStarted`, `HandlerStarted`, `HandlerCompleted`, `AgentShutdown`
+- `agent_state_restored`
+- `ward_action`
+
+`agent_state_restored` is emitted once when the instance is admitted,
+immediately before `AgentStarted`; a refused spawn emits neither a restore
+event nor a summary row.
+
+Other events are not stamped with the identity triple; a payload may still
+carry its own `agent` field. The lifecycle and LLM events name the process that
+emitted them; `ward_action` is emitted with the identity of the instance that
+failed, so it lands in that instance's summary row and attempt.
+
+Every successful LLM call emits an `llm_request` and a matching `llm_response`
+with the same `request_id` (a fresh UUID string) and `operation` (`reason`,
+`classify`, `skill`, `skill_tool`, `embed`, `search`); a failed or cancelled
+provider call leaves its `llm_request` without a response. This includes
+embedding and search calls. `llm_request` records `prompt_len`, never the
+prompt text; `llm_response` records provider, model, tokens, cost, confidence
+and, for routed calls, `phase`. Prompt bodies stay out of the trace.
+
+Lineage rules:
+
+- A new instance starts at `attempt` 1 with no `previous_instance_id`: an
+  unsupervised or system agent, a pool agent worker, an agent spawned by
+  another agent, or a name re-adopted after release.
+- A supervised replacement (restart, replace, nudge or downgrade) is
+  `attempt + 1` with `previous_instance_id` naming the last admitted instance
+  of that managed name. Scope `downstream`/`all` siblings are each recreated
+  from their own lineage, so each sibling advances its own attempt.
+- A refused or cancelled spawn that never enters supervision does not advance
+  the lineage. Releasing a managed name drops its lineage, so the next spawn
+  of that name is attempt 1 again.
+- When a wrapped failure signal comes from an instance that is no longer the
+  one managed under the signal's agent name (or has no subject), the supervisor
+  drops it and emits `stale_signal_dropped` with `warden`, `agent` (null when
+  there is no subject), `signal` (`crash`, `timeout`, `stuck`, `hallucination`,
+  `contradiction` or `budget`), `origin` and `current_instance_id` (null when
+  no instance holds the name). It is not identity-stamped and adds no run
+  statistics.
+
+Who inherits and who starts fresh: tasks, flow stages, pool task workers and
+skills called by an agent inherit the executing agent's identity; a pool agent
+worker and a child spawned by an agent get their own new identity at attempt 1.
+Calls outside an agent (for example from `fn main`) carry no identity and are
+bucketed as `outside_agent`. `forge agent`, `forge send` and generated runtimes
+(`forge build`) produce no trace events and no run summary.
 
 #### Record and replay
 
@@ -2335,6 +2393,11 @@ warden <name>
 | `contradiction` | Agent output contradicted a verified claim or prior state |
 | `budget` | Agent exceeded its token or cost budget |
 | `timeout` | Agent did not respond within the allowed time |
+
+When one dispatch trips both the stuck and hallucination detectors, the warden
+receives `Hallucination` then `Stuck`; if the first action replaces the instance
+the second is dropped (`stale_signal_dropped`), otherwise both policies are
+consulted.
 
 Budget exhaustion is always terminal: regardless of the declared `on budget`
 response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the
@@ -3484,18 +3547,70 @@ JSON mode prints no summary line: the same data is `data.summary`.
   "cost_usd": 0.041,
   "confidence": { "p50": 0.86, "min": 0.42 },
   "warden_events": 1,
+  "by_agent": [
+    {
+      "agent": "coordinator",
+      "instance_id": "6f1c2c5e-7d1a-4b9f-9a2e-0e1f2a3b4c5d",
+      "attempt": 1,
+      "llm_calls": 4,
+      "tokens_in": 6000,
+      "tokens_out": 3000,
+      "cost_usd": 0.012,
+      "confidence": { "p50": 0.88, "min": 0.55 },
+      "warden_events": 0
+    },
+    {
+      "agent": "implementer",
+      "instance_id": "0c7d9b1e-3a4f-4c8d-8e2b-9f1a2b3c4d5e",
+      "attempt": 1,
+      "llm_calls": 3,
+      "tokens_in": 5000,
+      "tokens_out": 2500,
+      "cost_usd": 0.010,
+      "confidence": { "p50": 0.81, "min": 0.42 },
+      "warden_events": 1
+    },
+    {
+      "agent": "implementer",
+      "instance_id": "8b2e4f6a-1c3d-4e5f-9a0b-7c8d9e0f1a2b",
+      "attempt": 2,
+      "llm_calls": 3,
+      "tokens_in": 6000,
+      "tokens_out": 3200,
+      "cost_usd": 0.011,
+      "confidence": { "p50": 0.86, "min": 0.60 },
+      "warden_events": 0
+    }
+  ],
+  "outside_agent": {
+    "llm_calls": 2,
+    "tokens_in": 3000,
+    "tokens_out": 2500,
+    "cost_usd": 0.008,
+    "confidence": { "p50": 0.90, "min": 0.70 },
+    "warden_events": 0
+  },
   "duration_ms": 3400
 }
 ```
 
 | Field | Meaning |
 |-------|---------|
-| `llm_calls` | LLM calls the run made, spawned children, pool workers and skill calls included |
-| `tokens_in`, `tokens_out` | tokens those calls were billed for; `0` on paths with no LLM call |
-| `cost_usd` | same USD as the envelope's `cost` |
-| `confidence` | `{p50, min}` over the run's LLM confidences (Principle I — the spread is shown, not hidden), `null` when the run made no LLM call |
-| `warden_events` | actual warden interventions (`ward_action`: nudge, restart, replace, escalate); the warden's `supervision_tree` start-of-run snapshot is not an intervention and is not counted |
+| `llm_calls` | LLM calls the run made, spawned children, pool workers and skill calls included; equals the fold of the `by_agent` rows plus `outside_agent` |
+| `tokens_in`, `tokens_out` | tokens those calls were billed for; `0` on paths with no LLM call; equal the fold of the rows plus `outside_agent` |
+| `cost_usd` | same USD as the envelope's `cost`; equals the fold of the rows plus `outside_agent` |
+| `confidence` | `{p50, min}` pooled from every non-embedding/non-search confidence sample across all rows and `outside_agent` (Principle I — the spread is shown, not hidden), not composed from per-row percentiles; `null` when the run has no such sample |
+| `warden_events` | actual warden interventions (`ward_action`: nudge, restart, replace, escalate); equals the fold of the rows plus `outside_agent`; the warden's `supervision_tree` start-of-run snapshot is not an intervention and is not counted |
+| `by_agent` | one row per agent incarnation observed in the run, sorted by `(agent, attempt, instance_id)`; each row has `agent`, `instance_id`, `attempt`, `llm_calls`, `tokens_in`, `tokens_out`, `cost_usd`, `confidence` (`{p50, min}` or `null`) and `warden_events`. Zero-call agent rows keep zero metrics; `previous_instance_id` is trace-only and omitted here |
+| `outside_agent` | calls and warden events not attributed to an agent instance (for example from `fn main`), with `llm_calls`, `tokens_in`, `tokens_out`, `cost_usd`, `confidence` (`{p50, min}` or `null`) and `warden_events` |
 | `duration_ms` | wall-clock time of the command |
+
+The `by_agent` rows plus `outside_agent` reconcile exactly with the run totals
+for `llm_calls`, `tokens_in`, `tokens_out`, `cost_usd` and `warden_events`: the
+totals are the fold of the rows in snapshot order, then `outside_agent`. Run
+`confidence` is pooled from all samples across those buckets, not composed from
+their per-row summaries. `forge agent`, `forge send` and generated runtimes
+(`forge build`) produce no trace or summary.
 
 ### `--fields`
 

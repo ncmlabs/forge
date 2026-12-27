@@ -78,6 +78,18 @@ pub enum RuntimeError {
     #[error("agent '{agent}': a second live instance cannot share stored state")]
     DuplicateAgentState { agent: String },
 
+    /// A handler exceeded its timeout (#679). Typed so the supervisor
+    /// classifies the failure as `Timeout` even when it observes the agent's
+    /// exit before the queued `Timeout` signal, instead of reading it as a
+    /// crash. The message matches the text this error carried as
+    /// `Unsupported`.
+    #[error("agent '{agent}' handler '{handler}' timed out after {seconds}s")]
+    HandlerTimeout {
+        agent: String,
+        handler: String,
+        seconds: u64,
+    },
+
     // Control flow — not a real error, used to propagate `give` values
     #[error("give signal (internal)")]
     GiveSignal(ConfidentValue, Option<u16>, Option<String>),
@@ -1008,7 +1020,10 @@ impl TaskExecutor {
             let _ = tx.send(event);
         });
 
-        let run_fut = manager.run_to_completion(config, vec![listener]);
+        // The session runs on behalf of the agent whose scoped tracer reached
+        // this executor (#679); its warden signals name that instance as origin.
+        let owner = self.tracer.as_ref().and_then(|t| t.identity()).cloned();
+        let run_fut = manager.run_to_completion_owned(config, vec![listener], owner);
         tokio::pin!(run_fut);
 
         let result = loop {
@@ -2217,11 +2232,10 @@ impl TaskExecutor {
                     // Identity before subscription (plan decision 5): the child
                     // is admitted under the id the run owner and the bus both
                     // know (#639).
-                    let instance_id = uuid::Uuid::new_v4();
+                    let instance_id = child_process.identity().instance_id;
+                    child_process = child_process.with_identity_token();
                     if let Some(ref owner) = owner {
-                        child_process = child_process
-                            .with_instance_id(instance_id)
-                            .with_run_owner(owner.clone());
+                        child_process = child_process.with_run_owner(owner.clone());
                     }
                     if let Some(claim) = live_claim {
                         child_process = child_process.with_live_claim(claim);
@@ -2404,8 +2418,9 @@ impl TaskExecutor {
                                 Some(ref ir) => Some(ir.write().await),
                                 None => None,
                             };
-                            let instance_id = registry.as_mut().map(|registry| {
-                                registry.register_with_worktree(
+                            let registered_id = registry.as_mut().map(|registry| {
+                                registry.register_with_id_with_worktree(
+                                    instance_id,
                                     template_name,
                                     alias,
                                     isolate_branch.clone(),
@@ -2418,10 +2433,11 @@ impl TaskExecutor {
                             if let Some(ref mut registry) = registry {
                                 registry.track_detached(handle);
                             }
-                            instance_id
+                            registered_id
                         } else {
-                            let instance_id = if let Some(ref ir) = self.instance_registry {
-                                let id = ir.write().await.register_with_worktree(
+                            let registered_id = if let Some(ref ir) = self.instance_registry {
+                                let id = ir.write().await.register_with_id_with_worktree(
+                                    instance_id,
                                     template_name,
                                     alias,
                                     isolate_branch.clone(),
@@ -2435,7 +2451,7 @@ impl TaskExecutor {
                                 .with_stdout_echo(self.stdout_echo)
                                 .with_cost_tracker_opt(self.cost_tracker.clone());
                             child_process.run().await?;
-                            instance_id
+                            registered_id
                         }
                     };
 
@@ -3027,6 +3043,10 @@ impl TaskExecutor {
                                         model: None,
                                     };
                                     self.ensure_embedding_budget()?;
+                                    let request_id = Tracer::new_request_id();
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_request(&request_id, "embed", &content);
+                                    }
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.embed: {e}"))
                                     })?;
@@ -3034,6 +3054,7 @@ impl TaskExecutor {
                                     // crossing budget event follows it (#602).
                                     if let Some(ref tracer) = self.tracer {
                                         tracer.llm_response(&LLMResponseInfo {
+                                            request_id: &request_id,
                                             operation: "embed",
                                             provider: provider.name(),
                                             model: &resp.model_used,
@@ -3114,6 +3135,10 @@ impl TaskExecutor {
                                         model: None,
                                     };
                                     self.ensure_embedding_budget()?;
+                                    let request_id = Tracer::new_request_id();
+                                    if let Some(ref tracer) = self.tracer {
+                                        tracer.llm_request(&request_id, "search", &query);
+                                    }
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
@@ -3132,6 +3157,7 @@ impl TaskExecutor {
 
                                     if let Some(ref tracer) = self.tracer {
                                         tracer.llm_response(&LLMResponseInfo {
+                                            request_id: &request_id,
                                             operation: "search",
                                             provider: provider.name(),
                                             model: &resp.model_used,
@@ -3215,9 +3241,23 @@ impl TaskExecutor {
                                     // `when sure / else` dispatch routes failure through
                                     // `else`, mirroring `reason`/`classify` semantics. A budget
                                     // error is never demoted into application failure (#602).
-                                    let result = skill_executor
-                                        .execute(&skill_name, &method_name, &arg_map)
-                                        .await;
+                                    let result = match self.tracer.as_ref() {
+                                        Some(tracer) => {
+                                            skill_executor
+                                                .execute_with_tracer(
+                                                    &skill_name,
+                                                    &method_name,
+                                                    &arg_map,
+                                                    Some(tracer),
+                                                )
+                                                .await
+                                        }
+                                        None => {
+                                            skill_executor
+                                                .execute(&skill_name, &method_name, &arg_map)
+                                                .await
+                                        }
+                                    };
                                     return match result {
                                         Ok(val) => Ok(val),
                                         Err(crate::runtime::skill::SkillError::Budget(e)) => {
@@ -3920,9 +3960,10 @@ impl TaskExecutor {
                     let prompt = self.eval_expr(&reason.prompt, env).await?;
                     let prompt_text = format!("{}", prompt.value);
                     let phase = reason.phase.as_ref().map(|s| s.node.clone());
+                    let request_id = Tracer::new_request_id();
 
                     if let Some(ref tracer) = self.tracer {
-                        tracer.llm_request("reason", &prompt_text);
+                        tracer.llm_request(&request_id, "reason", &prompt_text);
                     }
 
                     let request = CompletionRequest::simple(&prompt_text);
@@ -3952,6 +3993,7 @@ impl TaskExecutor {
                     let confidence = response.estimate_confidence();
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
+                            request_id: &request_id,
                             operation: "reason",
                             provider: &response.provider_name,
                             model: &response.model_used,
@@ -3986,9 +4028,10 @@ impl TaskExecutor {
                     input.value,
                 );
                     let phase = classify.phase.as_ref().map(|s| s.node.clone());
+                    let request_id = Tracer::new_request_id();
 
                     if let Some(ref tracer) = self.tracer {
-                        tracer.llm_request("classify", &prompt);
+                        tracer.llm_request(&request_id, "classify", &prompt);
                     }
 
                     let request = CompletionRequest::simple(&prompt).with_temperature(0.0);
@@ -4013,6 +4056,7 @@ impl TaskExecutor {
                     let confidence = response.estimate_confidence();
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
+                            request_id: &request_id,
                             operation: "classify",
                             provider: &response.provider_name,
                             model: &response.model_used,

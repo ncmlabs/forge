@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 // ── Failure & Response Types ────────────────────────────────────────────────
 
@@ -191,6 +191,21 @@ impl Warden {
         agent_overrides: &[Spanned<WardPolicy>],
         timestamp_ms: u64,
     ) -> Option<WardAction> {
+        self.handle_failure_for(signal, agent_overrides, timestamp_ms, None)
+    }
+
+    /// [`Warden::handle_failure`] with the affected instance named (#680): when
+    /// the supervisor knows which incarnation failed, the `ward_action` is
+    /// emitted through a tracer scoped to that pre-intervention instance, so
+    /// the intervention carries its `instance_id` and `attempt` and lands in
+    /// its summary row.
+    pub fn handle_failure_for(
+        &mut self,
+        signal: &FailureSignal,
+        agent_overrides: &[Spanned<WardPolicy>],
+        timestamp_ms: u64,
+        subject: Option<&AgentIdentity>,
+    ) -> Option<WardAction> {
         // Try explicit policy first; fall back to built-in default for contradictions.
         let fallback;
         let policy = match resolve_policy(&self.decl, agent_overrides, signal.failure_type) {
@@ -235,6 +250,10 @@ impl Warden {
 
         // Trace the decision (Principle VIII)
         if let Some(tracer) = &self.tracer {
+            let tracer = match subject {
+                Some(identity) => tracer.scoped(identity.clone()),
+                None => Tracer::clone(tracer),
+            };
             tracer.ward_action(
                 &action.warden_name,
                 &action.agent_name,
