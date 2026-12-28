@@ -360,14 +360,15 @@ impl WardedRuntime {
         self.start.elapsed().as_millis() as u64
     }
 
-    /// Publish one reserved warden event (#703). Never awaits delivery and
-    /// never fails; a stopped run publishes nothing. Every field of the
-    /// schema is present with a deterministic value (`""` / `0` / `false`
-    /// when unknown).
-    async fn publish_warden_event(&self, name: &str, mut fields: HashMap<String, Value>) {
-        let Some(schema) = reserved_event_fields(name) else {
-            return;
-        };
+    /// Build one reserved warden event payload (#703). Every field of the
+    /// schema is present with a deterministic value (`""` / `0` / `false` when
+    /// unknown).
+    fn warden_event_payload(
+        &self,
+        name: &str,
+        mut fields: HashMap<String, Value>,
+    ) -> Option<EventPayload> {
+        let schema = reserved_event_fields(name)?;
         for (field, type_name) in schema {
             fields
                 .entry((*field).to_string())
@@ -381,11 +382,19 @@ impl WardedRuntime {
             .into_iter()
             .map(|(name, value)| (name, ConfidentValue::deterministic(value)))
             .collect();
-        let payload = EventPayload {
+        Some(EventPayload {
             event_name: name.to_string(),
             args: Vec::new(),
             source_agent: format!("warden:{}", self.warden.decl.name.node),
             fields,
+        })
+    }
+
+    /// Publish one reserved warden event (#703). Never awaits delivery and
+    /// never fails; a stopped run publishes nothing.
+    async fn publish_warden_event(&self, name: &str, fields: HashMap<String, Value>) {
+        let Some(payload) = self.warden_event_payload(name, fields) else {
+            return;
         };
         let bus = self.event_bus.read().await;
         if self
@@ -448,12 +457,12 @@ impl WardedRuntime {
         }
     }
 
-    async fn publish_escalation(
+    fn escalation_fields(
         &self,
         action: &WardAction,
         identity: Option<&AgentIdentity>,
         terminal: bool,
-    ) {
+    ) -> HashMap<String, Value> {
         let mut fields = self.warden_event_identity(&action.agent_name, identity);
         fields.insert(
             "cause".to_string(),
@@ -464,18 +473,34 @@ impl WardedRuntime {
             Value::Number(action.retry_count as f64),
         );
         fields.insert("terminal".to_string(), Value::Bool(terminal));
+        fields
+    }
+
+    async fn publish_escalation(
+        &self,
+        action: &WardAction,
+        identity: Option<&AgentIdentity>,
+        terminal: bool,
+    ) {
+        let fields = self.escalation_fields(action, identity, terminal);
         self.publish_warden_event("WardenEscalated", fields).await;
     }
 
-    /// Best-effort terminal escalation (#703): unsubscribe the failing instance
-    /// first so it cannot receive its own escalation, then publish before the
-    /// terminal stop. If the bus is held by another task, do not block the
-    /// stop on it — the terminal error and the stop are authoritative.
+    /// Best-effort terminal escalation (#703): wait once, bounded, for the bus
+    /// write guard; under that guard unsubscribe the failing instance, skip
+    /// publishing if the run is stopped, then publish before the terminal stop.
+    /// A guarded-out terminal event must never hold the stop.
     async fn publish_terminal_escalation(
         &mut self,
         action: &WardAction,
         identity: Option<&AgentIdentity>,
     ) {
+        let Some(payload) = self.warden_event_payload(
+            "WardenEscalated",
+            self.escalation_fields(action, identity, true),
+        ) else {
+            return;
+        };
         let instance_id = identity
             .as_ref()
             .map(|identity| identity.instance_id)
@@ -484,14 +509,22 @@ impl WardedRuntime {
                     .get(&action.agent_name)
                     .map(|agent| agent.instance_id)
             });
-        let Ok(mut bus) = self.event_bus.try_write() else {
+        let bus = self.event_bus.clone();
+        let Ok(mut bus_guard) = tokio::time::timeout(TERMINAL_EVENT_BUS_LIMIT, bus.write()).await
+        else {
             return;
         };
         if let Some(instance_id) = instance_id {
-            bus.unsubscribe_instance(&instance_id);
+            bus_guard.unsubscribe_instance(&instance_id);
         }
-        drop(bus);
-        self.publish_escalation(action, identity, true).await;
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            return;
+        }
+        bus_guard.publish(&payload);
     }
 
     /// Spawn all managed agents as tokio tasks.
@@ -1245,6 +1278,10 @@ async fn poll_agents(
 /// call (`file.read` on stalled storage) cannot be cancelled, and the warden
 /// must not stop supervising every other agent for it.
 const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
+
+/// A bus guard is only held across synchronous code, but the terminal stop must
+/// never depend on it.
+const TERMINAL_EVENT_BUS_LIMIT: Duration = Duration::from_millis(100);
 
 /// Wait up to `limit` for an aborted task to finish. `true` when it ended in
 /// time, `false` when it did not — the caller carries on either way.

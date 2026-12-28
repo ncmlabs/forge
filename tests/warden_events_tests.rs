@@ -20,10 +20,11 @@ use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::executor::{RunRecord, RuntimeError};
 use forge::runtime::system::SystemRuntime;
+use forge::runtime::task_owner::RunOwner;
 use forge::runtime::warded::{AgentBlueprint, WardedRuntime};
 use forge::tracer::Tracer;
 use forge::types::ConfidenceSource;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Barrier};
 
 fn parse_program(src: &str) -> Program {
     forge::parser::parse(src).expect("test source must parse")
@@ -427,9 +428,9 @@ async fn refused_spawn_publishes_nothing_and_returns_ok() {
         warden_decl(&program, "boss"),
         &program,
         mock_registry(),
-        Some(tracer),
+        Some(tracer.clone()),
     );
-    let owner = forge::runtime::task_owner::RunOwner::new();
+    let owner = RunOwner::new();
     runtime.set_run_owner(owner.clone());
     let bus = runtime.event_bus().clone();
     let registry = runtime.instance_registry().clone();
@@ -438,6 +439,18 @@ async fn refused_spawn_publishes_nothing_and_returns_ok() {
     runtime.spawn_all().await.expect("initial spawn admitted");
     let signals = runtime.signal_sender();
     let supervisor = tokio::spawn(async move { runtime.run().await });
+    recv_event(&mut ready_rx).await;
+
+    // First restart is admitted and publishes exactly one event.
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    let first = recv_event(&mut restarted_rx).await;
+    assert_schema(&first, "WardenRestarted");
+    assert_eq!(lineage(&tracer, "worker").len(), 2);
     recv_event(&mut ready_rx).await;
 
     // Hold the bus write guard so the restart stops the old instance, then
@@ -467,7 +480,12 @@ async fn refused_spawn_publishes_nothing_and_returns_ok() {
     assert!(result.is_ok(), "a stop refusal keeps Ok(()): {result:?}");
     assert!(
         drain_events(&mut restarted_rx).is_empty(),
-        "a refused spawn publishes nothing"
+        "the refused spawn publishes nothing"
+    );
+    assert_eq!(
+        lineage(&tracer, "worker").len(),
+        2,
+        "no further AgentStarted after the refused spawn"
     );
 }
 
@@ -610,27 +628,6 @@ warden boss
 "#
 }
 
-fn budget_terminal_source() -> &'static str {
-    r#"
-use
-  llm.reason
-
-agent worker
-  on start
-    result = reason "cross the budget"
-    say result
-
-warden boss
-  manages [worker]
-  on crash: restart, self
-  on stuck: nudge, self
-  on hallucination: replace, downstream
-  on contradiction: escalate, self
-  on budget: downgrade, self
-  on timeout: restart, self
-"#
-}
-
 fn blocked_terminal_source(mode: TerminalMode) -> String {
     let retry = match mode {
         TerminalMode::RetryCap => "  max_retries 1 per 10s then escalate\n",
@@ -647,25 +644,12 @@ event Ready
 event Hold
   n: Number
 
-event Go
-  n: Number
-
-event Idle
-  n: Number
-
 agent worker
   subscribe Ready
-  subscribe Go
-  subscribe Idle
   on start
     emit Ready(name: "worker")
   on Ready(name: Text)
     say "worker"
-  on Idle(n: Number)
-    say "idle"
-  on Go(n: Number)
-    result = reason "cross the budget"
-    say result
 
 agent blocker
   subscribe Hold
@@ -723,6 +707,16 @@ fn priced_registry() -> Arc<ProviderRegistry> {
         }),
     );
     Arc::new(registry)
+}
+
+fn exhaust_budget_tracker(tracker: &CostTracker) {
+    let _ = tracker.record_usage(0, 0, 0.002);
+}
+
+fn exhausted_budget_tracker() -> CostTracker {
+    let tracker = CostTracker::new(Some(0.001), 100);
+    exhaust_budget_tracker(&tracker);
+    tracker
 }
 
 struct GateProvider {
@@ -818,26 +812,34 @@ fn assert_same_terminal_error(expected: &RuntimeError, actual: &RuntimeError) {
     }
 }
 
-fn assert_one_terminal_event(events: &[EventPayload], mode: TerminalMode) {
+fn assert_one_terminal_event_fields(
+    events: &[EventPayload],
+    cause: &str,
+    retry_count: f64,
+    attempt: f64,
+) {
     assert_eq!(events.len(), 1, "one terminal escalation: {events:?}");
     let event = &events[0];
     assert_schema(event, "WardenEscalated");
     assert_eq!(event.source_agent, "warden:boss");
     assert_eq!(text(event, "warden_name"), "boss");
     assert_eq!(text(event, "agent_name"), "worker");
-    assert_eq!(number(event, "retry_count"), 1.0);
+    assert_eq!(text(event, "cause"), cause);
+    assert_eq!(number(event, "retry_count"), retry_count);
+    assert_eq!(number(event, "attempt"), attempt);
     assert!(boolean(event, "terminal"));
+    assert!(!text(event, "instance_id").is_empty());
+}
+
+fn assert_one_terminal_event(events: &[EventPayload], mode: TerminalMode) {
     match mode {
         TerminalMode::RetryCap => {
-            assert_eq!(text(event, "cause"), "crash");
-            assert_eq!(number(event, "attempt"), 1.0);
+            assert_one_terminal_event_fields(events, "crash", 1.0, 1.0);
         }
         TerminalMode::Budget => {
-            assert_eq!(text(event, "cause"), "budget");
-            assert_eq!(number(event, "attempt"), 1.0);
+            assert_one_terminal_event_fields(events, "budget", 1.0, 1.0);
         }
     }
-    assert!(!text(event, "instance_id").is_empty());
 }
 
 async fn run_terminal_plain(
@@ -845,10 +847,7 @@ async fn run_terminal_plain(
     subscriber: Option<TerminalSubscriber>,
 ) -> (RuntimeError, Vec<EventPayload>) {
     let tracer = Tracer::with_capture();
-    let program = match mode {
-        TerminalMode::RetryCap => parse_program(retry_terminal_source()),
-        TerminalMode::Budget => parse_program(budget_terminal_source()),
-    };
+    let program = parse_program(retry_terminal_source());
     let providers = match mode {
         TerminalMode::RetryCap => mock_registry(),
         TerminalMode::Budget => priced_registry(),
@@ -857,26 +856,26 @@ async fn run_terminal_plain(
         warden_decl(&program, "boss"),
         &program,
         providers,
-        Some(tracer.clone()),
+        Some(tracer),
     );
     if matches!(mode, TerminalMode::Budget) {
         runtime.set_run_record(RunRecord {
             output: Arc::new(Mutex::new(Vec::new())),
             stdout_echo: false,
-            cost_tracker: Some(CostTracker::new(Some(0.001), 100)),
+            cost_tracker: Some(exhausted_budget_tracker()),
         });
     }
     let bus = runtime.event_bus().clone();
     let mut healthy_rx = None;
     let mut full_rx = None;
+    let mut closed_rx = None;
     match subscriber {
         None => {}
         Some(TerminalSubscriber::Healthy) => {
             healthy_rx = Some(subscribe(&bus, "WardenEscalated", "healthy").await);
         }
         Some(TerminalSubscriber::Closed) => {
-            let closed = subscribe(&bus, "WardenEscalated", "closed").await;
-            drop(closed);
+            closed_rx = Some(subscribe(&bus, "WardenEscalated", "closed").await);
             healthy_rx = Some(subscribe(&bus, "WardenEscalated", "healthy").await);
         }
         Some(TerminalSubscriber::Full) => {
@@ -890,18 +889,30 @@ async fn run_terminal_plain(
     }
     let mut ready_rx = subscribe(&bus, "Ready", "ready").await;
     runtime.spawn_all().await.expect("agent spawns");
+    // Drop the closed receiver after spawn: subscribing prunes dead senders,
+    // so dropping it before spawn would remove it before the terminal publish.
+    drop(closed_rx);
     let signals = runtime.signal_sender();
-    if matches!(mode, TerminalMode::RetryCap) {
-        recv_event(&mut ready_rx).await;
-    }
+    recv_event(&mut ready_rx).await;
     let supervisor = tokio::spawn(async move { runtime.run().await });
-    if matches!(mode, TerminalMode::RetryCap) {
-        signals
-            .send(AgentSignal::Crash {
-                agent_name: "worker".to_string(),
-            })
-            .await
-            .unwrap();
+    match mode {
+        TerminalMode::RetryCap => {
+            signals
+                .send(AgentSignal::Crash {
+                    agent_name: "worker".to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        TerminalMode::Budget => {
+            signals
+                .send(AgentSignal::BudgetExceeded {
+                    agent_name: "worker".to_string(),
+                    detail: "injected budget".to_string(),
+                })
+                .await
+                .unwrap();
+        }
     }
     let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
         .await
@@ -923,11 +934,12 @@ async fn run_terminal_blocked_handler(mode: TerminalMode) -> (RuntimeError, Vec<
         gate_registry(entered_tx),
         Some(tracer),
     );
+    let budget_tracker = CostTracker::new(Some(0.001), 100);
     if matches!(mode, TerminalMode::Budget) {
         runtime.set_run_record(RunRecord {
             output: Arc::new(Mutex::new(Vec::new())),
             stdout_echo: false,
-            cost_tracker: Some(CostTracker::new(Some(0.001), 100)),
+            cost_tracker: Some(budget_tracker.clone()),
         });
     }
     let bus = runtime.event_bus().clone();
@@ -954,6 +966,9 @@ async fn run_terminal_blocked_handler(mode: TerminalMode) -> (RuntimeError, Vec<
         .await
         .expect("blocker handler must enter its blocking call")
         .expect("provider channel closed");
+    if matches!(mode, TerminalMode::Budget) {
+        exhaust_budget_tracker(&budget_tracker);
+    }
 
     match mode {
         TerminalMode::RetryCap => {
@@ -965,12 +980,13 @@ async fn run_terminal_blocked_handler(mode: TerminalMode) -> (RuntimeError, Vec<
                 .unwrap();
         }
         TerminalMode::Budget => {
-            publish_event(
-                &bus,
-                "Go",
-                HashMap::from([("n".to_string(), Value::Number(1.0))]),
-            )
-            .await;
+            signals
+                .send(AgentSignal::BudgetExceeded {
+                    agent_name: "worker".to_string(),
+                    detail: "injected budget".to_string(),
+                })
+                .await
+                .unwrap();
         }
     }
 
@@ -1022,6 +1038,211 @@ async fn budget_terminal_is_best_effort_across_subscribers() {
     let (err, events) = run_terminal_blocked_handler(TerminalMode::Budget).await;
     assert_same_terminal_error(&baseline, &err);
     assert_one_terminal_event(&events, TerminalMode::Budget);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_event_waits_for_bus_reader_and_delivers_once() {
+    let tracer = Tracer::with_capture();
+    let program = parse_program(retry_terminal_source());
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    let bus = runtime.event_bus().clone();
+    let mut ready_rx = subscribe(&bus, "Ready", "ready").await;
+    let mut escalated_rx = subscribe(&bus, "WardenEscalated", "outside").await;
+    runtime.spawn_all().await.expect("agent spawns");
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    recv_event(&mut ready_rx).await;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let reader_bus = bus.clone();
+    let reader_barrier = barrier.clone();
+    let reader = tokio::spawn(async move {
+        let guard = reader_bus.read().await;
+        let _ = held_tx.send(());
+        reader_barrier.wait().await;
+        drop(guard);
+    });
+    held_rx.await.expect("reader acquired the bus read guard");
+
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !tracer
+            .captured_log()
+            .iter()
+            .any(|(name, value)| name == "ward_action" && value["response"] == "Escalate")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retry cap must trip while the reader holds the bus guard");
+    barrier.wait().await;
+    reader.await.expect("reader task joins");
+
+    let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+        .await
+        .expect("terminal path must return after the reader releases")
+        .expect("supervisor join")
+        .expect_err("retry cap must return an error");
+    assert!(matches!(result, RuntimeError::RetryLimitExceeded { .. }));
+    let events = drain_events(&mut escalated_rx);
+    assert_one_terminal_event(&events, TerminalMode::RetryCap);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bus_guard_held_through_stop_still_returns_retry_limit_promptly() {
+    let tracer = Tracer::with_capture();
+    let program = parse_program(retry_terminal_source());
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer),
+    );
+    runtime.set_run_owner(RunOwner::new());
+    let bus = runtime.event_bus().clone();
+    let mut ready_rx = subscribe(&bus, "Ready", "ready").await;
+    runtime.spawn_all().await.expect("agent spawns");
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    recv_event(&mut ready_rx).await;
+
+    let bus_guard = bus.write().await;
+    signals
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), supervisor)
+        .await
+        .expect("terminal stop must not wait for the held bus guard")
+        .expect("supervisor join")
+        .expect_err("retry cap must return an error");
+    drop(bus_guard);
+    assert!(matches!(result, RuntimeError::RetryLimitExceeded { .. }));
+}
+
+const SYSTEM_RETRY_TERMINAL_SOURCE: &str = r#"
+event Probe
+  n: Number
+
+agent worker
+  subscribe Probe
+  on start
+    emit Probe(n: 1)
+  on Probe(n: Number)
+    requires n < 0 on fail: crash
+    say "alive"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 2 per 10s then escalate
+
+system retry_system
+  use
+    work: worker
+"#;
+
+const SYSTEM_BUDGET_TERMINAL_SOURCE: &str = r#"
+use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "cross the budget"
+    say result
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+
+system budget_system
+  use
+    work: worker
+"#;
+
+async fn run_system_terminal(
+    mode: TerminalMode,
+    with_receiver: bool,
+) -> (RuntimeError, Vec<EventPayload>) {
+    let src = match mode {
+        TerminalMode::RetryCap => SYSTEM_RETRY_TERMINAL_SOURCE,
+        TerminalMode::Budget => SYSTEM_BUDGET_TERMINAL_SOURCE,
+    };
+    let program = parse_program(src);
+    let decl = system_decl(&program);
+    let providers = match mode {
+        TerminalMode::RetryCap => mock_registry(),
+        TerminalMode::Budget => priced_registry(),
+    };
+    let tracer = Tracer::with_capture();
+    let runtime =
+        SystemRuntime::new(&decl, &program, providers, Some(tracer), None).expect("system builds");
+    let runtime = if matches!(mode, TerminalMode::Budget) {
+        runtime.with_run_record(
+            Arc::new(Mutex::new(Vec::new())),
+            false,
+            Some(CostTracker::new(Some(0.001), 100)),
+        )
+    } else {
+        runtime
+    };
+    let bus = runtime.event_bus().clone();
+    let mut rx = if with_receiver {
+        Some(subscribe(&bus, "WardenEscalated", "outside").await)
+    } else {
+        None
+    };
+    let err = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system terminal path must return")
+        .expect_err("system terminal path must return an error");
+    let events = rx.as_mut().map(drain_events).unwrap_or_default();
+    (err, events)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_runtime_retry_cap_terminal_publishes_once_and_error_unchanged() {
+    let (baseline, _) = run_system_terminal(TerminalMode::RetryCap, false).await;
+    assert!(matches!(
+        baseline,
+        RuntimeError::RetryLimitExceeded { retries: 2, .. }
+    ));
+    let (err, events) = run_system_terminal(TerminalMode::RetryCap, true).await;
+    assert_same_terminal_error(&baseline, &err);
+    assert_one_terminal_event_fields(&events, "crash", 2.0, 2.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_runtime_budget_terminal_publishes_once_and_error_unchanged() {
+    let (baseline, _) = run_system_terminal(TerminalMode::Budget, false).await;
+    assert!(matches!(baseline, RuntimeError::BudgetExceeded { .. }));
+    let (err, events) = run_system_terminal(TerminalMode::Budget, true).await;
+    assert_same_terminal_error(&baseline, &err);
+    assert_one_terminal_event_fields(&events, "budget", 1.0, 1.0);
 }
 
 fn restart_crash_loop_source() -> &'static str {
