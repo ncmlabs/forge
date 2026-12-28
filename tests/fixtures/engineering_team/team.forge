@@ -41,9 +41,9 @@
 #   is recorded, so no count is still moving when the auditor prints.
 #
 # Known limit: a package whose check never passes makes the worker crash until
-# the warden escalates and removes it. The coordinator cannot observe that
-# escalation, so the other agents keep waiting for Shutdown: the run prints no
-# record and does not exit by itself; it has to be ended from outside.
+# the warden escalates and removes it. This coordinator does not subscribe to
+# `WardenEscalated` (see recovery/ladder.forge), so the other agents wait for
+# Shutdown: the run prints no record and does not exit by itself; end it outside.
 #
 # Recall travels as text, never as prompt: the researcher's answer carries the
 # recalled finding, the coordinator puts it in package A's Work only (package B
