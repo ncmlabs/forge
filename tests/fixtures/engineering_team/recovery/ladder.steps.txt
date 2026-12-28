@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# ladder (#584) — warden escalation ladder: Restart on the first crash, Escalate
-# on the second, and no subscriber disconnect. The coordinator only observes
-# that a second failure arrived; it cannot see the trace-only ward action.
+# ladder (#584, #603) — warden escalation ladder: Restart on the first crash,
+# Escalate on the second, and no subscriber disconnect. The coordinator
+# observes `WardenRestarted` (one new dispatch, never two from the replacement's
+# repeated `Boot`) and retires on `WardenEscalated`; it never prints instance ids.
 #
 # Run from the repository root, after `cargo build -q`:
 #   bash tests/fixtures/engineering_team/recovery/ladder.steps.txt
