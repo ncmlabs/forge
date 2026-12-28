@@ -67,6 +67,8 @@ pub struct KnowledgeStore {
     tf_index: HashMap<String, Vec<(usize, f32)>>,
     /// Document count for IDF calculation
     doc_count: usize,
+    /// Printed a warning already after recall's access-counter save failed.
+    save_warning_emitted: bool,
 }
 
 /// Shared, thread-safe handle to a KnowledgeStore.
@@ -123,6 +125,7 @@ impl KnowledgeStore {
             retention_days,
             tf_index: HashMap::new(),
             doc_count: 0,
+            save_warning_emitted: false,
         };
         store.load();
         store.evict_expired();
@@ -143,7 +146,7 @@ impl KnowledgeStore {
 
     // ── Learn ──────────────────────────────────────────────
 
-    pub fn learn_direct(&mut self, content: &str) {
+    pub fn learn_direct(&mut self, content: &str) -> Result<(), String> {
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
@@ -156,10 +159,14 @@ impl KnowledgeStore {
             access_count: 0,
             success_associations: 0,
         };
-        self.add_entry(entry);
+        self.add_entry(entry)
     }
 
-    pub fn learn_direct_categorized(&mut self, content: &str, category: &str) {
+    pub fn learn_direct_categorized(
+        &mut self,
+        content: &str,
+        category: &str,
+    ) -> Result<(), String> {
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
@@ -172,11 +179,16 @@ impl KnowledgeStore {
             access_count: 0,
             success_associations: 0,
         };
-        self.add_entry(entry);
+        self.add_entry(entry)
     }
 
-    pub fn learn_from_interaction(&mut self, question: &str, answer: &str, confidence: f32) {
-        self.learn_from_interaction_impl(question, answer, confidence, None);
+    pub fn learn_from_interaction(
+        &mut self,
+        question: &str,
+        answer: &str,
+        confidence: f32,
+    ) -> Result<(), String> {
+        self.learn_from_interaction_impl(question, answer, confidence, None)
     }
 
     pub fn learn_from_interaction_categorized(
@@ -185,8 +197,8 @@ impl KnowledgeStore {
         answer: &str,
         confidence: f32,
         category: &str,
-    ) {
-        self.learn_from_interaction_impl(question, answer, confidence, Some(category.to_string()));
+    ) -> Result<(), String> {
+        self.learn_from_interaction_impl(question, answer, confidence, Some(category.to_string()))
     }
 
     fn learn_from_interaction_impl(
@@ -195,7 +207,7 @@ impl KnowledgeStore {
         answer: &str,
         confidence: f32,
         category: Option<String>,
-    ) {
+    ) -> Result<(), String> {
         let content = format!("Q: {question}\nA: {answer}");
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
@@ -213,7 +225,7 @@ impl KnowledgeStore {
             access_count: 0,
             success_associations: 0,
         };
-        self.add_entry(entry);
+        self.add_entry(entry)
     }
 
     pub fn learn_from_document(&mut self, path: &str) -> Result<usize, String> {
@@ -254,13 +266,13 @@ impl KnowledgeStore {
                 access_count: 0,
                 success_associations: 0,
             };
-            self.add_entry(entry);
+            self.add_entry(entry)?;
         }
 
         Ok(count)
     }
 
-    fn add_entry(&mut self, mut entry: KnowledgeEntry) {
+    fn add_entry(&mut self, mut entry: KnowledgeEntry) -> Result<(), String> {
         // Stamp the store's scope onto entries written through the learn API
         // so every persisted entry carries its project provenance (#359).
         // `merge_imported` preserves the original entry's project_id instead.
@@ -268,20 +280,35 @@ impl KnowledgeStore {
 
         // Content deduplication: exact match
         if self.entries.iter().any(|e| e.content == entry.content) {
-            return;
+            return Ok(());
         }
 
         // Evict LRU if at capacity — eviction invalidates postings indices
-        if self.entries.len() >= self.max_entries {
-            self.evict_lru();
-            self.entries.push(entry);
+        let evicted = if self.entries.len() >= self.max_entries {
+            self.evict_lru()
+        } else {
+            None
+        };
+        self.entries.push(entry);
+
+        if let Err(err) = self.save() {
+            // A failed write must not leave the entry in memory: deduplication
+            // would otherwise swallow a retry once the store is writable again.
+            self.entries.pop();
+            if let Some((idx, evicted)) = evicted {
+                self.entries.insert(idx, evicted);
+            }
+            self.rebuild_index();
+            return Err(err);
+        }
+
+        if evicted.is_some() {
             self.rebuild_index();
         } else {
-            self.entries.push(entry);
             let idx = self.entries.len() - 1;
             self.index_entry(idx);
         }
-        self.save();
+        Ok(())
     }
 
     // ── Recall (TF-IDF search) ─────────────────────────────
@@ -400,7 +427,12 @@ impl KnowledgeStore {
         };
         let text = result_parts.join(SEPARATOR);
 
-        self.save();
+        if let Err(err) = self.save() {
+            if !self.save_warning_emitted {
+                self.save_warning_emitted = true;
+                eprintln!("[forge] knowledge_store: warning: {}", err);
+            }
+        }
 
         ConfidentValue {
             value: Value::Text(text),
@@ -430,14 +462,32 @@ impl KnowledgeStore {
 
     // ── Persistence ────────────────────────────────────────
 
-    fn save(&self) {
+    fn save(&self) -> Result<(), String> {
         let json_path = self.resolved_json_path();
         if let Some(parent) = json_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create knowledge store directory '{}' for '{}': {}",
+                    parent.display(),
+                    self.store_path,
+                    e
+                )
+            })?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(&self.entries) {
-            let _ = fs::write(json_path, json);
-        }
+        let json = serde_json::to_string_pretty(&self.entries).map_err(|e| {
+            format!(
+                "failed to serialize knowledge store '{}': {}",
+                self.store_path, e
+            )
+        })?;
+        fs::write(&json_path, json).map_err(|e| {
+            format!(
+                "failed to write knowledge store '{}' at '{}': {}",
+                self.store_path,
+                json_path.display(),
+                e
+            )
+        })
     }
 
     fn load(&mut self) {
@@ -513,9 +563,9 @@ impl KnowledgeStore {
         }
     }
 
-    fn evict_lru(&mut self) {
+    fn evict_lru(&mut self) -> Option<(usize, KnowledgeEntry)> {
         if self.entries.is_empty() {
-            return;
+            return None;
         }
 
         let mut oldest_idx = 0;
@@ -528,7 +578,7 @@ impl KnowledgeStore {
             }
         }
 
-        self.entries.remove(oldest_idx);
+        Some((oldest_idx, self.entries.remove(oldest_idx)))
     }
 
     pub fn entry_count(&self) -> usize {
@@ -560,9 +610,10 @@ impl KnowledgeStore {
         self.export_filtered(|e| e.confidence >= min_confidence)
     }
 
-    pub fn merge_imported(&mut self, entries: Vec<KnowledgeEntry>) -> usize {
+    pub fn merge_imported(&mut self, entries: Vec<KnowledgeEntry>) -> Result<usize, String> {
         let existing_contents: std::collections::HashSet<String> =
             self.entries.iter().map(|e| e.content.clone()).collect();
+        let previous_entries = self.entries.clone();
 
         let mut added = 0;
         for entry in entries {
@@ -571,7 +622,7 @@ impl KnowledgeStore {
             }
             // Evict LRU if at capacity
             while self.entries.len() >= self.max_entries {
-                self.evict_lru();
+                let _ = self.evict_lru();
             }
             self.entries.push(entry);
             added += 1;
@@ -579,10 +630,14 @@ impl KnowledgeStore {
 
         if added > 0 {
             self.rebuild_index();
-            self.save();
+            if let Err(err) = self.save() {
+                self.entries = previous_entries;
+                self.rebuild_index();
+                return Err(err);
+            }
         }
 
-        added
+        Ok(added)
     }
 }
 
@@ -628,9 +683,13 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_direct("Rust is a systems programming language");
-        store.learn_direct("Python is great for data science");
-        store.learn_direct("FORGE is built with Rust");
+        store
+            .learn_direct("Rust is a systems programming language")
+            .unwrap();
+        store
+            .learn_direct("Python is great for data science")
+            .unwrap();
+        store.learn_direct("FORGE is built with Rust").unwrap();
 
         let result = store.recall("Rust programming", 1000);
         assert!(result.confidence > 0.0);
@@ -649,11 +708,13 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_from_interaction(
-            "How do I search GPU offers?",
-            "Use vastai search offers",
-            0.9,
-        );
+        store
+            .learn_from_interaction(
+                "How do I search GPU offers?",
+                "Use vastai search offers",
+                0.9,
+            )
+            .unwrap();
 
         let result = store.recall("GPU offers search", 1000);
         assert!(result.confidence > 0.0);
@@ -670,7 +731,7 @@ mod tests {
 
         {
             let mut store = KnowledgeStore::new(&store_path, Some(100), None);
-            store.learn_direct("persistent fact");
+            store.learn_direct("persistent fact").unwrap();
         }
 
         // Reload
@@ -691,10 +752,10 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(3), None);
 
-        store.learn_direct("fact one");
-        store.learn_direct("fact two");
-        store.learn_direct("fact three");
-        store.learn_direct("fact four");
+        store.learn_direct("fact one").unwrap();
+        store.learn_direct("fact two").unwrap();
+        store.learn_direct("fact three").unwrap();
+        store.learn_direct("fact four").unwrap();
 
         assert_eq!(store.entry_count(), 3);
     }
@@ -723,9 +784,15 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_direct("[TASKS] FORGE task declaration pattern needs gives do give");
-        store.learn_direct("Python is great for data science");
-        store.learn_direct("Unrelated content about cooking recipes");
+        store
+            .learn_direct("[TASKS] FORGE task declaration pattern needs gives do give")
+            .unwrap();
+        store
+            .learn_direct("Python is great for data science")
+            .unwrap();
+        store
+            .learn_direct("Unrelated content about cooking recipes")
+            .unwrap();
 
         // High coverage: all query terms match the first entry
         let result = store.recall("FORGE task declaration needs gives", 1000);
@@ -761,8 +828,8 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_direct("fact alpha");
-        store.learn_direct("fact beta");
+        store.learn_direct("fact alpha").unwrap();
+        store.learn_direct("fact beta").unwrap();
 
         let exported = store.export_entries();
         assert_eq!(exported.len(), 2);
@@ -780,7 +847,7 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_direct("existing fact");
+        store.learn_direct("existing fact").unwrap();
 
         let imported = vec![
             KnowledgeEntry {
@@ -809,7 +876,7 @@ mod tests {
             },
         ];
 
-        let added = store.merge_imported(imported);
+        let added = store.merge_imported(imported).unwrap();
         assert_eq!(added, 1);
         assert_eq!(store.entry_count(), 2);
     }
@@ -832,14 +899,14 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_direct("FORGE is a language");
-        store.learn_direct("FORGE is a language"); // duplicate
-        store.learn_direct("FORGE is a language"); // duplicate
+        store.learn_direct("FORGE is a language").unwrap();
+        store.learn_direct("FORGE is a language").unwrap(); // duplicate
+        store.learn_direct("FORGE is a language").unwrap(); // duplicate
 
         assert_eq!(store.entry_count(), 1);
 
         // But different content is accepted
-        store.learn_direct("Rust is a language");
+        store.learn_direct("Rust is a language").unwrap();
         assert_eq!(store.entry_count(), 2);
     }
 
@@ -853,9 +920,13 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_direct("Rust is a systems programming language");
-        store.learn_direct("Python is great for data science");
-        store.learn_direct("FORGE is built with Rust");
+        store
+            .learn_direct("Rust is a systems programming language")
+            .unwrap();
+        store
+            .learn_direct("Python is great for data science")
+            .unwrap();
+        store.learn_direct("FORGE is built with Rust").unwrap();
 
         // Recall should work correctly with incrementally-built index
         let result = store.recall("Rust programming", 1000);
@@ -877,7 +948,7 @@ mod tests {
         // 9,014 bytes: 2,254 estimated tokens, over a 2,000 budget.
         let oversized = format!("sample {}ENDMARK", "abcdefgh ".repeat(1000));
         assert_eq!(estimate_tokens(&oversized), 2254);
-        store.learn_direct(&oversized);
+        store.learn_direct(&oversized).unwrap();
 
         let result = store.recall("sample", 2000);
         assert_eq!(result.confidence, 0.0);
@@ -897,8 +968,8 @@ mod tests {
 
         // Repeated terms give this oversized entry the best score, and it
         // covers both query terms — the small entry only covers "sample".
-        store.learn_direct(&"sample zebra ".repeat(1500));
-        store.learn_direct("sample tiny");
+        store.learn_direct(&"sample zebra ".repeat(1500)).unwrap();
+        store.learn_direct("sample tiny").unwrap();
 
         let result = store.recall("sample zebra", 2000);
         assert_eq!(format!("{}", result.value), "sample tiny");
@@ -910,7 +981,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let mut solo = KnowledgeStore::new(&solo_path, Some(100), None);
-        solo.learn_direct("sample tiny");
+        solo.learn_direct("sample tiny").unwrap();
         let solo_result = solo.recall("sample zebra", 2000);
         assert_eq!(format!("{}", solo_result.value), "sample tiny");
         assert_eq!(result.confidence, solo_result.confidence);
@@ -932,9 +1003,9 @@ mod tests {
         // The oversized entry ties the small hit on score but is skipped as too
         // large. The tie must not read as separation, and confidence must
         // describe the first entry actually returned.
-        store.learn_direct("alpha beta");
-        store.learn_direct(&"alpha beta ".repeat(1000));
-        store.learn_direct("alpha gamma");
+        store.learn_direct("alpha beta").unwrap();
+        store.learn_direct(&"alpha beta ".repeat(1000)).unwrap();
+        store.learn_direct("alpha gamma").unwrap();
 
         let result = store.recall("alpha beta delta", 2000);
         assert_eq!(format!("{}", result.value), "alpha beta\n---\nalpha gamma");
@@ -955,8 +1026,8 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-        store.learn_direct("alpha beta gamma");
-        store.learn_direct("alpha delta");
+        store.learn_direct("alpha beta gamma").unwrap();
+        store.learn_direct("alpha delta").unwrap();
 
         // 4 + 3 entry tokens + 2 for the "\n---\n" separator = 9.
         let result = store.recall("alpha", 9);
@@ -968,5 +1039,106 @@ mod tests {
         // One token less and the separator pushes the second entry over.
         let result = store.recall("alpha", 8);
         assert_eq!(format!("{}", result.value), "alpha delta");
+    }
+
+    fn entry(content: &str) -> KnowledgeEntry {
+        KnowledgeEntry {
+            id: Uuid::new_v4().to_string(),
+            content: content.to_string(),
+            source: KnowledgeSource::Direct,
+            confidence: 1.0,
+            category: None,
+            project_id: None,
+            created_at: Utc::now(),
+            last_accessed: Utc::now(),
+            access_count: 0,
+            success_associations: 0,
+        }
+    }
+
+    #[test]
+    fn knowledge_learn_into_unwritable_path_returns_error_naming_path() {
+        let tmp = TempDir::new().unwrap();
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let store_path = blocker.join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        let err = store
+            .learn_direct("lesson")
+            .expect_err("learn into an unwritable path must fail");
+
+        assert!(
+            err.contains(&store_path),
+            "error must name the store path '{}', got: {err}",
+            store_path
+        );
+        assert_eq!(
+            store.entry_count(),
+            0,
+            "a failed write must not leave the entry in memory"
+        );
+    }
+
+    #[test]
+    fn knowledge_failed_learn_retry_persists_once_writable() {
+        let tmp = TempDir::new().unwrap();
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let store_path = blocker.join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        assert!(store.learn_direct("retry lesson").is_err());
+        assert_eq!(store.entry_count(), 0);
+
+        fs::remove_file(&blocker).unwrap();
+        store
+            .learn_direct("retry lesson")
+            .expect("retry should persist once the path is writable");
+        assert_eq!(store.entry_count(), 1);
+
+        let mut reloaded = KnowledgeStore::new(&store_path, Some(100), None);
+        assert_eq!(reloaded.entry_count(), 1);
+        assert!(format!("{}", reloaded.recall("retry lesson", 1000).value).contains("retry lesson"));
+    }
+
+    #[test]
+    fn knowledge_recall_survives_unwritable_store_path() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        store.learn_direct("recall fact").unwrap();
+
+        // Make the store path unwritable after the entries were loaded.
+        fs::remove_dir_all(&store_path).unwrap();
+        fs::write(&store_path, "not a directory").unwrap();
+
+        let first = store.recall("recall fact", 1000);
+        assert!(format!("{}", first.value).contains("recall fact"));
+        assert!(store.save_warning_emitted);
+
+        // A second failed save must not print a second warning.
+        let second = store.recall("recall fact", 1000);
+        assert!(format!("{}", second.value).contains("recall fact"));
+    }
+
+    #[test]
+    fn knowledge_merge_into_unwritable_path_errors() {
+        let tmp = TempDir::new().unwrap();
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let store_path = blocker.join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        let err = store
+            .merge_imported(vec![entry("imported lesson")])
+            .expect_err("merge into an unwritable path must fail");
+
+        assert!(
+            err.contains(&store_path),
+            "error must name the store path '{}', got: {err}",
+            store_path
+        );
+        assert_eq!(store.entry_count(), 0);
     }
 }

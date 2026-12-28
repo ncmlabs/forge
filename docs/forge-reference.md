@@ -3127,7 +3127,7 @@ task answer_from_memory
     else -> give "no matching memory"
 ```
 
-`learn` writes knowledge:
+`learn` writes knowledge, and a write failure fails the handler with an error naming the store path and OS error:
 
 ```forge
 learn "Tasks can call oracle primitives" category: "TASKS"

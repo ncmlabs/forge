@@ -36,10 +36,18 @@ fn export_by_category_with_confidence_cap() {
     let store_path = tmp.path().join("parent").to_string_lossy().to_string();
 
     let mut parent = KnowledgeStore::new(&store_path, Some(100), None);
-    parent.learn_direct_categorized("FORGE tasks use task keyword", "TASKS");
-    parent.learn_direct_categorized("FORGE flows use flow keyword", "FLOWS");
-    parent.learn_direct_categorized("FORGE agents use agent keyword", "AGENTS");
-    parent.learn_direct_categorized("Another TASKS fact about gives clause", "TASKS");
+    parent
+        .learn_direct_categorized("FORGE tasks use task keyword", "TASKS")
+        .unwrap();
+    parent
+        .learn_direct_categorized("FORGE flows use flow keyword", "FLOWS")
+        .unwrap();
+    parent
+        .learn_direct_categorized("FORGE agents use agent keyword", "AGENTS")
+        .unwrap();
+    parent
+        .learn_direct_categorized("Another TASKS fact about gives clause", "TASKS")
+        .unwrap();
 
     // Export only TASKS category
     let mut transferred = parent.export_by_category("TASKS");
@@ -60,7 +68,7 @@ fn export_by_category_with_confidence_cap() {
     // Merge into child store
     let child_path = tmp.path().join("child").to_string_lossy().to_string();
     let mut child = KnowledgeStore::new(&child_path, Some(100), None);
-    let added = child.merge_imported(transferred);
+    let added = child.merge_imported(transferred).unwrap();
     assert_eq!(added, 2);
     assert_eq!(child.entry_count(), 2);
 
@@ -94,7 +102,7 @@ fn merge_preserves_category_and_agent_transfer_source() {
 
     let store_path = tmp.path().join("child").to_string_lossy().to_string();
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
-    store.merge_imported(entries);
+    store.merge_imported(entries).unwrap();
 
     // Verify category preserved
     let tasks = store.export_by_category("TASKS");
@@ -124,19 +132,19 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
     parent.learn_direct_categorized(
         "FORGE basic task declaration pattern. A task is the primary compute unit. Syntax: task name needs params gives ReturnType do body",
         "TASKS",
-    );
+    ).unwrap();
     parent.learn_direct_categorized(
         "FORGE task with reason primitive. Tasks can call reason for LLM inference: result = reason \"prompt\"",
         "TASKS",
-    );
+    ).unwrap();
     parent.learn_direct_categorized(
         "FORGE flow declaration pattern. Flows are multi-stage pipelines: flow name needs params gives ReturnType with stage declarations",
         "FLOWS",
-    );
+    ).unwrap();
     parent.learn_direct_categorized(
         "FORGE agent handler pattern. Agents respond to events via on handlers: on event_name(params) body",
         "AGENTS",
-    );
+    ).unwrap();
 
     // 2. Export TASKS only (simulates spawn with knowledge where category == "TASKS")
     let mut transferred = parent.export_by_category("TASKS");
@@ -157,7 +165,7 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
     // 4. Merge into child's knowledge store
     let child_path = tmp.path().join("child").to_string_lossy().to_string();
     let mut child = KnowledgeStore::new(&child_path, Some(1000), None);
-    let added = child.merge_imported(transferred);
+    let added = child.merge_imported(transferred).unwrap();
     assert_eq!(added, 2);
 
     // 5. Child recalls TASKS knowledge
@@ -183,7 +191,7 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
     child.learn_direct_categorized(
         "Generated task pattern: task greet needs name: Text gives Text do give \"Hello {name}\"",
         "TASKS",
-    );
+    ).unwrap();
     assert_eq!(child.entry_count(), 3);
 
     // 8. Export child's learned insight back (simulates LearnedInsight → parent absorbs)
@@ -191,7 +199,7 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
     assert_eq!(feedback.len(), 1);
 
     let before = parent.entry_count();
-    parent.merge_imported(feedback);
+    parent.merge_imported(feedback).unwrap();
     assert_eq!(
         parent.entry_count(),
         before + 1,

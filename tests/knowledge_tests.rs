@@ -16,9 +16,15 @@ fn knowledge_persists_across_restarts() {
     // Session 1: learn facts
     {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
-        store.learn_direct("FORGE is a language for oracle-augmented computation");
-        store.learn_direct("Agents are first-class in FORGE");
-        store.learn_from_interaction("What is FORGE?", "A language for AI agents", 0.95);
+        store
+            .learn_direct("FORGE is a language for oracle-augmented computation")
+            .unwrap();
+        store
+            .learn_direct("Agents are first-class in FORGE")
+            .unwrap();
+        store
+            .learn_from_interaction("What is FORGE?", "A language for AI agents", 0.95)
+            .unwrap();
         assert_eq!(store.entry_count(), 3);
     }
 
@@ -51,10 +57,12 @@ fn recall_respects_token_budget() {
 
     // Insert many entries with the search term
     for i in 0..50 {
-        store.learn_direct(&format!(
-            "Fact number {} about Rust programming language and systems design",
-            i
-        ));
+        store
+            .learn_direct(&format!(
+                "Fact number {} about Rust programming language and systems design",
+                i
+            ))
+            .unwrap();
     }
 
     // Very small budget — should only return a few entries
@@ -79,18 +87,18 @@ fn max_entries_evicts_lru() {
     let mut store = KnowledgeStore::new(&store_path, Some(5), None);
 
     // Fill to capacity
-    store.learn_direct("alpha fact");
-    store.learn_direct("beta fact");
-    store.learn_direct("gamma fact");
-    store.learn_direct("delta fact");
-    store.learn_direct("epsilon fact");
+    store.learn_direct("alpha fact").unwrap();
+    store.learn_direct("beta fact").unwrap();
+    store.learn_direct("gamma fact").unwrap();
+    store.learn_direct("delta fact").unwrap();
+    store.learn_direct("epsilon fact").unwrap();
     assert_eq!(store.entry_count(), 5);
 
     // Access "alpha" so it's recently accessed
     let _ = store.recall("alpha", 1000);
 
     // Add one more — should evict LRU (beta, since alpha was just accessed)
-    store.learn_direct("zeta fact");
+    store.learn_direct("zeta fact").unwrap();
     assert_eq!(store.entry_count(), 5);
 
     // Alpha should still be findable (it was recently accessed)
@@ -161,7 +169,9 @@ fn interaction_learning_tracks_source() {
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
-    store.learn_from_interaction("How do I search GPUs?", "Use vastai search offers", 0.85);
+    store
+        .learn_from_interaction("How do I search GPUs?", "Use vastai search offers", 0.85)
+        .unwrap();
 
     let result = store.recall("search GPUs vastai", 1000);
     assert!(result.confidence > 0.0);
@@ -179,10 +189,18 @@ fn categorized_learn_and_export_by_category() {
 
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-    store.learn_direct_categorized("FORGE uses indentation for blocks", "SYNTAX");
-    store.learn_direct_categorized("Tasks are pure functions", "TASKS");
-    store.learn_direct_categorized("Flows execute stages in parallel waves", "FLOWS");
-    store.learn_direct_categorized("Keywords are lowercase", "SYNTAX");
+    store
+        .learn_direct_categorized("FORGE uses indentation for blocks", "SYNTAX")
+        .unwrap();
+    store
+        .learn_direct_categorized("Tasks are pure functions", "TASKS")
+        .unwrap();
+    store
+        .learn_direct_categorized("Flows execute stages in parallel waves", "FLOWS")
+        .unwrap();
+    store
+        .learn_direct_categorized("Keywords are lowercase", "SYNTAX")
+        .unwrap();
 
     let syntax = store.export_by_category("SYNTAX");
     assert_eq!(syntax.len(), 2);
@@ -208,10 +226,10 @@ fn export_above_confidence_filters_correctly() {
 
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-    store.learn_direct("high confidence fact"); // confidence 1.0
-    store.learn_from_interaction("Q?", "A", 0.9);
-    store.learn_from_interaction("Q2?", "A2", 0.5);
-    store.learn_from_interaction("Q3?", "A3", 0.3);
+    store.learn_direct("high confidence fact").unwrap(); // confidence 1.0
+    store.learn_from_interaction("Q?", "A", 0.9).unwrap();
+    store.learn_from_interaction("Q2?", "A2", 0.5).unwrap();
+    store.learn_from_interaction("Q3?", "A3", 0.3).unwrap();
 
     let high = store.export_above_confidence(0.9);
     assert_eq!(high.len(), 2); // 1.0 and 0.9
@@ -230,9 +248,13 @@ fn export_filtered_with_custom_predicate() {
 
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-    store.learn_direct_categorized("Rust fact", "SYNTAX");
-    store.learn_direct_categorized("Python fact", "SYNTAX");
-    store.learn_direct("Uncategorized fact");
+    store
+        .learn_direct_categorized("Rust fact", "SYNTAX")
+        .unwrap();
+    store
+        .learn_direct_categorized("Python fact", "SYNTAX")
+        .unwrap();
+    store.learn_direct("Uncategorized fact").unwrap();
 
     // Filter by content containing "Rust"
     let rust_only = store.export_filtered(|e| e.content.contains("Rust"));
@@ -247,8 +269,10 @@ fn category_persists_across_restarts() {
 
     {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None);
-        store.learn_direct_categorized("persistent categorized fact", "AGENTS");
-        store.learn_direct("uncategorized fact");
+        store
+            .learn_direct_categorized("persistent categorized fact", "AGENTS")
+            .unwrap();
+        store.learn_direct("uncategorized fact").unwrap();
     }
 
     // Reload
@@ -266,8 +290,10 @@ fn uncategorized_entries_excluded_from_category_export() {
 
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-    store.learn_direct("no category");
-    store.learn_direct_categorized("has category", "SYNTAX");
+    store.learn_direct("no category").unwrap();
+    store
+        .learn_direct_categorized("has category", "SYNTAX")
+        .unwrap();
 
     let syntax = store.export_by_category("SYNTAX");
     assert_eq!(syntax.len(), 1);
@@ -286,13 +312,17 @@ fn learn_from_interaction_with_category() {
 
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
 
-    store.learn_from_interaction("What is FORGE?", "A language for agents", 0.9);
-    store.learn_from_interaction_categorized(
-        "How do boundaries work?",
-        "Server boundary",
-        0.85,
-        "BOUNDARY",
-    );
+    store
+        .learn_from_interaction("What is FORGE?", "A language for agents", 0.9)
+        .unwrap();
+    store
+        .learn_from_interaction_categorized(
+            "How do boundaries work?",
+            "Server boundary",
+            0.85,
+            "BOUNDARY",
+        )
+        .unwrap();
 
     let boundary = store.export_by_category("BOUNDARY");
     assert_eq!(boundary.len(), 1);
@@ -341,11 +371,15 @@ fn two_project_ids_isolated() {
     // Each repo's entry uses a unique keyword the other repo never sees.
     {
         let mut store_a = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None);
-        store_a.learn_direct("ALPHATOKEN exclusively belongs to repo-a's history");
+        store_a
+            .learn_direct("ALPHATOKEN exclusively belongs to repo-a's history")
+            .unwrap();
     }
     {
         let mut store_b = KnowledgeStore::new_scoped(&root, Some("repo-b"), Some(100), None);
-        store_b.learn_direct("BETATOKEN exclusively belongs to repo-b's history");
+        store_b
+            .learn_direct("BETATOKEN exclusively belongs to repo-b's history")
+            .unwrap();
     }
 
     // Reopen each scope. A recall for the OTHER repo's exclusive token must
@@ -383,7 +417,7 @@ fn scoped_store_writes_to_project_subdirectory() {
 
     {
         let mut store = KnowledgeStore::new_scoped(&root, Some("ncmlabs-forge"), Some(100), None);
-        store.learn_direct("scoped persistence check");
+        store.learn_direct("scoped persistence check").unwrap();
     }
 
     let scoped_json = tmp.path().join("ks/ncmlabs-forge/knowledge.json");
@@ -410,7 +444,7 @@ fn none_project_id_uses_legacy_layout() {
 
     {
         let mut store = KnowledgeStore::new(&root, Some(100), None);
-        store.learn_direct("legacy layout check");
+        store.learn_direct("legacy layout check").unwrap();
     }
 
     let legacy_json = tmp.path().join("ks/knowledge.json");
@@ -434,7 +468,7 @@ fn recall_filters_entries_with_mismatched_project_id() {
     let root = tmp.path().join("ks").to_string_lossy().to_string();
 
     let mut store = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None);
-    store.learn_direct("NATIVEAKEY belongs to repo-a");
+    store.learn_direct("NATIVEAKEY belongs to repo-a").unwrap();
 
     // Inject an entry tagged for a different project via merge_imported,
     // which preserves the original project_id. Path-isolation can't help
@@ -451,7 +485,7 @@ fn recall_filters_entries_with_mismatched_project_id() {
         access_count: 0,
         success_associations: 0,
     }];
-    store.merge_imported(foreign);
+    store.merge_imported(foreign).unwrap();
 
     // A query that ONLY matches the foreign entry must score zero — the
     // filter has to drop it before scoring or recall would leak the content.

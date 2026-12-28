@@ -48,7 +48,7 @@ fn export_import_round_trip() {
 
     let store_path = tmp.path().join("imported").to_string_lossy().to_string();
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
-    let added = store.merge_imported(prepared);
+    let added = store.merge_imported(prepared).unwrap();
 
     assert_eq!(added, 2);
     assert_eq!(store.entry_count(), 2);
@@ -89,7 +89,7 @@ fn multi_import_merges_correctly() {
         vec![sample_entry("fact from A", 0.9)],
     );
     let prepared_a = prepare_imported_entries(&pkg_a, 0.7);
-    store.merge_imported(prepared_a);
+    store.merge_imported(prepared_a).unwrap();
 
     let schema_b = AgentSchema {
         fields: vec![],
@@ -106,7 +106,7 @@ fn multi_import_merges_correctly() {
         ],
     );
     let prepared_b = prepare_imported_entries(&pkg_b, 0.7);
-    let added = store.merge_imported(prepared_b);
+    let added = store.merge_imported(prepared_b).unwrap();
 
     assert_eq!(added, 1);
     assert_eq!(store.entry_count(), 2);

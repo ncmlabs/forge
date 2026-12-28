@@ -1987,9 +1987,10 @@ impl TaskExecutor {
                                 let text = format!("{}", val.value);
                                 let mut ks = ks_arc.lock().unwrap();
                                 if let Some(ref cat) = category {
-                                    ks.learn_direct_categorized(&text, cat);
+                                    ks.learn_direct_categorized(&text, cat)
+                                        .map_err(RuntimeError::Unsupported)?;
                                 } else {
-                                    ks.learn_direct(&text);
+                                    ks.learn_direct(&text).map_err(RuntimeError::Unsupported)?;
                                 }
                             }
                             LearnSource::FromInteraction(args) => {
@@ -2017,9 +2018,11 @@ impl TaskExecutor {
                                 if let Some(ref cat) = category {
                                     ks.learn_from_interaction_categorized(
                                         &question, &answer, confidence, cat,
-                                    );
+                                    )
+                                    .map_err(RuntimeError::Unsupported)?;
                                 } else {
-                                    ks.learn_from_interaction(&question, &answer, confidence);
+                                    ks.learn_from_interaction(&question, &answer, confidence)
+                                        .map_err(RuntimeError::Unsupported)?;
                                 }
                             }
                             LearnSource::FromDocument(expr) => {
@@ -2275,7 +2278,8 @@ impl TaskExecutor {
                             let child_ks = child_ctx.lock().unwrap().knowledge_store.clone();
                             if let Some(ref ks_arc) = child_ks {
                                 let mut ks = ks_arc.lock().unwrap();
-                                ks.merge_imported(transferred_entries);
+                                ks.merge_imported(transferred_entries)
+                                    .map_err(RuntimeError::Unsupported)?;
                             }
                         }
                     }
