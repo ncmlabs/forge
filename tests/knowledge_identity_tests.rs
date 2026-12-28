@@ -395,28 +395,39 @@ event SecondReady
 event Work
   n: Number
 
+event MarkerReady
+  n: Number
+
+event ReplacementReady
+  n: Number
+
 agent first
   knowledge store: "$STORE"
   subscribe Work
-  subscribe WardenRestarted
+  subscribe MarkerReady
   on start
     learn "FIRST-MARKER first shared fact"
     emit FirstReady(n: 1)
   on Work(n: Number)
     requires n < 0 on fail: crash
     say "first-unreachable"
-  on WardenRestarted(agent_name: Text, cause: Text, retry_count: Number)
-    r = recall "FIRST-MARKER SECOND-MARKER shared fact"
+  on MarkerReady(n: Number)
+    r = recall "FIRST-MARKER SECOND-MARKER SIBLING-MARKER shared fact"
     say "replacement-recall {r}"
+    emit ReplacementReady(n: 1)
     retire
 
 agent second
   knowledge store: "$STORE"
   subscribe WardenRestarted
+  subscribe ReplacementReady
   on start
     learn "SECOND-MARKER second shared fact"
     emit SecondReady(n: 1)
   on WardenRestarted(agent_name: Text, cause: Text, retry_count: Number)
+    learn "SIBLING-MARKER learned after restart"
+    emit MarkerReady(n: 1)
+  on ReplacementReady(n: Number)
     retire
 
 agent coordinator
@@ -458,16 +469,19 @@ system warden_shared
     let disk = contents(&store_json(dir.path(), "warden"));
     assert_eq!(
         disk.len(),
-        2,
-        "both entries must survive the restart: {disk:?}"
+        3,
+        "every entry must survive the restart: {disk:?}"
     );
     assert!(disk.iter().any(|entry| entry.contains("FIRST-MARKER")));
     assert!(disk.iter().any(|entry| entry.contains("SECOND-MARKER")));
+    assert!(disk.iter().any(|entry| entry.contains("SIBLING-MARKER")));
 
     let replacement = recall_line(&lines, "replacement-recall ");
     assert!(
-        replacement.contains("FIRST-MARKER") && replacement.contains("SECOND-MARKER"),
-        "the replacement must recall both entries: {replacement}"
+        replacement.contains("FIRST-MARKER")
+            && replacement.contains("SECOND-MARKER")
+            && replacement.contains("SIBLING-MARKER"),
+        "the replacement must recall all entries including the sibling's new marker: {replacement}"
     );
 }
 
@@ -916,6 +930,9 @@ system live
     .await
     .unwrap_or(false);
     if !listening {
+        drop(lines);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         let stderr = child.stderr.take();
         let err = match stderr {
             Some(stderr) => {

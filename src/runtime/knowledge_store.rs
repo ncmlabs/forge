@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ast::{DurationUnit, Expr, KnowledgeDecl, TemplatePart};
+use crate::ast::{DurationUnit, Expr, KnowledgeDecl, Program, TemplatePart, TopLevel};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::executor::RuntimeError;
 use crate::types::ConfidenceSource;
@@ -111,6 +111,26 @@ pub struct KnowledgeStore {
 /// Used by both agent context and endpoint executor to ensure
 /// learn and recall operate on the same instance.
 pub type SharedKnowledgeStore = Arc<Mutex<KnowledgeStore>>;
+
+/// Open every agent-declared knowledge store in source order (#721).
+/// Each distinct live instance is returned once (`Arc::ptr_eq`); the first
+/// error is returned as is.
+pub fn open_declared_stores(program: &Program) -> Result<Vec<SharedKnowledgeStore>, RuntimeError> {
+    let mut stores: Vec<SharedKnowledgeStore> = Vec::new();
+    for item in &program.items {
+        let TopLevel::Agent(agent) = &item.node else {
+            continue;
+        };
+        let Some(knowledge) = agent.knowledge.as_ref() else {
+            continue;
+        };
+        let store = KnowledgeStore::open_declared(&knowledge.node)?;
+        if !stores.iter().any(|existing| Arc::ptr_eq(existing, &store)) {
+            stores.push(store);
+        }
+    }
+    Ok(stores)
+}
 
 type SharedStoreRegistry = Mutex<HashMap<PathBuf, Weak<Mutex<KnowledgeStore>>>>;
 
