@@ -4,8 +4,8 @@
 # later attempt from `WardenRestarted`; it retires when `WardenEscalated`
 # arrives rather than inferring recovery from failures or a second `Boot`.
 # The replacement's `on start` emits `Boot` again, which must not dispatch.
-# `say` only the agent name, cause and terminal flag: instance ids are never
-# printed, and the order between a replacement's `on start` and
+# `say` only the agent name, cause, retry_count and terminal flag: instance ids
+# are never printed, and the order between a replacement's `on start` and
 # `WardenRestarted` is not guaranteed, so the second `Boot` prints nothing.
 
 event Work
@@ -28,13 +28,13 @@ agent coordinator
       memory.dispatches = memory.dispatches + 1
       emit Work(attempt: memory.dispatches)
       say "dispatch={memory.dispatches}"
-  on WardenRestarted(warden_name: Text, agent_name: Text, cause: Text, retry_count: Number)
-    say "restarted agent={agent_name} cause={cause}"
+  on WardenRestarted(agent_name: Text, cause: Text, retry_count: Number)
+    say "restarted agent={agent_name} cause={cause} retry_count={retry_count}"
     memory.dispatches = memory.dispatches + 1
     emit Work(attempt: memory.dispatches)
     say "dispatch={memory.dispatches}"
-  on WardenEscalated(warden_name: Text, agent_name: Text, cause: Text, terminal: Bool)
-    say "escalated agent={agent_name} cause={cause} terminal={terminal}"
+  on WardenEscalated(agent_name: Text, cause: Text, retry_count: Number, terminal: Bool)
+    say "escalated agent={agent_name} cause={cause} retry_count={retry_count} terminal={terminal}"
     retire
 
 agent worker
