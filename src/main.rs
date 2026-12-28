@@ -932,7 +932,6 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
             };
 
             let layer_set: Vec<&str> = layers.split(',').map(|s| s.trim()).collect();
-            let knowledge_config = extract_agent_knowledge_config(&agent_decl)?;
 
             // Build schema from AST if "config" layer requested
             let schema = if layer_set.contains(&"config") {
@@ -977,17 +976,19 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
 
             // Load knowledge entries if "knowledge" layer requested
             let knowledge = if layer_set.contains(&"knowledge") {
-                match knowledge_config {
-                    Some(cfg) if !cfg.store_path.is_empty() => {
+                match agent_decl.knowledge.as_ref() {
+                    Some(k) => {
+                        let (store_path, project_id) =
+                            forge::runtime::knowledge_store::resolve_store_config(&k.node);
                         let store = KnowledgeStore::new_scoped(
-                            &cfg.store_path,
-                            cfg.project_id.as_deref(),
+                            &store_path,
+                            project_id.as_deref(),
                             None,
                             None,
                         )?;
                         store.export_entries()
                     }
-                    _ => vec![],
+                    None => vec![],
                 }
             } else {
                 vec![]
@@ -3185,57 +3186,41 @@ struct KnowledgeConfig {
 }
 
 fn extract_knowledge_config(program: &forge::ast::Program) -> Option<KnowledgeConfig> {
-    let agent = program.items.iter().find_map(|item| match &item.node {
-        TopLevel::Agent(agent) if agent.knowledge.is_some() => Some(agent),
-        _ => None,
-    })?;
-    // Serve keeps the legacy lenient extraction: non-literal declarations are
-    // skipped rather than surfaced as startup errors.
-    extract_agent_knowledge_config(agent).ok().flatten()
-}
-
-/// Extract one agent's knowledge store config. Unlike serve, callers such as
-/// export need to know when the store path or project id cannot be resolved.
-fn extract_agent_knowledge_config(
-    agent: &forge::ast::AgentDecl,
-) -> anyhow::Result<Option<KnowledgeConfig>> {
-    let Some(kd) = agent.knowledge.as_ref() else {
-        return Ok(None);
-    };
-    let store_path = literal_text_from_expr(&kd.node.store_path.node).ok_or_else(|| {
-        anyhow::anyhow!(
-            "agent '{}': knowledge store path (`store_path`) must be a literal string",
-            agent.name.node
-        )
-    })?;
-    // Per-repo scope (#359 / T8.4): only literal Text resolves at parse time.
-    // Templates that reference `memory.*` or other identifiers are deferred to
-    // T8.5, which wires per-event resolution from clone-dev config.
-    let project_id = match kd.node.project_id.as_ref() {
-        Some(p) => Some(literal_text_from_expr(&p.node).ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent '{}': knowledge `project_id` must be a literal string",
-                agent.name.node
-            )
-        })?),
-        None => None,
-    };
-    let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
-    let retention_days = kd.node.retention.as_ref().map(|r| {
-        let dur = &r.node;
-        match dur.unit {
-            forge::ast::DurationUnit::Days => dur.value,
-            forge::ast::DurationUnit::Hours => dur.value / 24,
-            forge::ast::DurationUnit::Minutes => dur.value / (24 * 60),
-            forge::ast::DurationUnit::Seconds => dur.value / (24 * 60 * 60),
-        }
-    });
-    Ok(Some(KnowledgeConfig {
-        store_path,
-        project_id,
-        max_entries,
-        retention_days,
-    }))
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => agent.knowledge.as_ref(),
+            _ => None,
+        })
+        .and_then(|kd| {
+            let store_path = literal_text_from_expr(&kd.node.store_path.node)?;
+            // Per-repo scope (#359 / T8.4): only resolve if the expression is
+            // a plain Text literal at parse time. Templates that reference
+            // `memory.*` or other identifiers are deferred to T8.5, which
+            // wires per-event resolution from clone-dev config.
+            let project_id = kd
+                .node
+                .project_id
+                .as_ref()
+                .and_then(|p| literal_text_from_expr(&p.node));
+            let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
+            let retention_days = kd.node.retention.as_ref().map(|r| {
+                let dur = &r.node;
+                match dur.unit {
+                    forge::ast::DurationUnit::Days => dur.value,
+                    forge::ast::DurationUnit::Hours => dur.value / 24,
+                    forge::ast::DurationUnit::Minutes => dur.value / (24 * 60),
+                    forge::ast::DurationUnit::Seconds => dur.value / (24 * 60 * 60),
+                }
+            });
+            Some(KnowledgeConfig {
+                store_path,
+                project_id,
+                max_entries,
+                retention_days,
+            })
+        })
 }
 
 /// Extract a literal Text value from an Expr if (and only if) the expression

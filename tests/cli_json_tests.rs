@@ -1582,10 +1582,11 @@ agent beta
 }
 
 #[test]
-fn export_rejects_non_literal_project_id_without_writing_package() {
+fn export_non_literal_project_id_reads_the_unscoped_store_run_wrote() {
     let dir = temp_dir("export-dynamic-project-id");
     let store = dir.join("ks");
-    let store_arg = store.to_string_lossy().replace('\\', "/");
+    let store_arg = store.to_string_lossy().to_string();
+    let store_slash = store_arg.replace('\\', "/");
     let program = dir.join("dynamic_project.forge");
     std::fs::write(
         &program,
@@ -1593,14 +1594,31 @@ fn export_rejects_non_literal_project_id_without_writing_package() {
             r#"agent keeper
   memory
     repo: Text
-  knowledge store: "{store_arg}"
+  knowledge store: "{store_slash}"
     project_id: memory.repo
-  on ping
-    give "pong"
+  on start
+    learn "DYNAMIC-PROJECT-FACT"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper as "a"
 "#
         ),
     )
     .unwrap();
+    let run = forge_env(
+        &["run", "--json", program.to_str().unwrap()],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&run, 0);
+    assert!(
+        store.join("knowledge.json").exists(),
+        "forge run must write the unscoped store for a non-literal project_id"
+    );
+
     let pkg = dir.join("keeper.forgepkg.json");
     let exported = forge(&[
         "export",
@@ -1609,41 +1627,70 @@ fn export_rejects_non_literal_project_id_without_writing_package() {
         "--output",
         pkg.to_str().unwrap(),
     ]);
-    assert_exit(&exported, 1);
+    assert_exit(&exported, 0);
     let doc = parse_stdout(&exported);
-    assert_eq!(doc["status"], "error");
-    let message = doc["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("keeper"),
-        "error must name the agent: {doc}"
-    );
-    assert!(
-        message.contains("project_id"),
-        "error must name the field: {doc}"
-    );
-    assert!(message.contains("literal"), "error must say literal: {doc}");
-    assert!(
-        !pkg.exists(),
-        "export must not write a package for a non-literal project_id"
-    );
+    assert_eq!(doc["data"]["entries"], 1);
+    let package: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+    let entries = package["knowledge"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"], "DYNAMIC-PROJECT-FACT");
+
+    let config_pkg = dir.join("keeper-config.forgepkg.json");
+    let config_export = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--layers",
+        "config",
+        "--output",
+        config_pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&config_export, 0);
+    let config_doc = parse_stdout(&config_export);
+    assert_eq!(config_doc["status"], "success");
+    assert!(config_pkg.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn export_rejects_non_literal_store_path_without_writing_package() {
+fn export_templated_store_path_reads_the_store_run_wrote() {
     let dir = temp_dir("export-dynamic-store");
+    let store = dir.join("ks");
+    let store_arg = store.to_string_lossy().to_string();
+    let store_slash = store_arg.replace('\\', "/");
+    let store_template = format!("{store_slash}/{{memory.repo}}");
     let program = dir.join("dynamic_store.forge");
     std::fs::write(
         &program,
-        r#"agent keeper
+        format!(
+            r#"agent keeper
   memory
     repo: Text
-  knowledge store: "./kb/{memory.repo}"
-  on ping
-    give "pong"
-"#,
+  knowledge store: "{store_template}"
+  on start
+    learn "DYNAMIC-STORE-FACT"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper as "a"
+"#
+        ),
     )
     .unwrap();
+    let run = forge_env(
+        &["run", "--json", program.to_str().unwrap()],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&run, 0);
+    assert!(
+        store.join("knowledge.json").exists(),
+        "forge run must keep the literal text parts of a templated store path"
+    );
+
     let pkg = dir.join("keeper.forgepkg.json");
     let exported = forge(&[
         "export",
@@ -1652,23 +1699,84 @@ fn export_rejects_non_literal_store_path_without_writing_package() {
         "--output",
         pkg.to_str().unwrap(),
     ]);
-    assert_exit(&exported, 1);
+    assert_exit(&exported, 0);
     let doc = parse_stdout(&exported);
-    assert_eq!(doc["status"], "error");
-    let message = doc["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("keeper"),
-        "error must name the agent: {doc}"
+    assert_eq!(doc["data"]["entries"], 1);
+    let package: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+    let entries = package["knowledge"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"], "DYNAMIC-STORE-FACT");
+
+    let config_pkg = dir.join("keeper-config.forgepkg.json");
+    let config_export = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--layers",
+        "config",
+        "--output",
+        config_pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&config_export, 0);
+    let config_doc = parse_stdout(&config_export);
+    assert_eq!(config_doc["status"], "success");
+    assert!(config_pkg.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_literal_scoped_store_seeded_by_run() {
+    let dir = temp_dir("export-scoped-seeded-run");
+    let store = dir.join("ks");
+    let store_arg = store.to_string_lossy().to_string();
+    let store_slash = store_arg.replace('\\', "/");
+    let program = dir.join("seeded_scoped.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_slash}"
+    project_id: "repo-a"
+  on start
+    learn "RUN-SEEDED-SCOPED-FACT"
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper as "a"
+"#
+        ),
+    )
+    .unwrap();
+    let run = forge_env(
+        &["run", "--json", program.to_str().unwrap()],
+        &[("FORGE_MOCK", "1")],
     );
+    assert_exit(&run, 0);
     assert!(
-        message.contains("store"),
-        "error must name the field: {doc}"
+        store.join("repo-a").join("knowledge.json").exists(),
+        "forge run must write the literal scoped store"
     );
-    assert!(message.contains("literal"), "error must say literal: {doc}");
-    assert!(
-        !pkg.exists(),
-        "export must not write a package for a non-literal store path"
-    );
+
+    let pkg = dir.join("keeper.forgepkg.json");
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 0);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["data"]["entries"], 1);
+    let package: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+    let entries = package["knowledge"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"], "RUN-SEEDED-SCOPED-FACT");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

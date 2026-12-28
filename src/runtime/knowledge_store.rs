@@ -11,9 +11,41 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::ast::{Expr, KnowledgeDecl, TemplatePart};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::executor::RuntimeError;
 use crate::types::ConfidenceSource;
+
+/// Resolve the declared store path and project scope the same way the runtime
+/// does at agent init (#359, #710). A templated path keeps its literal text
+/// parts; any other path expression falls back to `.forge-knowledge/default`.
+/// A project id resolves only from a fully literal template, otherwise `None`.
+pub fn resolve_store_config(kd: &KnowledgeDecl) -> (String, Option<String>) {
+    let store_path = match &kd.store_path.node {
+        Expr::Template(parts) => parts
+            .iter()
+            .filter_map(|p| match &p.node {
+                TemplatePart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<String>(),
+        _ => ".forge-knowledge/default".to_string(),
+    };
+    let project_id = kd.project_id.as_ref().and_then(|p| match &p.node {
+        Expr::Template(parts) => {
+            let mut out = String::new();
+            for tp in parts {
+                match &tp.node {
+                    TemplatePart::Text(t) => out.push_str(t),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    });
+    (store_path, project_id)
+}
 
 // ── Knowledge Entry ────────────────────────────────────────
 
