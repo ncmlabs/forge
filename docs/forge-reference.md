@@ -2452,6 +2452,90 @@ agent of the terminated system is rejected instead of spawning. `max_retries 0`
 allows no restart: the first failure trips the cap. The `after N: escalate`
 ladder is separate and keeps its non-terminal behaviour.
 
+### Observing warden actions
+
+Wardens publish two reserved events on the system bus. Subscribe to them and
+handle them with `on` like any other event. A program cannot declare or emit
+either name (`E166`), and a handler may take only that event's fields, with
+their exact types and no repeated name (`E167`); a subset in any order is
+allowed.
+
+**`WardenRestarted`** — published once per actual replacement, after the
+replacement has subscribed:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `warden_name` | `Text` | Warden that performed the action |
+| `agent_name` | `Text` | Agent declaration that was replaced |
+| `instance_id` | `Text` | Replacement instance |
+| `previous_instance_id` | `Text` | Instance it replaced |
+| `attempt` | `Number` | Replacement's attempt number |
+| `cause` | `Text` | Failure cause, or `scope` for a sibling restarted only by scope |
+| `retry_count` | `Number` | Failure occurrences for that agent and cause, from 1; `0` for a scope restart |
+
+**`WardenEscalated`** — published when the warden escalates; a non-terminal
+ladder escalation carries `terminal: false`, and a budget or retry-cap stop
+publishes `terminal: true`:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `warden_name` | `Text` | Warden that performed the action |
+| `agent_name` | `Text` | Agent declaration that was escalated |
+| `instance_id` | `Text` | Escalated instance |
+| `attempt` | `Number` | Escalated instance's attempt number |
+| `cause` | `Text` | Failure cause |
+| `retry_count` | `Number` | Failure occurrences for that agent and cause, from 1 |
+| `terminal` | `Bool` | `true` for the event sent just before the run stops |
+
+Every field is always present. When the role or instance is unknown, text
+fields are `""`, numeric fields are `0`, and `terminal` is `false`. `cause` is
+lowercase, matching the policy: `crash`, `stuck`, `timeout`, `hallucination`,
+`contradiction`, `budget`, or `scope` for a sibling restarted only because of
+the policy's scope (a scope restart has `retry_count: 0`).
+
+```forge
+agent coordinator
+  subscribe WardenRestarted
+  subscribe WardenEscalated
+  on WardenRestarted(agent_name: Text, cause: Text, attempt: Number)
+    say "restarted {agent_name} attempt {attempt} cause {cause}"
+  on WardenEscalated(agent_name: Text, cause: Text, terminal: Bool)
+    say "escalated {agent_name} cause {cause} terminal={terminal}"
+
+agent worker
+  on start
+    say "working"
+
+warden foreman
+  manages [worker]
+  on crash: restart, self
+    after 2: escalate
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+```
+
+Limits:
+
+- **Reserved names.** `WardenRestarted` and `WardenEscalated` are reserved:
+  declaring or emitting either is `E166`, and a handler parameter that is not
+  a schema field, has the wrong type or repeats a field is `E167`.
+- **Best effort.** Each agent's inbox holds 64 events; a publish to a full
+  inbox drops the event and traces `event_delivery_failed`. Delivery is not
+  durable.
+- **No ordering promise with `on start`.** No order is guaranteed between a
+  replacement's `on start` and `WardenRestarted`, so a handler that
+  re-dispatches on `WardenRestarted` must not treat the replacement's repeated
+  startup output as a second dispatch.
+- **`terminal: true` is not the authority.** It is sent just before the run
+  stops, so a handler may not run or finish. The run's typed error and exit
+  code are the authority, never this event.
+- **Not an intervention or a wake.** These are ordinary bus events: they do
+  not wake suspended instances, and they are not counted as interventions
+  (`warden_events` in the run summary counts `ward_action` interventions).
+
 ### Compiler Enforcement
 
 The warden checker produces **errors** for:
@@ -2901,13 +2985,15 @@ Renaming `Buy` to `BUY` here is an `E162` (``pattern `BUY` never matches `"Buy"`
 
 **Limitation:** `classify` returns the model's text. The checker treats the declared label list as the value set, so a program whose model answers off-list is still a runtime honesty problem, not a compile-time one.
 
-### Emit Checks (E165)
+### Emit Checks (E165–E167)
 
 `emit` publishes to the system event bus, which only exists inside an agent handler or an endpoint. An `emit` statement in `fn main` — including one nested in an `if`/`else`, `for`, `when` or `match` body, and a session's `on progress -> emit` / `on complete -> emit` hook — is dead on arrival, so `forge check` rejects it instead of letting `forge run` fail with `emit outside agent`.
 
 | Code | Rule |
 |------|------|
 | `E165` | `emit` in `fn main`: there is no event bus there. Emit from an agent's `on` handler or from an endpoint. A `task` or `flow` is never flagged — a task called from an agent handler emits correctly at runtime |
+| `E166` | A reserved warden event name, `WardenRestarted` or `WardenEscalated`, declared or emitted by the program. The runtime publishes them; subscribe to them and handle them with `on` |
+| `E167` | A handler for a reserved warden event uses an unknown field, the wrong field type or a repeated field. Fields must be a subset of the event schema with exact types and no duplicates |
 
 ```forge
 event Kickoff
@@ -3411,6 +3497,8 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build` and `forge
 | `E150`–`E159` | command gate checker |
 | `E160`–`E164` | resolution checker (undeclared calls, impossible match patterns) |
 | `E165` | emit checker (`emit` in `fn main`) |
+| `E166` | emit checker (reserved warden event name declared or emitted) |
+| `E167` | emit checker (invalid handler for a reserved warden event) |
 
 Warnings reuse the same range with a `W` prefix (for example `W070` is the "requires clause uses an LLM operation" warning).
 
