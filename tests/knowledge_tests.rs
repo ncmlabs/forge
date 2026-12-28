@@ -147,7 +147,16 @@ fn learn_from_missing_document_returns_error() {
     let mut store = KnowledgeStore::new(&store_path, Some(100), None);
     let result = store.learn_from_document("/nonexistent/path/doc.md");
 
-    assert!(result.is_err(), "missing document should return error");
+    match result {
+        Err(forge::runtime::executor::RuntimeError::Unsupported(message)) => {
+            let expected = format!(
+                "failed to read document '/nonexistent/path/doc.md': {}",
+                std::fs::read_to_string("/nonexistent/path/doc.md").unwrap_err()
+            );
+            assert_eq!(message, expected);
+        }
+        other => panic!("missing document should return Unsupported, got: {other:?}"),
+    }
 }
 
 #[test]

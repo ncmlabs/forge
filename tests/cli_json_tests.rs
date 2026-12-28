@@ -204,6 +204,51 @@ fn main
         message.contains(&store_arg),
         "error must name the store path '{store_arg}', got: {message}"
     );
+    assert!(
+        !message.contains("not yet implemented"),
+        "a failed write must not be reported as unimplemented: {message}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_json_system_agent_knowledge_write_failure_exits_error() {
+    let dir = temp_dir("system-learn-write-error");
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let store = blocker.join("ks");
+    let store_arg = store.to_string_lossy().replace('\\', "/");
+    let program = dir.join("system_seed.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_arg}"
+  on start
+    learn "lesson"
+    say "seed=ok"
+
+system write_failure_system
+  use
+    solo: keeper
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = forge_env(
+        &["run", "--json", program.to_str().unwrap()],
+        &[("FORGE_MOCK", "1")],
+    );
+
+    assert_exit(&output, 1);
+    let doc = parse_stdout(&output);
+    assert_eq!(doc["status"], "error");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&store_arg),
+        "error must name the store path '{store_arg}', got: {message}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

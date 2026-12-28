@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::executor::RuntimeError;
 use crate::types::ConfidenceSource;
 
 // ── Knowledge Entry ────────────────────────────────────────
@@ -146,7 +147,7 @@ impl KnowledgeStore {
 
     // ── Learn ──────────────────────────────────────────────
 
-    pub fn learn_direct(&mut self, content: &str) -> Result<(), String> {
+    pub fn learn_direct(&mut self, content: &str) -> Result<(), RuntimeError> {
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
@@ -166,7 +167,7 @@ impl KnowledgeStore {
         &mut self,
         content: &str,
         category: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), RuntimeError> {
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
@@ -187,7 +188,7 @@ impl KnowledgeStore {
         question: &str,
         answer: &str,
         confidence: f32,
-    ) -> Result<(), String> {
+    ) -> Result<(), RuntimeError> {
         self.learn_from_interaction_impl(question, answer, confidence, None)
     }
 
@@ -197,7 +198,7 @@ impl KnowledgeStore {
         answer: &str,
         confidence: f32,
         category: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), RuntimeError> {
         self.learn_from_interaction_impl(question, answer, confidence, Some(category.to_string()))
     }
 
@@ -207,7 +208,7 @@ impl KnowledgeStore {
         answer: &str,
         confidence: f32,
         category: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), RuntimeError> {
         let content = format!("Q: {question}\nA: {answer}");
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
@@ -228,7 +229,7 @@ impl KnowledgeStore {
         self.add_entry(entry)
     }
 
-    pub fn learn_from_document(&mut self, path: &str) -> Result<usize, String> {
+    pub fn learn_from_document(&mut self, path: &str) -> Result<usize, RuntimeError> {
         self.learn_from_document_impl(path, None)
     }
 
@@ -236,7 +237,7 @@ impl KnowledgeStore {
         &mut self,
         path: &str,
         category: &str,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, RuntimeError> {
         self.learn_from_document_impl(path, Some(category.to_string()))
     }
 
@@ -244,9 +245,10 @@ impl KnowledgeStore {
         &mut self,
         path: &str,
         category: Option<String>,
-    ) -> Result<usize, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read document '{}': {}", path, e))?;
+    ) -> Result<usize, RuntimeError> {
+        let content = fs::read_to_string(path).map_err(|e| {
+            RuntimeError::Unsupported(format!("failed to read document '{}': {}", path, e))
+        })?;
 
         let chunks = chunk_text(&content, 500);
         let count = chunks.len();
@@ -272,7 +274,7 @@ impl KnowledgeStore {
         Ok(count)
     }
 
-    fn add_entry(&mut self, mut entry: KnowledgeEntry) -> Result<(), String> {
+    fn add_entry(&mut self, mut entry: KnowledgeEntry) -> Result<(), RuntimeError> {
         // Stamp the store's scope onto entries written through the learn API
         // so every persisted entry carries its project provenance (#359).
         // `merge_imported` preserves the original entry's project_id instead.
@@ -462,32 +464,95 @@ impl KnowledgeStore {
 
     // ── Persistence ────────────────────────────────────────
 
-    fn save(&self) -> Result<(), String> {
-        let json_path = self.resolved_json_path();
-        if let Some(parent) = json_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create knowledge store directory '{}' for '{}': {}",
-                    parent.display(),
-                    self.store_path,
-                    e
-                )
-            })?;
+    fn storage_error(&self, message: String) -> RuntimeError {
+        RuntimeError::Storage {
+            key: self.store_path.clone(),
+            message,
         }
+    }
+
+    fn save(&self) -> Result<(), RuntimeError> {
+        let json_path = self.resolved_json_path();
         let json = serde_json::to_string_pretty(&self.entries).map_err(|e| {
-            format!(
+            self.storage_error(format!(
                 "failed to serialize knowledge store '{}': {}",
                 self.store_path, e
-            )
+            ))
         })?;
-        fs::write(&json_path, json).map_err(|e| {
-            format!(
+        if let Some(parent) = json_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                self.storage_error(format!(
+                    "failed to create knowledge store directory '{}': {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+
+        // Resolve an existing symlink so rename replaces its target file and
+        // the symlink itself survives.
+        let target = match fs::symlink_metadata(&json_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::canonicalize(&json_path).map_err(|e| {
+                    self.storage_error(format!(
+                        "failed to resolve knowledge store symlink '{}': {}",
+                        json_path.display(),
+                        e
+                    ))
+                })?
+            }
+            _ => json_path.clone(),
+        };
+
+        // Rename can replace a read-only file on Unix, unlike fs::write today.
+        let existing_permissions = match fs::metadata(&target) {
+            Ok(meta) => {
+                if meta.permissions().readonly() {
+                    return Err(self.storage_error(format!(
+                        "failed to write knowledge store '{}' at '{}': permission denied (file is read-only)",
+                        self.store_path,
+                        target.display()
+                    )));
+                }
+                Some(meta.permissions())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(self.storage_error(format!(
+                    "failed to inspect knowledge store '{}' at '{}': {}",
+                    self.store_path,
+                    target.display(),
+                    e
+                )));
+            }
+        };
+
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "knowledge.json".to_string());
+        let temp_path = parent.join(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            fs::write(&temp_path, json)?;
+            if let Some(permissions) = existing_permissions {
+                fs::set_permissions(&temp_path, permissions)?;
+            }
+            fs::rename(&temp_path, &target)
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(self.storage_error(format!(
                 "failed to write knowledge store '{}' at '{}': {}",
                 self.store_path,
-                json_path.display(),
+                target.display(),
                 e
-            )
-        })
+            )));
+        }
+
+        Ok(())
     }
 
     fn load(&mut self) {
@@ -610,7 +675,7 @@ impl KnowledgeStore {
         self.export_filtered(|e| e.confidence >= min_confidence)
     }
 
-    pub fn merge_imported(&mut self, entries: Vec<KnowledgeEntry>) -> Result<usize, String> {
+    pub fn merge_imported(&mut self, entries: Vec<KnowledgeEntry>) -> Result<usize, RuntimeError> {
         let existing_contents: std::collections::HashSet<String> =
             self.entries.iter().map(|e| e.content.clone()).collect();
         let previous_entries = self.entries.clone();
@@ -1056,6 +1121,15 @@ mod tests {
         }
     }
 
+    fn dir_entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn knowledge_learn_into_unwritable_path_returns_error_naming_path() {
         let tmp = TempDir::new().unwrap();
@@ -1068,11 +1142,17 @@ mod tests {
             .learn_direct("lesson")
             .expect_err("learn into an unwritable path must fail");
 
-        assert!(
-            err.contains(&store_path),
-            "error must name the store path '{}', got: {err}",
-            store_path
-        );
+        match &err {
+            RuntimeError::Storage { key, message } => {
+                assert_eq!(key, &store_path, "Storage key must be the store path");
+                assert!(
+                    message.contains(&store_path),
+                    "message must name the store path '{}', got: {message}",
+                    store_path
+                );
+            }
+            other => panic!("expected Storage error, got: {other:?}"),
+        }
         assert_eq!(
             store.entry_count(),
             0,
@@ -1134,11 +1214,197 @@ mod tests {
             .merge_imported(vec![entry("imported lesson")])
             .expect_err("merge into an unwritable path must fail");
 
+        match &err {
+            RuntimeError::Storage { key, message } => {
+                assert_eq!(key, &store_path);
+                assert!(message.contains(&store_path), "got: {message}");
+            }
+            other => panic!("expected Storage error, got: {other:?}"),
+        }
+        assert_eq!(store.entry_count(), 0);
+    }
+
+    #[test]
+    fn knowledge_readonly_target_keeps_file_intact_and_removes_temp() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        store.learn_direct("earlier fact").unwrap();
+
+        let json_path = store_dir.join("knowledge.json");
+        let before = fs::read(&json_path).unwrap();
+        let original_permissions = fs::metadata(&json_path).unwrap().permissions();
+        let mut readonly_permissions = fs::metadata(&json_path).unwrap().permissions();
+        readonly_permissions.set_readonly(true);
+        fs::set_permissions(&json_path, readonly_permissions).unwrap();
+
+        let err = store
+            .learn_direct("new fact")
+            .expect_err("a read-only target must reject the write");
+        let after = fs::read(&json_path).unwrap();
+        let names = dir_entries(&store_dir);
+
+        fs::set_permissions(&json_path, original_permissions).unwrap();
+
         assert!(
-            err.contains(&store_path),
-            "error must name the store path '{}', got: {err}",
-            store_path
+            matches!(&err, RuntimeError::Storage { key, .. } if key == &store_path),
+            "expected Storage error for the store path, got: {err:?}"
+        );
+        assert_eq!(
+            after, before,
+            "a failed write must leave the existing file byte-for-byte intact"
+        );
+        assert_eq!(
+            names,
+            vec!["knowledge.json"],
+            "temporary file must be removed after failure"
+        );
+        assert_eq!(store.entry_count(), 1);
+        assert_eq!(store.export_entries()[0].content, "earlier fact");
+    }
+
+    #[test]
+    fn knowledge_rename_failure_errors_and_removes_temp() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        fs::create_dir_all(store_dir.join("knowledge.json")).unwrap();
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+
+        let err = store
+            .learn_direct("lesson")
+            .expect_err("rename over a directory must fail");
+
+        assert!(
+            matches!(
+                &err,
+                RuntimeError::Storage { key, message }
+                    if key == &store_path && message.contains("knowledge.json")
+            ),
+            "expected Storage error naming the target, got: {err:?}"
+        );
+        assert_eq!(
+            dir_entries(&store_dir),
+            vec!["knowledge.json"],
+            "temporary file must be removed after rename failure"
         );
         assert_eq!(store.entry_count(), 0);
+    }
+
+    #[test]
+    fn knowledge_failed_save_at_capacity_preserves_entries_order_and_recall() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(2), None);
+        store.learn_direct("alpha fact").unwrap();
+        store.learn_direct("beta fact").unwrap();
+
+        let before_entries: Vec<String> = store
+            .export_entries()
+            .into_iter()
+            .map(|e| e.content)
+            .collect();
+        let before_recall = format!("{}", store.recall("fact", 1000).value);
+
+        let json_path = store_dir.join("knowledge.json");
+        let original_permissions = fs::metadata(&json_path).unwrap().permissions();
+        let mut readonly_permissions = fs::metadata(&json_path).unwrap().permissions();
+        readonly_permissions.set_readonly(true);
+        fs::set_permissions(&json_path, readonly_permissions).unwrap();
+
+        let err = store
+            .learn_direct("gamma fact")
+            .expect_err("write at capacity must fail when the target is read-only");
+        assert!(
+            matches!(&err, RuntimeError::Storage { .. }),
+            "expected Storage error, got: {err:?}"
+        );
+
+        let after_entries: Vec<String> = store
+            .export_entries()
+            .into_iter()
+            .map(|e| e.content)
+            .collect();
+        assert_eq!(after_entries, before_entries);
+        assert_eq!(store.entry_count(), 2);
+        let after_recall = format!("{}", store.recall("fact", 1000).value);
+
+        fs::set_permissions(&json_path, original_permissions).unwrap();
+
+        assert_eq!(after_recall, before_recall);
+        store
+            .learn_direct("gamma fact")
+            .expect("retry at capacity should succeed once writable");
+        assert_eq!(store.entry_count(), 2);
+        assert!(store
+            .export_entries()
+            .iter()
+            .any(|e| e.content == "gamma fact"));
+        let reloaded = KnowledgeStore::new(&store_path, Some(2), None);
+        assert!(reloaded
+            .export_entries()
+            .iter()
+            .any(|e| e.content == "gamma fact"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn knowledge_symlinked_file_stays_symlink_and_updates_target() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        fs::create_dir_all(&store_dir).unwrap();
+        let real_path = tmp.path().join("real.json");
+        let link_path = store_dir.join("knowledge.json");
+        fs::write(&real_path, "[]").unwrap();
+        symlink(&real_path, &link_path).unwrap();
+
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, None, None);
+        store.learn_direct("symlink lesson").unwrap();
+
+        assert!(fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link_path).unwrap(), real_path);
+        let reloaded = KnowledgeStore::new(&store_path, None, None);
+        assert_eq!(reloaded.entry_count(), 1);
+        assert_eq!(reloaded.export_entries()[0].content, "symlink lesson");
+        assert_eq!(
+            dir_entries(tmp.path()),
+            vec!["ks".to_string(), "real.json".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn knowledge_existing_file_permissions_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        store.learn_direct("first fact").unwrap();
+
+        let json_path = store_dir.join("knowledge.json");
+        fs::set_permissions(&json_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&json_path).unwrap().permissions().mode() & 0o777;
+
+        store.learn_direct("second fact").unwrap();
+
+        let after = fs::metadata(&json_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            after, before,
+            "existing target permissions must be preserved"
+        );
+        assert_eq!(
+            KnowledgeStore::new(&store_path, None, None).entry_count(),
+            2
+        );
     }
 }
