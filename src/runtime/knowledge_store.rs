@@ -114,6 +114,8 @@ pub type SharedKnowledgeStore = Arc<Mutex<KnowledgeStore>>;
 
 type SharedStoreRegistry = Mutex<HashMap<PathBuf, Weak<Mutex<KnowledgeStore>>>>;
 
+const DEFAULT_MAX_ENTRIES: usize = 10_000;
+
 static SHARED_STORES: OnceLock<SharedStoreRegistry> = OnceLock::new();
 
 fn shared_store_registry() -> &'static SharedStoreRegistry {
@@ -141,16 +143,8 @@ fn declared_json_path(store_path: &str, project_id: Option<&str>) -> PathBuf {
 /// Decision 2: canonicalize the longest existing ancestor (the file itself if
 /// it exists), then apply the remaining components lexically. Existing symlinks
 /// are followed before any remaining `..` is applied, matching the OS.
-fn resolve_shared_json_path(
-    store_path: &str,
-    project_id: Option<&str>,
-) -> std::io::Result<PathBuf> {
-    let expanded = expand_store_path(store_path);
-    let mut candidate = PathBuf::from(expanded);
-    if let Some(pid) = project_id {
-        candidate.push(pid);
-    }
-    candidate.push("knowledge.json");
+fn resolve_shared_json_path(declared_json: &Path) -> std::io::Result<PathBuf> {
+    let candidate = declared_json.to_path_buf();
     let absolute = if candidate.is_relative() {
         std::env::current_dir()?.join(candidate)
     } else {
@@ -190,6 +184,39 @@ fn resolve_shared_json_path(
     Ok(resolved)
 }
 
+/// Best-effort directory creation that lets the on-disk directory decide the
+/// key spelling on case-insensitive file systems. A dangling directory link is
+/// reported as an error instead of being cached under an unresolved spelling.
+fn prepare_shared_store_path(resolved: PathBuf) -> Result<PathBuf, PathBuf> {
+    let Some(parent) = resolved.parent() else {
+        return Ok(resolved);
+    };
+    if fs::create_dir_all(parent).is_err() {
+        if let Some(link) = dangling_symlink_ancestor(parent) {
+            return Err(link);
+        }
+        return Ok(resolved);
+    }
+    let Ok(canonical_parent) = fs::canonicalize(parent) else {
+        return Ok(resolved);
+    };
+    let candidate = canonical_parent.join("knowledge.json");
+    Ok(fs::canonicalize(&candidate).unwrap_or(candidate))
+}
+
+fn dangling_symlink_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() && fs::canonicalize(&prefix).is_err() {
+                return Some(prefix);
+            }
+        }
+    }
+    None
+}
+
 fn retention_days_from_decl(kd: &KnowledgeDecl) -> Option<u64> {
     kd.retention.as_ref().map(|r| {
         let dur = &r.node;
@@ -225,6 +252,8 @@ impl KnowledgeStore {
     }
 
     /// Open the process-wide live instance for the resolved store file (#719).
+    /// Replacing the store's directory or file with a link while a run holds it
+    /// is not supported.
     ///
     /// Lock order is always registry map, then store mutex. Code holding a
     /// store mutex must never lock the registry.
@@ -235,7 +264,7 @@ impl KnowledgeStore {
         retention_days: Option<u64>,
     ) -> Result<SharedKnowledgeStore, RuntimeError> {
         let expanded_store_path = expand_store_path(store_path);
-        let requested_max_entries = max_entries.unwrap_or(10_000);
+        let requested_max_entries = max_entries.unwrap_or(DEFAULT_MAX_ENTRIES);
         let declared_json = declared_json_path(&expanded_store_path, project_id);
 
         let mut registry = shared_store_registry()
@@ -244,17 +273,26 @@ impl KnowledgeStore {
         registry.retain(|_, weak| weak.strong_count() > 0);
 
         let resolved_json =
-            resolve_shared_json_path(&expanded_store_path, project_id).map_err(|e| {
-                RuntimeError::Storage {
+            resolve_shared_json_path(&declared_json).map_err(|e| RuntimeError::Storage {
+                key: expanded_store_path.clone(),
+                message: format!(
+                    "failed to resolve knowledge store '{}' at '{}': {}",
+                    expanded_store_path,
+                    declared_json.display(),
+                    e
+                ),
+            })?;
+        let resolved_json = prepare_shared_store_path(resolved_json).map_err(|link| {
+            RuntimeError::Storage {
                     key: expanded_store_path.clone(),
                     message: format!(
-                        "failed to resolve knowledge store '{}' at '{}': {}",
+                        "failed to resolve knowledge store '{}' at '{}': dangling directory symlink '{}'",
                         expanded_store_path,
                         declared_json.display(),
-                        e
+                        link.display()
                     ),
                 }
-            })?;
+        })?;
 
         if let Some(existing) = registry.get(&resolved_json).and_then(Weak::upgrade) {
             let store = existing
@@ -315,28 +353,23 @@ impl KnowledgeStore {
         )
     }
 
-    /// Whether this live store is the instance declared by `kd`.
-    pub fn is_declared_by(&self, kd: &KnowledgeDecl) -> bool {
+    /// Whether `kd` resolves to this store's file. Limits and `project_id` are
+    /// not part of the comparison, and no directory is created.
+    pub fn is_same_store(&self, kd: &KnowledgeDecl) -> bool {
         let (store_path, project_id) = resolve_store_config(kd);
-        let max_entries = kd
-            .max_entries
-            .as_ref()
-            .map(|m| m.node as usize)
-            .unwrap_or(10_000);
-        if self.project_id.as_deref() != project_id.as_deref()
-            || self.max_entries != max_entries
-            || self.retention_days != retention_days_from_decl(kd)
-        {
-            return false;
-        }
+        let declared_json =
+            declared_json_path(&expand_store_path(&store_path), project_id.as_deref());
         let self_resolved = match &self.shared_json_path {
             Some(path) => path.clone(),
-            None => match resolve_shared_json_path(&self.store_path, self.project_id.as_deref()) {
-                Ok(path) => path,
-                Err(_) => return false,
-            },
+            None => {
+                let self_json = declared_json_path(&self.store_path, self.project_id.as_deref());
+                match resolve_shared_json_path(&self_json) {
+                    Ok(path) => path,
+                    Err(_) => return false,
+                }
+            }
         };
-        match resolve_shared_json_path(&store_path, project_id.as_deref()) {
+        match resolve_shared_json_path(&declared_json) {
             Ok(path) => path == self_resolved,
             Err(_) => false,
         }
@@ -371,7 +404,7 @@ impl KnowledgeStore {
             store_path: expanded_path,
             project_id: project_id.map(|s| s.to_string()),
             entries: Vec::new(),
-            max_entries: max_entries.unwrap_or(10_000),
+            max_entries: max_entries.unwrap_or(DEFAULT_MAX_ENTRIES),
             retention_days,
             tf_index: HashMap::new(),
             doc_count: 0,
@@ -734,9 +767,13 @@ impl KnowledgeStore {
         })?;
         if let Some(parent) = json_path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
+                let display_directory = display_json
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
                 self.storage_error(format!(
                     "failed to create knowledge store directory '{}': {}",
-                    display_json.display(),
+                    display_directory.display(),
                     e
                 ))
             })?;
@@ -987,21 +1024,6 @@ impl KnowledgeStore {
     }
 }
 
-/// Module-level alias for `KnowledgeStore::open_shared`.
-pub fn open_shared(
-    store_path: &str,
-    project_id: Option<&str>,
-    max_entries: Option<usize>,
-    retention_days: Option<u64>,
-) -> Result<SharedKnowledgeStore, RuntimeError> {
-    KnowledgeStore::open_shared(store_path, project_id, max_entries, retention_days)
-}
-
-/// Module-level alias for `KnowledgeStore::open_declared`.
-pub fn open_declared(kd: &KnowledgeDecl) -> Result<SharedKnowledgeStore, RuntimeError> {
-    KnowledgeStore::open_declared(kd)
-}
-
 // ── Utilities ──────────────────────────────────────────────
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -1033,6 +1055,27 @@ fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn volume_is_case_insensitive(dir: &Path) -> bool {
+        let probe = dir.join("a");
+        fs::create_dir_all(&probe).unwrap();
+        let insensitive = dir.join("A").exists();
+        fs::remove_dir_all(&probe).unwrap();
+        insensitive
+    }
+
+    fn parsed_knowledge_decl(source: &str) -> KnowledgeDecl {
+        let program = crate::parser::parse(source).unwrap();
+        program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                crate::ast::TopLevel::Agent(agent) => agent.knowledge.as_ref().cloned(),
+                _ => None,
+            })
+            .map(|kd| kd.node)
+            .expect("knowledge declaration")
+    }
 
     #[test]
     fn test_learn_and_recall() {
@@ -2033,7 +2076,11 @@ mod tests {
         let store_path = tmp.path().join("not-yet/ks");
         let path = store_path.to_str().unwrap();
         let first = KnowledgeStore::open_shared(path, None, None, None).unwrap();
-        assert!(!store_path.exists());
+        assert!(
+            store_path.is_dir(),
+            "open_shared creates the parent directory"
+        );
+        assert!(!store_path.join("knowledge.json").exists());
         first.lock().unwrap().learn_direct("first fact").unwrap();
         assert!(store_path.join("knowledge.json").exists());
 
@@ -2114,8 +2161,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("ks");
         let first = KnowledgeStore::open_shared(path.to_str().unwrap(), None, None, None).unwrap();
-        let second =
-            KnowledgeStore::open_shared(path.to_str().unwrap(), None, Some(10_000), None).unwrap();
+        let second = KnowledgeStore::open_shared(
+            path.to_str().unwrap(),
+            None,
+            Some(DEFAULT_MAX_ENTRIES),
+            None,
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
         let other = tmp.path().join("other");
@@ -2262,23 +2314,10 @@ mod tests {
     }
 
     #[test]
-    fn shared_open_declared_and_is_declared_by() {
-        fn decl_for(source: &str) -> KnowledgeDecl {
-            let program = crate::parser::parse(source).unwrap();
-            program
-                .items
-                .iter()
-                .find_map(|item| match &item.node {
-                    crate::ast::TopLevel::Agent(agent) => agent.knowledge.as_ref().cloned(),
-                    _ => None,
-                })
-                .map(|kd| kd.node)
-                .expect("knowledge declaration")
-        }
-
+    fn shared_open_declared_and_is_same_store() {
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().replace('\\', "/");
-        let base_decl = decl_for(&format!(
+        let base_decl = parsed_knowledge_decl(&format!(
             r#"
 agent keeper
   knowledge store: "{store_path}"
@@ -2286,16 +2325,16 @@ agent keeper
     say "ok"
 "#
         ));
-        let explicit_defaults = decl_for(&format!(
+        let explicit_defaults = parsed_knowledge_decl(&format!(
             r#"
 agent keeper
   knowledge store: "{store_path}"
-    max_entries: 10000
+    max_entries: {DEFAULT_MAX_ENTRIES}
   on ping
     say "ok"
 "#
         ));
-        let hours_decl = decl_for(&format!(
+        let hours_decl = parsed_knowledge_decl(&format!(
             r#"
 agent keeper
   knowledge store: "{store_path}"
@@ -2304,7 +2343,7 @@ agent keeper
     say "ok"
 "#
         ));
-        let days_decl = decl_for(&format!(
+        let days_decl = parsed_knowledge_decl(&format!(
             r#"
 agent keeper
   knowledge store: "{store_path}"
@@ -2313,7 +2352,7 @@ agent keeper
     say "ok"
 "#
         ));
-        let different_limit = decl_for(&format!(
+        let different_limit = parsed_knowledge_decl(&format!(
             r#"
 agent keeper
   knowledge store: "{store_path}"
@@ -2322,7 +2361,7 @@ agent keeper
     say "ok"
 "#
         ));
-        let different_project = decl_for(&format!(
+        let different_project = parsed_knowledge_decl(&format!(
             r#"
 agent keeper
   knowledge store: "{store_path}"
@@ -2331,15 +2370,29 @@ agent keeper
     say "ok"
 "#
         ));
+        let other_path = tmp
+            .path()
+            .join("other")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let other_file = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{other_path}"
+  on ping
+    say "ok"
+"#
+        ));
 
         let shared = KnowledgeStore::open_declared(&base_decl).unwrap();
         {
             let store = shared.lock().unwrap();
-            assert!(store.is_declared_by(&base_decl));
-            assert!(store.is_declared_by(&explicit_defaults));
-            assert!(!store.is_declared_by(&hours_decl));
-            assert!(!store.is_declared_by(&different_limit));
-            assert!(!store.is_declared_by(&different_project));
+            assert!(store.is_same_store(&base_decl));
+            assert!(store.is_same_store(&explicit_defaults));
+            assert!(store.is_same_store(&hours_decl));
+            assert!(store.is_same_store(&different_limit));
+            assert!(!store.is_same_store(&different_project));
+            assert!(!store.is_same_store(&other_file));
         }
         let same_defaults = KnowledgeStore::open_declared(&explicit_defaults).unwrap();
         assert!(Arc::ptr_eq(&shared, &same_defaults));
@@ -2352,5 +2405,244 @@ agent keeper
             Arc::ptr_eq(&hourly, &daily),
             "48h retention must equal 2d after conversion to days"
         );
+    }
+
+    #[test]
+    fn shared_is_same_store_compares_only_the_resolved_file() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let unscoped_path = root.join("proj");
+        let unscoped_decl = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{}"
+  on ping
+    say "ok"
+"#,
+            unscoped_path.to_string_lossy().replace('\\', "/")
+        ));
+        let scoped_decl = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{}"
+    project_id: "proj"
+  on ping
+    say "ok"
+"#,
+            root.to_string_lossy().replace('\\', "/")
+        ));
+        let other_decl = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{}"
+  on ping
+    say "ok"
+"#,
+            tmp.path()
+                .join("other")
+                .to_string_lossy()
+                .replace('\\', "/")
+        ));
+        let missing_decl = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{}"
+  on ping
+    say "ok"
+"#,
+            tmp.path()
+                .join("missing/nested/ks")
+                .to_string_lossy()
+                .replace('\\', "/")
+        ));
+
+        let unscoped =
+            KnowledgeStore::open_shared(unscoped_path.to_str().unwrap(), None, None, None).unwrap();
+        {
+            let store = unscoped.lock().unwrap();
+            assert!(store.is_same_store(&unscoped_decl));
+            assert!(store.is_same_store(&scoped_decl));
+            assert!(!store.is_same_store(&other_decl));
+            assert!(!store.is_same_store(&missing_decl));
+        }
+        assert!(
+            !tmp.path().join("missing").exists(),
+            "is_same_store must not create directories"
+        );
+        drop(unscoped);
+
+        let scoped =
+            KnowledgeStore::open_shared(root.to_str().unwrap(), Some("proj"), None, None).unwrap();
+        {
+            let store = scoped.lock().unwrap();
+            assert!(store.is_same_store(&unscoped_decl));
+            assert!(store.is_same_store(&scoped_decl));
+            assert!(!store.is_same_store(&other_decl));
+            assert!(!store.is_same_store(&missing_decl));
+        }
+        assert!(!tmp.path().join("missing").exists());
+    }
+
+    #[test]
+    fn shared_open_case_only_store_spellings() {
+        let tmp = TempDir::new().unwrap();
+        let case_insensitive = volume_is_case_insensitive(tmp.path());
+        let lower = tmp.path().join("knowledge");
+        let upper = tmp.path().join("Knowledge");
+        let lower_str = lower.to_string_lossy().to_string();
+        let upper_str = upper.to_string_lossy().to_string();
+
+        let first = KnowledgeStore::open_shared(&lower_str, None, None, None).unwrap();
+        let second = KnowledgeStore::open_shared(&upper_str, None, None, None).unwrap();
+        if case_insensitive {
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "case-only store spellings must share one instance"
+            );
+            first.lock().unwrap().learn_direct("from lower").unwrap();
+            second.lock().unwrap().learn_direct("from upper").unwrap();
+            let reloaded = KnowledgeStore::new(&lower_str, None, None).unwrap();
+            assert_eq!(reloaded.entry_count(), 2);
+            assert!(reloaded
+                .export_entries()
+                .iter()
+                .any(|entry| entry.content == "from lower"));
+            assert!(reloaded
+                .export_entries()
+                .iter()
+                .any(|entry| entry.content == "from upper"));
+        } else {
+            assert!(
+                !Arc::ptr_eq(&first, &second),
+                "case-sensitive volumes keep distinct stores"
+            );
+            first.lock().unwrap().learn_direct("from lower").unwrap();
+            second.lock().unwrap().learn_direct("from upper").unwrap();
+            let lower_store = KnowledgeStore::new(&lower_str, None, None).unwrap();
+            let upper_store = KnowledgeStore::new(&upper_str, None, None).unwrap();
+            assert_eq!(lower_store.entry_count(), 1);
+            assert_eq!(lower_store.export_entries()[0].content, "from lower");
+            assert_eq!(upper_store.entry_count(), 1);
+            assert_eq!(upper_store.export_entries()[0].content, "from upper");
+        }
+    }
+
+    #[test]
+    fn shared_open_project_id_case_is_error_or_two_stores() {
+        let tmp = TempDir::new().unwrap();
+        let case_insensitive = volume_is_case_insensitive(tmp.path());
+        let root = tmp.path().join("root");
+        let root_str = root.to_string_lossy().to_string();
+
+        let first = KnowledgeStore::open_shared(&root_str, Some("Proj"), None, None).unwrap();
+        first.lock().unwrap().learn_direct("first entry").unwrap();
+        let second = KnowledgeStore::open_shared(&root_str, Some("proj"), None, None);
+        if case_insensitive {
+            let err = second.expect_err(
+                "case-insensitive volume must reject project_id case mismatch on one file",
+            );
+            assert!(
+                matches!(&err, RuntimeError::Storage { key, message }
+                    if key == &root_str && message.contains("project_id")),
+                "expected project_id Storage error, got: {err:?}"
+            );
+            assert_eq!(first.lock().unwrap().entry_count(), 1);
+        } else {
+            let second = second.unwrap();
+            assert!(!Arc::ptr_eq(&first, &second));
+            second.lock().unwrap().learn_direct("second entry").unwrap();
+            assert_eq!(first.lock().unwrap().entry_count(), 1);
+            assert_eq!(second.lock().unwrap().entry_count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_open_dangling_directory_link_is_error_or_one_instance_after_target_appears() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let target_root = tmp.path().join("target");
+        let link = tmp.path().join("link");
+        symlink(&target_root, &link).unwrap();
+        let via_link = link.join("ks");
+        let first = KnowledgeStore::open_shared(via_link.to_str().unwrap(), None, None, None);
+
+        fs::create_dir_all(target_root.join("ks")).unwrap();
+        let via_target = target_root.join("ks");
+        let second =
+            KnowledgeStore::open_shared(via_target.to_str().unwrap(), None, None, None).unwrap();
+        let via_link_after =
+            KnowledgeStore::open_shared(via_link.to_str().unwrap(), None, None, None).unwrap();
+        assert!(Arc::ptr_eq(&second, &via_link_after));
+
+        match first {
+            Ok(first) => {
+                assert!(
+                    Arc::ptr_eq(&first, &second),
+                    "an opened dangling-link store must share the target instance"
+                );
+                first.lock().unwrap().learn_direct("linked entry").unwrap();
+                assert!(second
+                    .lock()
+                    .unwrap()
+                    .export_entries()
+                    .iter()
+                    .any(|entry| entry.content == "linked entry"));
+            }
+            Err(err) => {
+                assert!(
+                    matches!(&err, RuntimeError::Storage { .. }),
+                    "expected Storage error, got: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_open_in_unwritable_parent_is_empty_and_learn_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let readonly = tmp.path().join("readonly");
+        fs::create_dir_all(&readonly).unwrap();
+        let original_permissions = fs::metadata(&readonly).unwrap().permissions();
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let store_path = readonly.join("ks");
+        let store_path_str = store_path.to_string_lossy().to_string();
+        let shared = match KnowledgeStore::open_shared(&store_path_str, None, None, None) {
+            Ok(store) => store,
+            Err(err) => {
+                fs::set_permissions(&readonly, original_permissions).unwrap();
+                panic!("open in an unwritable parent must open empty, got: {err:?}");
+            }
+        };
+        assert_eq!(shared.lock().unwrap().entry_count(), 0);
+
+        let err = shared
+            .lock()
+            .unwrap()
+            .learn_direct("blocked fact")
+            .expect_err("learn must report the write error");
+        match &err {
+            RuntimeError::Storage { key, message } => {
+                assert_eq!(key, &store_path_str);
+                assert!(message.contains(&store_path_str), "got: {message}");
+                assert!(
+                    message.contains("failed to create knowledge store directory"),
+                    "got: {message}"
+                );
+                assert!(
+                    !message.contains("knowledge.json"),
+                    "directory error must not name the file: {message}"
+                );
+            }
+            other => panic!("expected Storage error, got: {other:?}"),
+        }
+        assert_eq!(shared.lock().unwrap().entry_count(), 0);
+        drop(shared);
+        fs::set_permissions(&readonly, original_permissions).unwrap();
     }
 }
