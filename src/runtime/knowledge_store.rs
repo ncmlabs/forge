@@ -563,17 +563,21 @@ impl KnowledgeStore {
         let json_path = self.resolved_json_path();
         let data = match fs::read_to_string(&json_path) {
             Ok(data) => data,
-            // A missing file is an empty store. NotADirectory means an ancestor
-            // is not a directory, so the store file cannot exist either; other
-            // errors (permission denied, IsADirectory, invalid UTF-8) are damage.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
+            // A missing file is an empty store, except a dangling symlink:
+            // symlink_metadata succeeds on the link itself, so report damage.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&json_path).is_ok() {
+                    return Err(self.storage_error(format!(
+                        "failed to read knowledge store '{}': dangling symlink",
+                        json_path.display()
+                    )));
+                }
                 return Ok(());
             }
+            // NotADirectory means an ancestor is not a directory, so the store
+            // file cannot exist either; other errors (permission denied,
+            // IsADirectory, invalid UTF-8) are damage.
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Ok(()),
             Err(e) => {
                 return Err(self.storage_error(format!(
                     "failed to read knowledge store '{}': {}",
@@ -1517,5 +1521,30 @@ mod tests {
 
         assert_eq!(store.entry_count(), 0);
         assert!(!tmp.path().join("missing").join("knowledge.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn knowledge_dangling_symlink_errors_and_is_left_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        fs::create_dir_all(&store_dir).unwrap();
+        let json_path = store_dir.join("knowledge.json");
+        let missing_target = tmp.path().join("missing-target.json");
+        symlink(&missing_target, &json_path).unwrap();
+        let store_path = store_dir.to_string_lossy().to_string();
+
+        let err = KnowledgeStore::new(&store_path, Some(100), None)
+            .expect_err("a dangling symlink must not load as an empty store");
+
+        assert_storage_error_naming_path(err, &store_path, &json_path);
+        assert!(fs::symlink_metadata(&json_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&json_path).unwrap(), missing_target);
+        assert!(!missing_target.exists());
     }
 }

@@ -589,3 +589,127 @@ agent dyn_agent
         "project_id with member-access expr must parse and populate KnowledgeDecl::project_id"
     );
 }
+
+fn mock_registry() -> std::sync::Arc<forge::llm::registry::ProviderRegistry> {
+    let mock = forge::llm::providers::mock::MockProvider::new("mock").with_default("mock response");
+    let mut registry = forge::llm::registry::ProviderRegistry::new("mock");
+    registry.register("mock", std::sync::Arc::new(mock));
+    std::sync::Arc::new(registry)
+}
+
+fn assert_storage_naming_path(err: forge::runtime::executor::RuntimeError, store_path: &str) {
+    match err {
+        forge::runtime::executor::RuntimeError::Storage { key, message } => {
+            assert_eq!(key, store_path);
+            assert!(
+                message.contains(store_path) && message.contains("knowledge.json"),
+                "error must name the store and file path '{store_path}', got: {message}"
+            );
+        }
+        other => panic!("expected Storage error, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn damaged_store_blocks_direct_dispatch_repeatably() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+    let source = format!(
+        r#"
+agent keeper
+  knowledge store: "{store_arg}"
+  on ping
+    say "HANDLER-RAN"
+    give "pong"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+
+    let agent = forge::runtime::agent::AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        None,
+        program,
+        None,
+        None,
+        None,
+    );
+
+    let first = agent
+        .dispatch("ping", std::collections::HashMap::new())
+        .await
+        .expect_err("first dispatch must fail on a damaged store");
+    let second = agent
+        .dispatch("ping", std::collections::HashMap::new())
+        .await
+        .expect_err("second dispatch must fail the same way");
+
+    assert_storage_naming_path(first, &store_arg);
+    assert_storage_naming_path(second, &store_arg);
+    assert!(
+        agent.outputs().is_empty(),
+        "handler must not run: {:?}",
+        agent.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+}
+
+#[tokio::test]
+async fn damaged_store_blocks_pool_worker_handler() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+    let source = format!(
+        r#"
+agent Worker
+  knowledge store: "{store_arg}"
+  on work
+    say "HANDLER-RAN"
+
+pool workers
+  workers: Worker * 2
+  strategy: all
+
+fn main
+  result = workers.send("work", "x")
+  say "pool done"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let executor = forge::runtime::executor::TaskExecutor::new(program, mock_registry(), None)
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("pool worker with a damaged store must fail");
+
+    assert_storage_naming_path(err, &store_arg);
+    assert!(
+        !executor
+            .outputs()
+            .iter()
+            .any(|line| line.contains("HANDLER-RAN")),
+        "pool handler must not run: {:?}",
+        executor.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+}

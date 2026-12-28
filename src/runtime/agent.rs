@@ -945,6 +945,13 @@ impl AgentProcess {
         event: &str,
         params: HashMap<String, ConfidentValue>,
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        // A startup failure (damaged persistent memory/lifecycle or knowledge
+        // store) blocks every handler, including direct dispatch callers that
+        // never go through `run()`. Do not consume it: repeated dispatches must
+        // fail the same way.
+        if let Some(err) = self.startup_error.clone() {
+            return Err(err);
+        }
         // Find matching handler
         let handler = self
             .decl

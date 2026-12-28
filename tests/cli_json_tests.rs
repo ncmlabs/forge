@@ -1717,6 +1717,54 @@ fn send_json_keeps_the_handler_say_out_of_stdout() {
 }
 
 #[test]
+fn send_json_damaged_knowledge_store_fails_without_running_handler() {
+    let dir = temp_dir("send-damaged-store");
+    let storage = dir.join("storage");
+    let store_dir = dir.join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+    let program = dir.join("damaged_agent.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_arg}"
+  on ping
+    say "HANDLER-RAN"
+    give "pong"
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = forge_env(
+        &["send", "--json", program.to_str().unwrap(), "ping"],
+        &[
+            ("FORGE_MOCK", "1"),
+            ("FORGE_STORAGE_ROOT", storage.to_str().unwrap()),
+        ],
+    );
+
+    assert_exit(&output, 1);
+    let doc = parse_stdout(&output);
+    assert_eq!(doc["status"], "error");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&store_arg) && message.contains("knowledge.json"),
+        "error must name the store path '{store_arg}', got: {message}"
+    );
+    assert!(
+        !doc.to_string().contains("HANDLER-RAN"),
+        "no handler may run with a damaged store: {doc}"
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn wake_and_store_json() {
     let dir = temp_dir("wake");
     let storage = dir.join("storage");
