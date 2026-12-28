@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AgentDecl, EventDecl, Program, ScheduleMode, TopLevel, TypeName};
+use crate::checker::emit_checker;
 use crate::diagnostic::Diagnostic;
 
 #[derive(Debug)]
@@ -243,13 +244,22 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         }
     }
 
-    let mut errors: Vec<CheckError> = Vec::new();
+    let mut diagnostics = Vec::new();
     for item in &program.items {
         if let TopLevel::Agent(agent) = &item.node {
+            let mut errors: Vec<CheckError> = Vec::new();
             check_agent(agent, &events, &mut errors);
+            diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(file)));
+            for correlate in &agent.correlates {
+                if let Some(emit) = &correlate.node.emit {
+                    if let Some(diag) = emit_checker::reserved_event_diagnostic(emit, file) {
+                        diagnostics.push(diag);
+                    }
+                }
+            }
         }
     }
-    errors.iter().map(|e| e.to_diagnostic(file)).collect()
+    diagnostics
 }
 
 fn type_label(t: &TypeName) -> String {
@@ -393,5 +403,24 @@ fn check_agent(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+
+    #[test]
+    fn correlate_emit_of_reserved_event_is_e166() {
+        let src = "event WardenRestarted\n  warden_name: Text\n\nagent a\n  memory persistent\n    warden_name: Text\n  correlate on WardenRestarted.warden_name\n    mode: wake\n    emit: WardenRestarted\n  on start\n    say \"hi\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = check(&program, "test.forge");
+        assert_eq!(
+            ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec!["E166"],
+            "{ds:?}"
+        );
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
     }
 }

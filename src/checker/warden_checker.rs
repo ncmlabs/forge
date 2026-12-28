@@ -126,14 +126,7 @@ fn check_failure_type_coverage(warden: &WardenDecl, file: &str, diagnostics: &mu
     let missing: Vec<&str> = all_types
         .iter()
         .filter(|t| !covered.contains(t))
-        .map(|t| match t {
-            FailureType::Stuck => "stuck",
-            FailureType::Crash => "crash",
-            FailureType::Hallucination => "hallucination",
-            FailureType::Contradiction => "contradiction",
-            FailureType::Budget => "budget",
-            FailureType::Timeout => "timeout",
-        })
+        .map(|t| t.as_str())
         .collect();
 
     if !missing.is_empty() {

@@ -21,7 +21,7 @@
 //! | E140–E149   | webhook checker       |
 //! | E150–E159   | command gate checker  |
 //! | E160–E164   | resolution checker    |
-//! | E165        | emit checker          |
+//! | E165–E167   | emit checker          |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -1598,6 +1598,38 @@ event Kickoff
 agent starter
   on request(topic: Text)
     emit Kickoff(topic: topic)"#,
+    },
+    CodeInfo {
+        code: "E166",
+        title: "reserved warden event name",
+        explain: r#"`WardenRestarted` and `WardenEscalated` are reserved event names published by the runtime. A program cannot declare or emit them; subscribe to them and handle them with `on`.
+
+Wrong:
+event WardenRestarted
+  warden_name: Text
+
+Right:
+agent supervisor
+  subscribe WardenRestarted
+  on WardenRestarted(warden_name: Text)
+    say warden_name"#,
+    },
+    CodeInfo {
+        code: "E167",
+        title: "invalid reserved event handler",
+        explain: r#"A handler for a reserved warden event may take only fields from that event's schema, each with its exact type and no repeated name. A subset, in any order, is allowed, and so is no parameter list. A `payload_type` annotation is not allowed.
+
+Wrong:
+agent supervisor
+  subscribe WardenEscalated
+  on WardenEscalated(attempt: Text)
+    say "escalated"
+
+Right:
+agent supervisor
+  subscribe WardenEscalated
+  on WardenEscalated(attempt: Number, terminal: Bool)
+    say "escalated""#,
     },
 ];
 

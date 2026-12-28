@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AgentDecl, EventDecl, Program, ScheduleMode, TopLevel};
+use crate::checker::emit_checker;
 use crate::diagnostic::Diagnostic;
 
 #[derive(Debug)]
@@ -182,13 +183,22 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         }
     }
 
-    let mut errors: Vec<CheckError> = Vec::new();
+    let mut diagnostics = Vec::new();
     for item in &program.items {
         if let TopLevel::Agent(agent) = &item.node {
+            let mut errors: Vec<CheckError> = Vec::new();
             check_agent(agent, &events, &mut errors);
+            diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(file)));
+            for webhook in &agent.webhooks {
+                if let Some(emit) = &webhook.node.emit {
+                    if let Some(diag) = emit_checker::reserved_event_diagnostic(emit, file) {
+                        diagnostics.push(diag);
+                    }
+                }
+            }
         }
     }
-    errors.iter().map(|e| e.to_diagnostic(file)).collect()
+    diagnostics
 }
 
 fn check_agent(
@@ -283,5 +293,24 @@ fn check_agent(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+
+    #[test]
+    fn webhook_emit_of_reserved_event_is_e166() {
+        let src = "event WardenEscalated\n  warden_name: Text\n\nagent a\n  webhook kicker\n    mode: wake\n    emit: WardenEscalated\n  on WardenEscalated\n    say \"hi\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = check(&program, "test.forge");
+        assert_eq!(
+            ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec!["E166"],
+            "{ds:?}"
+        );
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenEscalated");
     }
 }
