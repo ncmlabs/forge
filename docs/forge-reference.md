@@ -3116,6 +3116,20 @@ exportable agent tutor
 
 Recall returns entries whole or skips them, never clipped: an entry that does not fit the remaining recall token target (2,000 estimated tokens, `ceil(UTF-8 bytes / 4)`) is skipped, and the separator joining returned entries counts toward the target. If nothing fits, the result is empty.
 
+A knowledge store with `project_id: "<id>"` persists and recalls under
+`<store>/<id>/knowledge.json`; without it the store stays unscoped at
+`<store>/knowledge.json`. `forge export` reads the declaring agent's scope.
+`forge import <pkg> --into <store> [--project-id <id>]` opens `<store>` unscoped
+by default, or `<store>/<id>/` with `--project-id`, and tags every imported
+entry with that scope regardless of the package's original `project_id` (the
+source agent stays recorded in each entry's source). Import adds entries
+without evicting existing entries from the target store, even when it already
+holds the default 10,000-entry cap. For `--project-id`, `/` is the only
+separator: each component must be non-empty and neither `.` nor `..`, and the id
+must not contain `\`, `:`, `{`, `}`, `"`, whitespace or control characters.
+`repo-a`, `owner/name` and `my-repo_1.x/name` are valid; any other id is
+rejected before anything is read or written.
+
 ```forge
 task answer_from_memory
   needs question: Text
@@ -3520,7 +3534,7 @@ A command line clap cannot parse exits `1` in both modes — never clap's defaul
 | `run --dry-run` | `{dry_run: true, file, operations:[…], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — nothing is executed, so there is no `output`/`result`; the envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd` |
 | `build` | `{path, output_name, binary_path, program_kind, release, dry_run, built}` |
 | `export` | `{agent, layers, output, entries}` |
-| `import` | `{package, into, imported, confidence_cap}` |
+| `import` | `{package, into, imported, confidence_cap, project_id}` (`project_id` is `null` when `--project-id` is absent) |
 | `inspect` | `{package, inspection}` |
 | `send` | `{file, agent, event, result, output}` — the handler's `say` lines are in `output`, never on stdout, and `cost` is the dispatch's measured LLM spend (`0.0` when the handler made no LLM call) |
 | `wake` | `{action, ...}` per subcommand (`rotate` includes the one-time `secret`) |
