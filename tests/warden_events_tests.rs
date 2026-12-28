@@ -252,6 +252,9 @@ async fn crash_restart_publishes_one_event_matching_trace_and_lineage() {
         .unwrap();
 
     let event = recv_event(&mut restarted_rx).await;
+    // AgentStarted is traced when the replacement task first runs, after the
+    // restart event is published: wait for its Ready before stopping.
+    recv_event(&mut ready_rx).await;
     signals.send(AgentSignal::Shutdown).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), supervisor)
         .await
@@ -376,6 +379,11 @@ async fn scope_all_restarted_subscriber_receives_sorted_sibling_events() {
     for _ in 0..3 {
         observed.push(recv_event(&mut observed_rx).await);
     }
+    // Every replacement traces AgentStarted before its start handler emits
+    // Ready; wait for all three before stopping and checking lineage.
+    for _ in 0..3 {
+        recv_event(&mut ready_rx).await;
+    }
     signals.send(AgentSignal::Shutdown).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), supervisor)
         .await
@@ -450,8 +458,8 @@ async fn refused_spawn_publishes_nothing_and_returns_ok() {
         .unwrap();
     let first = recv_event(&mut restarted_rx).await;
     assert_schema(&first, "WardenRestarted");
-    assert_eq!(lineage(&tracer, "worker").len(), 2);
     recv_event(&mut ready_rx).await;
+    assert_eq!(lineage(&tracer, "worker").len(), 2);
 
     // Hold the bus write guard so the restart stops the old instance, then
     // stops before admitting its replacement. Sealing the owner makes the
@@ -1040,7 +1048,7 @@ async fn budget_terminal_is_best_effort_across_subscribers() {
     assert_one_terminal_event(&events, TerminalMode::Budget);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn terminal_event_waits_for_bus_reader_and_delivers_once() {
     let tracer = Tracer::with_capture();
     let program = parse_program(retry_terminal_source());
@@ -1100,7 +1108,7 @@ async fn terminal_event_waits_for_bus_reader_and_delivers_once() {
     assert_one_terminal_event(&events, TerminalMode::RetryCap);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn bus_guard_held_through_stop_still_returns_retry_limit_promptly() {
     let tracer = Tracer::with_capture();
     let program = parse_program(retry_terminal_source());
@@ -1113,6 +1121,7 @@ async fn bus_guard_held_through_stop_still_returns_retry_limit_promptly() {
     runtime.set_run_owner(RunOwner::new());
     let bus = runtime.event_bus().clone();
     let mut ready_rx = subscribe(&bus, "Ready", "ready").await;
+    let mut escalated_rx = subscribe(&bus, "WardenEscalated", "outside").await;
     runtime.spawn_all().await.expect("agent spawns");
     let signals = runtime.signal_sender();
     let supervisor = tokio::spawn(async move { runtime.run().await });
@@ -1131,6 +1140,10 @@ async fn bus_guard_held_through_stop_still_returns_retry_limit_promptly() {
         .expect("supervisor join")
         .expect_err("retry cap must return an error");
     drop(bus_guard);
+    assert!(
+        drain_events(&mut escalated_rx).is_empty(),
+        "the expired terminal publication must deliver nothing"
+    );
     assert!(matches!(result, RuntimeError::RetryLimitExceeded { .. }));
 }
 
