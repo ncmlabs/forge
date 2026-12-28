@@ -1116,12 +1116,31 @@ async fn main() -> anyhow::Result<()> {{
         ));
     let warden_snapshots: forge::runtime::warded::SharedWardenSnapshots =
         Arc::new(tokio::sync::RwLock::new(Vec::new()));
-    let knowledge_config = agent_knowledge_config(&executor);
+    let first_declared_knowledge = executor
+        .program()
+        .items
+        .iter()
+        .find_map(|item| match &item.node {{
+            forge::ast::TopLevel::Agent(agent) => agent.knowledge.as_ref(),
+            _ => None,
+        }})
+        .map(|knowledge| {{
+            forge::runtime::knowledge_store::resolve_store_config(&knowledge.node)
+        }});
+    let knowledge_store_path = first_declared_knowledge.as_ref().map(|(store_path, _)| {{
+        if let Some(rest) = store_path.strip_prefix("~/") {{
+            dirs::home_dir()
+                .map(|home| home.join(rest).to_string_lossy().to_string())
+                .unwrap_or_else(|| store_path.clone())
+        }} else {{
+            store_path.clone()
+        }}
+    }});
     // Unified storage root via [storage] in forge.config.toml (#253);
     // knowledge.store_path preserved as backward-compat fallback.
     let storage_root = forge::runtime::storage::ForgeStorage::resolve_root(
         config.storage.as_ref(),
-        knowledge_config.as_ref().map(|c| c.store_path.as_str()),
+        knowledge_store_path.as_deref(),
     );
     std::fs::create_dir_all(&storage_root).ok();
     let storage_path = storage_root.join("store.redb");
@@ -1140,15 +1159,29 @@ async fn main() -> anyhow::Result<()> {{
         inspect_storage = Some(shared.clone());
         executor = executor.with_storage(shared);
     }}
-    if let Some(config) = knowledge_config {{
-        let shared_ks = forge::runtime::knowledge_store::KnowledgeStore::open_shared(
-            &config.store_path,
-            config.project_id.as_deref(),
-            config.max_entries,
-            config.retention_days,
-        )?;
-        executor = executor.with_shared_knowledge_store_arc(shared_ks);
-    }}
+    // Open every declared knowledge store before anything listens or any agent
+    // starts (#721). The first is the endpoint and mastery store (#309).
+    let declared_stores =
+        forge::runtime::knowledge_store::open_declared_stores(executor.program())?;
+    let executor = if let Some(first_store) = declared_stores.first() {{
+        if declared_stores.len() > 1 {{
+            if let Some((store_path, project_id)) = &first_declared_knowledge {{
+                match project_id {{
+                    Some(project_id) => eprintln!(
+                        "  Endpoint recall and mastery use knowledge store '{{}}' (project_id: '{{}}')",
+                        store_path, project_id
+                    ),
+                    None => eprintln!(
+                        "  Endpoint recall and mastery use knowledge store '{{}}'",
+                        store_path
+                    ),
+                }}
+            }}
+        }}
+        executor.with_shared_knowledge_store_arc(first_store.clone())
+    }} else {{
+        executor
+    }};
 
     let topology = executor.extract_topology();
     let system_runtime = match executor.build_system_runtime() {{
@@ -1226,77 +1259,9 @@ async fn main() -> anyhow::Result<()> {{
     let listen_port = config.server.as_ref().and_then(|s| s.port).unwrap_or(3000);
     eprintln!("  Listening on http://{{}}:{{}}", listen_host, listen_port);
 
-    server.run().await
-}}
-
-struct AgentKnowledgeConfig {{
-    store_path: String,
-    project_id: Option<String>,
-    max_entries: Option<usize>,
-    retention_days: Option<u64>,
-}}
-
-fn agent_knowledge_config(
-    executor: &forge::runtime::executor::TaskExecutor,
-) -> Option<AgentKnowledgeConfig> {{
-    executor
-        .program()
-        .items
-        .iter()
-        .find_map(|item| match &item.node {{
-            forge::ast::TopLevel::Agent(agent) => agent.knowledge.as_ref(),
-            _ => None,
-        }})
-        .and_then(|knowledge| {{
-            let store_path = match &knowledge.node.store_path.node {{
-                forge::ast::Expr::Template(parts) => parts
-                        .iter()
-                        .filter_map(|part| match &part.node {{
-                            forge::ast::TemplatePart::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        }})
-                        .collect::<String>(),
-                _ => return None,
-            }};
-            let store_path = if let Some(rest) = store_path.strip_prefix("~/") {{
-                dirs::home_dir()
-                    .map(|home| home.join(rest).to_string_lossy().to_string())
-                    .unwrap_or_else(|| store_path.clone())
-            }} else {{
-                store_path
-            }};
-            // Per-repo scope (#359 / T8.4): only resolve at build time if the
-            // expression is a literal Text. Templates that reference memory.*
-            // (the T8.5 use case) yield None here.
-            let project_id: Option<String> = knowledge.node.project_id.as_ref().and_then(|p| {{
-                match &p.node {{
-                    forge::ast::Expr::Template(parts) => {{
-                        let mut out = String::new();
-                        for tp in parts {{
-                            match &tp.node {{
-                                forge::ast::TemplatePart::Text(t) => out.push_str(t),
-                                _ => return None,
-                            }}
-                        }}
-                        Some(out)
-                    }}
-                    _ => None,
-                }}
-            }});
-            let max_entries = knowledge.node.max_entries.as_ref().map(|m| m.node as usize);
-            let retention_days = knowledge.node.retention.as_ref().map(|r| match r.node.unit {{
-                forge::ast::DurationUnit::Days => r.node.value,
-                forge::ast::DurationUnit::Hours => r.node.value / 24,
-                forge::ast::DurationUnit::Minutes => r.node.value / (24 * 60),
-                forge::ast::DurationUnit::Seconds => r.node.value / (24 * 60 * 60),
-            }});
-            Some(AgentKnowledgeConfig {{
-                store_path,
-                project_id,
-                max_entries,
-                retention_days,
-            }})
-        }})
+    let result = server.run().await;
+    drop(declared_stores);
+    result
 }}
 "#,
         sources = sources_array,
@@ -1318,12 +1283,10 @@ mod tests {
 
         let main_rs = generate_server_main(&source_entries, None);
 
-        assert!(main_rs.contains("struct AgentKnowledgeConfig"));
-        assert!(main_rs.contains(
-            "let shared_ks = forge::runtime::knowledge_store::KnowledgeStore::open_shared("
-        ));
-        assert!(main_rs.contains("executor = executor.with_shared_knowledge_store_arc(shared_ks);"));
+        assert!(main_rs.contains("forge::runtime::knowledge_store::open_declared_stores("));
+        assert!(main_rs.contains("forge::runtime::knowledge_store::resolve_store_config("));
+        assert!(main_rs.contains("executor.with_shared_knowledge_store_arc(first_store.clone())"));
         assert!(main_rs.contains("ForgeStorage::resolve_root"));
-        assert!(main_rs.contains("c.store_path.as_str()"));
+        assert!(main_rs.contains("knowledge_store_path.as_deref()"));
     }
 }
