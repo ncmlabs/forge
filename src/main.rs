@@ -990,7 +990,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                         _ => String::new(),
                     };
                     if !store_path.is_empty() {
-                        let store = KnowledgeStore::new(&store_path, None, None);
+                        let store = KnowledgeStore::new(&store_path, None, None)?;
                         store.export_entries()
                     } else {
                         vec![]
@@ -1056,7 +1056,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                 .map_err(|e| anyhow::anyhow!("integrity check failed: {:?}", e))?;
 
             let entries = prepare_imported_entries(&pkg, confidence_cap);
-            let mut store = KnowledgeStore::new(&into, None, None);
+            let mut store = KnowledgeStore::new(&into, None, None)?;
             let count = store.merge_imported(entries)?;
 
             if !out.json {
@@ -3047,7 +3047,7 @@ async fn serve_program(
             cfg.project_id.as_deref(),
             cfg.max_entries,
             cfg.retention_days,
-        );
+        )?;
         let shared_ks = Arc::new(Mutex::new(ks));
         executor.with_shared_knowledge_store_arc(shared_ks)
     } else {

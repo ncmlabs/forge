@@ -468,6 +468,10 @@ pub struct AgentProcess {
     /// Storage read/parse failure recorded at construction (#601); `run()`
     /// returns it instead of silently starting fresh.
     startup_error: Option<RuntimeError>,
+    /// Knowledge-store open failure. Direct dispatch (`forge send`, `forge
+    /// agent`, pool workers, built binaries) rejects it; damaged persistent
+    /// memory remains tolerated by those callers (#614).
+    knowledge_error: Option<RuntimeError>,
     /// Memory keys and lifecycle state restored from storage at construction
     /// (#601); `run()` traces them immediately before `AgentStarted` so a
     /// refused spawn leaves no restore event or summary row.
@@ -545,6 +549,7 @@ impl AgentProcess {
     ) -> Self {
         let tracer = tracer.map(|t| t.scoped(identity.clone()));
         let mut startup_error: Option<RuntimeError> = None;
+        let mut knowledge_error: Option<RuntimeError> = None;
         let mut memory_restored_keys: Vec<String> = Vec::new();
         let mut lifecycle_restored: Option<String> = None;
         let mut memory = AgentMemory::new(&decl.memory);
@@ -621,56 +626,72 @@ impl AgentProcess {
         let knowledge_store: Option<SharedKnowledgeStore> =
             if let Some(shared) = shared_knowledge_store {
                 Some(shared)
-            } else {
-                decl.knowledge.as_ref().map(|kd| {
-                    let store_path = match &kd.node.store_path.node {
+            } else if let Some(kd) = decl.knowledge.as_ref() {
+                let store_path = match &kd.node.store_path.node {
+                    Expr::Template(parts) => {
+                        // Extract plain text from template (no interpolation at init time)
+                        parts
+                            .iter()
+                            .filter_map(|p| match &p.node {
+                                TemplatePart::Text(t) => Some(t.as_str()),
+                                _ => None,
+                            })
+                            .collect::<String>()
+                    }
+                    _ => ".forge-knowledge/default".to_string(),
+                };
+                // Per-repo scope (#359 / T8.4): only resolve at agent-init time
+                // if the expression is a literal Text. Templates that reference
+                // memory.* (the T8.5 use case) yield None here and will be
+                // resolved per-event once T8.5 lands.
+                let project_id: Option<String> =
+                    kd.node.project_id.as_ref().and_then(|p| match &p.node {
                         Expr::Template(parts) => {
-                            // Extract plain text from template (no interpolation at init time)
-                            parts
-                                .iter()
-                                .filter_map(|p| match &p.node {
-                                    TemplatePart::Text(t) => Some(t.as_str()),
-                                    _ => None,
-                                })
-                                .collect::<String>()
-                        }
-                        _ => ".forge-knowledge/default".to_string(),
-                    };
-                    // Per-repo scope (#359 / T8.4): only resolve at agent-init time
-                    // if the expression is a literal Text. Templates that reference
-                    // memory.* (the T8.5 use case) yield None here and will be
-                    // resolved per-event once T8.5 lands.
-                    let project_id: Option<String> =
-                        kd.node.project_id.as_ref().and_then(|p| match &p.node {
-                            Expr::Template(parts) => {
-                                let mut out = String::new();
-                                for tp in parts {
-                                    match &tp.node {
-                                        TemplatePart::Text(t) => out.push_str(t),
-                                        _ => return None,
-                                    }
+                            let mut out = String::new();
+                            for tp in parts {
+                                match &tp.node {
+                                    TemplatePart::Text(t) => out.push_str(t),
+                                    _ => return None,
                                 }
-                                Some(out)
                             }
-                            _ => None,
-                        });
-                    let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
-                    let retention_days = kd.node.retention.as_ref().map(|r| {
-                        let dur = &r.node;
-                        match dur.unit {
-                            DurationUnit::Days => dur.value,
-                            DurationUnit::Hours => dur.value / 24,
-                            DurationUnit::Minutes => dur.value / (24 * 60),
-                            DurationUnit::Seconds => dur.value / (24 * 60 * 60),
+                            Some(out)
                         }
+                        _ => None,
                     });
-                    Arc::new(Mutex::new(KnowledgeStore::new_scoped(
-                        &store_path,
-                        project_id.as_deref(),
-                        max_entries,
-                        retention_days,
-                    )))
-                })
+                let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
+                let retention_days = kd.node.retention.as_ref().map(|r| {
+                    let dur = &r.node;
+                    match dur.unit {
+                        DurationUnit::Days => dur.value,
+                        DurationUnit::Hours => dur.value / 24,
+                        DurationUnit::Minutes => dur.value / (24 * 60),
+                        DurationUnit::Seconds => dur.value / (24 * 60 * 60),
+                    }
+                });
+                match KnowledgeStore::new_scoped(
+                    &store_path,
+                    project_id.as_deref(),
+                    max_entries,
+                    retention_days,
+                ) {
+                    Ok(store) => Some(Arc::new(Mutex::new(store))),
+                    Err(err) => {
+                        knowledge_error = Some(err.clone());
+                        if startup_error.is_none() {
+                            let key = match &err {
+                                RuntimeError::Storage { key, .. } => key.clone(),
+                                _ => store_path.clone(),
+                            };
+                            if let Some(t) = tracer.as_ref() {
+                                t.storage_error(&decl.name.node, &key, &err.to_string());
+                            }
+                            startup_error = Some(err);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
             };
 
         let context = Arc::new(Mutex::new(AgentContext::new(
@@ -732,6 +753,7 @@ impl AgentProcess {
             shared_output: None,
             start_gate: None,
             startup_error,
+            knowledge_error,
             restored_memory_keys: memory_restored_keys,
             restored_lifecycle: lifecycle_restored,
             live_claim: None,
@@ -930,6 +952,13 @@ impl AgentProcess {
         event: &str,
         params: HashMap<String, ConfidentValue>,
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        // A damaged knowledge store blocks every handler, including direct
+        // dispatch callers that never go through `run()`. Damaged persistent
+        // memory stays tolerated here (#614). Do not consume the error:
+        // repeated dispatches must fail the same way.
+        if let Some(err) = self.knowledge_error.clone() {
+            return Err(err);
+        }
         // Find matching handler
         let handler = self
             .decl

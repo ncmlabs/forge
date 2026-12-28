@@ -23,7 +23,7 @@ use crate::runtime::verification::{RiskClass, VerificationResult, VerificationSt
 use crate::tracer::{LLMResponseInfo, Tracer};
 // ── Errors ────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum RuntimeError {
     #[error("undefined variable: {name}")]
     UndefinedVariable { name: String },
