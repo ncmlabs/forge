@@ -820,6 +820,11 @@ impl TaskExecutor {
         arg_vals: Vec<ConfidentValue>,
         fields: HashMap<String, ConfidentValue>,
     ) -> Result<(), RuntimeError> {
+        if reserved_event_fields(event_name).is_some() {
+            return Err(RuntimeError::Unsupported(format!(
+                "`{event_name}` is a reserved warden event published by the runtime"
+            )));
+        }
         if let Some(ref ctx_arc) = self.agent_context {
             ctx_arc
                 .lock()
@@ -5303,6 +5308,49 @@ fn main
             rx.try_recv().is_err(),
             "a terminated lifecycle published an event"
         );
+    }
+
+    #[tokio::test]
+    async fn emit_precomputed_refuses_reserved_warden_events() {
+        use crate::runtime::event_bus::EventBus;
+        use tokio::sync::mpsc;
+
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register("mock", Arc::new(MockProvider::new("mock")));
+
+        // No bus: still refused as a reserved name, not the fallback
+        // "emit outside agent" error.
+        let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
+        let busless = TaskExecutor::new(program, Arc::new(providers), None);
+        let err = busless
+            .emit_precomputed("WardenRestarted", Vec::new(), HashMap::new())
+            .await
+            .expect_err("a reserved event must be refused");
+        assert!(
+            matches!(err, RuntimeError::Unsupported(ref msg) if msg.contains("WardenRestarted") && msg.contains("reserved")),
+            "{err:?}"
+        );
+
+        // With a bus: refused before publishing anything.
+        let bus = EventBus::new_shared(None);
+        let (tx, mut rx) = mpsc::channel(8);
+        bus.write()
+            .await
+            .subscribe_into("WardenEscalated", "outside", None, tx);
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register("mock", Arc::new(MockProvider::new("mock")));
+        let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
+        let executor =
+            TaskExecutor::new(program, Arc::new(providers), None).with_event_bus(bus.clone());
+        let err = executor
+            .emit_precomputed("WardenEscalated", Vec::new(), HashMap::new())
+            .await
+            .expect_err("a reserved event must be refused");
+        assert!(
+            matches!(err, RuntimeError::Unsupported(ref msg) if msg.contains("WardenEscalated") && msg.contains("reserved")),
+            "{err:?}"
+        );
+        assert!(rx.try_recv().is_err(), "a reserved event was published");
     }
 
     // ── split / join tests ──────────────────────────────────────────

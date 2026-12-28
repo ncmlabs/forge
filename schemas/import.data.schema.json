@@ -3,7 +3,7 @@
   "title": "forge import data",
   "description": "Payload of `forge import --json`: knowledge entries from a package merged into a local store. The package's integrity is verified before anything is written.",
   "type": "object",
-  "required": ["package", "into", "imported", "confidence_cap"],
+  "required": ["package", "into", "imported", "confidence_cap", "project_id"],
   "additionalProperties": false,
   "properties": {
     "package": {
@@ -24,6 +24,10 @@
       "type": "number",
       "minimum": 0,
       "maximum": 1
+    },
+    "project_id": {
+      "description": "`--project-id`: target scope for the imported entries and store subdirectory; null when the flag is absent (unscoped).",
+      "type": ["string", "null"]
     }
   }
 }

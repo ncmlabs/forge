@@ -4,13 +4,23 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{AgentDecl, EventDecl, Program, ScheduleMode, TopLevel, TypeName};
+use crate::ast::{
+    reserved_event_fields, AgentDecl, EventDecl, Program, ScheduleMode, TopLevel, TypeName,
+};
+use crate::checker::emit_checker;
 use crate::diagnostic::Diagnostic;
 
 #[derive(Debug)]
 pub enum CheckError {
     /// `correlate on Event.field` references an event name that is not declared.
     CorrelateUnknownEvent {
+        agent: String,
+        event: String,
+        span_start: usize,
+        span_end: usize,
+    },
+    /// Correlating on a reserved warden event name.
+    CorrelateReservedEvent {
         agent: String,
         event: String,
         span_start: usize,
@@ -79,6 +89,25 @@ pub enum CheckError {
 impl CheckError {
     pub fn to_diagnostic(&self, file: &str) -> Diagnostic {
         match self {
+            CheckError::CorrelateReservedEvent {
+                agent,
+                event,
+                span_start,
+                span_end,
+            } => Diagnostic::error(
+                "E166",
+                file,
+                format!(
+                    "correlate block in agent `{}` references reserved warden event `{}`; warden events do not wake suspended instances",
+                    agent, event
+                ),
+                *span_start..*span_end,
+                "reserved event name",
+            )
+            .with_help(
+                "remove the correlate block and subscribe to the event with `on`; warden events do not wake suspended instances",
+            ),
+
             CheckError::CorrelateUnknownEvent {
                 agent,
                 event,
@@ -243,13 +272,25 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         }
     }
 
-    let mut errors: Vec<CheckError> = Vec::new();
+    let mut diagnostics = Vec::new();
     for item in &program.items {
         if let TopLevel::Agent(agent) = &item.node {
+            let mut errors: Vec<CheckError> = Vec::new();
             check_agent(agent, &events, &mut errors);
+            diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(file)));
+            for correlate in &agent.correlates {
+                if reserved_event_fields(&correlate.node.event_type.node).is_some() {
+                    continue;
+                }
+                if let Some(emit) = &correlate.node.emit {
+                    if let Some(diag) = emit_checker::reserved_event_diagnostic(emit, file) {
+                        diagnostics.push(diag);
+                    }
+                }
+            }
         }
     }
-    errors.iter().map(|e| e.to_diagnostic(file)).collect()
+    diagnostics
 }
 
 fn type_label(t: &TypeName) -> String {
@@ -312,6 +353,16 @@ fn check_agent(
         }
 
         // 3. Event must be declared and the field must exist and be Text.
+        let reserved = reserved_event_fields(event_name).is_some();
+        if reserved {
+            errors.push(CheckError::CorrelateReservedEvent {
+                agent: agent_name.clone(),
+                event: event_name.to_string(),
+                span_start: correlate.event_type.span.start,
+                span_end: correlate.event_type.span.end,
+            });
+            continue;
+        }
         match events.get(event_name) {
             None => {
                 errors.push(CheckError::CorrelateUnknownEvent {
@@ -393,5 +444,53 @@ fn check_agent(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+
+    #[test]
+    fn correlate_emit_of_reserved_event_is_e166() {
+        let src = "event WardenRestarted\n  warden_name: Text\n\nagent a\n  memory persistent\n    warden_name: Text\n  correlate on WardenRestarted.warden_name\n    mode: wake\n    emit: WardenRestarted\n  on start\n    say \"hi\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = check(&program, "test.forge");
+        assert_eq!(
+            ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec!["E166"],
+            "{ds:?}"
+        );
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+    }
+
+    #[test]
+    fn undeclared_reserved_correlate_reports_only_e166() {
+        for name in ["WardenRestarted", "WardenEscalated"] {
+            let src = format!(
+                "agent a\n  correlate on {name}.warden_name\n    mode: wake\n  on start\n    say \"hi\"\n"
+            );
+            let program = parse(&src).expect("parse failed");
+            let ds = crate::checker::check_all(&program, "test.forge");
+            let codes: Vec<&str> = ds.iter().map(|d| d.code).collect();
+            assert_eq!(codes, vec!["E166"], "{name}: {ds:?}");
+            assert!(
+                ds[0]
+                    .message
+                    .contains("warden events do not wake suspended instances"),
+                "{name}: {ds:?}"
+            );
+            assert_eq!(&src[ds[0].span.start..ds[0].span.end], name);
+        }
+    }
+
+    #[test]
+    fn undeclared_ordinary_correlate_still_reports_e130() {
+        let src = "agent a\n  memory persistent\n    warden_name: Text\n  correlate on Missing.warden_name\n    mode: wake\n    emit: Next\n  on start\n    say \"hi\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = crate::checker::check_all(&program, "test.forge");
+        let codes: Vec<&str> = ds.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["E130"], "{ds:?}");
     }
 }
