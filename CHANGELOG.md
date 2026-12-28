@@ -250,6 +250,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A filtered spawn (`with knowledge where`) whose child declares the same
+  resolved store as its parent is refused before any option or worktree is
+  created (#716, #711). The `RuntimeError::Storage` message names the child
+  and store and says to drop `with knowledge where` (the child already sees
+  every entry) or give the child its own store.
 - `WardenRestarted` and `WardenEscalated` are now reserved event names (#603,
   #702): declaring, emitting, or correlating on either fails `forge check`
   with `E166`, and a handler for one must use only schema fields with exact
@@ -354,6 +359,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Agents that declare the same knowledge store now share one live instance
+  (#716): entries both agents learn are all persisted and each agent recalls
+  the other's entries instead of the last save erasing them.
+- A spawned child that declares its own knowledge store now opens and writes
+  that store instead of the parent's (#711); a child declaring the parent's
+  store shares the parent's live instance.
 - `forge import` now scopes imported entries to the target the operator chooses
   (#714): `--project-id <id>` opens the scoped store `<into>/<id>/` and tags
   every imported entry with that id, while importing without the flag keeps the

@@ -1141,13 +1141,12 @@ async fn main() -> anyhow::Result<()> {{
         executor = executor.with_storage(shared);
     }}
     if let Some(config) = knowledge_config {{
-        let knowledge_store = forge::runtime::knowledge_store::KnowledgeStore::new_scoped(
+        let shared_ks = forge::runtime::knowledge_store::KnowledgeStore::open_shared(
             &config.store_path,
             config.project_id.as_deref(),
             config.max_entries,
             config.retention_days,
         )?;
-        let shared_ks = std::sync::Arc::new(std::sync::Mutex::new(knowledge_store));
         executor = executor.with_shared_knowledge_store_arc(shared_ks);
     }}
 
@@ -1321,7 +1320,7 @@ mod tests {
 
         assert!(main_rs.contains("struct AgentKnowledgeConfig"));
         assert!(main_rs.contains(
-            "let knowledge_store = forge::runtime::knowledge_store::KnowledgeStore::new"
+            "let shared_ks = forge::runtime::knowledge_store::KnowledgeStore::open_shared("
         ));
         assert!(main_rs.contains("executor = executor.with_shared_knowledge_store_arc(shared_ks);"));
         assert!(main_rs.contains("ForgeStorage::resolve_root"));

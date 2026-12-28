@@ -507,9 +507,8 @@ impl AgentProcess {
     /// Create a new agent process from its declaration.
     ///
     /// If `shared_knowledge_store` is provided, the agent uses that instance
-    /// instead of creating its own. This allows the executor and agent to
-    /// share the same KnowledgeStore so that `learn` and `recall` operate
-    /// on the same data (fixes #309).
+    /// instead of opening the store it declares. Tests may inject a store;
+    /// the runtime passes `None`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         decl: AgentDecl,
@@ -622,29 +621,16 @@ impl AgentProcess {
             .and_then(|sp| sp.node.turns)
             .unwrap_or(3) as usize;
 
-        // Use pre-created shared knowledge store if provided; otherwise create from declaration
+        // Use an injected store if provided; otherwise open the declared store.
+        // The process-wide registry makes every agent that resolves to the same
+        // store file share one live instance (#716, #711).
         let knowledge_store: Option<SharedKnowledgeStore> =
             if let Some(shared) = shared_knowledge_store {
                 Some(shared)
             } else if let Some(kd) = decl.knowledge.as_ref() {
-                let (store_path, project_id) = resolve_store_config(&kd.node);
-                let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
-                let retention_days = kd.node.retention.as_ref().map(|r| {
-                    let dur = &r.node;
-                    match dur.unit {
-                        DurationUnit::Days => dur.value,
-                        DurationUnit::Hours => dur.value / 24,
-                        DurationUnit::Minutes => dur.value / (24 * 60),
-                        DurationUnit::Seconds => dur.value / (24 * 60 * 60),
-                    }
-                });
-                match KnowledgeStore::new_scoped(
-                    &store_path,
-                    project_id.as_deref(),
-                    max_entries,
-                    retention_days,
-                ) {
-                    Ok(store) => Some(Arc::new(Mutex::new(store))),
+                let (store_path, _) = resolve_store_config(&kd.node);
+                match KnowledgeStore::open_declared(&kd.node) {
+                    Ok(store) => Some(store),
                     Err(err) => {
                         knowledge_error = Some(err.clone());
                         if startup_error.is_none() {

@@ -93,7 +93,6 @@ fn blueprint_from(
         registry: providers,
         tracer: Some(tracer.clone()),
         skill_executor: None,
-        shared_knowledge_store: None,
     }
 }
 
