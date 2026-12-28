@@ -112,6 +112,43 @@ pub struct EventDecl {
     pub fields: Vec<Spanned<FieldDef>>,
 }
 
+/// Reserved warden lifecycle events: the runtime publishes them, so programs
+/// cannot declare or emit them. Field order is the publication order.
+pub const RESERVED_EVENT_FIELDS: &[(&str, &[(&str, TypeName)])] = &[
+    (
+        "WardenRestarted",
+        &[
+            ("warden_name", TypeName::Text),
+            ("agent_name", TypeName::Text),
+            ("instance_id", TypeName::Text),
+            ("previous_instance_id", TypeName::Text),
+            ("attempt", TypeName::Number),
+            ("cause", TypeName::Text),
+            ("retry_count", TypeName::Number),
+        ],
+    ),
+    (
+        "WardenEscalated",
+        &[
+            ("warden_name", TypeName::Text),
+            ("agent_name", TypeName::Text),
+            ("instance_id", TypeName::Text),
+            ("attempt", TypeName::Number),
+            ("cause", TypeName::Text),
+            ("retry_count", TypeName::Number),
+            ("terminal", TypeName::Bool),
+        ],
+    ),
+];
+
+/// Schema fields for a reserved warden event, or `None` for an ordinary name.
+pub fn reserved_event_fields(name: &str) -> Option<&'static [(&'static str, TypeName)]> {
+    RESERVED_EVENT_FIELDS
+        .iter()
+        .find(|(event, _)| *event == name)
+        .map(|(_, fields)| *fields)
+}
+
 /// Named typed field — used in events, type defs, and memory blocks.
 #[derive(Debug, Clone)]
 pub struct FieldDef {
@@ -436,6 +473,19 @@ pub enum FailureType {
     Timeout,
 }
 
+impl FailureType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FailureType::Stuck => "stuck",
+            FailureType::Crash => "crash",
+            FailureType::Hallucination => "hallucination",
+            FailureType::Contradiction => "contradiction",
+            FailureType::Budget => "budget",
+            FailureType::Timeout => "timeout",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WardResponse {
     Nudge,
@@ -515,7 +565,7 @@ pub struct OutputType {
     pub types: Vec<Spanned<TypeName>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeName {
     Text,
     Number,

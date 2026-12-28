@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{AgentDecl, Duration, Program, ScheduleMode, Span, TopLevel, WhenExpr};
+use crate::checker::emit_checker;
 use crate::diagnostic::Diagnostic;
 
 #[derive(Debug)]
@@ -325,13 +326,32 @@ impl CheckError {
 // ── Checker entry ────────────────────────────────────────────────
 
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
-    let mut errors: Vec<CheckError> = Vec::new();
+    let mut diagnostics = Vec::new();
     for item in &program.items {
         if let TopLevel::Agent(agent) = &item.node {
+            let mut errors: Vec<CheckError> = Vec::new();
             check_agent(agent, &mut errors);
+            diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(file)));
+            for schedule in &agent.schedules {
+                if let Some(emit) = &schedule.node.emit {
+                    if let Some(diag) = emit_checker::reserved_event_diagnostic(emit, file) {
+                        diagnostics.push(diag);
+                    }
+                }
+                if matches!(
+                    schedule.node.mode.as_ref().map(|m| m.node),
+                    Some(ScheduleMode::Spawn)
+                ) {
+                    if let Some(diag) =
+                        emit_checker::reserved_event_diagnostic(&schedule.node.name, file)
+                    {
+                        diagnostics.push(diag);
+                    }
+                }
+            }
         }
     }
-    errors.iter().map(|e| e.to_diagnostic(file)).collect()
+    diagnostics
 }
 
 fn check_agent(agent: &AgentDecl, errors: &mut Vec<CheckError>) {
@@ -529,5 +549,50 @@ fn validate_when(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+
+    fn codes(src: &str) -> Vec<&'static str> {
+        let program = parse(src).expect("parse failed");
+        check(&program, "test.forge")
+            .iter()
+            .map(|d| d.code)
+            .collect()
+    }
+
+    #[test]
+    fn schedule_emit_of_reserved_event_is_e166() {
+        let src = "agent a\n  schedule s\n    when: every 1h\n    mode: wake\n    emit: WardenRestarted\n  on start\n    say \"hi\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = check(&program, "test.forge");
+        assert_eq!(
+            ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec!["E166"],
+            "{ds:?}"
+        );
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+    }
+
+    #[test]
+    fn spawn_schedule_name_of_reserved_event_is_e166() {
+        let src = "agent a\n  schedule WardenEscalated\n    when: every 1h\n    mode: spawn\n    prompt: \"p\"\n  on start\n    say \"hi\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(codes(src), vec!["E166"], "{ds:?}");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenEscalated");
+    }
+
+    #[test]
+    fn wake_schedule_name_of_reserved_event_is_not_flagged() {
+        // Wake publishes `emit:` (or `{name}.tick`), never the schedule name.
+        let src = "agent a\n  schedule WardenEscalated\n    when: every 1h\n    mode: wake\n    emit: DriftCheckDue\n  on DriftCheckDue\n    say \"hi\"\n";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", codes(src));
     }
 }

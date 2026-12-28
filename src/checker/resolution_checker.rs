@@ -268,7 +268,12 @@ impl Index {
                 }
                 self.expr(value, file, diagnostics);
             }
-            Stmt::Emit(_, args) => {
+            Stmt::Emit(name, args) => {
+                if let Some(diag) =
+                    crate::checker::emit_checker::reserved_event_diagnostic(name, file)
+                {
+                    diagnostics.push(diag);
+                }
                 for arg in args {
                     self.expr(&arg.node.value, file, diagnostics);
                 }
@@ -430,6 +435,11 @@ impl Index {
                 if let Some(dir) = &c.working_dir {
                     self.expr(dir, file, diagnostics);
                 }
+                if let Some(env) = &c.env {
+                    for entry in env {
+                        self.expr(&entry.node.value, file, diagnostics);
+                    }
+                }
             }
             Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
                 for arg in args {
@@ -461,6 +471,12 @@ impl Index {
                     self.expr(e, file, diagnostics);
                 }
                 for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
+                    if let Some(diag) = crate::checker::emit_checker::reserved_event_diagnostic(
+                        &hook.node.event,
+                        file,
+                    ) {
+                        diagnostics.push(diag);
+                    }
                     for arg in &hook.node.args {
                         self.expr(&arg.node.value, file, diagnostics);
                     }
@@ -1311,6 +1327,71 @@ fn main
     #[test]
     fn resolution_tracks_only_the_last_binding_before_the_match() {
         let src = "task t\n  needs pick: Text\n  gives Text\n  do\n    result = classify pick into [\"Buy\"]\n    result = pick\n    match result\n      Buy -> give \"buy\"\n      _ -> give \"other\"\n";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
+    }
+
+    // ── E166 — reserved warden event emissions ────────────────────
+
+    #[test]
+    fn resolution_flags_reserved_emit_statement() {
+        let src = "agent a\n  on start\n    emit WardenRestarted(warden_name: \"x\")\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E166"], "{ds:?}");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+        assert_eq!(
+            ds[0].help.as_deref(),
+            Some(
+                "the runtime publishes this event; subscribe to it, or declare another event name"
+            )
+        );
+    }
+
+    #[test]
+    fn resolution_flags_reserved_emit_in_task_if_fails() {
+        let src =
+            "task t\n  do\n    say \"ok\"\n  if fails\n    emit WardenEscalated(attempt: 1)\n";
+        assert_eq!(codes(src), vec!["E166"], "{:?}", diags(src));
+    }
+
+    #[test]
+    fn resolution_flags_reserved_emit_in_stuck_policy() {
+        let src = "agent a\n  on start\n    say \"hi\"\n  if stuck for 3 turns\n    emit WardenEscalated(terminal: true)\n";
+        assert_eq!(codes(src), vec!["E166"], "{:?}", diags(src));
+    }
+
+    #[test]
+    fn resolution_flags_reserved_session_hook_nested_in_expression() {
+        let src = "agent a\n  on start\n    result = [session \"helper\" agent \"x\" prompt \"hi\" on complete -> emit WardenRestarted(warden_name: \"a\")]\n    say result\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E166"], "{ds:?}");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+    }
+
+    #[test]
+    fn resolution_flags_each_reserved_session_hook() {
+        let src = "agent a\n  on start\n    result = session \"helper\" agent \"x\" prompt \"hi\" on progress -> emit WardenRestarted(warden_name: \"a\") on complete -> emit WardenEscalated(attempt: 1)\n    say result\n";
+        assert_eq!(codes(src), vec!["E166", "E166"], "{:?}", diags(src));
+    }
+
+    // ── E166/E160 — command env values are walked ──────────────────
+
+    #[test]
+    fn resolution_flags_reserved_session_hook_in_command_env() {
+        let src = "agent a\n  on start\n    result = command \"echo\" env { X: [session \"helper\" agent \"x\" prompt \"hi\" on complete -> emit WardenRestarted(warden_name: \"a\")] }\n    say result\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E166"], "{ds:?}");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+    }
+
+    #[test]
+    fn resolution_flags_undeclared_call_in_command_env() {
+        let src = "fn main\n  result = command \"echo\" env { X: judge(\"a\") }\n  say result\n";
+        assert_eq!(codes(src), vec!["E160"], "{:?}", diags(src));
+    }
+
+    #[test]
+    fn resolution_leaves_ordinary_command_env_clean() {
+        let src = "fn main\n  result = command \"echo\" env { X: \"ok\" }\n  say result\n";
         assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
     }
 }
