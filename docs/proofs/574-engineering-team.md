@@ -115,7 +115,7 @@ The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
 | A failed deterministic check keeps the outcome unverified even when the reviewer is sure | language-enforced that the result is checked; the honest branch is application logic (see `gaps/gate-branch.forge`) | `tests/fixtures/engineering_team/verification.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/verification.forge --json` | `check failed + reviewer sure -> unverified`; `check passed + reviewer sure -> verified` | #484 |
 | A transition needs a lifecycle guard, and a statically checkable (exact) guard must name a declared edge | language-enforced; an opaque guard is accepted with warning `W040` and its edge is validated at run time only | `tests/fixtures/engineering_team/errors/unguarded-transition.forge` and `tests/fixtures/engineering_team/errors/illegal-transition.forge` | `forge check` on both files | Exit 1: `E044` unguarded transition and `E045` illegal `reviewing -> completed` | — |
 | Ordered inbox, retire/shutdown and system output in `--json` | language-enforced | `tests/fixtures/engineering_team/team.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml FORGE_TRACE=1 forge run tests/fixtures/engineering_team/team.forge --json` from a temp cwd containing `artifacts/` and a seeded `ks` store | Exit 0; record in `data.output`; all agents retire and the system exits; trace has one warden Restart, zero `subscriber disconnected`, zero `channel full` | #575, #576, #550 |
-| Restart on first crash, then escalation on the ladder | language-enforced | `tests/fixtures/engineering_team/recovery/ladder.forge` | `bash tests/fixtures/engineering_team/recovery/ladder.steps.txt` | Exit 0; `crash_restart=1`, `crash_escalate=1`, `subscriber_disconnected=0` | — |
+| Restart on first crash, then escalation on the ladder, observed through warden events | language-enforced | `tests/fixtures/engineering_team/recovery/ladder.forge`, `src/runtime/warded.rs`, `src/ast.rs`, `tests/warden_events_tests.rs` | `bash tests/fixtures/engineering_team/recovery/ladder.steps.txt` | Exit 0; coordinator dispatches once from `Boot`, re-dispatches once from `WardenRestarted` (the replacement's repeated `Boot` does not dispatch), retires on `WardenEscalated`, and prints agent name and cause with no instance ids; `crash_restart=1`, `crash_escalate=1`, `subscriber_disconnected=0`. Limit: a `terminal: true` event is best effort, and the run's typed error and exit code remain authoritative (#603) | #603 |
 | Recall is filtered by `project_id` | language-enforced | `tests/fixtures/engineering_team/knowledge/other-scope.forge` and `tests/fixtures/engineering_team/knowledge/recall.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/recall.forge --json` after seeding | Package A recall: `marker=yes`, `other=no`; package B recall: `own=yes`, `marker=no` | — |
 | A late verdict on a superseded revision is rejected whatever it says | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `rejected=stale:2`; the reviewer's verdict on `A1`, re-delivered twice after `A2` became package A's current revision, is rejected by the per-package revision comparison before `check_passed` or `reviewer_sure` is looked at. `A1`'s check failed, so these are repeat failed-check verdicts; on its own this case does not show that a late positive approval of a superseded revision is rejected, and a passing approval of a superseded revision is not exercised | — |
 | Both packages must be verified before the objective is verified | application logic | `tests/fixtures/engineering_team/team.forge` | Team command above | `verified=A:A2,B:B1`; objective advances only once both packages are recorded verified | — |
@@ -129,7 +129,7 @@ The ordered-inbox, shutdown and `--json` output rows rely on the fixes for
 | Recall has a caller-chosen bound | gap | `tests/fixtures/engineering_team/knowledge/limit-error.forge.txt` | Copy to a temporary `.forge` file and `forge check` | Exit 1 with `E001` parse error at `recall "{q}" limit 2` | #604 |
 | Corrected knowledge supersedes the old entry and scope is access control | gap | `tests/fixtures/engineering_team/knowledge/same-scope.forge` | `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge run tests/fixtures/engineering_team/knowledge/same-scope.forge --json` | `supersede=none` (both the original and corrected text are returned); `scope=filter` (`project_id` is self-declared, not access control) | #604 |
 | Run usage matches the trace summary and replay spends nothing | CLI summary and accounting | `tests/fixtures/engineering_team/team.forge` | Team command above and `FORGE_CONFIG=tests/fixtures/engineering_team/mock.config.toml forge test tests/fixtures/engineering_team/team.forge --json` | Fresh run: 5 `llm_response` trace events sum to `tokens_in=25`, `tokens_out=15`, matching `data.summary` `llm_calls=5`, `tokens_in=25`, `tokens_out=15`; replay: `data.summary` reports `llm_calls=5`, `tokens_in=0`, `tokens_out=0`, `cost_usd=0` | — |
-| Cost, confidence and warden actions are attributable per role and attempt | closed for attribution (#605); warden outcomes remain trace-only (#603) | `tests/fixtures/engineering_team/team.forge` and `tests/fixtures/engineering_team/gaps/budget.forge` | Team command above and `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | The team summary has 6 `by_agent` rows — auditor, coordinator, researcher, reviewer, implementer attempt 1 and implementer attempt 2 — plus `outside_agent`. Reviewer owns all 5 LLM calls (`tokens_in=25`, `tokens_out=15`, confidence p50/min 0.85), cost is $0.00, and implementer attempt 1 owns the one `ward_action`; implementer attempt 2 frames carry `previous_instance_id` of attempt 1, and the `ward_action` carries attempt 1's `instance_id`. Rows plus `outside_agent` (all zero) reconcile to the totals for calls, tokens, cost and warden events, and run confidence is pooled from all samples. Warden outcomes other than the trace `ward_action` remain unobservable to application code (#603). | #605 (open #603) |
+| Cost, confidence and warden actions are attributable per role and attempt | closed for attribution (#605); warden events published (#603) | `tests/fixtures/engineering_team/team.forge`, `tests/fixtures/engineering_team/gaps/budget.forge`, `src/runtime/warded.rs`, `src/ast.rs`, `tests/warden_events_tests.rs` | Team command above and `bash tests/fixtures/engineering_team/gaps/budget.steps.txt` | The team summary has 6 `by_agent` rows — auditor, coordinator, researcher, reviewer, implementer attempt 1 and implementer attempt 2 — plus `outside_agent`. Reviewer owns all 5 LLM calls (`tokens_in=25`, `tokens_out=15`, confidence p50/min 0.85), cost is $0.00, and implementer attempt 1 owns the one `ward_action`; implementer attempt 2 frames carry `previous_instance_id` of attempt 1, and the `ward_action` carries attempt 1's `instance_id`. Rows plus `outside_agent` (all zero) reconcile to the totals for calls, tokens, cost and warden events, and run confidence is pooled from all samples. Warden actions now publish `WardenRestarted` and `WardenEscalated` (`RESERVED_EVENT_FIELDS` in `src/ast.rs`; published by `src/runtime/warded.rs`; checked by `tests/warden_events_tests.rs`); the limits are best-effort 64-event inbox delivery, no ordering promise between a replacement's `on start` and `WardenRestarted`, and a `terminal: true` event sent just before the run stops, with the run's typed error and exit code authoritative; `docs/forge-reference.md` §12 documents the schema and limits. | #605, #603 |
 | `forge run` keeps and restores agent-state storage | language-enforced when storage is opted into | `tests/fixtures/engineering_team/recovery/resume.forge` and `tests/fixtures/engineering_team/gaps/task-board.forge` | `bash tests/fixtures/engineering_team/recovery/resume.steps.txt` and `bash tests/fixtures/engineering_team/gaps/task-board.steps.txt` | With `FORGE_STORAGE_ROOT`, the first `forge run` restores stored send state (`RUN_RESTORED\|objective=O1\|verified=A2\|completions=1\|lifecycle_before=closed`), a second `forge run` restores what the first wrote (`RUN_RESTORED\|objective=X1\|verified=X2\|completions=2\|lifecycle_before=closed`), and the task board survives into a second `forge run` process (`ownership=T1:w1:done`, `ownership=T2:w2:expired`). Without a storage root both `forge run` processes start fresh (`RUN_RESTORED\|objective=\|verified=\|completions=0\|lifecycle_before=waiting`). Limit: restores memory and lifecycle only, checks at system start and handler checkpoints, one storage root per process (#615). | #601 |
 
 ## 4. What the language enforced and what the program had to do itself
@@ -147,10 +147,11 @@ Enforced by the language or runtime:
   rejected; the checker still warns `W041` when a state has no outgoing edge.
 - One ordered inbox per agent, `retire` shutting an agent down, and a system
   exiting when all agents have retired; system output appears in `--json`.
-- A warden restarts a crashed agent and escalates on the next failure; a
-  `max_retries ... then escalate` cap ends with one terminal `Escalate` and a
-  retry-limit error. A configured run budget stops paid calls with a budget
-  error and a terminal budget escalation.
+- A warden restarts a crashed agent, escalates on the next failure and
+  publishes `WardenRestarted` / `WardenEscalated`; a `max_retries ... then
+  escalate` cap ends with one terminal `Escalate` and a retry-limit error. A
+  configured run budget stops paid calls with a budget error and a terminal
+  budget escalation.
 - Opt-in storage restores persistent agent memory and lifecycle state by
   declaration name across `forge run` and `forge send` processes, including
   terminal states.
@@ -173,16 +174,21 @@ Left to the program (an author can get any of these wrong):
 
 ## 5. Gaps, ordered by what blocks a real application first
 
-The six closed gaps (#577, #578, #579, #601, #602 and #605) are no longer open;
-their capability rows and remaining limits are in §3 and §6. The open gaps
-that remain are:
+The seven closed gaps (#577, #578, #579, #601, #602, #603 and #605) are no
+longer open; their capability rows and remaining limits are in §3 and §6. The
+open gaps that remain are:
 
-1. **Warden actions are trace-only.** Reproducers:
-   `tests/fixtures/engineering_team/team.forge` and
-   `tests/fixtures/engineering_team/recovery/ladder.forge`. Issue: #603.
-   Smallest remedy: publish restart and escalation outcomes as events so a
-   coordinator can observe them; today a package that can never pass ends
-   without a record and has to be ended from outside.
+1. **Warden event delivery is best effort, not durable.** Reproducers:
+   `tests/fixtures/engineering_team/recovery/ladder.forge` and
+   `tests/fixtures/engineering_team/recovery/retry-cap.forge`. Evidence:
+   `src/runtime/warded.rs` publishes `WardenRestarted` and
+   `WardenEscalated`; `src/runtime/event_bus.rs` gives each agent a 64-event
+   inbox and drops an event published to a full inbox; the terminal
+   `WardenEscalated(terminal: true)` is sent just before the run stops.
+   Issues: #603 (durable notifications deferred), #607 (inbox overflow
+   reporting). Smallest remedy: durable notifications and surfacing dropped
+   deliveries; a coordinator in a stopping run may not get to record the
+   failure, and the run's typed error and exit code remain the authority.
 2. **Knowledge store discards write errors.** Reproducer: none checked in under
    `tests/fixtures/engineering_team/`; see #589 and
    `src/runtime/knowledge_store.rs`. Issue: #589. Smallest remedy: return a
@@ -250,9 +256,18 @@ that remain are:
     `forge test` emit run summaries (and traces when requested); `forge agent`,
     `forge send` and generated runtimes (`forge build`) produce neither.
     `previous_instance_id` appears on trace frames, not in `by_agent` summary
-    rows. Warden outcomes still appear only in the trace, not as events a
-    coordinator can observe (#603); the summary reports only the per-instance
-    `warden_events` count.
+    rows. Warden actions publish `WardenRestarted` and `WardenEscalated`
+    (`src/runtime/warded.rs`; schema in `src/ast.rs`; checked by
+    `tests/warden_events_tests.rs`), so a coordinator can re-dispatch on a
+    restart and retire on an escalation as in
+    `tests/fixtures/engineering_team/recovery/ladder.forge`. Delivery is best
+    effort: the 64-event inbox (`src/runtime/event_bus.rs`) can drop an event,
+    no order is guaranteed between a replacement's `on start` and
+    `WardenRestarted`, and the terminal `WardenEscalated(terminal: true)` is
+    sent just before the run stops, so its handler may not run; the run's
+    typed error and exit code remain authoritative (#603, #607). The summary
+    still reports only the per-instance `warden_events` count of `ward_action`
+    interventions, not these events.
 - **One worked example.** Objective `O1`, packages `A`/`B`, revisions
   `A1`/`A2`/`B1`, and synthetic IDs cover one path through the design. The
   record's counts are specific to that path. A passing approval of a superseded
@@ -328,13 +343,20 @@ that remain are:
   totals, pooled confidence and per-agent/per-attempt attribution (`by_agent`
   rows plus `outside_agent` reconcile to the totals). A configured budget stops
   the run as a post-call stop on calls FORGE makes itself; sessions and health
-  checks are excluded (#617). Warden outcomes remain trace-only (#603): a
-  coordinator can rely on recovery happening, and trace `ward_action` frames
-  name the failed instance, but it cannot observe or record the escalation as
-  an event.
+  checks are excluded (#617). Warden outcomes are observable through
+  `WardenRestarted` and `WardenEscalated` (`src/ast.rs`,
+  `src/runtime/warded.rs`, `tests/warden_events_tests.rs`,
+  `docs/forge-reference.md` §12): a coordinator can re-dispatch on a restart
+  and retire on an escalation, as in
+  `tests/fixtures/engineering_team/recovery/ladder.forge`. Delivery is best
+  effort (64-event inbox in `src/runtime/event_bus.rs`, and the terminal event
+  may not reach a handler); the run's typed error and exit code remain the
+  authority, and durable notifications remain open (#603, #607).
 - **Overall path for a small team.** Usable now for a proof-of-concept team
   orchestration or a real application with deterministic gate strictness,
-  terminal retry caps, opt-in storage/resume and a shared run budget, within
-  the stated limits. The remaining adoption blockers are knowledge provenance
-  and bounds, observable warden outcomes, replay configuration and inbox
-  overflow reporting (#603, #604, #606, #607).
+  terminal retry caps, opt-in storage/resume, observable warden events and a
+  shared run budget, within the stated limits. The remaining adoption blockers
+  are knowledge provenance and bounds (#604), durable warden notifications
+  with best-effort delivery limits (#603, `src/runtime/warded.rs`,
+  `src/runtime/event_bus.rs`, `docs/forge-reference.md` §12), replay
+  configuration (#606) and inbox overflow reporting (#607).
