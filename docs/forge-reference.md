@@ -3231,6 +3231,22 @@ task answer_from_memory
 
 `learn` writes knowledge, and a write failure fails the handler with an error naming the store path and OS error. A damaged store file fails at startup with the file path and cause instead of loading as empty.
 
+Agents in one process that declare the same store file share one live store,
+whatever the path spelling (`./store`, an absolute path, `a/../store`, or a
+symlinked parent). Separate processes do not coordinate; their saves can
+overwrite each other. Effective `max_entries` (default 10,000) and `retention`
+(default none) must match for declarations on the same resolved file, otherwise
+opening the store fails with a storage error; opening the same file under
+another `project_id` is an error too. The store directory is created when the
+store is opened (agent start or server start). While a run holds a store,
+replacing its directory or file with a link is not supported.
+
+Servers (`forge serve` and generated server binaries) open every declared store
+before listening or starting any agent and refuse to start on a damaged store.
+Endpoint `recall` and mastery use the first declared store; with more than one
+distinct store, startup prints one stderr line naming it (its declared path, and
+`project_id` if any).
+
 ```forge
 learn "Tasks can call oracle primitives" category: "TASKS"
 learn from interaction(question, answer, 0.7)
@@ -3250,6 +3266,12 @@ child = spawn specialist as "specialist_{topic}"
 ```
 
 The category in `with knowledge where category == <expr>` is any Text expression — a literal, an interpolation or a variable — evaluated when the agent is spawned; a non-Text value is a runtime type error.
+
+A spawned agent uses the store it declares, never its parent's; a child that
+declares the same resolved file shares the parent's live instance. `with
+knowledge where` onto the parent's own store is refused before the child is
+created: drop `with knowledge where` (the child already sees every entry) or
+give the child its own store.
 
 `find "alias"` locates one runtime instance. `find all template where lifecycle == ready` locates matching instances by template and optional lifecycle.
 
