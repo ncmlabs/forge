@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Warden action events (#603, #702–#704): wardens publish two reserved runtime
+  events on the system bus, `WardenRestarted(warden_name, agent_name,
+  instance_id, previous_instance_id, attempt, cause, retry_count)` once per
+  actual replacement and `WardenEscalated(warden_name, agent_name, instance_id,
+  attempt, cause, retry_count, terminal)` on escalation. Every field is always
+  present; an unknown text field is `""` and an unknown number is `0`.
+  `cause` is lowercase (`crash`, `stuck`, `timeout`, `hallucination`,
+  `contradiction`, `budget`, or `scope` for a sibling restarted only by
+  scope, with `retry_count: 0`). Delivery is best effort through the 64-event
+  inbox; no order is guaranteed between a replacement's `on start` and
+  `WardenRestarted`; `terminal: true` is sent just before the run stops, so a
+  handler may not run and the run's typed error and exit code remain the
+  authority. The events do not wake suspended instances and are not counted as
+  interventions. `recovery/ladder.forge` now dispatches from `Boot` only once,
+  re-dispatches from `WardenRestarted`, and retires on `WardenEscalated`;
+  `docs/forge-reference.md` §12 documents the schema and limits, and
+  `tests/warden_events_tests.rs` covers publication and ordering.
 - Trace identity and per-agent run summary (#605): trace frames for
   `llm_request`, `llm_response`, `AgentStarted`, `HandlerStarted`,
   `HandlerCompleted`, `AgentShutdown`, `agent_state_restored` and `ward_action`
@@ -231,6 +248,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- `WardenRestarted` and `WardenEscalated` are now reserved event names (#603,
+  #702): declaring or emitting either fails `forge check` with `E166`, and a
+  handler for one must use only schema fields with exact types and no repeated
+  name or fails with `E167`. The runtime publishes both events; programs
+  subscribe to them and handle them with `on`. The schema and limits are in
+  `docs/forge-reference.md` §12 and §17.
 - A terminal error now stops the whole run's work inside one 3-second
   deadline; work still inside a blocking call at that deadline is reported on
   stderr as outstanding instead of being presented as stopped (#613).
