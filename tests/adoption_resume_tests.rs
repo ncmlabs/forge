@@ -1278,7 +1278,6 @@ async fn wake_rejects_corrupt_stored_memory_without_registering() {
             registry: mock_providers(),
             tracer: None,
             skill_executor: None,
-            shared_knowledge_store: None,
         },
     );
     let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));

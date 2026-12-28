@@ -3062,17 +3062,15 @@ async fn serve_program(
         executor
     };
 
-    // Create shared knowledge store from agent declaration (#309).
-    // The same Arc is passed to both the executor (for endpoint recall) and
-    // the system runtime (for agent learn), ensuring a single source of truth.
+    // Open the endpoint's knowledge store through the shared registry so
+    // endpoint `recall` and the agents see the same instance (#309).
     let executor = if let Some(cfg) = extract_knowledge_config(executor.program()) {
-        let ks = KnowledgeStore::new_scoped(
+        let shared_ks = KnowledgeStore::open_shared(
             &cfg.store_path,
             cfg.project_id.as_deref(),
             cfg.max_entries,
             cfg.retention_days,
         )?;
-        let shared_ks = Arc::new(Mutex::new(ks));
         executor.with_shared_knowledge_store_arc(shared_ks)
     } else {
         executor

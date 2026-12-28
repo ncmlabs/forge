@@ -272,7 +272,7 @@ impl AgentLifecycle {
             blueprint.program.clone(),
             self.storage.clone(),
             Some(self.instance_registry.clone()),
-            blueprint.shared_knowledge_store.clone(),
+            None,
         );
         if let Some(ref tracker) = self.cost_tracker {
             process = process.with_cost_tracker_opt(Some(tracker.clone()));
@@ -504,7 +504,6 @@ mod tests {
             registry: Arc::new(ProviderRegistry::new("test")),
             tracer: None,
             skill_executor: None,
-            shared_knowledge_store: None,
         }
     }
 

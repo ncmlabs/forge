@@ -3005,7 +3005,6 @@ async fn a_released_name_starts_a_new_lineage_when_adopted_again() {
             registry: mock_registry(),
             tracer: Some(tracer.clone()),
             skill_executor: None,
-            shared_knowledge_store: None,
         },
     );
 

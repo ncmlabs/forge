@@ -1394,7 +1394,6 @@ async fn release_then_adopt_then_escalate_keeps_every_typed_field() {
             registry: mock_registry(),
             tracer: Some(tracer),
             skill_executor: None,
-            shared_knowledge_store: None,
         },
     );
     let signals = runtime.signal_sender();

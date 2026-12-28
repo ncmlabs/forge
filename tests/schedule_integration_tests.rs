@@ -473,7 +473,6 @@ fn blueprint_for(decl: AgentDecl) -> AgentBlueprint {
         registry: Arc::new(ProviderRegistry::new("test")),
         tracer: None,
         skill_executor: None,
-        shared_knowledge_store: None,
     }
 }
 

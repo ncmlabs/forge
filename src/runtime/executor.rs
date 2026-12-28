@@ -1602,11 +1602,6 @@ impl TaskExecutor {
                     system_config,
                     self.skill_executor.clone(),
                 )?;
-                // Share the executor's knowledge store with the system runtime so
-                // agents use the same instance as endpoint recall (#309).
-                if let Some(ref ks) = self.knowledge_store {
-                    runtime = runtime.with_shared_knowledge_store(ks.clone());
-                }
                 if let Some(ref storage) = self.storage {
                     runtime = runtime.with_shared_storage(storage.clone());
                 }
@@ -2131,6 +2126,45 @@ impl TaskExecutor {
                     };
 
                     // 3. Process spawn options
+                    // A filtered spawn transfers entries by exporting from the
+                    // parent and merging into the child. When both resolve to
+                    // the same store, that would merge the parent's entries
+                    // back into its own store, so refuse before any option or
+                    // worktree exists (plan decision 4).
+                    if spawn
+                        .options
+                        .iter()
+                        .any(|opt| matches!(&opt.node, SpawnOption::KnowledgeFilter(_)))
+                    {
+                        if let Some(kd) = agent_decl.knowledge.as_ref() {
+                            let parent_ks = self
+                                .agent_context
+                                .as_ref()
+                                .and_then(|ctx| {
+                                    let ctx = ctx.lock().unwrap();
+                                    ctx.knowledge_store.clone()
+                                })
+                                .or_else(|| self.knowledge_store.clone());
+                            let same_store = match parent_ks {
+                                Some(ks) => {
+                                    let store = ks.lock().unwrap();
+                                    store.is_same_store(&kd.node)
+                                }
+                                None => false,
+                            };
+                            if same_store {
+                                let (store_path, _) =
+                                    crate::runtime::knowledge_store::resolve_store_config(&kd.node);
+                                return Err(RuntimeError::Storage {
+                                    key: store_path.clone(),
+                                    message: format!(
+                                        "spawn of '{}' with `with knowledge where` is refused: child and parent share knowledge store '{}'; drop `with knowledge where` (the child already sees every entry) or give the child its own store",
+                                        agent_decl.name.node, store_path
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     let mut knowledge_category: Option<String> = None;
                     let mut confidence_cap: Option<f32> = None;
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
@@ -2187,31 +2221,6 @@ impl TaskExecutor {
                     }
 
                     // 4. Create the child agent process.
-                    //
-                    // When the child declares `knowledge` AND no filter-transfer
-                    // (`with knowledge where category == X`) is requested, the
-                    // child inherits the program's shared knowledge store — so
-                    // `learn` calls across spawned children land in the same
-                    // store instead of each child overwriting a separate file
-                    // at the same declared path.
-                    //
-                    // When a filter-transfer clause IS present (toolkit_demo
-                    // pattern), fall back to a fresh per-child store so the
-                    // filtered subset can be imported into it. This preserves
-                    // the Agent Toolkit knowledge-transfer semantics (#167).
-                    let inherited_ks =
-                        if agent_decl.knowledge.is_some() && knowledge_category.is_none() {
-                            // Prefer the current agent context's store (when spawning
-                            // from inside a handler); otherwise fall back to the
-                            // executor-level shared store (when spawning from an
-                            // endpoint or pre-agent context).
-                            self.agent_context
-                                .as_ref()
-                                .and_then(|ctx| ctx.lock().unwrap().knowledge_store.clone())
-                                .or_else(|| self.knowledge_store.clone())
-                        } else {
-                            None
-                        };
                     let mut child_process = crate::runtime::agent::AgentProcess::new(
                         agent_decl,
                         states_decl.as_ref(),
@@ -2220,7 +2229,7 @@ impl TaskExecutor {
                         self.program.clone(),
                         self.storage.clone(),
                         self.instance_registry.clone(),
-                        inherited_ks,
+                        None,
                     );
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
