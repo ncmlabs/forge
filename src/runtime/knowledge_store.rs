@@ -78,7 +78,11 @@ pub struct KnowledgeStore {
 pub type SharedKnowledgeStore = Arc<Mutex<KnowledgeStore>>;
 
 impl KnowledgeStore {
-    pub fn new(store_path: &str, max_entries: Option<usize>, retention_days: Option<u64>) -> Self {
+    pub fn new(
+        store_path: &str,
+        max_entries: Option<usize>,
+        retention_days: Option<u64>,
+    ) -> Result<Self, RuntimeError> {
         Self::new_scoped(store_path, None, max_entries, retention_days)
     }
 
@@ -90,7 +94,7 @@ impl KnowledgeStore {
         project_id: Option<&str>,
         max_entries: Option<usize>,
         retention_days: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self, RuntimeError> {
         // Expand ~ to user home directory for absolute paths
         let expanded_path = if store_path.starts_with("~/") {
             dirs::home_dir()
@@ -128,10 +132,10 @@ impl KnowledgeStore {
             doc_count: 0,
             save_warning_emitted: false,
         };
-        store.load();
+        store.load()?;
         store.evict_expired();
         store.rebuild_index();
-        store
+        Ok(store)
     }
 
     /// Resolved on-disk JSON path. Scoped stores live at `{root}/{pid}/knowledge.json`;
@@ -555,15 +559,42 @@ impl KnowledgeStore {
         Ok(())
     }
 
-    fn load(&mut self) {
+    fn load(&mut self) -> Result<(), RuntimeError> {
         let json_path = self.resolved_json_path();
-        if json_path.exists() {
-            if let Ok(data) = fs::read_to_string(&json_path) {
-                if let Ok(entries) = serde_json::from_str::<Vec<KnowledgeEntry>>(&data) {
-                    self.entries = entries;
+        let data = match fs::read_to_string(&json_path) {
+            Ok(data) => data,
+            // A missing file is an empty store, except a dangling symlink:
+            // symlink_metadata succeeds on the link itself, so report damage.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&json_path).is_ok() {
+                    return Err(self.storage_error(format!(
+                        "failed to read knowledge store '{}': dangling symlink",
+                        json_path.display()
+                    )));
                 }
+                return Ok(());
             }
-        }
+            // NotADirectory means an ancestor is not a directory, so the store
+            // file cannot exist either; other errors (permission denied,
+            // IsADirectory, invalid UTF-8) are damage.
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Ok(()),
+            Err(e) => {
+                return Err(self.storage_error(format!(
+                    "failed to read knowledge store '{}': {}",
+                    json_path.display(),
+                    e
+                )));
+            }
+        };
+        let entries = serde_json::from_str::<Vec<KnowledgeEntry>>(&data).map_err(|e| {
+            self.storage_error(format!(
+                "failed to parse knowledge store '{}': {}",
+                json_path.display(),
+                e
+            ))
+        })?;
+        self.entries = entries;
+        Ok(())
     }
 
     // ── Index management ───────────────────────────────────
@@ -746,7 +777,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store
             .learn_direct("Rust is a systems programming language")
@@ -771,7 +802,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store
             .learn_from_interaction(
@@ -795,12 +826,12 @@ mod tests {
             .to_string();
 
         {
-            let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+            let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
             store.learn_direct("persistent fact").unwrap();
         }
 
         // Reload
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         assert_eq!(store.entry_count(), 1);
 
         let result = store.recall("persistent", 1000);
@@ -815,7 +846,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(3), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(3), None).unwrap();
 
         store.learn_direct("fact one").unwrap();
         store.learn_direct("fact two").unwrap();
@@ -833,7 +864,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         let result = store.recall("anything", 1000);
         assert_eq!(result.confidence, 0.0);
@@ -847,7 +878,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store
             .learn_direct("[TASKS] FORGE task declaration pattern needs gives do give")
@@ -891,7 +922,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store.learn_direct("fact alpha").unwrap();
         store.learn_direct("fact beta").unwrap();
@@ -910,7 +941,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store.learn_direct("existing fact").unwrap();
 
@@ -962,7 +993,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store.learn_direct("FORGE is a language").unwrap();
         store.learn_direct("FORGE is a language").unwrap(); // duplicate
@@ -983,7 +1014,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store
             .learn_direct("Rust is a systems programming language")
@@ -1008,7 +1039,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         // 9,014 bytes: 2,254 estimated tokens, over a 2,000 budget.
         let oversized = format!("sample {}ENDMARK", "abcdefgh ".repeat(1000));
@@ -1029,7 +1060,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         // Repeated terms give this oversized entry the best score, and it
         // covers both query terms — the small entry only covers "sample".
@@ -1045,7 +1076,7 @@ mod tests {
             .join("solo_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut solo = KnowledgeStore::new(&solo_path, Some(100), None);
+        let mut solo = KnowledgeStore::new(&solo_path, Some(100), None).unwrap();
         solo.learn_direct("sample tiny").unwrap();
         let solo_result = solo.recall("sample zebra", 2000);
         assert_eq!(format!("{}", solo_result.value), "sample tiny");
@@ -1063,7 +1094,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         // The oversized entry ties the small hit on score but is skipped as too
         // large. The tie must not read as separation, and confidence must
@@ -1089,7 +1120,7 @@ mod tests {
             .join("test_knowledge")
             .to_string_lossy()
             .to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store.learn_direct("alpha beta gamma").unwrap();
         store.learn_direct("alpha delta").unwrap();
@@ -1136,7 +1167,7 @@ mod tests {
         let blocker = tmp.path().join("blocker");
         fs::write(&blocker, "not a directory").unwrap();
         let store_path = blocker.join("ks").to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         let err = store
             .learn_direct("lesson")
@@ -1166,7 +1197,7 @@ mod tests {
         let blocker = tmp.path().join("blocker");
         fs::write(&blocker, "not a directory").unwrap();
         let store_path = blocker.join("ks").to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         assert!(store.learn_direct("retry lesson").is_err());
         assert_eq!(store.entry_count(), 0);
@@ -1177,7 +1208,7 @@ mod tests {
             .expect("retry should persist once the path is writable");
         assert_eq!(store.entry_count(), 1);
 
-        let mut reloaded = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut reloaded = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         assert_eq!(reloaded.entry_count(), 1);
         assert!(format!("{}", reloaded.recall("retry lesson", 1000).value).contains("retry lesson"));
     }
@@ -1186,7 +1217,7 @@ mod tests {
     fn knowledge_recall_survives_unwritable_store_path() {
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store.learn_direct("recall fact").unwrap();
 
         // Make the store path unwritable after the entries were loaded.
@@ -1208,7 +1239,7 @@ mod tests {
         let blocker = tmp.path().join("blocker");
         fs::write(&blocker, "not a directory").unwrap();
         let store_path = blocker.join("ks").to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         let err = store
             .merge_imported(vec![entry("imported lesson")])
@@ -1229,7 +1260,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store.learn_direct("earlier fact").unwrap();
 
         let json_path = store_dir.join("knowledge.json");
@@ -1268,9 +1299,9 @@ mod tests {
     fn knowledge_rename_failure_errors_and_removes_temp() {
         let tmp = TempDir::new().unwrap();
         let store_dir = tmp.path().join("ks");
-        fs::create_dir_all(store_dir.join("knowledge.json")).unwrap();
         let store_path = store_dir.to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        fs::create_dir_all(store_dir.join("knowledge.json")).unwrap();
 
         let err = store
             .learn_direct("lesson")
@@ -1297,7 +1328,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(2), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(2), None).unwrap();
         store.learn_direct("alpha fact").unwrap();
         store.learn_direct("beta fact").unwrap();
 
@@ -1342,7 +1373,7 @@ mod tests {
             .export_entries()
             .iter()
             .any(|e| e.content == "gamma fact"));
-        let reloaded = KnowledgeStore::new(&store_path, Some(2), None);
+        let reloaded = KnowledgeStore::new(&store_path, Some(2), None).unwrap();
         assert!(reloaded
             .export_entries()
             .iter()
@@ -1363,7 +1394,7 @@ mod tests {
         symlink(&real_path, &link_path).unwrap();
 
         let store_path = store_dir.to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, None, None);
+        let mut store = KnowledgeStore::new(&store_path, None, None).unwrap();
         store.learn_direct("symlink lesson").unwrap();
 
         assert!(fs::symlink_metadata(&link_path)
@@ -1371,7 +1402,7 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read_link(&link_path).unwrap(), real_path);
-        let reloaded = KnowledgeStore::new(&store_path, None, None);
+        let reloaded = KnowledgeStore::new(&store_path, None, None).unwrap();
         assert_eq!(reloaded.entry_count(), 1);
         assert_eq!(reloaded.export_entries()[0].content, "symlink lesson");
         assert_eq!(
@@ -1388,7 +1419,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store.learn_direct("first fact").unwrap();
 
         let json_path = store_dir.join("knowledge.json");
@@ -1403,8 +1434,117 @@ mod tests {
             "existing target permissions must be preserved"
         );
         assert_eq!(
-            KnowledgeStore::new(&store_path, None, None).entry_count(),
+            KnowledgeStore::new(&store_path, None, None)
+                .unwrap()
+                .entry_count(),
             2
         );
+    }
+
+    fn assert_storage_error_naming_path(err: RuntimeError, store_path: &str, json_path: &Path) {
+        match err {
+            RuntimeError::Storage { key, message } => {
+                assert_eq!(key, store_path, "Storage key must be the store path");
+                let json_path = json_path.to_string_lossy();
+                assert!(
+                    message.contains(&*json_path),
+                    "message must name the file path '{}', got: {message}",
+                    json_path
+                );
+                assert!(
+                    message.contains("failed to read") || message.contains("failed to parse"),
+                    "message must name the cause, got: {message}"
+                );
+            }
+            other => panic!("expected Storage error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn knowledge_truncated_file_errors_and_is_left_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        fs::create_dir_all(&store_dir).unwrap();
+        let json_path = store_dir.join("knowledge.json");
+        let damaged = b"[{\"id\":\"partial\"";
+        fs::write(&json_path, damaged).unwrap();
+        let store_path = store_dir.to_string_lossy().to_string();
+
+        let err = KnowledgeStore::new(&store_path, Some(100), None)
+            .expect_err("truncated JSON must not load as an empty store");
+
+        assert_storage_error_naming_path(err, &store_path, &json_path);
+        assert_eq!(fs::read(&json_path).unwrap(), damaged);
+        assert_eq!(dir_entries(&store_dir), vec!["knowledge.json"]);
+    }
+
+    #[test]
+    fn knowledge_zero_byte_file_errors_and_is_left_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        fs::create_dir_all(&store_dir).unwrap();
+        let json_path = store_dir.join("knowledge.json");
+        fs::write(&json_path, b"").unwrap();
+        let store_path = store_dir.to_string_lossy().to_string();
+
+        let err = KnowledgeStore::new(&store_path, Some(100), None)
+            .expect_err("a zero-byte file is damaged, not an empty store");
+
+        assert_storage_error_naming_path(err, &store_path, &json_path);
+        assert_eq!(fs::read(&json_path).unwrap(), b"");
+        assert_eq!(dir_entries(&store_dir), vec!["knowledge.json"]);
+    }
+
+    #[test]
+    fn knowledge_directory_at_file_path_errors_and_is_left_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let json_path = store_dir.join("knowledge.json");
+        fs::create_dir_all(&json_path).unwrap();
+        let store_path = store_dir.to_string_lossy().to_string();
+
+        let err = KnowledgeStore::new(&store_path, Some(100), None)
+            .expect_err("a directory in place of the store file must fail");
+
+        assert_storage_error_naming_path(err, &store_path, &json_path);
+        assert!(json_path.is_dir(), "the damaged path must be left in place");
+        assert_eq!(dir_entries(&store_dir), vec!["knowledge.json"]);
+    }
+
+    #[test]
+    fn knowledge_missing_file_is_still_an_empty_store() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("missing").to_string_lossy().to_string();
+
+        let store = KnowledgeStore::new(&store_path, Some(100), None)
+            .expect("a missing file is an empty store");
+
+        assert_eq!(store.entry_count(), 0);
+        assert!(!tmp.path().join("missing").join("knowledge.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn knowledge_dangling_symlink_errors_and_is_left_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        fs::create_dir_all(&store_dir).unwrap();
+        let json_path = store_dir.join("knowledge.json");
+        let missing_target = tmp.path().join("missing-target.json");
+        symlink(&missing_target, &json_path).unwrap();
+        let store_path = store_dir.to_string_lossy().to_string();
+
+        let err = KnowledgeStore::new(&store_path, Some(100), None)
+            .expect_err("a dangling symlink must not load as an empty store");
+
+        assert_storage_error_naming_path(err, &store_path, &json_path);
+        assert!(fs::symlink_metadata(&json_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&json_path).unwrap(), missing_target);
+        assert!(!missing_target.exists());
     }
 }

@@ -402,7 +402,7 @@ async fn inspect_mastery_surfaces_aggregator_and_knowledge() {
     // baseline novice entry.
     let kdir = tempfile::tempdir().unwrap();
     let kpath = kdir.path().join("knowledge.json");
-    let mut ks = KnowledgeStore::new(kpath.to_str().unwrap(), Some(100), None);
+    let mut ks = KnowledgeStore::new(kpath.to_str().unwrap(), Some(100), None).unwrap();
     ks.learn_direct_categorized(
         "SWARM-MASTERY specialist:planner project:forge-playground level:novice score:50 clean:1 regress:0 total:1 last_task:T1",
         "mastery-planner-forge-playground",

@@ -15,7 +15,7 @@ fn knowledge_persists_across_restarts() {
 
     // Session 1: learn facts
     {
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store
             .learn_direct("FORGE is a language for oracle-augmented computation")
             .unwrap();
@@ -30,7 +30,7 @@ fn knowledge_persists_across_restarts() {
 
     // Session 2: reload and verify
     {
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         assert_eq!(store.entry_count(), 3);
 
         let result = store.recall("FORGE language", 1000);
@@ -53,7 +53,7 @@ fn recall_respects_token_budget() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(1000), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(1000), None).unwrap();
 
     // Insert many entries with the search term
     for i in 0..50 {
@@ -84,7 +84,7 @@ fn max_entries_evicts_lru() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(5), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(5), None).unwrap();
 
     // Fill to capacity
     store.learn_direct("alpha fact").unwrap();
@@ -123,7 +123,7 @@ fn learn_from_document_creates_entries() {
     )
     .unwrap();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     let count = store
         .learn_from_document(doc_path.to_str().unwrap())
         .expect("document ingestion should succeed");
@@ -144,7 +144,7 @@ fn learn_from_missing_document_returns_error() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     let result = store.learn_from_document("/nonexistent/path/doc.md");
 
     match result {
@@ -164,7 +164,7 @@ fn empty_store_recall_returns_zero_confidence() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     let result = store.recall("anything", 1000);
 
     assert_eq!(result.confidence, 0.0);
@@ -177,7 +177,7 @@ fn interaction_learning_tracks_source() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     store
         .learn_from_interaction("How do I search GPUs?", "Use vastai search offers", 0.85)
         .unwrap();
@@ -196,7 +196,7 @@ fn categorized_learn_and_export_by_category() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     store
         .learn_direct_categorized("FORGE uses indentation for blocks", "SYNTAX")
@@ -233,7 +233,7 @@ fn export_above_confidence_filters_correctly() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     store.learn_direct("high confidence fact").unwrap(); // confidence 1.0
     store.learn_from_interaction("Q?", "A", 0.9).unwrap();
@@ -255,7 +255,7 @@ fn export_filtered_with_custom_predicate() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     store
         .learn_direct_categorized("Rust fact", "SYNTAX")
@@ -277,7 +277,7 @@ fn category_persists_across_restarts() {
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
     {
-        let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store
             .learn_direct_categorized("persistent categorized fact", "AGENTS")
             .unwrap();
@@ -285,7 +285,7 @@ fn category_persists_across_restarts() {
     }
 
     // Reload
-    let store = KnowledgeStore::new(&store_path, Some(100), None);
+    let store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     let agents = store.export_by_category("AGENTS");
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].content, "persistent categorized fact");
@@ -297,7 +297,7 @@ fn uncategorized_entries_excluded_from_category_export() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     store.learn_direct("no category").unwrap();
     store
@@ -319,7 +319,7 @@ fn learn_from_interaction_with_category() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("knowledge").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     store
         .learn_from_interaction("What is FORGE?", "A language for agents", 0.9)
@@ -353,7 +353,7 @@ fn learn_from_document_with_category() {
     )
     .unwrap();
 
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     let count = store
         .learn_from_document_categorized(doc_path.to_str().unwrap(), "DOCS")
@@ -379,13 +379,15 @@ fn two_project_ids_isolated() {
 
     // Each repo's entry uses a unique keyword the other repo never sees.
     {
-        let mut store_a = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None);
+        let mut store_a =
+            KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None).unwrap();
         store_a
             .learn_direct("ALPHATOKEN exclusively belongs to repo-a's history")
             .unwrap();
     }
     {
-        let mut store_b = KnowledgeStore::new_scoped(&root, Some("repo-b"), Some(100), None);
+        let mut store_b =
+            KnowledgeStore::new_scoped(&root, Some("repo-b"), Some(100), None).unwrap();
         store_b
             .learn_direct("BETATOKEN exclusively belongs to repo-b's history")
             .unwrap();
@@ -394,7 +396,7 @@ fn two_project_ids_isolated() {
     // Reopen each scope. A recall for the OTHER repo's exclusive token must
     // return zero confidence — neither path-isolation nor the recall filter
     // should let the foreign entry through.
-    let mut store_a = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None);
+    let mut store_a = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None).unwrap();
     assert!(
         store_a.recall("ALPHATOKEN", 1000).confidence > 0.0,
         "repo-a should recall its own ALPHATOKEN entry"
@@ -405,7 +407,7 @@ fn two_project_ids_isolated() {
         "repo-a must not see repo-b's BETATOKEN entry"
     );
 
-    let mut store_b = KnowledgeStore::new_scoped(&root, Some("repo-b"), Some(100), None);
+    let mut store_b = KnowledgeStore::new_scoped(&root, Some("repo-b"), Some(100), None).unwrap();
     assert!(
         store_b.recall("BETATOKEN", 1000).confidence > 0.0,
         "repo-b should recall its own BETATOKEN entry"
@@ -425,7 +427,8 @@ fn scoped_store_writes_to_project_subdirectory() {
     let root = tmp.path().join("ks").to_string_lossy().to_string();
 
     {
-        let mut store = KnowledgeStore::new_scoped(&root, Some("ncmlabs-forge"), Some(100), None);
+        let mut store =
+            KnowledgeStore::new_scoped(&root, Some("ncmlabs-forge"), Some(100), None).unwrap();
         store.learn_direct("scoped persistence check").unwrap();
     }
 
@@ -452,7 +455,7 @@ fn none_project_id_uses_legacy_layout() {
     let root = tmp.path().join("ks").to_string_lossy().to_string();
 
     {
-        let mut store = KnowledgeStore::new(&root, Some(100), None);
+        let mut store = KnowledgeStore::new(&root, Some(100), None).unwrap();
         store.learn_direct("legacy layout check").unwrap();
     }
 
@@ -476,7 +479,7 @@ fn recall_filters_entries_with_mismatched_project_id() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("ks").to_string_lossy().to_string();
 
-    let mut store = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None);
+    let mut store = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None).unwrap();
     store.learn_direct("NATIVEAKEY belongs to repo-a").unwrap();
 
     // Inject an entry tagged for a different project via merge_imported,
@@ -585,4 +588,202 @@ agent dyn_agent
             .is_some(),
         "project_id with member-access expr must parse and populate KnowledgeDecl::project_id"
     );
+}
+
+fn mock_registry() -> std::sync::Arc<forge::llm::registry::ProviderRegistry> {
+    let mock = forge::llm::providers::mock::MockProvider::new("mock").with_default("mock response");
+    let mut registry = forge::llm::registry::ProviderRegistry::new("mock");
+    registry.register("mock", std::sync::Arc::new(mock));
+    std::sync::Arc::new(registry)
+}
+
+fn assert_storage_naming_path(err: forge::runtime::executor::RuntimeError, store_path: &str) {
+    match err {
+        forge::runtime::executor::RuntimeError::Storage { key, message } => {
+            assert_eq!(key, store_path);
+            assert!(
+                message.contains(store_path) && message.contains("knowledge.json"),
+                "error must name the store and file path '{store_path}', got: {message}"
+            );
+        }
+        other => panic!("expected Storage error, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn damaged_store_blocks_direct_dispatch_repeatably() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+    let source = format!(
+        r#"
+agent keeper
+  knowledge store: "{store_arg}"
+  on ping
+    say "HANDLER-RAN"
+    give "pong"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+
+    let agent = forge::runtime::agent::AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        None,
+        program,
+        None,
+        None,
+        None,
+    );
+
+    let first = agent
+        .dispatch("ping", std::collections::HashMap::new())
+        .await
+        .expect_err("first dispatch must fail on a damaged store");
+    let second = agent
+        .dispatch("ping", std::collections::HashMap::new())
+        .await
+        .expect_err("second dispatch must fail the same way");
+
+    assert_storage_naming_path(first, &store_arg);
+    assert_storage_naming_path(second, &store_arg);
+    assert!(
+        agent.outputs().is_empty(),
+        "handler must not run: {:?}",
+        agent.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+}
+
+#[tokio::test]
+async fn damaged_store_blocks_pool_worker_handler() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+    let source = format!(
+        r#"
+agent Worker
+  knowledge store: "{store_arg}"
+  on work
+    say "HANDLER-RAN"
+
+pool workers
+  workers: Worker * 2
+  strategy: all
+
+fn main
+  result = workers.send("work", "x")
+  say "pool done"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let executor = forge::runtime::executor::TaskExecutor::new(program, mock_registry(), None)
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("pool worker with a damaged store must fail");
+
+    assert_storage_naming_path(err, &store_arg);
+    assert!(
+        !executor
+            .outputs()
+            .iter()
+            .any(|line| line.contains("HANDLER-RAN")),
+        "pool handler must not run: {:?}",
+        executor.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+}
+
+#[tokio::test]
+async fn damaged_memory_and_store_dispatch_reports_store_error() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+
+    let storage = std::sync::Arc::new(
+        forge::runtime::storage::ForgeStorage::open(&tmp.path().join("store.redb"))
+            .expect("open storage"),
+    );
+    storage
+        .store("agent:keeper:memory", "{ not memory json")
+        .expect("seed corrupt memory");
+
+    let source = format!(
+        r#"
+agent keeper
+  memory persistent
+    note: Text
+  knowledge store: "{store_arg}"
+  on ping
+    say "HANDLER-RAN"
+    give "pong"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+
+    let agent = forge::runtime::agent::AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        None,
+        program,
+        Some(storage),
+        None,
+        None,
+    );
+
+    for _ in 0..2 {
+        let err = agent
+            .dispatch("ping", std::collections::HashMap::new())
+            .await
+            .expect_err("direct dispatch must fail with the damaged store error");
+        match err {
+            forge::runtime::executor::RuntimeError::Storage { key, message } => {
+                assert_eq!(key, store_arg);
+                assert!(
+                    message.contains(&store_arg) && message.contains("knowledge.json"),
+                    "dispatch must report the store error, got: {message}"
+                );
+            }
+            other => panic!("expected knowledge store Storage error, got: {other:?}"),
+        }
+    }
+    assert!(
+        agent.outputs().is_empty(),
+        "handler must not run: {:?}",
+        agent.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
 }

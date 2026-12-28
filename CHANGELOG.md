@@ -329,6 +329,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A damaged knowledge store file is now an error instead of an empty store
+  (#707): a `knowledge.json` that exists but cannot be read or parsed
+  (including a zero-byte file, a directory in its place, or a dangling
+  symlink) fails startup naming the file path and cause, leaves the file
+  untouched, and exits non-zero for `forge run`, `send`, `export`, `import`
+  and the store `forge serve` opens at startup; a missing file is still an
+  empty store.
 - A failed knowledge store write is now an error instead of silent data loss
   (#589): `learn` and `forge import` report the store path and OS error and exit
   non-zero, a failed learn does not poison a retry, and `recall` still returns

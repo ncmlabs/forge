@@ -1146,7 +1146,7 @@ async fn main() -> anyhow::Result<()> {{
             config.project_id.as_deref(),
             config.max_entries,
             config.retention_days,
-        );
+        )?;
         let shared_ks = std::sync::Arc::new(std::sync::Mutex::new(knowledge_store));
         executor = executor.with_shared_knowledge_store_arc(shared_ks);
     }}
