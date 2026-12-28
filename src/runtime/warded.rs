@@ -17,7 +17,8 @@ use serde::Serialize;
 use tokio::sync::RwLock;
 
 use crate::runtime::agent::{AgentProcess, AgentSignal};
-use crate::runtime::event_bus::{EventBus, SharedEventBus};
+use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
@@ -61,6 +62,14 @@ pub struct ManagedAgent {
     pub blueprint: AgentBlueprint,
     pub handle: JoinHandle<Result<(), RuntimeError>>,
     pub instance_id: Uuid,
+}
+
+/// One admitted replacement to announce once the action's spawns are done (#703).
+struct RestartRecord {
+    agent_name: String,
+    identity: AgentIdentity,
+    cause: &'static str,
+    retry_count: u64,
 }
 
 // ── WardedRuntime ───────────────────────────────────────────────────────────
@@ -351,6 +360,173 @@ impl WardedRuntime {
         self.start.elapsed().as_millis() as u64
     }
 
+    /// Build one reserved warden event payload (#703). Every field of the
+    /// schema is present with a deterministic value (`""` / `0` / `false` when
+    /// unknown).
+    fn warden_event_payload(
+        &self,
+        name: &str,
+        mut fields: HashMap<String, Value>,
+    ) -> Option<EventPayload> {
+        let schema = reserved_event_fields(name)?;
+        for (field, type_name) in schema {
+            fields
+                .entry((*field).to_string())
+                .or_insert_with(|| match type_name {
+                    TypeName::Number => Value::Number(0.0),
+                    TypeName::Bool => Value::Bool(false),
+                    _ => Value::Text(String::new()),
+                });
+        }
+        let fields = fields
+            .into_iter()
+            .map(|(name, value)| (name, ConfidentValue::deterministic(value)))
+            .collect();
+        Some(EventPayload {
+            event_name: name.to_string(),
+            args: Vec::new(),
+            source_agent: format!("warden:{}", self.warden.decl.name.node),
+            fields,
+        })
+    }
+
+    /// Publish one reserved warden event (#703). Never awaits delivery and
+    /// never fails; a stopped run publishes nothing.
+    async fn publish_warden_event(&self, name: &str, fields: HashMap<String, Value>) {
+        let Some(payload) = self.warden_event_payload(name, fields) else {
+            return;
+        };
+        let bus = self.event_bus.read().await;
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            return;
+        }
+        bus.publish(&payload);
+    }
+
+    fn warden_event_identity(
+        &self,
+        agent_name: &str,
+        identity: Option<&AgentIdentity>,
+    ) -> HashMap<String, Value> {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "warden_name".to_string(),
+            Value::Text(self.warden.decl.name.node.clone()),
+        );
+        fields.insert(
+            "agent_name".to_string(),
+            Value::Text(agent_name.to_string()),
+        );
+        if let Some(identity) = identity {
+            fields.insert(
+                "instance_id".to_string(),
+                Value::Text(identity.instance_id.to_string()),
+            );
+            fields.insert(
+                "attempt".to_string(),
+                Value::Number(identity.attempt as f64),
+            );
+        }
+        fields
+    }
+
+    async fn publish_restarts(&self, restarts: &[RestartRecord]) {
+        for restart in restarts {
+            let mut fields =
+                self.warden_event_identity(&restart.agent_name, Some(&restart.identity));
+            fields.insert(
+                "previous_instance_id".to_string(),
+                Value::Text(
+                    restart
+                        .identity
+                        .previous_instance_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                ),
+            );
+            fields.insert("cause".to_string(), Value::Text(restart.cause.to_string()));
+            fields.insert(
+                "retry_count".to_string(),
+                Value::Number(restart.retry_count as f64),
+            );
+            self.publish_warden_event("WardenRestarted", fields).await;
+        }
+    }
+
+    fn escalation_fields(
+        &self,
+        action: &WardAction,
+        identity: Option<&AgentIdentity>,
+        terminal: bool,
+    ) -> HashMap<String, Value> {
+        let mut fields = self.warden_event_identity(&action.agent_name, identity);
+        fields.insert(
+            "cause".to_string(),
+            Value::Text(action.failure_type.as_str().to_string()),
+        );
+        fields.insert(
+            "retry_count".to_string(),
+            Value::Number(action.retry_count as f64),
+        );
+        fields.insert("terminal".to_string(), Value::Bool(terminal));
+        fields
+    }
+
+    async fn publish_escalation(
+        &self,
+        action: &WardAction,
+        identity: Option<&AgentIdentity>,
+        terminal: bool,
+    ) {
+        let fields = self.escalation_fields(action, identity, terminal);
+        self.publish_warden_event("WardenEscalated", fields).await;
+    }
+
+    /// Best-effort terminal escalation (#703): wait once, bounded, for the bus
+    /// write guard; under that guard unsubscribe the failing instance, skip
+    /// publishing if the run is stopped, then publish before the terminal stop.
+    /// A guarded-out terminal event must never hold the stop.
+    async fn publish_terminal_escalation(
+        &mut self,
+        action: &WardAction,
+        identity: Option<&AgentIdentity>,
+    ) {
+        let Some(payload) = self.warden_event_payload(
+            "WardenEscalated",
+            self.escalation_fields(action, identity, true),
+        ) else {
+            return;
+        };
+        let instance_id = identity
+            .as_ref()
+            .map(|identity| identity.instance_id)
+            .or_else(|| {
+                self.agents
+                    .get(&action.agent_name)
+                    .map(|agent| agent.instance_id)
+            });
+        let bus = self.event_bus.clone();
+        let Ok(mut bus_guard) = tokio::time::timeout(TERMINAL_EVENT_BUS_LIMIT, bus.write()).await
+        else {
+            return;
+        };
+        if let Some(instance_id) = instance_id {
+            bus_guard.unsubscribe_instance(&instance_id);
+        }
+        if self
+            .run_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_stopped())
+        {
+            return;
+        }
+        bus_guard.publish(&payload);
+    }
+
     /// Spawn all managed agents as tokio tasks.
     pub async fn spawn_all(&mut self) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.blueprints.keys().cloned().collect();
@@ -379,7 +555,7 @@ impl WardedRuntime {
     /// (#680) — a Restart/Replace/Nudge/Downgrade subject and each scope
     /// sibling advance their own lineage independently of `RetryTracker`,
     /// which counts failures per type.
-    async fn spawn_one(&mut self, name: &str) -> Result<(), RuntimeError> {
+    async fn spawn_one(&mut self, name: &str) -> Result<AgentIdentity, RuntimeError> {
         let blueprint = self.blueprints.get(name).ok_or_else(|| {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
@@ -457,7 +633,7 @@ impl WardedRuntime {
             };
             drop(bus_guard);
             drop(registry);
-            self.lineage.insert(name.to_string(), identity);
+            self.lineage.insert(name.to_string(), identity.clone());
             self.agents.insert(
                 name.to_string(),
                 ManagedAgent {
@@ -466,7 +642,7 @@ impl WardedRuntime {
                     instance_id,
                 },
             );
-            return Ok(());
+            return Ok(identity);
         }
 
         // Lock order: instance registry, then event bus (no path takes them in
@@ -483,7 +659,7 @@ impl WardedRuntime {
 
         let handle = tokio::spawn(async move { process.run().await });
 
-        self.lineage.insert(name.to_string(), identity);
+        self.lineage.insert(name.to_string(), identity.clone());
         self.agents.insert(
             name.to_string(),
             ManagedAgent {
@@ -493,7 +669,7 @@ impl WardedRuntime {
             },
         );
 
-        Ok(())
+        Ok(identity)
     }
 
     /// Stop one agent: forget its registry entry and bus subscriptions before
@@ -853,10 +1029,10 @@ impl WardedRuntime {
 
         if let Some(action) = action {
             if action.failure_type == FailureType::Budget {
-                return self.terminal_budget(&agent_name).await;
+                return self.terminal_budget(action).await;
             }
             if self.warden.circuit_breaker_tripped(now) {
-                return self.retry_limit_exceeded(&agent_name, now).await;
+                return self.retry_limit_exceeded(action, now).await;
             }
             self.execute_action(action).await?;
         }
@@ -868,17 +1044,21 @@ impl WardedRuntime {
     /// with the existing bounded stop, keep the degraded snapshot, and return
     /// the typed budget error. No restart or downgrade runs against an
     /// exhausted shared run budget.
-    async fn terminal_budget(&mut self, agent_name: &str) -> Result<(), RuntimeError> {
+    async fn terminal_budget(&mut self, action: WardAction) -> Result<(), RuntimeError> {
+        let agent_name = action.agent_name.clone();
         eprintln!(
             "[warden] BUDGET EXHAUSTED: warden '{}' terminal escalation for agent '{}'",
             self.warden.decl.name.node, agent_name,
         );
+        let identity = self.lineage.get(&agent_name).cloned();
+        self.publish_terminal_escalation(&action, identity.as_ref())
+            .await;
         let names: Vec<String> = self.agents.keys().cloned().collect();
         self.stop_agents_terminal(&names, "budget").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
-        self.degraded_agents.insert(agent_name.to_string());
+        self.degraded_agents.insert(agent_name);
         self.trace_supervision_tree();
         self.update_shared_snapshot().await;
 
@@ -907,20 +1087,24 @@ impl WardedRuntime {
     /// group, keep the tripped snapshot, and return the retry-limit error.
     async fn retry_limit_exceeded(
         &mut self,
-        agent_name: &str,
+        action: WardAction,
         now_ms: u64,
     ) -> Result<(), RuntimeError> {
+        let agent_name = action.agent_name.clone();
         eprintln!(
             "[warden] CIRCUIT BREAKER: warden '{}' tripped — terminal escalation for agent '{}'",
             self.warden.decl.name.node, agent_name,
         );
         self.terminal_circuit_breaker = true;
+        let identity = self.lineage.get(&agent_name).cloned();
+        self.publish_terminal_escalation(&action, identity.as_ref())
+            .await;
         let names: Vec<String> = self.agents.keys().cloned().collect();
         self.stop_agents_terminal(&names, "retry-limit").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
-        self.degraded_agents.insert(agent_name.to_string());
+        self.degraded_agents.insert(agent_name.clone());
         self.trace_supervision_tree();
         self.update_shared_snapshot().await;
 
@@ -937,7 +1121,7 @@ impl WardedRuntime {
         };
         Err(RuntimeError::RetryLimitExceeded {
             warden: self.warden.decl.name.node.clone(),
-            agent: agent_name.to_string(),
+            agent: agent_name,
             retries,
             window,
         })
@@ -953,19 +1137,33 @@ impl WardedRuntime {
             | WardResponse::Restart
             | WardResponse::Replace => {
                 // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
+                let mut restarts = Vec::new();
                 self.stop_agent(&agent_name).await;
                 if self.blueprints.contains_key(&agent_name) {
-                    if let Err(err) = self.spawn_one(&agent_name).await {
-                        if self.is_stop_refusal(&err) {
-                            return Ok(());
-                        }
-                        return Err(err);
+                    match self.spawn_one(&agent_name).await {
+                        Ok(identity) => restarts.push(RestartRecord {
+                            agent_name: agent_name.clone(),
+                            identity,
+                            cause: action.failure_type.as_str(),
+                            retry_count: action.retry_count,
+                        }),
+                        Err(err) if self.is_stop_refusal(&err) => return Ok(()),
+                        Err(err) => return Err(err),
                     }
                 }
+                if let Err(err) = self
+                    .apply_scope(action.scope, &agent_name, &mut restarts)
+                    .await
+                {
+                    self.publish_restarts(&restarts).await;
+                    return Err(err);
+                }
+                self.publish_restarts(&restarts).await;
             }
             WardResponse::Escalate => {
                 // Graceful degradation: stop the agent but continue running.
                 // The wiki serves deterministic endpoints while the agent is degraded.
+                let identity = self.lineage.get(&agent_name).cloned();
                 self.stop_agent(&agent_name).await;
                 self.degraded_agents.insert(agent_name.clone());
 
@@ -975,13 +1173,12 @@ impl WardedRuntime {
                     action.warden_name, agent_name, action.failure_type, action.retry_count
                 );
 
+                self.publish_escalation(&action, identity.as_ref(), false)
+                    .await;
                 self.trace_supervision_tree();
                 return Ok(()); // Continue running — do not crash the runtime
             }
         }
-
-        // Apply scope to other agents
-        self.apply_scope(action.scope, &agent_name).await?;
 
         Ok(())
     }
@@ -1016,24 +1213,30 @@ impl WardedRuntime {
         &mut self,
         scope: WardScope,
         failing_agent: &str,
+        restarts: &mut Vec<RestartRecord>,
     ) -> Result<(), RuntimeError> {
         match scope {
             WardScope::This => { /* already handled the failing agent */ }
             WardScope::Downstream | WardScope::All => {
                 // v1: downstream treated as all
-                let other_names: Vec<String> = self
+                let mut other_names: Vec<String> = self
                     .agents
                     .keys()
                     .filter(|n| n.as_str() != failing_agent)
                     .cloned()
                     .collect();
+                other_names.sort();
                 self.stop_agents(&other_names).await;
                 for name in other_names {
-                    if let Err(err) = self.spawn_one(&name).await {
-                        if self.is_stop_refusal(&err) {
-                            return Ok(());
-                        }
-                        return Err(err);
+                    match self.spawn_one(&name).await {
+                        Ok(identity) => restarts.push(RestartRecord {
+                            agent_name: name,
+                            identity,
+                            cause: "scope",
+                            retry_count: 0,
+                        }),
+                        Err(err) if self.is_stop_refusal(&err) => return Ok(()),
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -1075,6 +1278,10 @@ async fn poll_agents(
 /// call (`file.read` on stalled storage) cannot be cancelled, and the warden
 /// must not stop supervising every other agent for it.
 const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
+
+/// A bus guard is only held across synchronous code, but the terminal stop must
+/// never depend on it.
+const TERMINAL_EVENT_BUS_LIMIT: Duration = Duration::from_millis(100);
 
 /// Wait up to `limit` for an aborted task to finish. `true` when it ended in
 /// time, `false` when it did not — the caller carries on either way.

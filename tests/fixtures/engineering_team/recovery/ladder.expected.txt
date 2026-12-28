@@ -1,5 +1,4 @@
 dispatch=1
-failed=1
+restarted agent=worker cause=crash retry_count=1
 dispatch=2
-failed=2
-stop=second_failure_seen
+escalated agent=worker cause=crash retry_count=2 terminal=false

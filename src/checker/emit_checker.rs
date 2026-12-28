@@ -10,20 +10,146 @@
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
 
+const RESERVED_HELP: &str =
+    "the runtime publishes this event; subscribe to it, or declare another event name";
+
 /// How to place an emit that works (#532). Verified against a `system` run:
 /// the system subscribes every agent before any `on start` runs (#545), so a
 /// start handler's emit reaches the whole system — it starts a chain.
 const HELP: &str = "emit from an agent's `on` handler or from an endpoint; an `on start` handler starts a chain when the program runs";
 
-/// Run the emit checker over the program: `emit` in `fn main` is E165.
+/// Run the emit checker over the program: `emit` in `fn main` is E165,
+/// reserved warden event declarations/emits are E166, and handlers for those
+/// events must match their schema (E167).
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for item in &program.items {
-        if let TopLevel::FnMain(main) = &item.node {
-            check_stmts(&main.body, file, &mut diagnostics);
+        match &item.node {
+            TopLevel::FnMain(main) => check_stmts(&main.body, file, &mut diagnostics),
+            TopLevel::Event(event) => {
+                if let Some(diag) = reserved_event_diagnostic(&event.name, file) {
+                    diagnostics.push(diag);
+                }
+            }
+            TopLevel::Agent(agent) => {
+                for handler in &agent.handlers {
+                    check_handler_schema(&handler.node, file, &mut diagnostics);
+                }
+            }
+            _ => {}
         }
     }
     diagnostics
+}
+
+/// E166 — a reserved warden event name, whether declared or emitted.
+/// `name` is the event-name token, so the caret lands on the offending name.
+pub fn reserved_event_diagnostic(name: &Spanned<String>, file: &str) -> Option<Diagnostic> {
+    reserved_event_fields(&name.node)?;
+    Some(
+        Diagnostic::error(
+            "E166",
+            file,
+            format!(
+                "`{}` is a reserved warden event published by the runtime",
+                name.node
+            ),
+            name.span.start..name.span.end,
+            "reserved event name",
+        )
+        .with_help(RESERVED_HELP),
+    )
+}
+
+fn type_label(type_name: &TypeName) -> String {
+    match type_name {
+        TypeName::Text => "Text".to_string(),
+        TypeName::Number => "Number".to_string(),
+        TypeName::Bool => "Bool".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn schema_help(schema: &[(&str, TypeName)]) -> String {
+    let fields = schema
+        .iter()
+        .map(|(name, type_name)| format!("{name}: {}", type_label(type_name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("valid fields: {fields}")
+}
+
+/// E167 — a handler for a reserved warden event must use a subset of the
+/// event schema's fields with exact types and no repeated names. A return type
+/// annotation is allowed.
+fn check_handler_schema(handler: &OnHandler, file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(schema) = reserved_event_fields(&handler.event.node) else {
+        return;
+    };
+    let help = schema_help(schema);
+    let event = &handler.event.node;
+
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for param in &handler.params {
+        let span = param.span.start..param.span.end;
+        let expected = schema
+            .iter()
+            .find(|(name, _)| *name == param.node.name.as_str());
+        match expected {
+            None => diagnostics.push(
+                Diagnostic::error(
+                    "E167",
+                    file,
+                    format!(
+                        "handler `on {event}` parameter `{}` is not a field of the event schema; expected one of: {}",
+                        param.node.name,
+                        schema
+                            .iter()
+                            .map(|(name, ty)| format!("{name}: {}", type_label(ty)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    span.clone(),
+                    "unknown parameter",
+                )
+                .with_help(help.clone()),
+            ),
+            Some((_, expected_type)) => {
+                let expected_label = type_label(expected_type);
+                if param.node.type_name.node != *expected_type {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "E167",
+                            file,
+                            format!(
+                                "handler `on {event}` parameter `{}` has type {} but the event schema requires {expected_label}",
+                                param.node.name,
+                                type_label(&param.node.type_name.node)
+                            ),
+                            span.clone(),
+                            "wrong parameter type",
+                        )
+                        .with_help(help.clone()),
+                    );
+                }
+                if !seen.insert(param.node.name.as_str()) {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "E167",
+                            file,
+                            format!(
+                                "handler `on {event}` repeats parameter `{}`; the schema field `{}` has type {expected_label}",
+                                param.node.name, param.node.name
+                            ),
+                            span,
+                            "duplicate parameter",
+                        )
+                        .with_help(help.clone()),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
@@ -34,7 +160,11 @@ fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagno
 
 fn check_stmt(stmt: &Spanned<Stmt>, file: &str, diagnostics: &mut Vec<Diagnostic>) {
     match &stmt.node {
-        Stmt::Emit(event, _) => diagnostics.push(emit_in_main(event, file)),
+        Stmt::Emit(event, _) => {
+            if reserved_event_fields(&event.node).is_none() {
+                diagnostics.push(emit_in_main(event, file));
+            }
+        }
         // A session's `-> emit` hook runs on the executor that created the
         // session — in `fn main`, the bus-less one. The statement slots that
         // can hold a session expression.
@@ -93,7 +223,9 @@ fn check_session_hooks(expr: &Spanned<Expr>, file: &str, diagnostics: &mut Vec<D
         .into_iter()
         .flatten()
     {
-        diagnostics.push(emit_in_main(&hook.node.event, file));
+        if reserved_event_fields(&hook.node.event.node).is_none() {
+            diagnostics.push(emit_in_main(&hook.node.event, file));
+        }
     }
 }
 
@@ -241,5 +373,136 @@ mod tests {
         for (name, src) in cases {
             assert_eq!(codes(src), Vec::<&str>::new(), "{name}: {src}");
         }
+    }
+
+    // ── E166 — reserved warden event names ─────────────────────────
+
+    #[test]
+    fn declaring_a_reserved_warden_event_is_e166() {
+        let src = "event WardenRestarted\n  warden_name: Text\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "E166");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+        assert_eq!(
+            ds[0].help.as_deref(),
+            Some(
+                "the runtime publishes this event; subscribe to it, or declare another event name"
+            )
+        );
+    }
+
+    #[test]
+    fn reserved_emit_in_main_is_e166_not_e165() {
+        let src = "fn main\n  emit WardenRestarted(warden_name: \"x\")\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            crate::checker::check_all(&program, "test.forge")
+        };
+        let codes: Vec<&str> = ds.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["E166"], "{ds:?}");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+    }
+
+    // ── E167 — reserved event handler schema ───────────────────────
+
+    #[test]
+    fn reserved_handler_rejects_unknown_parameter() {
+        let src = "agent a\n  on WardenRestarted(bogus: Text)\n    say \"x\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "E167");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "bogus: Text");
+        assert!(ds[0].message.contains("bogus"), "{:?}", ds[0].message);
+        assert!(
+            ds[0].help.as_deref().unwrap().contains("warden_name: Text"),
+            "{:?}",
+            ds[0].help
+        );
+    }
+
+    #[test]
+    fn reserved_handler_rejects_wrong_parameter_type() {
+        let src = "agent a\n  on WardenEscalated(attempt: Text)\n    say \"x\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "E167");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "attempt: Text");
+        assert!(ds[0].message.contains("attempt"), "{:?}", ds[0].message);
+        assert!(ds[0].message.contains("Number"), "{:?}", ds[0].message);
+        assert!(
+            ds[0].help.as_deref().unwrap().contains("terminal: Bool"),
+            "{:?}",
+            ds[0].help
+        );
+    }
+
+    #[test]
+    fn reserved_handler_rejects_duplicate_parameter() {
+        let src =
+            "agent a\n  on WardenRestarted(warden_name: Text, warden_name: Text)\n    say \"x\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "E167");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "warden_name: Text");
+        assert!(ds[0].message.contains("repeats"), "{:?}", ds[0].message);
+        assert!(ds[0].message.contains("warden_name"), "{:?}", ds[0].message);
+        assert!(ds[0].message.contains("Text"), "{:?}", ds[0].message);
+    }
+
+    #[test]
+    fn reserved_handlers_accept_return_types() {
+        let src = "agent a\n  on WardenRestarted(warden_name: Text): Text\n    say \"x\"\n\nagent b\n  on WardenEscalated(terminal: Bool): Bool\n    say \"y\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = check(&program, "test.forge");
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn reserved_handler_accepts_full_field_list() {
+        let src = "agent a\n  on WardenRestarted(warden_name: Text, agent_name: Text, instance_id: Text, previous_instance_id: Text, attempt: Number, cause: Text, retry_count: Number)\n    say \"x\"\n";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        });
+    }
+
+    #[test]
+    fn reserved_handler_accepts_subset_in_another_order() {
+        let src =
+            "agent a\n  on WardenEscalated(terminal: Bool, warden_name: Text)\n    say \"x\"\n";
+        assert_eq!(codes(src), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn reserved_handler_accepts_no_parameters() {
+        let src = "agent a\n  on WardenEscalated\n    say \"x\"\n";
+        assert_eq!(codes(src), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn ordinary_event_and_handler_are_not_flagged() {
+        let src = "event Kickoff\n  topic: Text\n\nagent a\n  on Kickoff(topic: Text, arbitrary: Number)\n    say \"x\"\n";
+        assert_eq!(codes(src), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn subscribing_to_reserved_event_without_declaration_is_accepted() {
+        let src = "agent a\n  subscribe WardenRestarted\n  on start\n    say \"x\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = crate::checker::check_all(&program, "test.forge");
+        assert!(ds.is_empty(), "{ds:?}");
     }
 }
