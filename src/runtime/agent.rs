@@ -13,7 +13,7 @@ use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
-use crate::runtime::knowledge_store::{KnowledgeStore, SharedKnowledgeStore};
+use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
 use crate::runtime::task_owner::{spawn_refused, RunOwner};
@@ -627,37 +627,7 @@ impl AgentProcess {
             if let Some(shared) = shared_knowledge_store {
                 Some(shared)
             } else if let Some(kd) = decl.knowledge.as_ref() {
-                let store_path = match &kd.node.store_path.node {
-                    Expr::Template(parts) => {
-                        // Extract plain text from template (no interpolation at init time)
-                        parts
-                            .iter()
-                            .filter_map(|p| match &p.node {
-                                TemplatePart::Text(t) => Some(t.as_str()),
-                                _ => None,
-                            })
-                            .collect::<String>()
-                    }
-                    _ => ".forge-knowledge/default".to_string(),
-                };
-                // Per-repo scope (#359 / T8.4): only resolve at agent-init time
-                // if the expression is a literal Text. Templates that reference
-                // memory.* (the T8.5 use case) yield None here and will be
-                // resolved per-event once T8.5 lands.
-                let project_id: Option<String> =
-                    kd.node.project_id.as_ref().and_then(|p| match &p.node {
-                        Expr::Template(parts) => {
-                            let mut out = String::new();
-                            for tp in parts {
-                                match &tp.node {
-                                    TemplatePart::Text(t) => out.push_str(t),
-                                    _ => return None,
-                                }
-                            }
-                            Some(out)
-                        }
-                        _ => None,
-                    });
+                let (store_path, project_id) = resolve_store_config(&kd.node);
                 let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
                 let retention_days = kd.node.retention.as_ref().map(|r| {
                     let dur = &r.node;

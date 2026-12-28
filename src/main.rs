@@ -976,27 +976,19 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
 
             // Load knowledge entries if "knowledge" layer requested
             let knowledge = if layer_set.contains(&"knowledge") {
-                if let Some(ref k) = agent_decl.knowledge {
-                    let store_path = match &k.node.store_path.node {
-                        Expr::Template(parts) => {
-                            let mut s = String::new();
-                            for p in parts {
-                                if let TemplatePart::Text(t) = &p.node {
-                                    s.push_str(t);
-                                }
-                            }
-                            s
-                        }
-                        _ => String::new(),
-                    };
-                    if !store_path.is_empty() {
-                        let store = KnowledgeStore::new(&store_path, None, None)?;
+                match agent_decl.knowledge.as_ref() {
+                    Some(k) => {
+                        let (store_path, project_id) =
+                            forge::runtime::knowledge_store::resolve_store_config(&k.node);
+                        let store = KnowledgeStore::new_scoped(
+                            &store_path,
+                            project_id.as_deref(),
+                            None,
+                            None,
+                        )?;
                         store.export_entries()
-                    } else {
-                        vec![]
                     }
-                } else {
-                    vec![]
+                    None => vec![],
                 }
             } else {
                 vec![]
