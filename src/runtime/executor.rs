@@ -2090,6 +2090,45 @@ impl TaskExecutor {
                         }
                     }
 
+                    // Refuse a filtered spawn that resolves to the spawning
+                    // agent's own live store before evaluating the alias, the
+                    // live state claim or any spawn option (plan decision 4):
+                    // transfer would merge the parent's entries back into its
+                    // own store, and a refused spawn must have no side effects.
+                    // Only the spawning agent's store counts; a spawn from an
+                    // endpoint or `fn main` has no parent store and stays
+                    // allowed.
+                    if spawn
+                        .options
+                        .iter()
+                        .any(|opt| matches!(&opt.node, SpawnOption::KnowledgeFilter(_)))
+                    {
+                        if let Some(kd) = agent_decl.knowledge.as_ref() {
+                            let parent_ks = self.agent_context.as_ref().and_then(|ctx| {
+                                let ctx = ctx.lock().unwrap();
+                                ctx.knowledge_store.clone()
+                            });
+                            let same_store = match parent_ks {
+                                Some(ks) => {
+                                    let store = ks.lock().unwrap();
+                                    store.is_same_store(&kd.node)
+                                }
+                                None => false,
+                            };
+                            if same_store {
+                                let (store_path, _) =
+                                    crate::runtime::knowledge_store::resolve_store_config(&kd.node);
+                                return Err(RuntimeError::Storage {
+                                    key: store_path.clone(),
+                                    message: format!(
+                                        "spawn of '{}' with `with knowledge where` is refused: child and parent share knowledge store '{}'; drop `with knowledge where` (the child already sees every entry) or give the child its own store",
+                                        agent_decl.name.node, store_path
+                                    ),
+                                });
+                            }
+                        }
+                    }
+
                     // Identity (#601): state is keyed by declaration name, so a
                     // second live instance of a declaration that declares
                     // memory/states (or already has stored state) is rejected
@@ -2126,45 +2165,6 @@ impl TaskExecutor {
                     };
 
                     // 3. Process spawn options
-                    // A filtered spawn transfers entries by exporting from the
-                    // parent and merging into the child. When both resolve to
-                    // the same store, that would merge the parent's entries
-                    // back into its own store, so refuse before any option or
-                    // worktree exists (plan decision 4).
-                    if spawn
-                        .options
-                        .iter()
-                        .any(|opt| matches!(&opt.node, SpawnOption::KnowledgeFilter(_)))
-                    {
-                        if let Some(kd) = agent_decl.knowledge.as_ref() {
-                            let parent_ks = self
-                                .agent_context
-                                .as_ref()
-                                .and_then(|ctx| {
-                                    let ctx = ctx.lock().unwrap();
-                                    ctx.knowledge_store.clone()
-                                })
-                                .or_else(|| self.knowledge_store.clone());
-                            let same_store = match parent_ks {
-                                Some(ks) => {
-                                    let store = ks.lock().unwrap();
-                                    store.is_same_store(&kd.node)
-                                }
-                                None => false,
-                            };
-                            if same_store {
-                                let (store_path, _) =
-                                    crate::runtime::knowledge_store::resolve_store_config(&kd.node);
-                                return Err(RuntimeError::Storage {
-                                    key: store_path.clone(),
-                                    message: format!(
-                                        "spawn of '{}' with `with knowledge where` is refused: child and parent share knowledge store '{}'; drop `with knowledge where` (the child already sees every entry) or give the child its own store",
-                                        agent_decl.name.node, store_path
-                                    ),
-                                });
-                            }
-                        }
-                    }
                     let mut knowledge_category: Option<String> = None;
                     let mut confidence_cap: Option<f32> = None;
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();

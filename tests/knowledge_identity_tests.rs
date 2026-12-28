@@ -484,8 +484,8 @@ agent worker
     c = command ["sh", "-c", "echo $$"]
     if c.success
       learn "POOL-MARKER pid {c.stdout} shared pool fact"
-      r = recall "POOL-MARKER shared pool fact"
-      say "pool-recall {r}"
+      r = recall "POOL-MARKER pid {c.stdout} shared pool fact"
+      say "pool-recall pid={c.stdout} {r}"
     give "ok"
 
 pool workers
@@ -515,10 +515,27 @@ fn main
         3,
         "every worker must recall its entry: {lines:?}"
     );
-    assert!(
-        recalls.iter().any(|line| line.contains("POOL-MARKER")),
-        "pool recall output must carry the learned entry: {recalls:?}"
-    );
+    let mut seen_pids = Vec::new();
+    for line in &recalls {
+        let pid = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|token| token.strip_prefix("pid="))
+            .unwrap_or_else(|| panic!("no worker pid in pool recall line: {line}"));
+        let own_entry = format!("POOL-MARKER pid {pid} shared pool fact");
+        assert!(
+            line.contains(&own_entry),
+            "worker {pid} must recall its own entry {own_entry:?}: {line}"
+        );
+        assert!(
+            disk.iter().any(|entry| entry == &own_entry),
+            "worker {pid}'s own entry {own_entry:?} must be persisted: {disk:?}"
+        );
+        seen_pids.push(pid.to_string());
+    }
+    seen_pids.sort();
+    seen_pids.dedup();
+    assert_eq!(seen_pids.len(), 3, "three distinct workers: {seen_pids:?}");
 }
 
 // ── Filtered spawn to a different store ─────────────────────────────────────
@@ -671,6 +688,65 @@ fn filtered_spawn_to_same_store_is_refused_without_changing_parent_file() {
 }
 
 #[test]
+fn refused_spawn_does_not_evaluate_alias_with_side_effects() {
+    let dir = TempDir::new().unwrap();
+    let store_path = store_dir(dir.path(), "same");
+    seed_store(&store_path, "SAME-BASELINE categorized fact", Some("TASKS"));
+    let json_path = store_json(dir.path(), "same");
+    let before = std::fs::read(&json_path).expect("read baseline store");
+
+    let store = shell_path(&store_path);
+    let source = r#"
+agent child
+  knowledge store: "$STORE"
+  on start
+    say "CHILD-ON-START"
+
+task learn_alias
+  gives Text
+  do
+    learn "ALIAS-SIDE-EFFECT"
+    give "kid"
+
+agent parent
+  knowledge store: "$STORE"
+  on start
+    spawn child as "{learn_alias()}"
+      with knowledge where category == "TASKS"
+
+system refused_alias
+  use
+    p: parent
+"#
+    .replace("$STORE", &store);
+
+    let output = run_program(dir.path(), "same_store_alias.forge", &source);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "same-store filtered spawn must fail; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = parse_json(&output);
+    assert_eq!(doc["status"], "error", "unexpected envelope: {doc}");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("with knowledge where"),
+        "expected the same-store refusal, got: {message}"
+    );
+    let lines = say_lines(&doc);
+    assert!(
+        !lines.iter().any(|line| line.contains("CHILD-ON-START")),
+        "the refused child must not run `on start`: {lines:?}"
+    );
+    assert_eq!(
+        std::fs::read(&json_path).expect("read store after refusal"),
+        before,
+        "the refused spawn must not evaluate the alias (which learns a marker)"
+    );
+}
+
+#[test]
 fn filtered_spawn_to_same_store_with_isolate_leaves_no_worktree_or_branch() {
     let dir = TempDir::new().unwrap();
     let repo = dir.path();
@@ -761,9 +837,20 @@ agent learner
     learn "REALTIME-MARKER learned after startup"
     say "learner-updated"
 
+agent spawned_child
+  knowledge store: "$STORE"
+  on start
+    learn "SPAWNED-CHILD-MARKER endpoint filtered spawn fact"
+    say "spawned-child-started"
+
 endpoint teach() -> Text
   emit Learn(n: 1)
   give "teaching"
+
+endpoint spawn_filtered() -> Text
+  child = spawn spawned_child as "kid"
+      with knowledge where category == "TASKS"
+  give "spawned"
 
 task lookup_answer
   gives Text
@@ -892,5 +979,25 @@ system live
     assert!(
         body.contains("REALTIME-MARKER learned after startup"),
         "endpoint recall is stale; body: {body}"
+    );
+
+    // A spawn from an endpoint has no spawning agent store, so a filtered
+    // spawn onto the endpoint's own store is allowed and transfers nothing.
+    let spawn_response = client
+        .get(format!("{base}/spawn_filtered"))
+        .send()
+        .await
+        .expect("spawn_filtered request");
+    assert_eq!(
+        spawn_response.status(),
+        200,
+        "endpoint filtered spawn must not be refused"
+    );
+    assert_eq!(spawn_response.text().await.unwrap(), "spawned");
+    assert!(
+        contents(&json_path)
+            .iter()
+            .any(|entry| entry.contains("SPAWNED-CHILD-MARKER")),
+        "the endpoint-spawned child must run and learn into the shared store"
     );
 }
