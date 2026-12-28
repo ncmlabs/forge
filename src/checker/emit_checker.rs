@@ -80,8 +80,8 @@ fn schema_help(schema: &[(&str, TypeName)]) -> String {
 }
 
 /// E167 — a handler for a reserved warden event must use a subset of the
-/// event schema's fields with exact types, no repeated names, and no payload
-/// type annotation.
+/// event schema's fields with exact types and no repeated names. A return type
+/// annotation is allowed.
 fn check_handler_schema(handler: &OnHandler, file: &str, diagnostics: &mut Vec<Diagnostic>) {
     let Some(schema) = reserved_event_fields(&handler.event.node) else {
         return;
