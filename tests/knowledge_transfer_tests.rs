@@ -35,7 +35,7 @@ fn export_by_category_with_confidence_cap() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("parent").to_string_lossy().to_string();
 
-    let mut parent = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut parent = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     parent
         .learn_direct_categorized("FORGE tasks use task keyword", "TASKS")
         .unwrap();
@@ -67,7 +67,7 @@ fn export_by_category_with_confidence_cap() {
 
     // Merge into child store
     let child_path = tmp.path().join("child").to_string_lossy().to_string();
-    let mut child = KnowledgeStore::new(&child_path, Some(100), None);
+    let mut child = KnowledgeStore::new(&child_path, Some(100), None).unwrap();
     let added = child.merge_imported(transferred).unwrap();
     assert_eq!(added, 2);
     assert_eq!(child.entry_count(), 2);
@@ -101,7 +101,7 @@ fn merge_preserves_category_and_agent_transfer_source() {
     }
 
     let store_path = tmp.path().join("child").to_string_lossy().to_string();
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     store.merge_imported(entries).unwrap();
 
     // Verify category preserved
@@ -127,7 +127,7 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
 
     // 1. Parent seeds categorized knowledge
     let parent_path = tmp.path().join("parent").to_string_lossy().to_string();
-    let mut parent = KnowledgeStore::new(&parent_path, Some(1000), None);
+    let mut parent = KnowledgeStore::new(&parent_path, Some(1000), None).unwrap();
 
     parent.learn_direct_categorized(
         "FORGE basic task declaration pattern. A task is the primary compute unit. Syntax: task name needs params gives ReturnType do body",
@@ -164,7 +164,7 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
 
     // 4. Merge into child's knowledge store
     let child_path = tmp.path().join("child").to_string_lossy().to_string();
-    let mut child = KnowledgeStore::new(&child_path, Some(1000), None);
+    let mut child = KnowledgeStore::new(&child_path, Some(1000), None).unwrap();
     let added = child.merge_imported(transferred).unwrap();
     assert_eq!(added, 2);
 
@@ -267,7 +267,9 @@ fn main
 
     // The transfer is written to the child's declared store during the spawn
     // statement, so the file is complete when `run` returns.
-    Ok(KnowledgeStore::new(&child_path, None, None).export_entries())
+    Ok(KnowledgeStore::new(&child_path, None, None)
+        .unwrap()
+        .export_entries())
 }
 
 async fn assert_only_tasks_transferred(filter: &str) {

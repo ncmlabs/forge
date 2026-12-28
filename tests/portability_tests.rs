@@ -47,7 +47,7 @@ fn export_import_round_trip() {
     let prepared = prepare_imported_entries(&loaded, 0.7);
 
     let store_path = tmp.path().join("imported").to_string_lossy().to_string();
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     let added = store.merge_imported(prepared).unwrap();
 
     assert_eq!(added, 2);
@@ -75,7 +75,7 @@ fn confidence_capping_works() {
 fn multi_import_merges_correctly() {
     let tmp = TempDir::new().unwrap();
     let store_path = tmp.path().join("merged").to_string_lossy().to_string();
-    let mut store = KnowledgeStore::new(&store_path, Some(100), None);
+    let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
     let schema_a = AgentSchema {
         fields: vec![],
