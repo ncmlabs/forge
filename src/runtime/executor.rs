@@ -2221,6 +2221,9 @@ impl TaskExecutor {
                     }
 
                     // 4. Create the child agent process.
+                    let child_project_id = agent_decl.knowledge.as_ref().and_then(|kd| {
+                        crate::runtime::knowledge_store::resolve_store_config(&kd.node).1
+                    });
                     let mut child_process = crate::runtime::agent::AgentProcess::new(
                         agent_decl,
                         states_decl.as_ref(),
@@ -2272,6 +2275,7 @@ impl TaskExecutor {
                         let cap = confidence_cap.unwrap_or(1.0);
                         for entry in &mut transferred_entries {
                             entry.confidence = entry.confidence.min(cap);
+                            entry.project_id = child_project_id.clone();
                             entry.source =
                                 crate::runtime::knowledge_store::KnowledgeSource::AgentTransfer {
                                     source_agent: self
