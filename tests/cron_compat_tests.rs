@@ -362,6 +362,9 @@ fn invalid_cron_expressions_are_rejected_by_check_and_runtime() {
         ("month out of range", "0 0 * 13 *"),
         ("weekday out of range", "0 0 * * 8"),
         ("nonsense", "not a cron"),
+        // Accepted by croner 3; not standard cron. Write `5-59/5` instead.
+        ("step on a single minute", "5/5 * * * *"),
+        ("step on a single hour", "0 9/2 * * *"),
     ] {
         assert_rejected(label, expr, from);
     }
