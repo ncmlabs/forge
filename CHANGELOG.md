@@ -335,8 +335,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target unscoped with `project_id: null`. Imported entries no longer keep the
   package's `project_id`; the source agent stays recorded in each entry's
   source, and `merge_imported` still preserves the original tag for #359. The
-  `--json` envelope adds `project_id`, and an empty, absolute or `.`/`..`/
-  empty-component id is rejected before anything is read or written.
+  `--json` envelope adds `project_id`, and the success line names the scope
+  when one is given. `/` is the only separator for `--project-id`: empty, `.`
+  and `..` components and any `\`, `:`, `{`, `}`, `"`, whitespace or control
+  character are rejected before anything is read or written. Import never
+  evicts existing entries from the target store, even at the default
+  10,000-entry cap.
 - `forge export` now opens the same scoped knowledge store the agent uses
   (#710): a literal `project_id` is honored so entries come from
   `{store}/<project_id>/knowledge.json`, non-literal project ids and templated

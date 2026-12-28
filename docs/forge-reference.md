@@ -3122,10 +3122,13 @@ A knowledge store with `project_id: "<id>"` persists and recalls under
 `forge import <pkg> --into <store> [--project-id <id>]` opens `<store>` unscoped
 by default, or `<store>/<id>/` with `--project-id`, and tags every imported
 entry with that scope regardless of the package's original `project_id` (the
-source agent stays recorded in each entry's source). `--project-id` must be a
-relative scope with normal path components (`repo-a` or `owner/name`); an empty
-id, an absolute path, or a `.`/`..`/empty component is rejected before anything
-is read or written.
+source agent stays recorded in each entry's source). Import adds entries
+without evicting existing entries from the target store, even when it already
+holds the default 10,000-entry cap. For `--project-id`, `/` is the only
+separator: each component must be non-empty and neither `.` nor `..`, and the id
+must not contain `\`, `:`, `{`, `}`, `"`, whitespace or control characters.
+`repo-a`, `owner/name` and `my-repo_1.x/name` are valid; any other id is
+rejected before anything is read or written.
 
 ```forge
 task answer_from_memory

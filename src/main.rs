@@ -1046,9 +1046,12 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
         } => {
             if let Some(id) = &project_id {
                 let invalid_component = id
-                    .split(['/', '\\'])
+                    .split('/')
                     .any(|part| part.is_empty() || part == "." || part == "..");
-                if id.is_empty() || Path::new(id).is_absolute() || invalid_component {
+                let forbidden_char = id.chars().any(|c| {
+                    matches!(c, '\\' | ':' | '{' | '}' | '"') || c.is_whitespace() || c.is_control()
+                });
+                if invalid_component || forbidden_char {
                     anyhow::bail!(
                         "invalid --project-id '{}': expected a relative scope such as 'repo-a' or 'owner/name'",
                         id
@@ -1066,11 +1069,21 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
             for entry in &mut entries {
                 entry.project_id = project_id.clone();
             }
-            let mut store = KnowledgeStore::new_scoped(&into, project_id.as_deref(), None, None)?;
+            // Import must never evict existing entries; `None` would apply the
+            // default 10,000-entry cap and `merge_imported` would evict to fit.
+            let mut store =
+                KnowledgeStore::new_scoped(&into, project_id.as_deref(), Some(usize::MAX), None)?;
             let count = store.merge_imported(entries)?;
 
+            let message = match &project_id {
+                Some(id) => format!(
+                    "imported {} entries into {} for project '{}'",
+                    count, into, id
+                ),
+                None => format!("imported {} entries into {}", count, into),
+            };
             if !out.json {
-                println!("imported {} entries into {}", count, into);
+                println!("{message}");
             }
             out.done(&forge::cli_output::Envelope::success(
                 "import",
@@ -1081,7 +1094,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                     "confidence_cap": confidence_cap,
                     "project_id": project_id,
                 }),
-                format!("imported {} entries into {}", count, into),
+                message,
             ));
         }
         Command::Inspect { package } => {

@@ -1676,6 +1676,60 @@ fn import_with_owner_name_project_id_scopes_entries_for_recall() {
 }
 
 #[test]
+fn import_accepts_scope_with_normal_punctuation_and_recalls_it() {
+    let dir = temp_dir("import-normal-scope");
+    let source_store = dir.join("source");
+    let target_store = dir.join("shared");
+    let scope = "my-repo_1.x/name";
+    let fact = "IMPORTED-FACT-714-NORMAL-SCOPE";
+    let program = seed_knowledge(&dir, "seed-scoped", &source_store, Some("repo-a"), fact);
+    let pkg = export_agent_package(&dir, &program, "scoped-pkg");
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+        "--project-id",
+        scope,
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(doc["data"]["imported"], 1);
+    assert_eq!(doc["data"]["project_id"], scope);
+
+    let recalled = recall_knowledge(
+        &dir,
+        "recall-normal-scope",
+        &target_store,
+        Some(scope),
+        fact,
+    );
+    assert!(
+        recalled.iter().any(|line| line.contains(fact)),
+        "{scope} must recall the imported entry: {recalled:?}"
+    );
+
+    let human_store = dir.join("human");
+    let human = forge(&[
+        "import",
+        pkg.to_str().unwrap(),
+        "--into",
+        human_store.to_str().unwrap(),
+        "--project-id",
+        scope,
+    ]);
+    assert_exit(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains(&format!("for project '{scope}'")),
+        "human success line must name the scope: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn import_rejects_invalid_project_ids_before_writing() {
     let dir = temp_dir("import-invalid-project-id");
     let source_store = dir.join("source");
@@ -1688,18 +1742,25 @@ fn import_rejects_invalid_project_ids_before_writing() {
     );
     let pkg = export_agent_package(&dir, &program, "scoped-pkg");
     let abs_scope = dir.join("absolute-scope");
+    let abs_arg = abs_scope.to_string_lossy().to_string();
 
-    let cases: [(&str, std::path::PathBuf, Option<std::path::PathBuf>); 3] = [
-        ("../x", dir.join("target-dotdot"), Some(dir.join("x"))),
-        (
-            abs_scope.to_str().unwrap(),
-            dir.join("target-abs"),
-            Some(abs_scope.clone()),
-        ),
-        ("", dir.join("target-empty"), None),
+    let cases: Vec<(String, Option<std::path::PathBuf>)> = vec![
+        ("../x".to_string(), Some(dir.join("x"))),
+        (abs_arg, Some(abs_scope)),
+        (String::new(), None),
+        ("C:repo".to_string(), None),
+        ("C:/repo".to_string(), None),
+        ("a\\b".to_string(), None),
+        ("..\\x".to_string(), Some(dir.join("x"))),
+        ("a ".to_string(), None),
+        (" ".to_string(), None),
+        ("a{b}".to_string(), None),
+        ("a\"b".to_string(), None),
+        ("a\nb".to_string(), None),
     ];
 
-    for (project_id, into, forbidden) in cases {
+    for (index, (project_id, forbidden)) in cases.into_iter().enumerate() {
+        let into = dir.join(format!("target-{index}"));
         let imported = forge(&[
             "import",
             "--json",
@@ -1707,7 +1768,7 @@ fn import_rejects_invalid_project_ids_before_writing() {
             "--into",
             into.to_str().unwrap(),
             "--project-id",
-            project_id,
+            &project_id,
         ]);
         assert_exit(&imported, 1);
         let doc = parse_stdout(&imported);
@@ -1755,6 +1816,65 @@ fn import_rejects_invalid_project_ids_before_writing() {
         "project id validation must run before reading the package: {doc}"
     );
     assert!(!into.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_keeps_existing_entries_beyond_the_default_cap() {
+    let dir = temp_dir("import-preserves-cap");
+    let source_store = dir.join("source");
+    let target_store = dir.join("target");
+    let fact = "IMPORTED-FACT-714-OVER-CAP";
+    let program = seed_knowledge(&dir, "seed-unscoped", &source_store, None, fact);
+    let pkg = export_agent_package(&dir, &program, "unscoped-pkg");
+
+    let timestamp = "2024-01-01T00:00:00Z";
+    let seed_entries: Vec<serde_json::Value> = (0..10_000)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("seed-{i}"),
+                "content": format!("SEEDED-CONTENT-{i} baseline entry"),
+                "source": "Direct",
+                "confidence": 0.9,
+                "created_at": timestamp,
+                "last_accessed": timestamp,
+                "access_count": 1,
+                "success_associations": 0,
+            })
+        })
+        .collect();
+    let target_json = target_store.join("knowledge.json");
+    std::fs::create_dir_all(&target_store).unwrap();
+    std::fs::write(&target_json, serde_json::to_string(&seed_entries).unwrap()).unwrap();
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(doc["data"]["imported"], 1);
+
+    let saved: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&target_json).unwrap()).unwrap();
+    assert_eq!(saved.len(), 10_001, "import must keep every existing entry");
+    let ids: std::collections::HashSet<&str> = saved
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    for i in 0..10_000 {
+        let id = format!("seed-{i}");
+        assert!(ids.contains(id.as_str()), "import evicted {id}");
+    }
+    assert!(
+        saved
+            .iter()
+            .any(|entry| entry["content"].as_str() == Some(fact)),
+        "import must add the new entry"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
