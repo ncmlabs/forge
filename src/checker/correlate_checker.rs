@@ -361,9 +361,9 @@ fn check_agent(
                 span_start: correlate.event_type.span.start,
                 span_end: correlate.event_type.span.end,
             });
+            continue;
         }
         match events.get(event_name) {
-            None if reserved => {}
             None => {
                 errors.push(CheckError::CorrelateUnknownEvent {
                     agent: agent_name.clone(),
@@ -469,7 +469,7 @@ mod tests {
     fn undeclared_reserved_correlate_reports_only_e166() {
         for name in ["WardenRestarted", "WardenEscalated"] {
             let src = format!(
-                "agent a\n  memory persistent\n    warden_name: Text\n  correlate on {name}.warden_name\n    mode: wake\n    emit: Next\n  on start\n    say \"hi\"\n"
+                "agent a\n  correlate on {name}.warden_name\n    mode: wake\n  on start\n    say \"hi\"\n"
             );
             let program = parse(&src).expect("parse failed");
             let ds = crate::checker::check_all(&program, "test.forge");
