@@ -5,6 +5,7 @@
 
 use std::process::{Command, Output};
 
+use forge::portability::{build_package, load_package};
 use forge::runtime::knowledge_store::KnowledgeStore;
 
 fn forge(args: &[&str]) -> Output {
@@ -1549,6 +1550,20 @@ fn export_agent_package(
     pkg
 }
 
+fn duplicate_package_entry(pkg: &std::path::Path, out: &std::path::Path) {
+    let loaded = load_package(&std::fs::read_to_string(pkg).unwrap()).unwrap();
+    let mut knowledge = loaded.knowledge.clone();
+    knowledge.push(knowledge[0].clone());
+    let rebuilt = build_package(
+        &loaded.metadata.agent_name,
+        &loaded.metadata.agent_id,
+        loaded.metadata.description.clone(),
+        loaded.schema.clone(),
+        knowledge,
+    );
+    std::fs::write(out, serde_json::to_string_pretty(&rebuilt).unwrap()).unwrap();
+}
+
 #[test]
 fn import_without_project_id_into_unscoped_store_is_recallable() {
     let dir = temp_dir("import-scoped-to-unscoped");
@@ -1903,6 +1918,147 @@ fn import_unscoped_package_into_unscoped_store_is_unchanged() {
     assert!(
         recalled.iter().any(|line| line.contains(fact)),
         "unscoped agent must recall an unscoped import: {recalled:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_package_with_duplicate_content_reports_and_stores_one_entry() {
+    let dir = temp_dir("import-duplicate-content");
+    let source_store = dir.join("source");
+    let target_store = dir.join("target");
+    let fact = "IMPORTED-FACT-717-DUPLICATE";
+    let program = seed_knowledge(&dir, "seed-duplicate", &source_store, None, fact);
+    let pkg = export_agent_package(&dir, &program, "duplicate-pkg");
+    let duplicate_pkg = dir.join("duplicate.forgepkg.json");
+    duplicate_package_entry(&pkg, &duplicate_pkg);
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        duplicate_pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(
+        doc["data"]["imported"], 1,
+        "duplicate content in one package must report one imported entry: {doc}"
+    );
+
+    let target_json = target_store.join("knowledge.json");
+    let stored: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&target_json).unwrap()).unwrap();
+    assert_eq!(
+        stored.len(),
+        1,
+        "duplicate content in one package must be stored once: {stored:?}"
+    );
+    assert_eq!(stored[0]["content"], fact);
+
+    let recalled = recall_knowledge(&dir, "recall-duplicate", &target_store, None, fact);
+    assert!(
+        recalled.iter().any(|line| line.contains(fact)),
+        "target must recall the single imported entry: {recalled:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_adds_content_held_under_another_project_id_and_recall_finds_it() {
+    let dir = temp_dir("import-other-project-id");
+    let source_store = dir.join("source");
+    let target_store = dir.join("target");
+    let fact = "IMPORTED-FACT-717-OTHER-SCOPE";
+    let program = seed_knowledge(
+        &dir,
+        "seed-other-scope",
+        &source_store,
+        Some("repo-a"),
+        fact,
+    );
+    let pkg = export_agent_package(&dir, &program, "other-scope-pkg");
+
+    seed_knowledge(
+        &dir,
+        "seed-target-scope",
+        &target_store,
+        Some("repo-b"),
+        fact,
+    );
+    let target_json = target_store.join("repo-b").join("knowledge.json");
+    let mut stored: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&target_json).unwrap()).unwrap();
+    stored[0]["project_id"] = serde_json::json!("old-scope");
+    std::fs::write(&target_json, serde_json::to_string_pretty(&stored).unwrap()).unwrap();
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+        "--project-id",
+        "repo-b",
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(
+        doc["data"]["imported"], 1,
+        "content held only under another project_id must not block the import: {doc}"
+    );
+
+    let recalled = recall_knowledge(&dir, "recall-repo-b", &target_store, Some("repo-b"), fact);
+    assert!(
+        recalled.iter().any(|line| line.contains(fact)),
+        "repo-b must recall the imported entry: {recalled:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn importing_the_same_package_twice_adds_nothing_the_second_time() {
+    let dir = temp_dir("import-same-package-twice");
+    let source_store = dir.join("source");
+    let target_store = dir.join("target");
+    let fact = "IMPORTED-FACT-717-TWICE";
+    let program = seed_knowledge(&dir, "seed-twice", &source_store, None, fact);
+    let pkg = export_agent_package(&dir, &program, "twice-pkg");
+    let import = |expected: usize| {
+        let imported = forge(&[
+            "import",
+            "--json",
+            pkg.to_str().unwrap(),
+            "--into",
+            target_store.to_str().unwrap(),
+            "--project-id",
+            "repo-b",
+        ]);
+        assert_exit(&imported, 0);
+        let doc = parse_stdout(&imported);
+        assert_eq!(
+            doc["data"]["imported"], expected,
+            "unexpected import count: {doc}"
+        );
+    };
+
+    import(1);
+    import(0);
+
+    let stored: Vec<serde_json::Value> = serde_json::from_str(
+        &std::fs::read_to_string(target_store.join("repo-b").join("knowledge.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored.len(),
+        1,
+        "second import must not add a duplicate: {stored:?}"
+    );
+    let recalled = recall_knowledge(&dir, "recall-twice", &target_store, Some("repo-b"), fact);
+    assert!(
+        recalled.iter().any(|line| line.contains(fact)),
+        "repo-b must still recall the imported entry: {recalled:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

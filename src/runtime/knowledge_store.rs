@@ -968,13 +968,17 @@ impl KnowledgeStore {
     }
 
     pub fn merge_imported(&mut self, entries: Vec<KnowledgeEntry>) -> Result<usize, RuntimeError> {
-        let existing_contents: std::collections::HashSet<String> =
-            self.entries.iter().map(|e| e.content.clone()).collect();
+        let mut existing: std::collections::HashSet<(String, Option<String>)> = self
+            .entries
+            .iter()
+            .map(|e| (e.content.clone(), e.project_id.clone()))
+            .collect();
         let previous_entries = self.entries.clone();
 
         let mut added = 0;
         for entry in entries {
-            if existing_contents.contains(&entry.content) {
+            let key = (entry.content.clone(), entry.project_id.clone());
+            if !existing.insert(key) {
                 continue;
             }
             // Evict LRU if at capacity
