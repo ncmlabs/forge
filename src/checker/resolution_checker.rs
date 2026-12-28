@@ -435,6 +435,11 @@ impl Index {
                 if let Some(dir) = &c.working_dir {
                     self.expr(dir, file, diagnostics);
                 }
+                if let Some(env) = &c.env {
+                    for entry in env {
+                        self.expr(&entry.node.value, file, diagnostics);
+                    }
+                }
             }
             Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
                 for arg in args {
@@ -1366,5 +1371,27 @@ fn main
     fn resolution_flags_each_reserved_session_hook() {
         let src = "agent a\n  on start\n    result = session \"helper\" agent \"x\" prompt \"hi\" on progress -> emit WardenRestarted(warden_name: \"a\") on complete -> emit WardenEscalated(attempt: 1)\n    say result\n";
         assert_eq!(codes(src), vec!["E166", "E166"], "{:?}", diags(src));
+    }
+
+    // ── E166/E160 — command env values are walked ──────────────────
+
+    #[test]
+    fn resolution_flags_reserved_session_hook_in_command_env() {
+        let src = "agent a\n  on start\n    result = command \"echo\" env { X: [session \"helper\" agent \"x\" prompt \"hi\" on complete -> emit WardenRestarted(warden_name: \"a\")] }\n    say result\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E166"], "{ds:?}");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "WardenRestarted");
+    }
+
+    #[test]
+    fn resolution_flags_undeclared_call_in_command_env() {
+        let src = "fn main\n  result = command \"echo\" env { X: judge(\"a\") }\n  say result\n";
+        assert_eq!(codes(src), vec!["E160"], "{:?}", diags(src));
+    }
+
+    #[test]
+    fn resolution_leaves_ordinary_command_env_clean() {
+        let src = "fn main\n  result = command \"echo\" env { X: \"ok\" }\n  say result\n";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
     }
 }

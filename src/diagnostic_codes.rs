@@ -1617,7 +1617,7 @@ agent supervisor
     CodeInfo {
         code: "E167",
         title: "invalid reserved event handler",
-        explain: r#"A handler for a reserved warden event may take only fields from that event's schema, each with its exact type and no repeated name. A subset, in any order, is allowed, and so is no parameter list. A `payload_type` annotation is not allowed.
+        explain: r#"A handler for a reserved warden event may take only fields from that event's schema, each with its exact type and no repeated name. A subset, in any order, is allowed, and so is no parameter list.
 
 Wrong:
 agent supervisor

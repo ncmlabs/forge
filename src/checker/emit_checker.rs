@@ -89,19 +89,6 @@ fn check_handler_schema(handler: &OnHandler, file: &str, diagnostics: &mut Vec<D
     let help = schema_help(schema);
     let event = &handler.event.node;
 
-    if let Some(payload_type) = &handler.payload_type {
-        diagnostics.push(
-            Diagnostic::error(
-                "E167",
-                file,
-                format!("handler `on {event}` cannot declare a payload type; the event schema fixes its fields"),
-                payload_type.span.start..payload_type.span.end,
-                "`payload_type` is not allowed on a reserved event handler",
-            )
-            .with_help(help.clone()),
-        );
-    }
-
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for param in &handler.params {
         let span = param.span.start..param.span.end;
@@ -476,21 +463,11 @@ mod tests {
     }
 
     #[test]
-    fn reserved_handler_rejects_payload_type() {
-        let src = "agent a\n  on WardenRestarted: Payload\n    say \"x\"\n";
-        let ds = {
-            let program = parse(src).expect("parse failed");
-            check(&program, "test.forge")
-        };
-        assert_eq!(ds.len(), 1, "{ds:?}");
-        assert_eq!(ds[0].code, "E167");
-        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "Payload");
-        assert!(ds[0].message.contains("payload"), "{:?}", ds[0].message);
-        assert!(
-            ds[0].help.as_deref().unwrap().contains("warden_name: Text"),
-            "{:?}",
-            ds[0].help
-        );
+    fn reserved_handlers_accept_return_types() {
+        let src = "agent a\n  on WardenRestarted(warden_name: Text): Text\n    say \"x\"\n\nagent b\n  on WardenEscalated(terminal: Bool): Bool\n    say \"y\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = check(&program, "test.forge");
+        assert!(ds.is_empty(), "{ds:?}");
     }
 
     #[test]
