@@ -1101,6 +1101,20 @@ async fn main() -> anyhow::Result<()> {{
         std::process::exit(if any_unhealthy {{ 1 }} else {{ 0 }});
     }}
 
+    // Open every declared knowledge store before anything else at startup can
+    // change state (#721). The first is the endpoint and mastery store (#309).
+    let declared_stores = forge::runtime::knowledge_store::open_server_stores(&program)?;
+    let first_declared_knowledge = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {{
+            forge::ast::TopLevel::Agent(agent) => agent.knowledge.as_ref(),
+            _ => None,
+        }})
+        .map(|knowledge| {{
+            forge::runtime::knowledge_store::resolve_store_config(&knowledge.node)
+        }});
+
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let session_mgr = forge::runtime::session_manager::new_shared_default_session_manager(None);
     let _ = session_mgr.resume_all().await;
@@ -1116,26 +1130,9 @@ async fn main() -> anyhow::Result<()> {{
         ));
     let warden_snapshots: forge::runtime::warded::SharedWardenSnapshots =
         Arc::new(tokio::sync::RwLock::new(Vec::new()));
-    let first_declared_knowledge = executor
-        .program()
-        .items
-        .iter()
-        .find_map(|item| match &item.node {{
-            forge::ast::TopLevel::Agent(agent) => agent.knowledge.as_ref(),
-            _ => None,
-        }})
-        .map(|knowledge| {{
-            forge::runtime::knowledge_store::resolve_store_config(&knowledge.node)
-        }});
-    let knowledge_store_path = first_declared_knowledge.as_ref().map(|(store_path, _)| {{
-        if let Some(rest) = store_path.strip_prefix("~/") {{
-            dirs::home_dir()
-                .map(|home| home.join(rest).to_string_lossy().to_string())
-                .unwrap_or_else(|| store_path.clone())
-        }} else {{
-            store_path.clone()
-        }}
-    }});
+    let knowledge_store_path = first_declared_knowledge
+        .as_ref()
+        .map(|(store_path, _)| store_path.as_str());
     // Unified storage root via [storage] in forge.config.toml (#253);
     // knowledge.store_path preserved as backward-compat fallback.
     let storage_root = forge::runtime::storage::ForgeStorage::resolve_root(
@@ -1159,25 +1156,8 @@ async fn main() -> anyhow::Result<()> {{
         inspect_storage = Some(shared.clone());
         executor = executor.with_storage(shared);
     }}
-    // Open every declared knowledge store before anything listens or any agent
-    // starts (#721). The first is the endpoint and mastery store (#309).
-    let declared_stores =
-        forge::runtime::knowledge_store::open_declared_stores(executor.program())?;
+    // Attach the first declared store as the endpoint and mastery store (#309).
     let executor = if let Some(first_store) = declared_stores.first() {{
-        if declared_stores.len() > 1 {{
-            if let Some((store_path, project_id)) = &first_declared_knowledge {{
-                match project_id {{
-                    Some(project_id) => eprintln!(
-                        "  Endpoint recall and mastery use knowledge store '{{}}' (project_id: '{{}}')",
-                        store_path, project_id
-                    ),
-                    None => eprintln!(
-                        "  Endpoint recall and mastery use knowledge store '{{}}'",
-                        store_path
-                    ),
-                }}
-            }}
-        }}
         executor.with_shared_knowledge_store_arc(first_store.clone())
     }} else {{
         executor
@@ -1283,7 +1263,27 @@ mod tests {
 
         let main_rs = generate_server_main(&source_entries, None);
 
-        assert!(main_rs.contains("forge::runtime::knowledge_store::open_declared_stores("));
+        let open_pos = main_rs
+            .find("forge::runtime::knowledge_store::open_server_stores(")
+            .expect("generated server must open declared stores");
+        let check_pos = main_rs
+            .find("if cli.check")
+            .expect("generated server must keep --check");
+        assert!(check_pos < open_pos, "stores must open after --check");
+        for marker in [
+            "resume_all",
+            "if cli.reset",
+            "build_system_runtime",
+            "ForgeStorage::open(&storage_path)",
+        ] {
+            let pos = main_rs
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing {marker} in generated server"));
+            assert!(
+                open_pos < pos,
+                "stores must open before {marker} in generated server"
+            );
+        }
         assert!(main_rs.contains("forge::runtime::knowledge_store::resolve_store_config("));
         assert!(main_rs.contains("executor.with_shared_knowledge_store_arc(first_store.clone())"));
         assert!(main_rs.contains("ForgeStorage::resolve_root"));

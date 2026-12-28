@@ -258,8 +258,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Declarations that resolve to one knowledge store file with conflicting
   effective `max_entries` (default 10,000) or `retention` (default none), or
   with a different `project_id`, now fail with a storage error instead of
-  adopting one declaration's limits (#721).
-- A knowledge store directory is now created when the agent starts (#721).
+  adopting one declaration's limits; the store directory is created when the
+  store is opened at agent or server start (#716).
 - A filtered spawn (`with knowledge where`) whose child declares the same
   resolved store as its parent is refused before any option or worktree is
   created (#716, #711). The `RuntimeError::Storage` message names the child

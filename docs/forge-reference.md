@@ -3238,8 +3238,8 @@ overwrite each other. Effective `max_entries` (default 10,000) and `retention`
 (default none) must match for declarations on the same resolved file, otherwise
 opening the store fails with a storage error; opening the same file under
 another `project_id` is an error too. The store directory is created when the
-agent starts. While a run holds a store, replacing its directory or file with a
-link is not supported.
+store is opened (agent start or server start). While a run holds a store,
+replacing its directory or file with a link is not supported.
 
 Servers (`forge serve` and generated server binaries) open every declared store
 before listening or starting any agent and refuse to start on a damaged store.

@@ -12,7 +12,7 @@ use forge::portability::{
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::command_manager::CommandManager;
 use forge::runtime::confidence::{ConfidentValue, Value};
-use forge::runtime::knowledge_store::{open_declared_stores, resolve_store_config, KnowledgeStore};
+use forge::runtime::knowledge_store::{open_server_stores, KnowledgeStore};
 
 /// Result of building an executor: (executor, config, skill_sigs, skill_exec).
 type BuildResult = (
@@ -2983,6 +2983,10 @@ async fn serve_program(
         Err(_) => std::process::exit(1),
     };
 
+    // Open every declared knowledge store before anything else at startup can
+    // change state (#721). The first is the endpoint and mastery store (#309).
+    let declared_stores = open_server_stores(executor.program())?;
+
     // Create shared infrastructure for both HTTP server and system runtime (#140).
     // Inject the executor's tracer so agent-originated emits reach SSE (#325):
     // without this, EventBus::publish has no tracer and the agent-handler emit
@@ -3062,34 +3066,8 @@ async fn serve_program(
         executor
     };
 
-    // Open every declared knowledge store before anything listens or any agent
-    // starts (#721). The first is the endpoint and mastery store (#309).
-    let declared_stores = open_declared_stores(executor.program())?;
+    // Attach the first declared store as the endpoint and mastery store (#309).
     let executor = if let Some(first_store) = declared_stores.first() {
-        if declared_stores.len() > 1 {
-            if let Some(knowledge) =
-                executor
-                    .program()
-                    .items
-                    .iter()
-                    .find_map(|item| match &item.node {
-                        TopLevel::Agent(agent) => agent.knowledge.as_ref(),
-                        _ => None,
-                    })
-            {
-                let (store_path, project_id) = resolve_store_config(&knowledge.node);
-                match project_id {
-                    Some(project_id) => eprintln!(
-                        "  Endpoint recall and mastery use knowledge store '{}' (project_id: '{}')",
-                        store_path, project_id
-                    ),
-                    None => eprintln!(
-                        "  Endpoint recall and mastery use knowledge store '{}'",
-                        store_path
-                    ),
-                }
-            }
-        }
         executor.with_shared_knowledge_store_arc(first_store.clone())
     } else {
         executor

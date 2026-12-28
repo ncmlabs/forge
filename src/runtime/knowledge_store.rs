@@ -112,11 +112,20 @@ pub struct KnowledgeStore {
 /// learn and recall operate on the same instance.
 pub type SharedKnowledgeStore = Arc<Mutex<KnowledgeStore>>;
 
-/// Open every agent-declared knowledge store in source order (#721).
-/// Each distinct live instance is returned once (`Arc::ptr_eq`); the first
-/// error is returned as is.
-pub fn open_declared_stores(program: &Program) -> Result<Vec<SharedKnowledgeStore>, RuntimeError> {
+/// Open every agent-declared knowledge store for a server in source order
+/// (#721). Each distinct live instance is returned once (`Arc::ptr_eq`); the
+/// first error is returned as is. With more than one distinct store, prints
+/// one stderr line naming the first, which endpoint recall and mastery use.
+pub fn open_server_stores(program: &Program) -> Result<Vec<SharedKnowledgeStore>, RuntimeError> {
     let mut stores: Vec<SharedKnowledgeStore> = Vec::new();
+    let first_declared = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => agent.knowledge.as_ref(),
+            _ => None,
+        })
+        .map(|knowledge| resolve_store_config(&knowledge.node));
     for item in &program.items {
         let TopLevel::Agent(agent) = &item.node else {
             continue;
@@ -127,6 +136,20 @@ pub fn open_declared_stores(program: &Program) -> Result<Vec<SharedKnowledgeStor
         let store = KnowledgeStore::open_declared(&knowledge.node)?;
         if !stores.iter().any(|existing| Arc::ptr_eq(existing, &store)) {
             stores.push(store);
+        }
+    }
+    if stores.len() > 1 {
+        if let Some((store_path, project_id)) = first_declared {
+            match project_id {
+                Some(project_id) => eprintln!(
+                    "  Endpoint recall and mastery use knowledge store '{}' (project_id: '{}')",
+                    store_path, project_id
+                ),
+                None => eprintln!(
+                    "  Endpoint recall and mastery use knowledge store '{}'",
+                    store_path
+                ),
+            }
         }
     }
     Ok(stores)
@@ -160,8 +183,10 @@ fn declared_json_path(store_path: &str, project_id: Option<&str>) -> PathBuf {
     }
 }
 
-/// Decision 2: canonicalize the longest existing ancestor (the file itself if
-/// it exists), then apply the remaining components lexically. Existing symlinks
+/// Decision 2: walk the absolute path one component at a time. Prefix and root
+/// are pushed, `..` pops, and a normal component is pushed and, if it exists,
+/// replaced by its canonical path. A directory component that is a dangling
+/// link is an error; a dangling file link stays a load error. Existing symlinks
 /// are followed before any remaining `..` is applied, matching the OS.
 fn resolve_shared_json_path(declared_json: &Path) -> std::io::Result<PathBuf> {
     let candidate = declared_json.to_path_buf();
@@ -172,39 +197,34 @@ fn resolve_shared_json_path(declared_json: &Path) -> std::io::Result<PathBuf> {
     };
 
     let components: Vec<Component<'_>> = absolute.components().collect();
-    let mut split = components.len();
-    let mut canonical = None;
-    while split > 0 {
-        let mut prefix = PathBuf::new();
-        for component in &components[..split] {
-            prefix.push(component.as_os_str());
-        }
-        if let Ok(path) = fs::canonicalize(&prefix) {
-            canonical = Some(path);
-            break;
-        }
-        split -= 1;
-    }
-    let mut resolved = canonical.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "knowledge store path has no existing ancestor",
-        )
-    })?;
-    let mut had_parent = false;
-    for component in &components[split..] {
+    let mut resolved = PathBuf::new();
+    for (idx, component) in components.iter().enumerate() {
         match component {
-            Component::Normal(segment) => resolved.push(segment),
-            Component::ParentDir => {
-                had_parent = true;
-                resolved.pop();
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(component.as_os_str());
             }
             Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) => resolved.push(component.as_os_str()),
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(segment) => {
+                resolved.push(segment);
+                match fs::canonicalize(&resolved) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(_) if idx + 1 < components.len() => {
+                        if fs::symlink_metadata(&resolved)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("dangling directory symlink '{}'", resolved.display()),
+                            ));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
         }
-    }
-    if had_parent {
-        return resolve_shared_json_path(&resolved);
     }
     Ok(resolved)
 }
@@ -226,28 +246,6 @@ fn prepare_shared_store_path(resolved: PathBuf) -> PathBuf {
     };
     let candidate = canonical_parent.join(file_name);
     fs::canonicalize(&candidate).unwrap_or(candidate)
-}
-
-fn dangling_symlink_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
-        prefix.push(component.as_os_str());
-        if let Ok(meta) = fs::symlink_metadata(&prefix) {
-            if meta.file_type().is_symlink() && fs::canonicalize(&prefix).is_err() {
-                return Some(prefix);
-            }
-        }
-    }
-    None
-}
-
-fn absolute_declared_store_dir(declared_json: &Path) -> std::io::Result<PathBuf> {
-    let declared_dir = declared_json.parent().unwrap_or_else(|| Path::new(""));
-    if declared_dir.is_relative() {
-        Ok(std::env::current_dir()?.join(declared_dir))
-    } else {
-        Ok(declared_dir.to_path_buf())
-    }
 }
 
 fn retention_days_from_decl(kd: &KnowledgeDecl) -> Option<u64> {
@@ -305,28 +303,6 @@ impl KnowledgeStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registry.retain(|_, weak| weak.strong_count() > 0);
-
-        let declared_dir =
-            absolute_declared_store_dir(&declared_json).map_err(|e| RuntimeError::Storage {
-                key: expanded_store_path.clone(),
-                message: format!(
-                    "failed to resolve knowledge store '{}' at '{}': {}",
-                    expanded_store_path,
-                    declared_json.display(),
-                    e
-                ),
-            })?;
-        if let Some(link) = dangling_symlink_ancestor(&declared_dir) {
-            return Err(RuntimeError::Storage {
-                key: expanded_store_path.clone(),
-                message: format!(
-                    "failed to resolve knowledge store '{}' at '{}': dangling directory symlink '{}'",
-                    expanded_store_path,
-                    declared_json.display(),
-                    link.display()
-                ),
-            });
-        }
 
         let resolved_json =
             resolve_shared_json_path(&declared_json).map_err(|e| RuntimeError::Storage {
@@ -405,12 +381,6 @@ impl KnowledgeStore {
         let (store_path, project_id) = resolve_store_config(kd);
         let declared_json =
             declared_json_path(&expand_store_path(&store_path), project_id.as_deref());
-        let Ok(declared_dir) = absolute_declared_store_dir(&declared_json) else {
-            return false;
-        };
-        if dangling_symlink_ancestor(&declared_dir).is_some() {
-            return false;
-        }
         let self_resolved = match &self.shared_json_path {
             Some(path) => path.clone(),
             None => {
@@ -2085,6 +2055,49 @@ mod tests {
         let entries = through_link.lock().unwrap().export_entries();
         assert!(entries.iter().any(|entry| entry.content == "linked store"));
         assert!(!entries.iter().any(|entry| entry.content == "lexical store"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_open_missing_before_link_or_dangling_component() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let target = tmp.path().join("target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, root.join("link")).unwrap();
+        symlink(tmp.path().join("missing-target"), root.join("dangling")).unwrap();
+
+        let alias_path = root.join("missing/../link/../ks");
+        let real_path = tmp.path().join("ks");
+        let alias_decl = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{}"
+  on ping
+    say "ok"
+"#,
+            alias_path.to_string_lossy().replace('\\', "/")
+        ));
+
+        let via_alias =
+            KnowledgeStore::open_shared(alias_path.to_str().unwrap(), None, None, None).unwrap();
+        let direct =
+            KnowledgeStore::open_shared(real_path.to_str().unwrap(), None, None, None).unwrap();
+        assert!(Arc::ptr_eq(&via_alias, &direct));
+        assert!(via_alias.lock().unwrap().is_same_store(&alias_decl));
+
+        let dangling_path = root.join("missing/../dangling");
+        let err = KnowledgeStore::open_shared(dangling_path.to_str().unwrap(), None, None, None)
+            .expect_err("a dangling directory link after missing/.. must error");
+        assert!(
+            matches!(&err, RuntimeError::Storage { message, .. }
+                if message.contains("dangling directory symlink")),
+            "expected dangling directory symlink Storage error, got: {err:?}"
+        );
+        assert!(!root.join("missing").exists());
     }
 
     #[test]

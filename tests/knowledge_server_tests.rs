@@ -149,11 +149,16 @@ async fn damaged_second_store_exits_nonzero_without_listening() {
     std::fs::create_dir_all(second_json.parent().unwrap()).unwrap();
     std::fs::write(&second_json, b"{not valid json").unwrap();
     let before = std::fs::read(&second_json).unwrap();
+    let content_dir = dir.path().join("content");
+    std::fs::create_dir_all(&content_dir).unwrap();
+    std::fs::write(content_dir.join("hello.md"), "# Hello\n").unwrap();
 
     let source = r#"#! boundary: server
 
 agent first
   knowledge store: "$FIRST"
+  on start
+    say "SYSTEM-START-MARKER must not appear"
   on ping
     say "first"
 
@@ -164,6 +169,10 @@ agent second
 
 endpoint ping() -> Text
   give "pong"
+
+system live
+  use
+    f: first
 "#
     .replace("$FIRST", &first)
     .replace("$SECOND", &second);
@@ -183,6 +192,16 @@ endpoint ping() -> Text
         !stdout.contains("Listening on"),
         "server must not listen on a damaged store: {stdout}"
     );
+    assert!(
+        !stdout.contains("SYSTEM-START-MARKER") && !stderr.contains("SYSTEM-START-MARKER"),
+        "the system agent must not start on a damaged store"
+    );
+    for storage_file in ["server.redb", "store.redb"] {
+        assert!(
+            !dir.path().join(".forge-data").join(storage_file).exists(),
+            "a refused start must not create storage file {storage_file}"
+        );
+    }
     assert_eq!(
         std::fs::read(&second_json).unwrap(),
         before,
