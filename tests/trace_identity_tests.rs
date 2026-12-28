@@ -1376,7 +1376,7 @@ fn main
 "#,
     );
     let embedding: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider);
-    let index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
     let executor = TaskExecutor::new(program, mock_registry(), Some(tracer.clone()))
         .with_embeddings(embedding, index)
         .with_stdout_echo(false);
@@ -1607,7 +1607,7 @@ async fn prompt_skill_input_and_embedded_content_never_appear_in_trace() {
             .with_tracer(Arc::new(tracer.clone())),
     );
     let embedding: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider);
-    let index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
     let source = format!(
         r#"use
   llm.reason

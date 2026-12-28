@@ -16,6 +16,7 @@ pub mod http_server;
 pub mod instance_registry;
 pub mod knowledge_store;
 pub mod memory;
+pub(crate) mod persistence;
 pub mod pool;
 pub mod sandbox;
 pub mod session_adapter;
