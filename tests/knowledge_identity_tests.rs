@@ -24,7 +24,11 @@ fn store_json(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn seed_store(path: &Path, content: &str, category: Option<&str>) {
-    let mut store = KnowledgeStore::new_scoped(&shell_path(path), None, None, None).unwrap();
+    seed_store_scoped(path, None, content, category);
+}
+
+fn seed_store_scoped(path: &Path, project_id: Option<&str>, content: &str, category: Option<&str>) {
+    let mut store = KnowledgeStore::new_scoped(&shell_path(path), project_id, None, None).unwrap();
     match category {
         Some(category) => store.learn_direct_categorized(content, category).unwrap(),
         None => store.learn_direct(content).unwrap(),
@@ -617,6 +621,103 @@ system transfer
         recall.contains("PARENT-TRANSFER categorized fact"),
         "child must recall the transferred entry: {recall}"
     );
+}
+
+fn assert_filtered_spawn_transfers_with_child_scope(
+    parent_project: Option<&str>,
+    child_project: Option<&str>,
+) {
+    let dir = TempDir::new().unwrap();
+    let parent_store = store_dir(dir.path(), "parent");
+    let child_store = store_dir(dir.path(), "child");
+    let content = "TRANSFER-SCOPE categorized fact";
+    seed_store_scoped(&parent_store, parent_project, content, Some("TASKS"));
+
+    let parent_json = parent_project
+        .map(|id| parent_store.join(id).join("knowledge.json"))
+        .unwrap_or_else(|| parent_store.join("knowledge.json"));
+    let before = std::fs::read(&parent_json).expect("read parent baseline");
+
+    let scope_line = |id: Option<&str>| {
+        id.map(|id| format!("    project_id: \"{id}\"\n"))
+            .unwrap_or_default()
+    };
+    let source = r#"
+agent child
+  knowledge store: "$CHILD"
+$CHILD_SCOPE  on start
+    r = recall "TRANSFER-SCOPE categorized fact"
+    say "child-recall {r}"
+
+agent parent
+  knowledge store: "$PARENT"
+$PARENT_SCOPE  on start
+    spawn child as "kid"
+      with knowledge where category == "TASKS"
+
+system transfer
+  use
+    p: parent
+"#
+    .replace("$PARENT_SCOPE", &scope_line(parent_project))
+    .replace("$CHILD_SCOPE", &scope_line(child_project))
+    .replace("$PARENT", &shell_path(&parent_store))
+    .replace("$CHILD", &shell_path(&child_store));
+
+    let (_doc, lines) = run_ok(dir.path(), "scope-transfer.forge", &source);
+    assert_eq!(
+        std::fs::read(&parent_json).expect("read parent after run"),
+        before,
+        "the parent's store file must be unchanged by the filtered transfer"
+    );
+
+    let child_json = child_project
+        .map(|id| child_store.join(id).join("knowledge.json"))
+        .unwrap_or_else(|| child_store.join("knowledge.json"));
+    let child_disk = entries(&child_json);
+    assert_eq!(
+        child_disk.len(),
+        1,
+        "child must hold only the transferred entry: {child_disk:?}"
+    );
+    assert_eq!(child_disk[0]["content"], content);
+    match child_project {
+        Some(id) => assert_eq!(
+            child_disk[0]["project_id"], id,
+            "child's file must tag the transferred entry with its scope"
+        ),
+        None => assert!(
+            child_disk[0]["project_id"].is_null(),
+            "unscoped child's file must hold an unscoped entry: {:?}",
+            child_disk[0]
+        ),
+    }
+
+    let recall = recall_line(&lines, "child-recall ");
+    assert!(
+        recall.contains(content),
+        "child must recall the transferred entry: {recall}"
+    );
+}
+
+#[test]
+fn filtered_spawn_unscoped_parent_unscoped_child_transfers_without_scope() {
+    assert_filtered_spawn_transfers_with_child_scope(None, None);
+}
+
+#[test]
+fn filtered_spawn_unscoped_parent_scoped_child_tags_entries_with_child_scope() {
+    assert_filtered_spawn_transfers_with_child_scope(None, Some("child-scope"));
+}
+
+#[test]
+fn filtered_spawn_scoped_parent_unscoped_child_clears_parent_scope() {
+    assert_filtered_spawn_transfers_with_child_scope(Some("parent-scope"), None);
+}
+
+#[test]
+fn filtered_spawn_scoped_parent_scoped_child_reassigns_entries_to_child_scope() {
+    assert_filtered_spawn_transfers_with_child_scope(Some("parent-scope"), Some("child-scope"));
 }
 
 // ── Filtered spawn to the same store is refused ─────────────────────────────

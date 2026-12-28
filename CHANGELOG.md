@@ -370,6 +370,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Knowledge transferred by a filtered `spawn child ... with knowledge where`
+  now takes the child store's `project_id` (#727): a scoped child receives its
+  transferred entries tagged with its own scope and recalls them, an unscoped
+  child receives unscoped entries, and the parent's store file is unchanged.
+- `KnowledgeStore::merge_imported` now deduplicates by content and `project_id`
+  and records each entry stored during the same call (#717): duplicate content
+  in one package is stored once, content held only under another `project_id`
+  no longer blocks an import, and entries keep the `project_id` they arrive
+  with.
 - Agents that declare the same knowledge store now share one live instance
   (#716): entries both agents learn are all persisted and each agent recalls
   the other's entries instead of the last save erasing them.
