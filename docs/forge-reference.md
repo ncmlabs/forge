@@ -2455,10 +2455,10 @@ ladder is separate and keeps its non-terminal behaviour.
 ### Observing warden actions
 
 Wardens publish two reserved events on the system bus. Subscribe to them and
-handle them with `on` like any other event. A program cannot declare or emit
-either name (`E166`), and a handler may take only that event's fields, with
-their exact types and no repeated name (`E167`); a subset in any order is
-allowed.
+handle them with `on` like any other event. A program cannot declare, emit, or
+correlate on either name (`E166`), and a handler may take only that event's
+fields, with their exact types and no repeated name (`E167`); a subset in any
+order is allowed.
 
 **`WardenRestarted`** — published once per actual replacement, after the
 replacement has subscribed:
@@ -2487,8 +2487,9 @@ publishes `terminal: true`:
 | `retry_count` | `Number` | Failure occurrences for that agent and cause, from 1 |
 | `terminal` | `Bool` | `true` for the event sent just before the run stops |
 
-Every field is always present. When the role or instance is unknown, text
-fields are `""`, numeric fields are `0`, and `terminal` is `false`. `cause` is
+Every field is always present. Only unknown identity fields default:
+`instance_id` and `previous_instance_id` are `""` and `attempt` is `0`.
+`terminal` always says whether this escalation stops the run. `cause` is
 lowercase, matching the policy: `crash`, `stuck`, `timeout`, `hallucination`,
 `contradiction`, `budget`, or `scope` for a sibling restarted only because of
 the policy's scope (a scope restart has `retry_count: 0`).
@@ -2520,8 +2521,9 @@ warden foreman
 Limits:
 
 - **Reserved names.** `WardenRestarted` and `WardenEscalated` are reserved:
-  declaring or emitting either is `E166`, and a handler parameter that is not
-  a schema field, has the wrong type or repeats a field is `E167`.
+  declaring, emitting, or correlating on either is `E166` (warden events do
+  not wake suspended instances), and a handler parameter that is not a schema
+  field, has the wrong type or repeats a field is `E167`.
 - **Best effort.** Each agent's inbox holds 64 events; a publish to a full
   inbox drops the event and traces `event_delivery_failed`. Delivery is not
   durable.

@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per
   actual replacement and `WardenEscalated(warden_name, agent_name, instance_id,
   attempt, cause, retry_count, terminal)` on escalation. Every field is always
-  present; an unknown text field is `""` and an unknown number is `0`.
+  present; only unknown identity fields default (`instance_id` and
+  `previous_instance_id` are `""`, `attempt` is `0`), and `terminal` always
+  says whether the escalation stops the run.
   `cause` is lowercase (`crash`, `stuck`, `timeout`, `hallucination`,
   `contradiction`, `budget`, or `scope` for a sibling restarted only by
   scope, with `retry_count: 0`). Delivery is best effort through the 64-event
@@ -249,11 +251,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `WardenRestarted` and `WardenEscalated` are now reserved event names (#603,
-  #702): declaring or emitting either fails `forge check` with `E166`, and a
-  handler for one must use only schema fields with exact types and no repeated
-  name or fails with `E167`. The runtime publishes both events; programs
-  subscribe to them and handle them with `on`. The schema and limits are in
-  `docs/forge-reference.md` §12 and §17.
+  #702): declaring, emitting, or correlating on either fails `forge check`
+  with `E166`, and a handler for one must use only schema fields with exact
+  types and no repeated name or fails with `E167`. The runtime publishes both
+  events; programs subscribe to them and handle them with `on`. The schema and
+  limits are in `docs/forge-reference.md` §12 and §17.
 - A terminal error now stops the whole run's work inside one 3-second
   deadline; work still inside a blocking call at that deadline is reported on
   stderr as outstanding instead of being presented as stopped (#613).
