@@ -1057,7 +1057,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
 
             let entries = prepare_imported_entries(&pkg, confidence_cap);
             let mut store = KnowledgeStore::new(&into, None, None);
-            let count = store.merge_imported(entries);
+            let count = store.merge_imported(entries)?;
 
             if !out.json {
                 println!("imported {} entries into {}", count, into);

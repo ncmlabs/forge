@@ -1987,9 +1987,9 @@ impl TaskExecutor {
                                 let text = format!("{}", val.value);
                                 let mut ks = ks_arc.lock().unwrap();
                                 if let Some(ref cat) = category {
-                                    ks.learn_direct_categorized(&text, cat);
+                                    ks.learn_direct_categorized(&text, cat)?;
                                 } else {
-                                    ks.learn_direct(&text);
+                                    ks.learn_direct(&text)?;
                                 }
                             }
                             LearnSource::FromInteraction(args) => {
@@ -2017,9 +2017,9 @@ impl TaskExecutor {
                                 if let Some(ref cat) = category {
                                     ks.learn_from_interaction_categorized(
                                         &question, &answer, confidence, cat,
-                                    );
+                                    )?;
                                 } else {
-                                    ks.learn_from_interaction(&question, &answer, confidence);
+                                    ks.learn_from_interaction(&question, &answer, confidence)?;
                                 }
                             }
                             LearnSource::FromDocument(expr) => {
@@ -2027,11 +2027,9 @@ impl TaskExecutor {
                                 let path = format!("{}", val.value);
                                 let mut ks = ks_arc.lock().unwrap();
                                 if let Some(ref cat) = category {
-                                    ks.learn_from_document_categorized(&path, cat)
-                                        .map_err(RuntimeError::Unsupported)?;
+                                    ks.learn_from_document_categorized(&path, cat)?;
                                 } else {
-                                    ks.learn_from_document(&path)
-                                        .map_err(RuntimeError::Unsupported)?;
+                                    ks.learn_from_document(&path)?;
                                 }
                             }
                         }
@@ -2275,7 +2273,7 @@ impl TaskExecutor {
                             let child_ks = child_ctx.lock().unwrap().knowledge_store.clone();
                             if let Some(ref ks_arc) = child_ks {
                                 let mut ks = ks_arc.lock().unwrap();
-                                ks.merge_imported(transferred_entries);
+                                ks.merge_imported(transferred_entries)?;
                             }
                         }
                     }

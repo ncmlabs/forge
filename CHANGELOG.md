@@ -329,6 +329,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A failed knowledge store write is now an error instead of silent data loss
+  (#589): `learn` and `forge import` report the store path and OS error and exit
+  non-zero, a failed learn does not poison a retry, and `recall` still returns
+  text from a read-only store while printing one warning per store instance.
+  Writes go through a temporary file and rename, so a failed write leaves the
+  existing store intact, and a failed write in a `system` stops the run.
 - `forge test` replays a recording whose calls all name the mock provider with
   no provider configuration at all, with or without `--expect`: the fixture
   alone selects the mock provider, so a replay no longer needs `FORGE_MOCK=1`
