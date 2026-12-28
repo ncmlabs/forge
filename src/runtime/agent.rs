@@ -621,56 +621,71 @@ impl AgentProcess {
         let knowledge_store: Option<SharedKnowledgeStore> =
             if let Some(shared) = shared_knowledge_store {
                 Some(shared)
-            } else {
-                decl.knowledge.as_ref().map(|kd| {
-                    let store_path = match &kd.node.store_path.node {
+            } else if let Some(kd) = decl.knowledge.as_ref() {
+                let store_path = match &kd.node.store_path.node {
+                    Expr::Template(parts) => {
+                        // Extract plain text from template (no interpolation at init time)
+                        parts
+                            .iter()
+                            .filter_map(|p| match &p.node {
+                                TemplatePart::Text(t) => Some(t.as_str()),
+                                _ => None,
+                            })
+                            .collect::<String>()
+                    }
+                    _ => ".forge-knowledge/default".to_string(),
+                };
+                // Per-repo scope (#359 / T8.4): only resolve at agent-init time
+                // if the expression is a literal Text. Templates that reference
+                // memory.* (the T8.5 use case) yield None here and will be
+                // resolved per-event once T8.5 lands.
+                let project_id: Option<String> =
+                    kd.node.project_id.as_ref().and_then(|p| match &p.node {
                         Expr::Template(parts) => {
-                            // Extract plain text from template (no interpolation at init time)
-                            parts
-                                .iter()
-                                .filter_map(|p| match &p.node {
-                                    TemplatePart::Text(t) => Some(t.as_str()),
-                                    _ => None,
-                                })
-                                .collect::<String>()
-                        }
-                        _ => ".forge-knowledge/default".to_string(),
-                    };
-                    // Per-repo scope (#359 / T8.4): only resolve at agent-init time
-                    // if the expression is a literal Text. Templates that reference
-                    // memory.* (the T8.5 use case) yield None here and will be
-                    // resolved per-event once T8.5 lands.
-                    let project_id: Option<String> =
-                        kd.node.project_id.as_ref().and_then(|p| match &p.node {
-                            Expr::Template(parts) => {
-                                let mut out = String::new();
-                                for tp in parts {
-                                    match &tp.node {
-                                        TemplatePart::Text(t) => out.push_str(t),
-                                        _ => return None,
-                                    }
+                            let mut out = String::new();
+                            for tp in parts {
+                                match &tp.node {
+                                    TemplatePart::Text(t) => out.push_str(t),
+                                    _ => return None,
                                 }
-                                Some(out)
                             }
-                            _ => None,
-                        });
-                    let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
-                    let retention_days = kd.node.retention.as_ref().map(|r| {
-                        let dur = &r.node;
-                        match dur.unit {
-                            DurationUnit::Days => dur.value,
-                            DurationUnit::Hours => dur.value / 24,
-                            DurationUnit::Minutes => dur.value / (24 * 60),
-                            DurationUnit::Seconds => dur.value / (24 * 60 * 60),
+                            Some(out)
                         }
+                        _ => None,
                     });
-                    Arc::new(Mutex::new(KnowledgeStore::new_scoped(
-                        &store_path,
-                        project_id.as_deref(),
-                        max_entries,
-                        retention_days,
-                    )))
-                })
+                let max_entries = kd.node.max_entries.as_ref().map(|m| m.node as usize);
+                let retention_days = kd.node.retention.as_ref().map(|r| {
+                    let dur = &r.node;
+                    match dur.unit {
+                        DurationUnit::Days => dur.value,
+                        DurationUnit::Hours => dur.value / 24,
+                        DurationUnit::Minutes => dur.value / (24 * 60),
+                        DurationUnit::Seconds => dur.value / (24 * 60 * 60),
+                    }
+                });
+                match KnowledgeStore::new_scoped(
+                    &store_path,
+                    project_id.as_deref(),
+                    max_entries,
+                    retention_days,
+                ) {
+                    Ok(store) => Some(Arc::new(Mutex::new(store))),
+                    Err(err) => {
+                        if startup_error.is_none() {
+                            let key = match &err {
+                                RuntimeError::Storage { key, .. } => key.clone(),
+                                _ => store_path.clone(),
+                            };
+                            if let Some(t) = tracer.as_ref() {
+                                t.storage_error(&decl.name.node, &key, &err.to_string());
+                            }
+                            startup_error = Some(err);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
             };
 
         let context = Arc::new(Mutex::new(AgentContext::new(
