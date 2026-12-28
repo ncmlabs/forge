@@ -468,6 +468,10 @@ pub struct AgentProcess {
     /// Storage read/parse failure recorded at construction (#601); `run()`
     /// returns it instead of silently starting fresh.
     startup_error: Option<RuntimeError>,
+    /// Knowledge-store open failure. Direct dispatch (`forge send`, `forge
+    /// agent`, pool workers, built binaries) rejects it; damaged persistent
+    /// memory remains tolerated by those callers (#614).
+    knowledge_error: Option<RuntimeError>,
     /// Memory keys and lifecycle state restored from storage at construction
     /// (#601); `run()` traces them immediately before `AgentStarted` so a
     /// refused spawn leaves no restore event or summary row.
@@ -545,6 +549,7 @@ impl AgentProcess {
     ) -> Self {
         let tracer = tracer.map(|t| t.scoped(identity.clone()));
         let mut startup_error: Option<RuntimeError> = None;
+        let mut knowledge_error: Option<RuntimeError> = None;
         let mut memory_restored_keys: Vec<String> = Vec::new();
         let mut lifecycle_restored: Option<String> = None;
         let mut memory = AgentMemory::new(&decl.memory);
@@ -671,6 +676,7 @@ impl AgentProcess {
                 ) {
                     Ok(store) => Some(Arc::new(Mutex::new(store))),
                     Err(err) => {
+                        knowledge_error = Some(err.clone());
                         if startup_error.is_none() {
                             let key = match &err {
                                 RuntimeError::Storage { key, .. } => key.clone(),
@@ -747,6 +753,7 @@ impl AgentProcess {
             shared_output: None,
             start_gate: None,
             startup_error,
+            knowledge_error,
             restored_memory_keys: memory_restored_keys,
             restored_lifecycle: lifecycle_restored,
             live_claim: None,
@@ -945,11 +952,11 @@ impl AgentProcess {
         event: &str,
         params: HashMap<String, ConfidentValue>,
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
-        // A startup failure (damaged persistent memory/lifecycle or knowledge
-        // store) blocks every handler, including direct dispatch callers that
-        // never go through `run()`. Do not consume it: repeated dispatches must
-        // fail the same way.
-        if let Some(err) = self.startup_error.clone() {
+        // A damaged knowledge store blocks every handler, including direct
+        // dispatch callers that never go through `run()`. Damaged persistent
+        // memory stays tolerated here (#614). Do not consume the error:
+        // repeated dispatches must fail the same way.
+        if let Some(err) = self.knowledge_error.clone() {
             return Err(err);
         }
         // Find matching handler

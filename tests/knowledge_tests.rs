@@ -713,3 +713,77 @@ fn main
     );
     assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
 }
+
+#[tokio::test]
+async fn damaged_memory_and_store_dispatch_reports_store_error() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+
+    let storage = std::sync::Arc::new(
+        forge::runtime::storage::ForgeStorage::open(&tmp.path().join("store.redb"))
+            .expect("open storage"),
+    );
+    storage
+        .store("agent:keeper:memory", "{ not memory json")
+        .expect("seed corrupt memory");
+
+    let source = format!(
+        r#"
+agent keeper
+  memory persistent
+    note: Text
+  knowledge store: "{store_arg}"
+  on ping
+    say "HANDLER-RAN"
+    give "pong"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+
+    let agent = forge::runtime::agent::AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        None,
+        program,
+        Some(storage),
+        None,
+        None,
+    );
+
+    for _ in 0..2 {
+        let err = agent
+            .dispatch("ping", std::collections::HashMap::new())
+            .await
+            .expect_err("direct dispatch must fail with the damaged store error");
+        match err {
+            forge::runtime::executor::RuntimeError::Storage { key, message } => {
+                assert_eq!(key, store_arg);
+                assert!(
+                    message.contains(&store_arg) && message.contains("knowledge.json"),
+                    "dispatch must report the store error, got: {message}"
+                );
+            }
+            other => panic!("expected knowledge store Storage error, got: {other:?}"),
+        }
+    }
+    assert!(
+        agent.outputs().is_empty(),
+        "handler must not run: {:?}",
+        agent.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+}

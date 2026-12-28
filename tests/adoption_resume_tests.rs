@@ -1311,7 +1311,7 @@ async fn wake_rejects_corrupt_stored_memory_without_registering() {
 }
 
 #[tokio::test]
-async fn send_style_dispatch_rejects_corrupt_memory_before_handler() {
+async fn send_style_dispatch_restores_lifecycle_despite_corrupt_memory() {
     let dir = tempfile::tempdir().unwrap();
     let store_path = dir.path().join("store.redb");
     let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
@@ -1358,16 +1358,9 @@ agent worker
         None,
         None,
     );
-    for _ in 0..2 {
-        let err = agent
-            .dispatch("report", HashMap::new())
-            .await
-            .expect_err("direct dispatch must fail on corrupt persistent memory");
-        assert!(
-            matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:memory"),
-            "expected Storage error for agent:worker:memory, got: {err:?}"
-        );
-    }
+    let result = agent.dispatch("report", HashMap::new()).await.unwrap();
+    let value = result.expect("handler must give a value");
+    assert_eq!(format!("{}", value.value), "closed=closed note=");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
