@@ -171,37 +171,41 @@ fn resolve_shared_json_path(declared_json: &Path) -> std::io::Result<PathBuf> {
             "knowledge store path has no existing ancestor",
         )
     })?;
+    let mut had_parent = false;
     for component in &components[split..] {
         match component {
             Component::Normal(segment) => resolved.push(segment),
             Component::ParentDir => {
+                had_parent = true;
                 resolved.pop();
             }
             Component::CurDir => {}
             Component::RootDir | Component::Prefix(_) => resolved.push(component.as_os_str()),
         }
     }
+    if had_parent {
+        return resolve_shared_json_path(&resolved);
+    }
     Ok(resolved)
 }
 
 /// Best-effort directory creation that lets the on-disk directory decide the
-/// key spelling on case-insensitive file systems. A dangling directory link is
-/// reported as an error instead of being cached under an unresolved spelling.
-fn prepare_shared_store_path(resolved: PathBuf) -> Result<PathBuf, PathBuf> {
+/// key spelling on case-insensitive file systems.
+fn prepare_shared_store_path(resolved: PathBuf) -> PathBuf {
     let Some(parent) = resolved.parent() else {
-        return Ok(resolved);
+        return resolved;
     };
     if fs::create_dir_all(parent).is_err() {
-        if let Some(link) = dangling_symlink_ancestor(parent) {
-            return Err(link);
-        }
-        return Ok(resolved);
+        return resolved;
     }
     let Ok(canonical_parent) = fs::canonicalize(parent) else {
-        return Ok(resolved);
+        return resolved;
     };
-    let candidate = canonical_parent.join("knowledge.json");
-    Ok(fs::canonicalize(&candidate).unwrap_or(candidate))
+    let Some(file_name) = resolved.file_name() else {
+        return resolved;
+    };
+    let candidate = canonical_parent.join(file_name);
+    fs::canonicalize(&candidate).unwrap_or(candidate)
 }
 
 fn dangling_symlink_ancestor(path: &Path) -> Option<PathBuf> {
@@ -215,6 +219,15 @@ fn dangling_symlink_ancestor(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn absolute_declared_store_dir(declared_json: &Path) -> std::io::Result<PathBuf> {
+    let declared_dir = declared_json.parent().unwrap_or_else(|| Path::new(""));
+    if declared_dir.is_relative() {
+        Ok(std::env::current_dir()?.join(declared_dir))
+    } else {
+        Ok(declared_dir.to_path_buf())
+    }
 }
 
 fn retention_days_from_decl(kd: &KnowledgeDecl) -> Option<u64> {
@@ -252,8 +265,9 @@ impl KnowledgeStore {
     }
 
     /// Open the process-wide live instance for the resolved store file (#719).
-    /// Replacing the store's directory or file with a link while a run holds it
-    /// is not supported.
+    /// Replacing the store's directory or file with a link, or making an
+    /// unwritable parent writable while a run holds stores in it whose
+    /// spellings differ only in case, is not supported.
     ///
     /// Lock order is always registry map, then store mutex. Code holding a
     /// store mutex must never lock the registry.
@@ -272,6 +286,28 @@ impl KnowledgeStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registry.retain(|_, weak| weak.strong_count() > 0);
 
+        let declared_dir =
+            absolute_declared_store_dir(&declared_json).map_err(|e| RuntimeError::Storage {
+                key: expanded_store_path.clone(),
+                message: format!(
+                    "failed to resolve knowledge store '{}' at '{}': {}",
+                    expanded_store_path,
+                    declared_json.display(),
+                    e
+                ),
+            })?;
+        if let Some(link) = dangling_symlink_ancestor(&declared_dir) {
+            return Err(RuntimeError::Storage {
+                key: expanded_store_path.clone(),
+                message: format!(
+                    "failed to resolve knowledge store '{}' at '{}': dangling directory symlink '{}'",
+                    expanded_store_path,
+                    declared_json.display(),
+                    link.display()
+                ),
+            });
+        }
+
         let resolved_json =
             resolve_shared_json_path(&declared_json).map_err(|e| RuntimeError::Storage {
                 key: expanded_store_path.clone(),
@@ -282,17 +318,7 @@ impl KnowledgeStore {
                     e
                 ),
             })?;
-        let resolved_json = prepare_shared_store_path(resolved_json).map_err(|link| {
-            RuntimeError::Storage {
-                    key: expanded_store_path.clone(),
-                    message: format!(
-                        "failed to resolve knowledge store '{}' at '{}': dangling directory symlink '{}'",
-                        expanded_store_path,
-                        declared_json.display(),
-                        link.display()
-                    ),
-                }
-        })?;
+        let resolved_json = prepare_shared_store_path(resolved_json);
 
         if let Some(existing) = registry.get(&resolved_json).and_then(Weak::upgrade) {
             let store = existing
@@ -359,6 +385,12 @@ impl KnowledgeStore {
         let (store_path, project_id) = resolve_store_config(kd);
         let declared_json =
             declared_json_path(&expand_store_path(&store_path), project_id.as_deref());
+        let Ok(declared_dir) = absolute_declared_store_dir(&declared_json) else {
+            return false;
+        };
+        if dangling_symlink_ancestor(&declared_dir).is_some() {
+            return false;
+        }
         let self_resolved = match &self.shared_json_path {
             Some(path) => path.clone(),
             None => {
@@ -2644,5 +2676,141 @@ agent keeper
         assert_eq!(shared.lock().unwrap().entry_count(), 0);
         drop(shared);
         fs::set_permissions(&readonly, original_permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_open_symlinked_differently_named_file_keeps_target_name_and_link() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let target = data_dir.join("store.json");
+        let existing = vec![entry("existing fact")];
+        fs::write(&target, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+        let link = store_dir.join("knowledge.json");
+        symlink(&target, &link).unwrap();
+
+        let store_path = store_dir.to_str().unwrap();
+        let first = KnowledgeStore::open_shared(store_path, None, None, None).unwrap();
+        {
+            let store = first.lock().unwrap();
+            assert_eq!(store.entry_count(), 1);
+            assert_eq!(store.export_entries()[0].content, "existing fact");
+        }
+        let second = KnowledgeStore::open_shared(store_path, None, None, None).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        second.lock().unwrap().learn_direct("learned fact").unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert!(!data_dir.join("knowledge.json").exists());
+        let contents = fs::read_to_string(&target).unwrap();
+        assert!(contents.contains("existing fact"));
+        assert!(contents.contains("learned fact"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_open_damaged_symlink_target_errors_and_is_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let target = data_dir.join("store.json");
+        let damaged = b"[{\"id\":\"partial\"";
+        fs::write(&target, damaged).unwrap();
+        let link = store_dir.join("knowledge.json");
+        symlink(&target, &link).unwrap();
+
+        let store_path = store_dir.to_str().unwrap();
+        let err = KnowledgeStore::open_shared(store_path, None, None, None)
+            .expect_err("a damaged symlink target must not load");
+        match err {
+            RuntimeError::Storage { key, message } => {
+                assert_eq!(key, store_path);
+                assert!(message.contains(store_path), "got: {message}");
+                assert!(message.contains("knowledge.json"), "got: {message}");
+            }
+            other => panic!("expected Storage error, got: {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), damaged);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!data_dir.join("knowledge.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_is_same_store_resolves_dotdot_before_existing_link() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let target = tmp.path().join("target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let link = root.join("link");
+        symlink(&target, &link).unwrap();
+        let alias_path = root.join("missing/../link");
+        let alias_decl = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{}"
+  on ping
+    say "ok"
+"#,
+            alias_path.to_string_lossy().replace('\\', "/")
+        ));
+
+        let via_alias =
+            KnowledgeStore::open_shared(alias_path.to_str().unwrap(), None, None, None).unwrap();
+        assert!(via_alias.lock().unwrap().is_same_store(&alias_decl));
+        let direct = KnowledgeStore::open_shared(link.to_str().unwrap(), None, None, None).unwrap();
+        assert!(Arc::ptr_eq(&via_alias, &direct));
+        assert!(!root.join("missing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_open_dangling_link_before_dotdot_errors_and_is_not_same_store() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let ks = root.join("ks");
+        let direct = KnowledgeStore::open_shared(ks.to_str().unwrap(), None, None, None).unwrap();
+        let link = root.join("link");
+        symlink(tmp.path().join("missing-target"), &link).unwrap();
+        let alias_path = root.join("link/../ks");
+        let alias_decl = parsed_knowledge_decl(&format!(
+            r#"
+agent keeper
+  knowledge store: "{}"
+  on ping
+    say "ok"
+"#,
+            alias_path.to_string_lossy().replace('\\', "/")
+        ));
+
+        assert!(!direct.lock().unwrap().is_same_store(&alias_decl));
+        let err = KnowledgeStore::open_shared(alias_path.to_str().unwrap(), None, None, None)
+            .expect_err("a dangling directory link before .. must not resolve to root/ks");
+        assert!(
+            matches!(&err, RuntimeError::Storage { .. }),
+            "expected Storage error, got: {err:?}"
+        );
     }
 }
