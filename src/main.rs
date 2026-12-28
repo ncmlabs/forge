@@ -189,6 +189,9 @@ enum Command {
         /// Target knowledge store path
         #[arg(long)]
         into: String,
+        /// Project scope for the target store; entries are tagged with it
+        #[arg(long)]
+        project_id: Option<String>,
         /// Confidence cap for imported entries (0.0-1.0)
         #[arg(long, default_value = "0.7")]
         confidence_cap: f32,
@@ -1038,8 +1041,20 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
         Command::Import {
             package,
             into,
+            project_id,
             confidence_cap,
         } => {
+            if let Some(id) = &project_id {
+                let invalid_component = id
+                    .split(['/', '\\'])
+                    .any(|part| part.is_empty() || part == "." || part == "..");
+                if id.is_empty() || Path::new(id).is_absolute() || invalid_component {
+                    anyhow::bail!(
+                        "invalid --project-id '{}': expected a relative scope such as 'repo-a' or 'owner/name'",
+                        id
+                    );
+                }
+            }
             let json = std::fs::read_to_string(&package)
                 .map_err(|e| anyhow::anyhow!("could not read {}: {}", package.display(), e))?;
             let pkg =
@@ -1047,8 +1062,11 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
             verify_integrity(&pkg)
                 .map_err(|e| anyhow::anyhow!("integrity check failed: {:?}", e))?;
 
-            let entries = prepare_imported_entries(&pkg, confidence_cap);
-            let mut store = KnowledgeStore::new(&into, None, None)?;
+            let mut entries = prepare_imported_entries(&pkg, confidence_cap);
+            for entry in &mut entries {
+                entry.project_id = project_id.clone();
+            }
+            let mut store = KnowledgeStore::new_scoped(&into, project_id.as_deref(), None, None)?;
             let count = store.merge_imported(entries)?;
 
             if !out.json {
@@ -1061,6 +1079,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                     "into": into,
                     "imported": count,
                     "confidence_cap": confidence_cap,
+                    "project_id": project_id,
                 }),
                 format!("imported {} entries into {}", count, into),
             ));

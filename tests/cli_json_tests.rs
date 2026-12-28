@@ -1458,6 +1458,335 @@ fn package_round_trip_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Run a real agent against `store` with optional `project_id`, returning its
+/// `say` lines from `forge run --json`. `handler` is inserted under `on start`.
+fn run_knowledge_agent(
+    dir: &std::path::Path,
+    label: &str,
+    store: &std::path::Path,
+    project_id: Option<&str>,
+    handler: &str,
+) -> Vec<String> {
+    let store_slash = store.to_string_lossy().replace('\\', "/");
+    let scope = project_id
+        .map(|id| format!("    project_id: \"{id}\"\n"))
+        .unwrap_or_default();
+    let program = dir.join(format!("{label}.forge"));
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_slash}"
+{scope}  on start
+{handler}
+    retire
+
+  if stuck for 3 turns
+    escalate to human
+
+fn main
+  spawn keeper as "a"
+"#
+        ),
+    )
+    .unwrap();
+    let output = forge_env(
+        &["run", "--json", program.to_str().unwrap()],
+        &[("FORGE_MOCK", "1")],
+    );
+    assert_exit(&output, 0);
+    let doc = parse_stdout(&output);
+    doc["data"]["output"]
+        .as_array()
+        .expect("run output array")
+        .iter()
+        .map(|line| line.as_str().expect("say line").to_string())
+        .collect()
+}
+
+fn seed_knowledge(
+    dir: &std::path::Path,
+    label: &str,
+    store: &std::path::Path,
+    project_id: Option<&str>,
+    fact: &str,
+) -> std::path::PathBuf {
+    let handler = format!("    learn \"{fact}\" category: \"FACT\"");
+    let lines = run_knowledge_agent(dir, label, store, project_id, &handler);
+    assert!(lines.is_empty(), "seeding must not print: {lines:?}");
+    dir.join(format!("{label}.forge"))
+}
+
+fn recall_knowledge(
+    dir: &std::path::Path,
+    label: &str,
+    store: &std::path::Path,
+    project_id: Option<&str>,
+    fact: &str,
+) -> Vec<String> {
+    let handler = format!(
+        "    prior = recall \"{fact}\"\n    when prior.sure -> say \"RECALLED:{{prior}}\"\n    else -> say \"MISSING\""
+    );
+    run_knowledge_agent(dir, label, store, project_id, &handler)
+}
+
+fn export_agent_package(
+    dir: &std::path::Path,
+    program: &std::path::Path,
+    label: &str,
+) -> std::path::PathBuf {
+    let pkg = dir.join(format!("{label}.forgepkg.json"));
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 0);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["command"], "export");
+    pkg
+}
+
+#[test]
+fn import_without_project_id_into_unscoped_store_is_recallable() {
+    let dir = temp_dir("import-scoped-to-unscoped");
+    let source_store = dir.join("source");
+    let target_store = dir.join("target");
+    let fact = "IMPORTED-FACT-714-UNSCOPED";
+    let program = seed_knowledge(&dir, "seed-scoped", &source_store, Some("repo-a"), fact);
+    let pkg = export_agent_package(&dir, &program, "scoped-pkg");
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(doc["data"]["imported"], 1);
+    assert!(
+        doc["data"]["project_id"].is_null(),
+        "unscoped import must report project_id null: {doc}"
+    );
+
+    let recalled = recall_knowledge(&dir, "recall-unscoped", &target_store, None, fact);
+    assert!(
+        recalled.iter().any(|line| line.contains(fact)),
+        "unscoped agent must recall the imported entry: {recalled:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_with_project_id_scopes_entries_for_recall() {
+    let dir = temp_dir("import-project-id-scope");
+    let source_store = dir.join("source");
+    let target_store = dir.join("shared");
+    let fact = "IMPORTED-FACT-714-REPO-B";
+    let program = seed_knowledge(&dir, "seed-scoped", &source_store, Some("repo-a"), fact);
+    let pkg = export_agent_package(&dir, &program, "scoped-pkg");
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+        "--project-id",
+        "repo-b",
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(doc["data"]["imported"], 1);
+    assert_eq!(doc["data"]["project_id"], "repo-b");
+
+    let recalled_b = recall_knowledge(&dir, "recall-repo-b", &target_store, Some("repo-b"), fact);
+    assert!(
+        recalled_b.iter().any(|line| line.contains(fact)),
+        "repo-b must recall the imported entry: {recalled_b:?}"
+    );
+
+    let recalled_c = recall_knowledge(&dir, "recall-repo-c", &target_store, Some("repo-c"), fact);
+    assert!(
+        recalled_c.iter().all(|line| !line.contains(fact)),
+        "repo-c on the same root must not recall repo-b's entry: {recalled_c:?}"
+    );
+    assert!(
+        recalled_c.iter().any(|line| line == "MISSING"),
+        "repo-c recall must be empty: {recalled_c:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_with_owner_name_project_id_scopes_entries_for_recall() {
+    let dir = temp_dir("import-owner-name-scope");
+    let source_store = dir.join("source");
+    let target_store = dir.join("shared");
+    let fact = "IMPORTED-FACT-714-OWNER-NAME";
+    let program = seed_knowledge(&dir, "seed-scoped", &source_store, Some("repo-a"), fact);
+    let pkg = export_agent_package(&dir, &program, "scoped-pkg");
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+        "--project-id",
+        "owner/name",
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(doc["data"]["imported"], 1);
+    assert_eq!(doc["data"]["project_id"], "owner/name");
+
+    let recalled = recall_knowledge(
+        &dir,
+        "recall-owner-name",
+        &target_store,
+        Some("owner/name"),
+        fact,
+    );
+    assert!(
+        recalled.iter().any(|line| line.contains(fact)),
+        "owner/name must recall the imported entry: {recalled:?}"
+    );
+
+    let other = recall_knowledge(
+        &dir,
+        "recall-owner-other",
+        &target_store,
+        Some("owner/other"),
+        fact,
+    );
+    assert!(
+        other.iter().all(|line| !line.contains(fact)),
+        "owner/other on the same root must not recall owner/name's entry: {other:?}"
+    );
+    assert!(
+        other.iter().any(|line| line == "MISSING"),
+        "owner/other recall must be empty: {other:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_rejects_invalid_project_ids_before_writing() {
+    let dir = temp_dir("import-invalid-project-id");
+    let source_store = dir.join("source");
+    let program = seed_knowledge(
+        &dir,
+        "seed-scoped",
+        &source_store,
+        Some("repo-a"),
+        "IMPORTED-FACT-714-INVALID",
+    );
+    let pkg = export_agent_package(&dir, &program, "scoped-pkg");
+    let abs_scope = dir.join("absolute-scope");
+
+    let cases: [(&str, std::path::PathBuf, Option<std::path::PathBuf>); 3] = [
+        ("../x", dir.join("target-dotdot"), Some(dir.join("x"))),
+        (
+            abs_scope.to_str().unwrap(),
+            dir.join("target-abs"),
+            Some(abs_scope.clone()),
+        ),
+        ("", dir.join("target-empty"), None),
+    ];
+
+    for (project_id, into, forbidden) in cases {
+        let imported = forge(&[
+            "import",
+            "--json",
+            pkg.to_str().unwrap(),
+            "--into",
+            into.to_str().unwrap(),
+            "--project-id",
+            project_id,
+        ]);
+        assert_exit(&imported, 1);
+        let doc = parse_stdout(&imported);
+        assert_eq!(doc["status"], "error");
+        assert!(
+            doc["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid --project-id"),
+            "error must name the invalid flag: {doc}"
+        );
+        assert!(
+            !into.exists(),
+            "invalid --project-id {project_id:?} must not create {}",
+            into.display()
+        );
+        if let Some(forbidden) = forbidden {
+            assert!(
+                !forbidden.exists(),
+                "invalid --project-id {project_id:?} must not create {}",
+                forbidden.display()
+            );
+        }
+    }
+
+    // The id is checked before the package is read.
+    let missing_pkg = dir.join("missing.forgepkg.json");
+    let into = dir.join("target-missing-pkg");
+    let rejected = forge(&[
+        "import",
+        "--json",
+        missing_pkg.to_str().unwrap(),
+        "--into",
+        into.to_str().unwrap(),
+        "--project-id",
+        "../x",
+    ]);
+    assert_exit(&rejected, 1);
+    let doc = parse_stdout(&rejected);
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid --project-id"),
+        "project id validation must run before reading the package: {doc}"
+    );
+    assert!(!into.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_unscoped_package_into_unscoped_store_is_unchanged() {
+    let dir = temp_dir("import-unscoped-to-unscoped");
+    let source_store = dir.join("source");
+    let target_store = dir.join("target");
+    let fact = "IMPORTED-FACT-714-PLAIN";
+    let program = seed_knowledge(&dir, "seed-unscoped", &source_store, None, fact);
+    let pkg = export_agent_package(&dir, &program, "unscoped-pkg");
+
+    let imported = forge(&[
+        "import",
+        "--json",
+        pkg.to_str().unwrap(),
+        "--into",
+        target_store.to_str().unwrap(),
+    ]);
+    assert_exit(&imported, 0);
+    let doc = parse_stdout(&imported);
+    assert_eq!(doc["data"]["imported"], 1);
+    assert!(doc["data"]["project_id"].is_null());
+
+    let recalled = recall_knowledge(&dir, "recall-unscoped", &target_store, None, fact);
+    assert!(
+        recalled.iter().any(|line| line.contains(fact)),
+        "unscoped agent must recall an unscoped import: {recalled:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn export_includes_entries_from_the_agents_scoped_store() {
     let dir = temp_dir("export-scoped-store");
