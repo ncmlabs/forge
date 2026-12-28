@@ -3267,6 +3267,8 @@ child = spawn specialist as "specialist_{topic}"
 
 The category in `with knowledge where category == <expr>` is any Text expression — a literal, an interpolation or a variable — evaluated when the agent is spawned; a non-Text value is a runtime type error.
 
+Entries transferred with `with knowledge where` take the child store's scope: they are tagged with the child's `project_id` (or left unscoped when the child has none).
+
 A spawned agent uses the store it declares, never its parent's; a child that
 declares the same resolved file shares the parent's live instance. `with
 knowledge where` onto the parent's own store is refused before the child is
