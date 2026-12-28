@@ -5,6 +5,8 @@
 
 use std::process::{Command, Output};
 
+use forge::runtime::knowledge_store::KnowledgeStore;
+
 fn forge(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_forge"))
         .args(args)
@@ -1453,6 +1455,347 @@ fn package_round_trip_json() {
     assert_eq!(doc["data"]["imported"], 0);
     assert_eq!(doc["data"]["into"], store_arg);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_includes_entries_from_the_agents_scoped_store() {
+    let dir = temp_dir("export-scoped-store");
+    let store = dir.join("ks");
+    let store_arg = store.to_string_lossy().to_string();
+    let store_slash = store_arg.replace('\\', "/");
+    {
+        let mut scoped =
+            KnowledgeStore::new_scoped(&store_arg, Some("repo-a"), None, None).unwrap();
+        scoped.learn_direct("scoped alpha fact").unwrap();
+        scoped.learn_direct("scoped beta fact").unwrap();
+    }
+
+    let program = dir.join("scoped.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_slash}"
+    project_id: "repo-a"
+    max_entries: 1
+  on ping
+    give "pong"
+"#
+        ),
+    )
+    .unwrap();
+    let pkg = dir.join("keeper.forgepkg.json");
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 0);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["command"], "export");
+    assert_eq!(doc["data"]["entries"], 2);
+
+    let package: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+    let entries = package["knowledge"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let contents: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["content"].as_str())
+        .collect();
+    assert!(contents.contains(&"scoped alpha fact"), "{contents:?}");
+    assert!(contents.contains(&"scoped beta fact"), "{contents:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_only_reads_the_declared_scope_under_a_shared_root() {
+    let dir = temp_dir("export-shared-root");
+    let store = dir.join("ks");
+    let store_arg = store.to_string_lossy().to_string();
+    let store_slash = store_arg.replace('\\', "/");
+    {
+        let mut alpha = KnowledgeStore::new_scoped(&store_arg, Some("repo-a"), None, None).unwrap();
+        alpha.learn_direct("ALPHA-SCOPE-FACT").unwrap();
+    }
+    {
+        let mut beta = KnowledgeStore::new_scoped(&store_arg, Some("repo-b"), None, None).unwrap();
+        beta.learn_direct("BETA-SCOPE-FACT").unwrap();
+    }
+
+    let program = dir.join("scopes.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent alpha
+  knowledge store: "{store_slash}"
+    project_id: "repo-a"
+  on ping
+    give "a"
+
+agent beta
+  knowledge store: "{store_slash}"
+    project_id: "repo-b"
+  on ping
+    give "b"
+"#
+        ),
+    )
+    .unwrap();
+
+    for (agent, expected, rejected) in [
+        ("alpha", "ALPHA-SCOPE-FACT", "BETA-SCOPE-FACT"),
+        ("beta", "BETA-SCOPE-FACT", "ALPHA-SCOPE-FACT"),
+    ] {
+        let pkg = dir.join(format!("{agent}.forgepkg.json"));
+        let exported = forge(&[
+            "export",
+            "--json",
+            program.to_str().unwrap(),
+            "--agent",
+            agent,
+            "--output",
+            pkg.to_str().unwrap(),
+        ]);
+        assert_exit(&exported, 0);
+        let doc = parse_stdout(&exported);
+        assert_eq!(doc["data"]["entries"], 1);
+
+        let package: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+        let entries = package["knowledge"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let contents: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry["content"].as_str())
+            .collect();
+        assert_eq!(contents, vec![expected]);
+        assert!(
+            !contents.iter().any(|content| content.contains(rejected)),
+            "scope {agent} exported the other scope: {contents:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_rejects_non_literal_project_id_without_writing_package() {
+    let dir = temp_dir("export-dynamic-project-id");
+    let store = dir.join("ks");
+    let store_arg = store.to_string_lossy().replace('\\', "/");
+    let program = dir.join("dynamic_project.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  memory
+    repo: Text
+  knowledge store: "{store_arg}"
+    project_id: memory.repo
+  on ping
+    give "pong"
+"#
+        ),
+    )
+    .unwrap();
+    let pkg = dir.join("keeper.forgepkg.json");
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 1);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["status"], "error");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("keeper"),
+        "error must name the agent: {doc}"
+    );
+    assert!(
+        message.contains("project_id"),
+        "error must name the field: {doc}"
+    );
+    assert!(message.contains("literal"), "error must say literal: {doc}");
+    assert!(
+        !pkg.exists(),
+        "export must not write a package for a non-literal project_id"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_rejects_non_literal_store_path_without_writing_package() {
+    let dir = temp_dir("export-dynamic-store");
+    let program = dir.join("dynamic_store.forge");
+    std::fs::write(
+        &program,
+        r#"agent keeper
+  memory
+    repo: Text
+  knowledge store: "./kb/{memory.repo}"
+  on ping
+    give "pong"
+"#,
+    )
+    .unwrap();
+    let pkg = dir.join("keeper.forgepkg.json");
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 1);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["status"], "error");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("keeper"),
+        "error must name the agent: {doc}"
+    );
+    assert!(
+        message.contains("store"),
+        "error must name the field: {doc}"
+    );
+    assert!(message.contains("literal"), "error must say literal: {doc}");
+    assert!(
+        !pkg.exists(),
+        "export must not write a package for a non-literal store path"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_unscoped_agent_keeps_legacy_store_behavior() {
+    let dir = temp_dir("export-unscoped-store");
+    let store = dir.join("ks");
+    let store_arg = store.to_string_lossy().to_string();
+    let store_slash = store_arg.replace('\\', "/");
+    {
+        let mut unscoped = KnowledgeStore::new(&store_arg, None, None).unwrap();
+        unscoped.learn_direct("legacy unscoped fact").unwrap();
+    }
+
+    let program = dir.join("unscoped.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_slash}"
+  on ping
+    give "pong"
+"#
+        ),
+    )
+    .unwrap();
+    let pkg = dir.join("keeper.forgepkg.json");
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 0);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["data"]["entries"], 1);
+
+    let package: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+    let entries = package["knowledge"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"], "legacy unscoped fact");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_rejects_damaged_scoped_store_and_leaves_it_unchanged() {
+    let dir = temp_dir("export-damaged-scoped");
+    let store = dir.join("ks");
+    let scoped_dir = store.join("repo-a");
+    std::fs::create_dir_all(&scoped_dir).unwrap();
+    let json_path = scoped_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store.to_string_lossy().replace('\\', "/");
+
+    let program = dir.join("keeper.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_arg}"
+    project_id: "repo-a"
+  on ping
+    give "pong"
+"#
+        ),
+    )
+    .unwrap();
+    let pkg = dir.join("keeper.forgepkg.json");
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 1);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["status"], "error");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&store_arg) && message.contains("knowledge.json"),
+        "error must name the scoped store path: {doc}"
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+    assert!(
+        !pkg.exists(),
+        "export must not write a package on a damaged scoped store"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_missing_scoped_store_writes_zero_entries_and_exits_zero() {
+    let dir = temp_dir("export-missing-scoped");
+    let store = dir.join("ks");
+    let store_arg = store.to_string_lossy().replace('\\', "/");
+    let program = dir.join("keeper.forge");
+    std::fs::write(
+        &program,
+        format!(
+            r#"agent keeper
+  knowledge store: "{store_arg}"
+    project_id: "repo-missing"
+  on ping
+    give "pong"
+"#
+        ),
+    )
+    .unwrap();
+    let pkg = dir.join("keeper.forgepkg.json");
+    let exported = forge(&[
+        "export",
+        "--json",
+        program.to_str().unwrap(),
+        "--output",
+        pkg.to_str().unwrap(),
+    ]);
+    assert_exit(&exported, 0);
+    let doc = parse_stdout(&exported);
+    assert_eq!(doc["status"], "success");
+    assert_eq!(doc["data"]["entries"], 0);
+    let package: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+    assert!(package["knowledge"].as_array().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

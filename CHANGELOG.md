@@ -329,6 +329,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge export` now opens the same scoped knowledge store the agent uses
+  (#710): a literal `project_id` reads `{store}/<project_id>/knowledge.json`
+  instead of the legacy unscoped path, an unscoped agent keeps the legacy
+  layout, and a non-literal `project_id` or store path fails naming the agent
+  and field without writing a package. Export stays read-only and does not
+  apply the agent's `max_entries` or `retention` while reading entries.
 - A damaged knowledge store file is now an error instead of an empty store
   (#707): a `knowledge.json` that exists but cannot be read or parsed
   (including a zero-byte file, a directory in its place, or a dangling
