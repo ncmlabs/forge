@@ -2092,6 +2092,25 @@ if stuck
   escalate to human
 ```
 
+Under a warden, a declared `if stuck` body runs **before** the warden is told:
+neither `Hallucination` nor `Stuck` is sent while the body is running. The body
+uses the same handler time limit as a handler, `FORGE_HANDLER_TIMEOUT_SECS`
+(default `60` seconds), counted from the start of the body. A supervised
+recovery that needs longer than the limit — for example one that waits for a
+person — needs a higher `FORGE_HANDLER_TIMEOUT_SECS`.
+
+What the warden observes for each supervised recovery outcome:
+
+| Outcome | Warden observation |
+|---------|--------------------|
+| Body ends normally or with `give` | State is persisted and events emitted so far are delivered first, then `Hallucination` (if detected) and `Stuck` are sent; a `give` keeps its value |
+| Body retires | State is persisted and the agent retires purposefully; no signal, action, restart or warden event |
+| Ordinary error or limit reached | No signal is sent; the failure is classified as `Stuck`, never `Crash` |
+| `Storage`, `DuplicateAgentState`, `BudgetExceeded`, `InboxOverflow`, `RetryLimitExceeded`, `Exit`, or any error after the run owner stopped | The error keeps its own type instead of becoming a stuck-recovery failure |
+
+An agent with no open subscriptions (`subscribe`, `schedule`, `correlate`)
+exits right after its signal; that is a normal exit, not a crash.
+
 ### Warden Override
 
 An agent can override its warden's default policies using a `warden_override` block:
@@ -2437,7 +2456,23 @@ warden <name>
 When one dispatch trips both the stuck and hallucination detectors, the warden
 receives `Hallucination` then `Stuck`; if the first action replaces the instance
 the second is dropped (`stale_signal_dropped`), otherwise both policies are
-consulted.
+consulted. Under a warden with a declared `if stuck` body, the body runs first:
+the warden receives the signals only after a successful body, a retiring body
+sends nothing, and a failed or timed-out body is a single `Stuck` failure (never
+`Crash` or `Hallucination`).
+
+### Release and adopt
+
+A warden acts on a name only while it manages that name, that is while the name
+has a blueprint. `release` removes the blueprint but leaves a running agent
+alive: its failure signals and exits are ignored (a wrapped signal is traced as
+dropped like a stale one), `snapshot()` and the supervision tree omit the
+released name, and scopes (`downstream`, `all`) skip its running sibling.
+Budget exhaustion is exempt: a released agent that hits the budget still stops
+the run. Shutdown and terminal stops still stop a released agent that is
+running. `adopt` takes a running agent back into supervision as the same
+instance; its signals act again. A released name that is spawned later starts a
+fresh lineage.
 
 Budget exhaustion is always terminal: regardless of the declared `on budget`
 response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the

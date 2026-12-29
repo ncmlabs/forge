@@ -269,6 +269,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A supervised agent's `if stuck` recovery body now runs before the warden is
+  told: no `Hallucination` or `Stuck` signal is sent until the body ends
+  normally or with `give`, after state is persisted and emitted events are
+  delivered; `give` keeps its value, `retire` sends nothing, and a failed or
+  timed-out body is one `Stuck` failure classified from
+  `StuckRecoveryFailed`, never `Crash`. The body uses the handler limit
+  (`FORGE_HANDLER_TIMEOUT_SECS`, 60 s by default); a supervised recovery that
+  waits longer, such as one waiting for a person, needs a higher limit.
+  Unsupervised recovery is unchanged (#692). A warden now acts on a name only
+  while it has a blueprint: release leaves a running agent alive but ignores
+  its signals and exits, omits it from snapshots and the supervision tree, and
+  skips it in scopes (budget remains exempt and terminal stops still stop it);
+  adopt supervises the same running instance again. `spawn_all` leaves a
+  running instance alone on a second call, and a session's owner identity no
+  longer depends on tracing (#692).
 - An event that does not fit a full agent inbox now ends the run with the
   terminal `InboxOverflow` error (`event`, `target`, `instance`, `capacity`,
   plus the partial-delivery counts in its message) instead of being silently
@@ -404,6 +419,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The warden no longer acts on a released name: wrapped signals are dropped as
+  stale, exits and scopes ignore it, and snapshot/supervision-tree lists name
+  only managed agents; budget errors still stop the run (#692).
+- A failed supervised recovery is classified as `Stuck`, not `Crash`, and
+  sends no signal; `spawn_all` called twice keeps one instance per name;
+  `remove_agents` without a system owner aborts every named agent before
+  waiting for cleanup locks (#692).
+- Sessions started by an agent, a spawned child, or a pool task worker carry
+  the owning instance as their warden-signal origin even without tracing,
+  while pool agent workers keep their own identity (#692).
 - A background `command` now publishes its terminal status (`completed`,
   `cancelled`, or `timed_out`) only after its output readers have drained
   within the 200 ms bound and stopped, so polling `command.status(handle)`
