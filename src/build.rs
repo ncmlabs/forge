@@ -441,6 +441,23 @@ fn forge_dependency_spec() -> String {
     }
 }
 
+/// Load and canonicalize the `--config` path for `install-service` (#625).
+///
+/// The service runs in the home directory, so a relative path is resolved
+/// against the caller's working directory and stored as a canonical path.
+/// The file is validated before anything is created.
+pub fn canonical_service_config(path: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path);
+    crate::config::ForgeConfig::load(&path)?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("cannot resolve config path '{}': {e}", path.display()))?;
+    Ok(Some(canonical))
+}
+
 // ── Template: config resolution ───────────────────────────────
 
 fn config_resolution_code(embed_config: Option<&str>) -> String {
@@ -983,6 +1000,7 @@ fn run_service_subcommand(cli: &Cli) -> anyhow::Result<()> {{
     let mgr = startup::current();
     match cli.command.as_ref().expect("caller checked is_some") {{
         Command::InstallService {{ label }} => {{
+            let config_path = forge::build::canonical_service_config(cli.config.as_deref())?;
             let binary = std::env::current_exe()?;
             let home = dirs::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("cannot resolve home directory"))?;
@@ -993,8 +1011,8 @@ fn run_service_subcommand(cli: &Cli) -> anyhow::Result<()> {{
                 "--host".into(), cli.host.clone(),
                 "--port".into(), cli.port.to_string(),
             ];
-            if let Some(ref c) = cli.config {{
-                cfg.env.push(("FORGE_CONFIG".into(), c.clone()));
+            if let Some(ref c) = config_path {{
+                cfg.env.push(("FORGE_CONFIG".into(), c.display().to_string()));
             }}
             cfg.working_dir = Some(home.clone());
             cfg.stdout_log = Some(log_dir.join(format!("{{}}.out.log", label)));
@@ -1293,5 +1311,24 @@ mod tests {
         assert!(main_rs.contains("executor.with_shared_knowledge_store_arc(first_store.clone())"));
         assert!(main_rs.contains("ForgeStorage::resolve_root"));
         assert!(main_rs.contains("knowledge_store_path.as_deref()"));
+    }
+
+    #[test]
+    fn generated_install_service_validates_config_before_creating_logs() {
+        let main_rs = generate_server_main(&[], None);
+        let validate = main_rs
+            .find("canonical_service_config(cli.config.as_deref())")
+            .expect("install-service must validate --config");
+        let create_logs = main_rs
+            .find("create_dir_all(&log_dir)")
+            .expect("install-service keeps its log directory setup");
+        assert!(
+            validate < create_logs,
+            "--config must be loaded before the log directory is created"
+        );
+        assert!(
+            main_rs.contains(r#"cfg.env.push(("FORGE_CONFIG".into(), c.display().to_string()));"#),
+            "the service unit must store the canonical config path"
+        );
     }
 }
