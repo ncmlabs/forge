@@ -380,7 +380,6 @@ enum SessionCostUpdate {
 }
 
 enum CompletionDecision {
-    Done,
     Cancelled,
     Failed(String),
 }
@@ -823,21 +822,13 @@ impl SessionManager {
     }
 
     async fn cancel_impl(&self, session_id: SessionId) {
-        self.run_stop_task(&session_id).await;
-    }
-
-    async fn run_stop_task(&self, session_id: &str) {
         let (controller, cancel_timeout, waiter) = {
-            let mut inner = self.inner.lock().unwrap();
-            let Some(entry) = inner.sessions.get_mut(session_id) else {
+            let inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get(&session_id) else {
                 return;
             };
             if entry.state.status.is_terminal() {
                 return;
-            }
-            if entry.stop.is_none() {
-                entry.stop = Some(StopReason::Cancel);
-                entry.state.updated_at = Utc::now();
             }
             let Some(live) = entry.live.as_ref() else {
                 return;
@@ -853,7 +844,7 @@ impl SessionManager {
             Ok(()) => None,
             Err(err) => Some(format!("cancel request failed: {}", err)),
         };
-        if self.stop_task_should_return(session_id) {
+        if self.stop_task_should_return(&session_id) {
             return;
         }
         if request_error.is_none() && !cancel_timeout.is_zero() {
@@ -864,7 +855,7 @@ impl SessionManager {
         }
         {
             let mut inner = self.inner.lock().unwrap();
-            let Some(entry) = inner.sessions.get_mut(session_id) else {
+            let Some(entry) = inner.sessions.get_mut(&session_id) else {
                 return;
             };
             if entry.state.status.is_terminal() || entry.live.is_none() {
@@ -875,7 +866,7 @@ impl SessionManager {
 
         match controller.force_kill().await {
             Ok(()) => {
-                self.finish_cancelled(session_id, request_error).await;
+                self.finish_cancelled(&session_id, request_error).await;
             }
             Err(err) => {
                 let error = match request_error {
@@ -884,7 +875,7 @@ impl SessionManager {
                     }
                     None => format!("force kill failed: {}", err),
                 };
-                self.record_kill_failure(session_id, error);
+                self.record_kill_failure(&session_id, error);
             }
         }
     }
@@ -899,7 +890,7 @@ impl SessionManager {
     }
 
     fn ensure_stop_task(&self, session_id: &str, run_owner: Option<RunOwner>) {
-        let should_spawn = {
+        {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -912,10 +903,6 @@ impl SessionManager {
                 return;
             }
             entry.stop_task_active = true;
-            true
-        };
-        if !should_spawn {
-            return;
         }
         if let Some(owner) = run_owner {
             let manager = self.clone();
@@ -1160,9 +1147,10 @@ impl SessionManager {
                         reached = async { rx.wait_for(|v| *v).await.is_ok() } => {
                             if reached {
                                 if let Some(error) = tracker.as_ref().map(|t| t.budget_error()) {
-                                    manager
-                                        .handle_run_budget_exceeded(&session_id_for_events, error)
-                                        .await;
+                                    manager.apply_run_budget_exceeded(
+                                        &session_id_for_events,
+                                        error,
+                                    );
                                 }
                             }
                             None
@@ -1290,14 +1278,6 @@ impl SessionManager {
             SessionDriverEvent::Cancelled => {
                 self.mark_cancelled(session_id).await;
             }
-        }
-    }
-
-    async fn handle_run_budget_exceeded(&self, session_id: &str, error: BudgetError) {
-        if self.apply_run_budget_exceeded(session_id, error) {
-            // Let the cancellation task request the driver cancel before more
-            // driver events are processed (#617).
-            tokio::task::yield_now().await;
         }
     }
 
@@ -1443,7 +1423,7 @@ impl SessionManager {
         });
         self.trace_budget_updated(session_id, snapshot.cost_usd);
         if let Some(error) = budget_error {
-            self.handle_run_budget_exceeded(session_id, error).await;
+            self.apply_run_budget_exceeded(session_id, error);
             return;
         }
         self.enforce_budget_if_needed(session_id).await;
@@ -1474,14 +1454,14 @@ impl SessionManager {
         });
         self.trace_budget_updated(session_id, snapshot.cost_usd);
         if let Some(error) = budget_error {
-            self.handle_run_budget_exceeded(session_id, error).await;
+            self.apply_run_budget_exceeded(session_id, error);
             return;
         }
         self.enforce_budget_if_needed(session_id).await;
     }
 
     async fn enforce_budget_if_needed(&self, session_id: &str) {
-        let accepted = {
+        {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -1502,12 +1482,8 @@ impl SessionManager {
                 "session budget exceeded: spent ${:.4} of ${:.4}",
                 entry.state.cost_usd, budget
             ));
-            true
-        };
-
-        if accepted {
-            self.ensure_stop_task(session_id, None);
         }
+        self.ensure_stop_task(session_id, None);
     }
 
     fn transition_status(&self, session_id: &str, status: SessionStatus) {
@@ -1583,7 +1559,7 @@ impl SessionManager {
                 self.mark_failed(session_id, error).await;
                 return;
             }
-            Some(CompletionDecision::Done) | None => {}
+            None => {}
         }
 
         let result = self.run_verification(result, session_id).await;
@@ -1610,7 +1586,7 @@ impl SessionManager {
             }
         });
 
-        let (decision, done) = {
+        let done = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -1621,7 +1597,7 @@ impl SessionManager {
                 return;
             }
             if let Some(error) = entry.attach_error.clone() {
-                (CompletionDecision::Failed(error), None)
+                Err(CompletionDecision::Failed(error))
             } else {
                 let budget_error = if entry.stop.is_none() {
                     entry.budget_error.as_ref().map(|error| error.to_string())
@@ -1632,9 +1608,9 @@ impl SessionManager {
                     .stop
                     .is_some_and(|reason| reason.is_forced() || entry.stop_escalated)
                 {
-                    (CompletionDecision::Cancelled, None)
+                    Err(CompletionDecision::Cancelled)
                 } else if let Some(error) = budget_error {
-                    (CompletionDecision::Failed(error), None)
+                    Err(CompletionDecision::Failed(error))
                 } else {
                     entry.state.status = SessionStatus::Done;
                     entry.state.output = Some(result.clone());
@@ -1643,21 +1619,21 @@ impl SessionManager {
                     let notify = entry.notify.clone();
                     let owner = entry.context.owner.clone();
                     entry.live = None;
-                    (
-                        CompletionDecision::Done,
-                        Some((entry.state.clone(), notify, owner)),
-                    )
+                    Ok((entry.state.clone(), notify, owner))
                 }
             }
         };
 
-        let Some((snapshot, notify, owner)) = done else {
-            match decision {
-                CompletionDecision::Cancelled => self.mark_cancelled(session_id).await,
-                CompletionDecision::Failed(error) => self.mark_failed(session_id, error).await,
-                CompletionDecision::Done => {}
+        let (snapshot, notify, owner) = match done {
+            Ok(done) => done,
+            Err(CompletionDecision::Cancelled) => {
+                self.mark_cancelled(session_id).await;
+                return;
             }
-            return;
+            Err(CompletionDecision::Failed(error)) => {
+                self.mark_failed(session_id, error).await;
+                return;
+            }
         };
 
         let _ = self.persist_state(&snapshot);
