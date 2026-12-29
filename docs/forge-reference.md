@@ -1326,7 +1326,7 @@ Environment variables override configuration file settings:
 
 | Variable | Purpose |
 |----------|---------|
-| `FORGE_CONFIG=path` | Specify a custom configuration file path; when set, a missing, unreadable, or invalid file is an error naming the path (an empty value is treated as missing, and a non-Unicode value is not treated as unset). `try_load_or_default` and `load_or_default` still let `FORGE_MOCK=1` or `FORGE_PROVIDER=mock` cover a missing or invalid override |
+| `FORGE_CONFIG=path` | Use this configuration file. A missing, unreadable or invalid file is an error naming the path, on every command that reads the configuration and in built binaries; an empty value counts as a missing file. `FORGE_MOCK=1` or `FORGE_PROVIDER=mock` still runs without it |
 | `FORGE_MOCK=1` | Enable mock provider (deterministic, for testing) |
 | `FORGE_PROVIDER=name` | Override the default provider at runtime |
 | `FORGE_BUDGET=usd` | Override `[llm.budget].max_cost_usd` (finite, non-negative) |
