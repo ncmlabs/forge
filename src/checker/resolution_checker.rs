@@ -89,7 +89,10 @@ struct Index {
     composed: bool,
     /// `states` declaration name -> every state name in its transitions.
     states: HashMap<String, HashSet<String>>,
-    /// Event name -> fields declared on the event or supplied by an `emit`.
+    /// Event name -> payload fields known to be bound: fields declared on the
+    /// event (or a schedule's `prompt`) when no webhook emits the event, no
+    /// emit uses an undeclared label, and this is a complete program rather
+    /// than one composed source.
     event_fields: HashMap<String, HashSet<String>>,
     /// Declared pool names — valid as the receiver of `.send(...)`.
     pools: HashSet<String>,
@@ -97,6 +100,8 @@ struct Index {
 
 impl Index {
     fn build(program: &Program) -> Self {
+        let mut event_fields: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut webhook_emits: HashSet<String> = HashSet::new();
         let mut index = Self {
             callable: HashSet::new(),
             types: BUILTIN_TYPES.iter().map(|s| s.to_string()).collect(),
@@ -142,16 +147,20 @@ impl Index {
                             .as_ref()
                             .is_none_or(|m| m.node == ScheduleMode::Spawn)
                         {
-                            index
-                                .event_fields
+                            event_fields
                                 .entry(schedule.node.name.node.clone())
                                 .or_default()
                                 .insert("prompt".to_string());
                         }
                     }
+                    for webhook in &d.webhooks {
+                        if let Some(emit) = &webhook.node.emit {
+                            webhook_emits.insert(emit.node.clone());
+                        }
+                    }
                 }
                 TopLevel::Event(d) => {
-                    let fields = index.event_fields.entry(d.name.node.clone()).or_default();
+                    let fields = event_fields.entry(d.name.node.clone()).or_default();
                     for field in &d.fields {
                         fields.insert(field.node.name.clone());
                     }
@@ -171,6 +180,27 @@ impl Index {
                 | TopLevel::Use(_)
                 | TopLevel::FnMain(_) => {}
             };
+        }
+        let mut opaque_events = webhook_emits;
+        crate::checker::emit_checker::for_each_emit(program, |name, args| {
+            let Some(fields) = event_fields.get(&name.node) else {
+                return;
+            };
+            let has_undeclared_label = args.iter().any(|arg| {
+                arg.node
+                    .label
+                    .as_ref()
+                    .is_some_and(|label| !fields.contains(&label.node))
+            });
+            if has_undeclared_label {
+                opaque_events.insert(name.node.clone());
+            }
+        });
+        if !index.composed {
+            index.event_fields = event_fields
+                .into_iter()
+                .filter(|(event, _)| !opaque_events.contains(event))
+                .collect();
         }
         index
     }
@@ -1767,6 +1797,40 @@ fn main
         let ds = diags(namespace);
         assert_eq!(codes(namespace), vec!["E168"], "{ds:?}");
         assert_eq!(ds[0].help.as_deref(), Some("did you mean `text`?"));
+    }
+
+    #[test]
+    fn resolution_ignores_declared_event_fields_when_payload_is_opaque() {
+        let cases = [
+            (
+                "emit carries an undeclared label",
+                "event Order\n  id: Text\n\nagent a\n  subscribe Order\n  on Order(id: Text)\n    say \"{id} {note}\"\n\nagent b\n  on start\n    emit Order(id: \"1\", note: \"n\")\n\nsystem s\n  use\n    a: a\n    b: b\n",
+            ),
+            (
+                "session hook emit carries an undeclared label",
+                "event Order\n  id: Text\n\nagent a\n  on Order\n    say note\n\nagent b\n  on start\n    s = session \"helper\" agent \"claude\" prompt \"hi\" on complete -> emit Order(note: \"n\")\n    say s\n",
+            ),
+            (
+                "webhook emits the event",
+                "event Order\n  id: Text\n\nagent a\n  webhook hook\n    mode: spawn\n    emit: Order\n  on Order\n    say note\n",
+            ),
+            (
+                "composed source may have sibling emits",
+                "#! boundary: server\n\nevent Order\n  id: Text\n\nagent a\n  on Order\n    say note\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_checks_declared_event_fields_when_emits_use_declared_labels() {
+        let src = "event Order\n  id: Text\n\nagent a\n  on Order\n    say id\n    say bogus\n\nagent b\n  on start\n    emit Order(id: \"1\")\n\nsystem s\n  use\n    a: a\n    b: b\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`bogus`"), "{ds:?}");
     }
 
     // ── E161/E162 — impossible and case-mismatched patterns ─────

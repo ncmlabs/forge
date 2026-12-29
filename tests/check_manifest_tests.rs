@@ -305,3 +305,68 @@ fn manifest_check_reports_undeclared_name_in_a_composed_project() {
         "helper declared in the sibling source must resolve: {stderr}"
     );
 }
+
+#[test]
+fn manifest_check_not_composed_only_by_boundary_directive() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("event.forge"),
+        "#! boundary: server\n\nevent Order\n  id: Text\n",
+    )
+    .expect("write event");
+    std::fs::write(
+        tmp.path().join("main.forge"),
+        "#! boundary: server\n\nagent a\n  on Order\n    say bogus\n",
+    )
+    .expect("write main");
+    std::fs::write(
+        tmp.path().join("forge.project.toml"),
+        "[project]\nname = \"names\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"main.forge\"\nsources = [\"event.forge\"]\n",
+    )
+    .expect("write manifest");
+
+    let output = forge_in(
+        tmp.path(),
+        &["check", "--manifest", "forge.project.toml"],
+        &[],
+    );
+    assert_exit(&output, 1);
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("[E168]") && stderr.contains("undeclared name `bogus`"),
+        "merged check must see the declared event fields: {stderr}"
+    );
+}
+
+#[test]
+fn manifest_check_sees_emits_in_sibling_sources() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("event.forge"),
+        "#! boundary: server\n\nevent Order\n  id: Text\n",
+    )
+    .expect("write event");
+    std::fs::write(
+        tmp.path().join("emit.forge"),
+        "#! boundary: server\n\nagent b\n  on start\n    emit Order(id: \"1\", note: \"n\")\n",
+    )
+    .expect("write emit");
+    std::fs::write(
+        tmp.path().join("main.forge"),
+        "#! boundary: server\n\nagent a\n  on Order\n    say note\n",
+    )
+    .expect("write main");
+    std::fs::write(
+        tmp.path().join("forge.project.toml"),
+        "[project]\nname = \"names\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"main.forge\"\nsources = [\"event.forge\", \"emit.forge\"]\n",
+    )
+    .expect("write manifest");
+
+    let output = forge_in(
+        tmp.path(),
+        &["check", "--manifest", "forge.project.toml"],
+        &[],
+    );
+    assert_exit(&output, 0);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "OK\n");
+}
