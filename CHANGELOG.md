@@ -422,6 +422,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Concurrent wakes of a dormant stateful declaration take the live-state claim
+  before restoring state, then register one instance and return its handle to
+  every caller; a held claim fails with `DuplicateAgentState`. A correlated emit
+  whose rehydrate hits storage or duplicate state returns the error unpublished (#615).
 - E020 now keeps a copy of an uncertain name uncertain, counts a value as
   checked only if it was checked on every path, and treats `match` on
   `.success` / `.exit_code` of a `command` as a gate (#621).
