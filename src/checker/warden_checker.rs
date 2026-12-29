@@ -102,7 +102,7 @@ fn check_duplicate_supervised_bindings(
                     warden.name.node
                 ),
                 second.span.start..second.span.end,
-                &format!("second binding of `{target}`"),
+                format!("second binding of `{target}`"),
             )
             .with_help(format!(
                 "bind `{target}` once or declare a second agent for the second binding"
@@ -245,21 +245,29 @@ mod tests {
         let ds = errors(&src);
         assert_eq!(ds.len(), 1, "{ds:?}");
         assert!(
-            ds[0]
-                .message
-                .contains("`worker`") && ds[0].message.contains("`a`") && ds[0].message.contains("`b`"),
+            ds[0].message.contains("`worker`")
+                && ds[0].message.contains("`a`")
+                && ds[0].message.contains("`b`"),
             "{}",
             ds[0].message
         );
         assert!(ds[0].message.contains("`supervisor`"), "{}", ds[0].message);
         assert_eq!(&src[ds[0].span.start..ds[0].span.end], "b");
         assert!(
-            ds[0].help.as_deref().unwrap().contains("bind `worker` once"),
+            ds[0]
+                .help
+                .as_deref()
+                .unwrap()
+                .contains("bind `worker` once"),
             "{:?}",
             ds[0].help
         );
         assert!(
-            ds[0].help.as_deref().unwrap().contains("declare a second agent"),
+            ds[0]
+                .help
+                .as_deref()
+                .unwrap()
+                .contains("declare a second agent"),
             "{:?}",
             ds[0].help
         );
