@@ -18,10 +18,12 @@ use uuid::Uuid;
 use serde::Serialize;
 use tokio::sync::RwLock;
 
-use crate::runtime::agent::{AgentProcess, AgentSignal};
+use crate::runtime::agent::{
+    declaration_has_shared_state, AgentProcess, AgentSignal, LiveStateClaim,
+};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{RunRecord, RuntimeError};
+use crate::runtime::executor::{is_fatal_state_error, RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
@@ -560,11 +562,19 @@ impl WardedRuntime {
     /// Spawn all managed agents as tokio tasks.
     pub async fn spawn_all(&mut self) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.blueprints.keys().cloned().collect();
+        let mut started = Vec::new();
         for name in names {
             if self.agents.contains_key(&name) {
                 continue;
             }
-            self.spawn_one(&name).await?;
+            match self.spawn_one(&name).await {
+                Ok(_) => started.push(name),
+                Err(err) => {
+                    let err = self.stop_agents(&started).await.unwrap_or(err);
+                    self.update_shared_snapshot().await;
+                    return Err(err);
+                }
+            }
         }
         // Trace supervision tree after startup
         self.trace_supervision_tree();
@@ -603,6 +613,25 @@ impl WardedRuntime {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
 
+        // Reserve the declaration's live identity before stored state is read,
+        // as `SystemRuntime::spawn_unsupervised` does (#601, #615). A restart
+        // still stops and joins the old instance before this call, so the old
+        // claim is already released.
+        let live_claim = if let Some(ref storage) = self.storage {
+            if declaration_has_shared_state(storage, &blueprint.decl)? {
+                Some(
+                    LiveStateClaim::acquire(storage.clone(), &blueprint.decl.name.node)
+                        .ok_or_else(|| RuntimeError::DuplicateAgentState {
+                            agent: blueprint.decl.name.node.clone(),
+                        })?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Candidate identity for this spawn: it enters the lineage only once the
         // instance is admitted into supervision, with `self.agents` (both
         // branches below), so a refused or cancelled spawn leaves no
@@ -625,6 +654,12 @@ impl WardedRuntime {
         )
         .with_inbox_capacity(self.inbox_capacity)
         .with_warden_signal(self.signal_tx.clone());
+        if let Some(claim) = live_claim {
+            process = process.with_live_claim(claim);
+        }
+        if let Some(err) = process.take_startup_error() {
+            return Err(err);
+        }
 
         // Write into the starting run's record (#550), including warden restarts.
         if let Some(ref record) = self.run_record {
@@ -718,8 +753,9 @@ impl WardedRuntime {
 
     /// Stop one agent: forget its registry entry and bus subscriptions before
     /// aborting it and waiting under the shared `STOP_JOIN_LIMIT` (#576).
-    async fn stop_agent(&mut self, name: &str) {
-        self.stop_agents(&[name.to_string()]).await;
+    /// Returns the fatal state error of the joined task, if it ended with one.
+    async fn stop_agent(&mut self, name: &str) -> Option<RuntimeError> {
+        self.stop_agents(&[name.to_string()]).await
     }
 
     /// Stop a group of agents: unregister and unsubscribe every one of them
@@ -727,24 +763,28 @@ impl WardedRuntime {
     /// `STOP_JOIN_LIMIT` (#576). `abort()` only lands at the task's next
     /// `.await`, and a task inside a synchronous call must not stall the
     /// supervision loop — nor multiply the bound by the group size.
-    async fn stop_agents(&mut self, names: &[String]) {
+    async fn stop_agents(&mut self, names: &[String]) -> Option<RuntimeError> {
         let stopped = self.remove_agents(names).await;
         if stopped.is_empty() {
-            return;
+            return None;
         }
         let names: Vec<String> = stopped.iter().map(|(name, _)| name.clone()).collect();
-        let all_stopped = if stopped.len() == 1 {
-            let (_, handle) = stopped.into_iter().next().unwrap();
-            join_stopped(handle, STOP_JOIN_LIMIT).await
-        } else {
-            tokio::time::timeout(STOP_JOIN_LIMIT, async {
-                for (_, handle) in stopped {
-                    let _ = handle.await;
+        let deadline = tokio::time::Instant::now() + STOP_JOIN_LIMIT;
+        let mut fatal = None;
+        let mut all_stopped = true;
+        for (_, handle) in stopped {
+            match tokio::time::timeout_at(deadline, handle).await {
+                Ok(Ok(Err(err))) => {
+                    if is_fatal_state_error(&err) && fatal.is_none() {
+                        fatal = Some(err);
+                    }
                 }
-            })
-            .await
-            .is_ok()
-        };
+                Ok(_) => {}
+                Err(_) => {
+                    all_stopped = false;
+                }
+            }
+        }
         if !all_stopped {
             eprintln!(
                 "[warden] {}: agents {:?} did not all stop within {:?}; continuing \
@@ -752,6 +792,7 @@ impl WardedRuntime {
                 self.warden.decl.name.node, names, STOP_JOIN_LIMIT,
             );
         }
+        fatal
     }
 
     /// Remove agents from supervision, unregister, unsubscribe and forget them
@@ -838,6 +879,15 @@ impl WardedRuntime {
         Err(error)
     }
 
+    /// Terminal path for a fatal state error (#615): stop every agent in the
+    /// group, keep the snapshot current, and return the error.
+    async fn terminal_storage_error(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        self.stop_agents_terminal(&names, "storage").await;
+        self.update_shared_snapshot().await;
+        Err(error)
+    }
+
     /// The main monitoring loop.
     /// Watches for agent crashes (JoinHandle completion) and stuck signals.
     /// Returns when all agents have exited normally or escalation is triggered.
@@ -885,15 +935,8 @@ impl WardedRuntime {
                                 self.update_shared_snapshot().await;
                                 return Err(runtime_err);
                             }
-                            if matches!(
-                                &runtime_err,
-                                RuntimeError::Storage { .. }
-                                    | RuntimeError::DuplicateAgentState { .. }
-                            ) {
-                                let names: Vec<String> = self.agents.keys().cloned().collect();
-                                self.stop_agents_terminal(&names, "storage").await;
-                                self.update_shared_snapshot().await;
-                                return Err(runtime_err);
+                            if is_fatal_state_error(&runtime_err) {
+                                return self.terminal_storage_error(runtime_err).await;
                             }
                             // Budget exhaustion is classified once as Budget,
                             // never also as Crash; it terminates the group and
@@ -1039,7 +1082,9 @@ impl WardedRuntime {
                         }
                         AgentSignal::Shutdown => {
                             let names: Vec<String> = self.agents.keys().cloned().collect();
-                            self.stop_agents(&names).await;
+                            if let Some(err) = self.stop_agents(&names).await {
+                                return self.terminal_storage_error(err).await;
+                            }
                             self.update_shared_snapshot().await;
                             break;
                         }
@@ -1245,7 +1290,9 @@ impl WardedRuntime {
             | WardResponse::Replace => {
                 // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
                 let mut restarts = Vec::new();
-                self.stop_agent(&agent_name).await;
+                if let Some(err) = self.stop_agent(&agent_name).await {
+                    return self.terminal_storage_error(err).await;
+                }
                 if self.blueprints.contains_key(&agent_name) {
                     match self.spawn_one(&agent_name).await {
                         Ok(identity) => restarts.push(RestartRecord {
@@ -1255,6 +1302,9 @@ impl WardedRuntime {
                             retry_count: action.retry_count,
                         }),
                         Err(err) if self.is_stop_refusal(&err) => return Ok(()),
+                        Err(err) if is_fatal_state_error(&err) => {
+                            return self.terminal_storage_error(err).await;
+                        }
                         Err(err) => return Err(err),
                     }
                 }
@@ -1262,7 +1312,9 @@ impl WardedRuntime {
                     .apply_scope(action.scope, &agent_name, &mut restarts)
                     .await
                 {
-                    self.publish_restarts(&restarts).await;
+                    if !is_fatal_state_error(&err) {
+                        self.publish_restarts(&restarts).await;
+                    }
                     return Err(err);
                 }
                 self.publish_restarts(&restarts).await;
@@ -1271,7 +1323,9 @@ impl WardedRuntime {
                 // Graceful degradation: stop the agent but continue running.
                 // The wiki serves deterministic endpoints while the agent is degraded.
                 let identity = self.lineage.get(&agent_name).cloned();
-                self.stop_agent(&agent_name).await;
+                if let Some(err) = self.stop_agent(&agent_name).await {
+                    return self.terminal_storage_error(err).await;
+                }
                 self.degraded_agents.insert(agent_name.clone());
 
                 eprintln!(
@@ -1324,7 +1378,9 @@ impl WardedRuntime {
                     .cloned()
                     .collect();
                 other_names.sort();
-                self.stop_agents(&other_names).await;
+                if let Some(err) = self.stop_agents(&other_names).await {
+                    return self.terminal_storage_error(err).await;
+                }
                 for name in other_names {
                     match self.spawn_one(&name).await {
                         Ok(identity) => restarts.push(RestartRecord {
@@ -1334,6 +1390,9 @@ impl WardedRuntime {
                             retry_count: 0,
                         }),
                         Err(err) if self.is_stop_refusal(&err) => return Ok(()),
+                        Err(err) if is_fatal_state_error(&err) => {
+                            return self.terminal_storage_error(err).await;
+                        }
                         Err(err) => return Err(err),
                     }
                 }
@@ -1406,6 +1465,7 @@ const TERMINAL_EVENT_BUS_LIMIT: Duration = Duration::from_millis(100);
 
 /// Wait up to `limit` for an aborted task to finish. `true` when it ended in
 /// time, `false` when it did not — the caller carries on either way.
+#[cfg(test)]
 async fn join_stopped(handle: JoinHandle<Result<(), RuntimeError>>, limit: Duration) -> bool {
     tokio::time::timeout(limit, handle).await.is_ok()
 }
@@ -1633,6 +1693,852 @@ agent worker
         assert!(
             runtime.snapshot().managed_agents.is_empty(),
             "the overflow must stop the managed agent"
+        );
+    }
+
+    fn test_program(src: &str) -> Program {
+        crate::parser::parse(src).expect("test source must parse")
+    }
+
+    fn test_warden_decl(program: &Program) -> WardenDecl {
+        program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration")
+    }
+
+    fn test_providers() -> Arc<ProviderRegistry> {
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        Arc::new(providers)
+    }
+
+    fn insert_custom_agent(
+        runtime: &mut WardedRuntime,
+        name: &str,
+        handle: JoinHandle<Result<(), RuntimeError>>,
+    ) {
+        let blueprint = runtime
+            .blueprints
+            .get(name)
+            .expect("blueprint for custom agent")
+            .clone();
+        runtime
+            .lineage
+            .insert(name.to_string(), AgentIdentity::new(name));
+        runtime.agents.insert(
+            name.to_string(),
+            ManagedAgent {
+                blueprint,
+                handle,
+                instance_id: Uuid::new_v4(),
+            },
+        );
+    }
+
+    async fn yield_until(mut condition: impl FnMut() -> bool, message: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("{message}");
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn said(tracer: &Tracer, text: &str) -> bool {
+        tracer
+            .captured_log()
+            .iter()
+            .any(|(name, value)| name == "say" && value["text"].as_str() == Some(text))
+    }
+
+    fn said_count(tracer: &Tracer, text: &str) -> usize {
+        tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, value)| name == "say" && value["text"].as_str() == Some(text))
+            .count()
+    }
+
+    const ESCALATE_SOURCE: &str = r#"agent worker
+  on start
+    say "worker"
+
+warden boss
+  manages [worker]
+  on stuck: escalate, self
+"#;
+
+    /// #615 signal race: the warden handles the queued `Stuck` signal first,
+    /// then the stopped task ends with a fatal state error. The escalate
+    /// action must not degrade the agent or publish a non-terminal escalation;
+    /// the error takes the terminal storage path.
+    #[tokio::test]
+    async fn signal_race_escalate_returns_storage_error_without_escalation_event() {
+        let program = test_program(ESCALATE_SOURCE);
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        let bus = runtime.event_bus().clone();
+        let mut escalated_rx = bus.write().await.subscribe("WardenEscalated", "test", None);
+        let signal_tx = runtime.signal_sender();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            signal_tx
+                .send(AgentSignal::Stuck {
+                    agent_name: "worker".to_string(),
+                })
+                .await
+                .unwrap();
+            let _ = release_rx.await;
+            let _ = done_tx.send(());
+            Err::<(), RuntimeError>(RuntimeError::Storage {
+                key: "agent:worker:memory".to_string(),
+                message: "disk unavailable".to_string(),
+            })
+        });
+        insert_custom_agent(&mut runtime, "worker", worker);
+        let owner = RunOwner::new();
+        runtime.set_run_owner(owner.clone());
+        let registry = runtime.instance_registry().clone();
+        let guard = registry.write().await;
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+
+        yield_until(
+            || {
+                tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, v)| name == "ward_action" && v["failure_type"] == "Stuck")
+            },
+            "the warden did not handle the Stuck signal first",
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        drop(guard);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("supervisor did not return")
+            .expect("supervisor join");
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::Storage { key, .. }) if key == "agent:worker:memory"
+            ),
+            "expected the fatal storage error, got {result:?}"
+        );
+        assert!(owner.is_stopped(), "the terminal path must seal the owner");
+        assert!(
+            escalated_rx.try_recv().is_err(),
+            "no escalation event may be published for a fatal state error"
+        );
+    }
+
+    /// Only the state error is fatal here; an ordinary failure of the stopped
+    /// task leaves the escalation policy unchanged.
+    #[tokio::test]
+    async fn signal_race_ordinary_error_keeps_escalation() {
+        let program = test_program(ESCALATE_SOURCE);
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        let bus = runtime.event_bus().clone();
+        let mut escalated_rx = bus.write().await.subscribe("WardenEscalated", "test", None);
+        let signal_tx = runtime.signal_sender();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            signal_tx
+                .send(AgentSignal::Stuck {
+                    agent_name: "worker".to_string(),
+                })
+                .await
+                .unwrap();
+            let _ = release_rx.await;
+            let _ = done_tx.send(());
+            Err::<(), RuntimeError>(RuntimeError::LLMError("ordinary".to_string()))
+        });
+        insert_custom_agent(&mut runtime, "worker", worker);
+        let owner = RunOwner::new();
+        runtime.set_run_owner(owner.clone());
+        let registry = runtime.instance_registry().clone();
+        let guard = registry.write().await;
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+
+        yield_until(
+            || {
+                tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, v)| name == "ward_action" && v["failure_type"] == "Stuck")
+            },
+            "the warden did not handle the Stuck signal first",
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        drop(guard);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("supervisor did not return")
+            .expect("supervisor join");
+        assert!(
+            result.is_ok(),
+            "ordinary error changed the outcome: {result:?}"
+        );
+        assert!(
+            escalated_rx.try_recv().is_ok(),
+            "escalation event must still be published"
+        );
+    }
+
+    /// An aborted task (cancelled join) changes nothing for the escalation.
+    #[tokio::test]
+    async fn signal_race_aborted_task_keeps_escalation() {
+        let program = test_program(ESCALATE_SOURCE);
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        let bus = runtime.event_bus().clone();
+        let mut escalated_rx = bus.write().await.subscribe("WardenEscalated", "test", None);
+        let signal_tx = runtime.signal_sender();
+        let worker = tokio::spawn(async move {
+            signal_tx
+                .send(AgentSignal::Stuck {
+                    agent_name: "worker".to_string(),
+                })
+                .await
+                .unwrap();
+            std::future::pending::<Result<(), RuntimeError>>().await
+        });
+        insert_custom_agent(&mut runtime, "worker", worker);
+        let result = tokio::time::timeout(Duration::from_secs(5), runtime.run())
+            .await
+            .expect("aborted task must not stall supervision");
+        assert!(
+            result.is_ok(),
+            "aborted task changed the outcome: {result:?}"
+        );
+        assert!(
+            escalated_rx.try_recv().is_ok(),
+            "escalation event must still be published"
+        );
+    }
+
+    /// #615 signal race for a single restart: the joined fatal state error
+    /// takes the terminal path before any replacement is spawned or announced.
+    #[tokio::test]
+    async fn signal_race_single_restart_returns_storage_error_without_restart() {
+        let program = test_program(
+            r#"agent worker
+  on start
+    say "worker"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+"#,
+        );
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        let bus = runtime.event_bus().clone();
+        let mut restarted_rx = bus.write().await.subscribe("WardenRestarted", "test", None);
+        let signal_tx = runtime.signal_sender();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            signal_tx
+                .send(AgentSignal::Stuck {
+                    agent_name: "worker".to_string(),
+                })
+                .await
+                .unwrap();
+            let _ = release_rx.await;
+            let _ = done_tx.send(());
+            Err::<(), RuntimeError>(RuntimeError::Storage {
+                key: "agent:worker:memory".to_string(),
+                message: "disk unavailable".to_string(),
+            })
+        });
+        insert_custom_agent(&mut runtime, "worker", worker);
+        let owner = RunOwner::new();
+        runtime.set_run_owner(owner.clone());
+        let registry = runtime.instance_registry().clone();
+        let guard = registry.write().await;
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+
+        yield_until(
+            || {
+                tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, v)| name == "ward_action" && v["failure_type"] == "Stuck")
+            },
+            "the warden did not handle the Stuck signal first",
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        drop(guard);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("supervisor did not return")
+            .expect("supervisor join");
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::Storage { key, .. }) if key == "agent:worker:memory"
+            ),
+            "expected the fatal storage error, got {result:?}"
+        );
+        assert!(
+            restarted_rx.try_recv().is_err(),
+            "no restart event may be published for a fatal state error"
+        );
+        assert_eq!(
+            tracer
+                .captured_log()
+                .iter()
+                .filter(|(name, v)| name == "say" && v["text"] == "worker")
+                .count(),
+            0,
+            "the replacement must not start"
+        );
+    }
+
+    /// #615 signal race for a group strategy: one group member ends with a
+    /// fatal state error while another does not; the group stop reports it and
+    /// the whole supervision group takes the terminal path.
+    #[tokio::test]
+    async fn signal_race_group_restart_returns_storage_error_from_finished_member() {
+        let program = test_program(
+            r#"agent a
+  on start
+    say "a"
+agent b
+  on start
+    say "b"
+agent c
+  on start
+    say "c"
+
+warden boss
+  manages [a, b, c]
+  on stuck: restart, all
+"#,
+        );
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        let bus = runtime.event_bus().clone();
+        let mut restarted_rx = bus.write().await.subscribe("WardenRestarted", "test", None);
+        let mut escalated_rx = bus.write().await.subscribe("WardenEscalated", "test", None);
+        let signal_tx = runtime.signal_sender();
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel();
+        let (done_a_tx, done_a_rx) = tokio::sync::oneshot::channel();
+        let (release_b_tx, release_b_rx) = tokio::sync::oneshot::channel();
+        let (done_b_tx, done_b_rx) = tokio::sync::oneshot::channel();
+        let (release_c_tx, release_c_rx) = tokio::sync::oneshot::channel();
+        let (done_c_tx, done_c_rx) = tokio::sync::oneshot::channel();
+        let a = tokio::spawn(async move {
+            signal_tx
+                .send(AgentSignal::Stuck {
+                    agent_name: "a".to_string(),
+                })
+                .await
+                .unwrap();
+            let _ = release_a_rx.await;
+            let _ = done_a_tx.send(());
+            Ok::<(), RuntimeError>(())
+        });
+        let b = tokio::spawn(async move {
+            let _ = release_b_rx.await;
+            let _ = done_b_tx.send(());
+            Err::<(), RuntimeError>(RuntimeError::Storage {
+                key: "agent:b:memory".to_string(),
+                message: "disk unavailable".to_string(),
+            })
+        });
+        let c = tokio::spawn(async move {
+            let _ = release_c_rx.await;
+            let _ = done_c_tx.send(());
+            Ok::<(), RuntimeError>(())
+        });
+        insert_custom_agent(&mut runtime, "a", a);
+        insert_custom_agent(&mut runtime, "b", b);
+        insert_custom_agent(&mut runtime, "c", c);
+        let owner = RunOwner::new();
+        runtime.set_run_owner(owner.clone());
+        let registry = runtime.instance_registry().clone();
+        let guard = registry.write().await;
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+
+        yield_until(
+            || {
+                tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, v)| name == "ward_action" && v["failure_type"] == "Stuck")
+            },
+            "the warden did not handle the Stuck signal first",
+        )
+        .await;
+        release_a_tx.send(()).unwrap();
+        release_b_tx.send(()).unwrap();
+        release_c_tx.send(()).unwrap();
+        done_a_rx.await.unwrap();
+        done_b_rx.await.unwrap();
+        done_c_rx.await.unwrap();
+        drop(guard);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("supervisor did not return")
+            .expect("supervisor join");
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::Storage { key, .. }) if key == "agent:b:memory"
+            ),
+            "expected the group member's fatal storage error, got {result:?}"
+        );
+        assert!(owner.is_stopped(), "the terminal path must seal the owner");
+        assert!(
+            restarted_rx.try_recv().is_err(),
+            "no restart event may be published for a fatal state error"
+        );
+        assert!(
+            escalated_rx.try_recv().is_err(),
+            "no escalation event may be published for a fatal state error"
+        );
+    }
+
+    /// #615 startup: a damaged stored value fails before subscription,
+    /// registration or `on start`.
+    #[tokio::test]
+    async fn damaged_stored_value_at_warden_start_fails_before_on_start() {
+        let program = test_program(
+            r#"event Trigger
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "triggered"
+  on start
+    say "started"
+
+warden boss
+  manages [worker]
+"#,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            crate::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+                .expect("open storage"),
+        );
+        storage
+            .store("agent:worker:memory", "{ definitely not memory json")
+            .unwrap();
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        runtime.set_storage(storage);
+
+        let err = runtime
+            .spawn_all()
+            .await
+            .expect_err("damaged stored value must fail the warden start");
+        assert!(
+            matches!(&err, RuntimeError::Storage { key, .. } if key == "agent:worker:memory"),
+            "expected storage error naming the key, got {err:?}"
+        );
+        assert!(err.to_string().contains("agent:worker:memory"));
+        assert_eq!(said_count(&tracer, "started"), 0, "on start must not run");
+        assert!(
+            tracer
+                .captured_log()
+                .iter()
+                .all(|(name, _)| name != "AgentStarted"),
+            "the agent must not start"
+        );
+        assert_eq!(runtime.instance_registry().read().await.len(), 0);
+        assert_eq!(
+            runtime.event_bus().read().await.subscriber_count("Trigger"),
+            0
+        );
+        assert!(runtime.snapshot().managed_agents.is_empty());
+    }
+
+    /// #615 startup: the live-state claim is taken before stored state is read.
+    #[tokio::test]
+    async fn warden_start_rejects_a_held_live_state_claim_before_registering() {
+        let program = test_program(
+            r#"event Trigger
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "triggered"
+  on start
+    say "started"
+
+warden boss
+  manages [worker]
+"#,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            crate::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+                .expect("open storage"),
+        );
+        let claim = crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), "worker")
+            .expect("live claim");
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        runtime.set_storage(storage);
+
+        let err = runtime
+            .spawn_all()
+            .await
+            .expect_err("a held live claim must fail the warden start");
+        assert!(
+            matches!(&err, RuntimeError::DuplicateAgentState { agent } if agent == "worker"),
+            "expected duplicate-state error, got {err:?}"
+        );
+        assert_eq!(said_count(&tracer, "started"), 0);
+        assert_eq!(runtime.instance_registry().read().await.len(), 0);
+        assert_eq!(
+            runtime.event_bus().read().await.subscriber_count("Trigger"),
+            0
+        );
+        drop(claim);
+    }
+
+    /// #615 restart: a damaged stored value ends supervision through the
+    /// terminal path instead of counting as another failed attempt.
+    #[tokio::test]
+    async fn damaged_stored_value_at_restart_ends_supervision_without_second_start() {
+        let program = test_program(
+            r#"event Never
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  subscribe Never
+  on start
+    say "started"
+  on Never(n: Number)
+    say "never"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+"#,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            crate::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+                .expect("open storage"),
+        );
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        runtime.set_storage(storage.clone());
+        let bus = runtime.event_bus().clone();
+        let mut restarted_rx = bus.write().await.subscribe("WardenRestarted", "test", None);
+        runtime.spawn_all().await.unwrap();
+        yield_until(
+            || said(&tracer, "started"),
+            "the first instance never ran on start",
+        )
+        .await;
+        storage
+            .store("agent:worker:memory", "{ definitely not memory json")
+            .unwrap();
+
+        let result = runtime
+            .handle_signal(FailureSignal {
+                agent_name: "worker".to_string(),
+                failure_type: FailureType::Crash,
+                detail: "crash".to_string(),
+            })
+            .await;
+        let err = result.expect_err("damaged stored value on restart must end supervision");
+        assert!(
+            matches!(&err, RuntimeError::Storage { key, .. } if key == "agent:worker:memory"),
+            "expected storage error naming the key, got {err:?}"
+        );
+        assert_eq!(
+            said_count(&tracer, "started"),
+            1,
+            "the replacement must not run on start"
+        );
+        assert!(
+            restarted_rx.try_recv().is_err(),
+            "a fatal state error is not a restart"
+        );
+        assert_eq!(runtime.instance_registry().read().await.len(), 0);
+        assert_eq!(
+            runtime.event_bus().read().await.subscriber_count("Never"),
+            0
+        );
+        assert!(runtime.snapshot().managed_agents.is_empty());
+    }
+
+    /// #615 system startup: a fatal startup error in one warded agent keeps
+    /// every agent's `on start` from running and leaves nothing registered or
+    /// subscribed.
+    #[tokio::test]
+    async fn system_startup_with_fatal_warded_error_runs_no_on_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_dir = temp.path().join("damaged_store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join("knowledge.json"), b"[{\"id\":\"partial\"").unwrap();
+        let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+        let program = test_program(&format!(
+            r#"event Kick
+  n: Number
+
+agent starter
+  subscribe Kick
+  on start
+    say "starter-ran"
+  on Kick(n: Number)
+    say "kick"
+
+agent worker
+  knowledge store: "{store_arg}"
+  subscribe Kick
+  on start
+    say "worker-ran"
+  on Kick(n: Number)
+    say "kick"
+
+warden boss
+  manages [worker]
+
+system partial
+  use
+    w: worker
+    s: starter
+"#
+        ));
+        let system_decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::System(system) => Some(system.clone()),
+                _ => None,
+            })
+            .expect("system declaration");
+        let tracer = Tracer::with_capture();
+        let system = crate::runtime::system::SystemRuntime::new(
+            &system_decl,
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+            None,
+        )
+        .expect("system runtime");
+        let registry = system.instance_registry().clone();
+        let bus = system.event_bus().clone();
+
+        let err = system
+            .start()
+            .await
+            .expect_err("the fatal warded startup error must fail the system");
+        assert!(
+            matches!(&err, RuntimeError::Storage { .. }),
+            "expected storage error, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("knowledge.json"),
+            "error must name the damaged store: {err}"
+        );
+        assert_eq!(said_count(&tracer, "starter-ran"), 0);
+        assert_eq!(said_count(&tracer, "worker-ran"), 0);
+        assert!(
+            tracer
+                .captured_log()
+                .iter()
+                .all(|(name, _)| name != "AgentStarted"),
+            "no agent may start when the warded startup error is fatal"
+        );
+        assert_eq!(registry.read().await.len(), 0);
+        assert_eq!(bus.read().await.subscriber_count("Kick"), 0);
+    }
+
+    /// #615: when `spawn_all` fails on a later agent, every agent this call
+    /// started is stopped and cleaned up, regardless of `HashMap` order.
+    #[tokio::test]
+    async fn spawn_all_error_stops_started_agents_and_releases_their_claims() {
+        let program = test_program(
+            r#"event Ping
+  n: Number
+
+agent alpha
+  memory persistent
+    note: Text
+  subscribe Ping
+  on Ping(n: Number)
+    say "ping"
+  on start
+    say "alpha-started"
+
+agent beta
+  memory persistent
+    note: Text
+  subscribe Ping
+  on Ping(n: Number)
+    say "ping"
+  on start
+    say "beta-started"
+
+warden boss
+  manages [alpha, beta]
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let order: Vec<String> = runtime.blueprints.keys().cloned().collect();
+        assert_eq!(order.len(), 2, "the warden must manage both agents");
+        let first = order[0].clone();
+        let second = order[1].clone();
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            crate::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+                .expect("open storage"),
+        );
+        let damaged_key = format!("agent:{second}:memory");
+        storage
+            .store(&damaged_key, "{ definitely not memory json")
+            .unwrap();
+        runtime.set_storage(storage.clone());
+
+        let err = runtime
+            .spawn_all()
+            .await
+            .expect_err("the damaged agent must fail spawn_all");
+        assert!(
+            matches!(&err, RuntimeError::Storage { key, .. } if key == &damaged_key),
+            "expected storage error naming the key, got {err:?}"
+        );
+        assert_eq!(runtime.instance_registry().read().await.len(), 0);
+        assert_eq!(runtime.event_bus().read().await.subscriber_count("Ping"), 0);
+        assert!(runtime.snapshot().managed_agents.is_empty());
+        let first_claim = crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), &first)
+            .expect("the first agent's live claim must be released");
+        let second_claim = crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), &second)
+            .expect("the second agent's live claim must be released");
+        drop(first_claim);
+        drop(second_claim);
+    }
+
+    /// #615: the group stop shares one deadline and still reads a finished
+    /// handle's result after an earlier handle held the stop past the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_agents_reads_finished_storage_error_after_another_times_out() {
+        let program = test_program(
+            r#"agent blocked
+  on start
+    say "blocked"
+agent failed
+  on start
+    say "failed"
+
+warden boss
+  manages [blocked, failed]
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked = tokio::spawn(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok::<(), RuntimeError>(())
+        });
+        insert_custom_agent(&mut runtime, "blocked", blocked);
+        let failed = tokio::spawn(async {
+            Err::<(), RuntimeError>(RuntimeError::Storage {
+                key: "agent:failed:memory".to_string(),
+                message: "disk unavailable".to_string(),
+            })
+        });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        insert_custom_agent(&mut runtime, "failed", failed);
+        entered_rx.await.unwrap();
+
+        let start = Instant::now();
+        let fatal = runtime
+            .stop_agents(&["blocked".to_string(), "failed".to_string()])
+            .await;
+        let elapsed = start.elapsed();
+        let _ = release_tx.send(());
+        assert!(
+            elapsed >= STOP_JOIN_LIMIT,
+            "the stop limit must have expired, elapsed {elapsed:?}"
+        );
+        assert!(
+            matches!(fatal, Some(RuntimeError::Storage { ref key, .. }) if key == "agent:failed:memory"),
+            "expected the finished member's storage error, got {fatal:?}"
         );
     }
 }

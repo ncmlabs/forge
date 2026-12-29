@@ -12,17 +12,17 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 use crate::runtime::agent::AgentContext;
-use crate::runtime::executor::RuntimeError;
+use crate::runtime::executor::{is_fatal_state_error, RuntimeError};
 
-/// A detached child's terminal error ends the run (#602 decision 18).
-/// Storage errors of detached children stay traced-only (see #615).
+/// A detached child's terminal error ends the run (#602 decision 18, #615):
+/// budget, retry limit, inbox overflow, and fatal state errors.
 pub(crate) fn detached_terminal(err: &RuntimeError) -> bool {
     matches!(
         err,
         RuntimeError::BudgetExceeded { .. }
             | RuntimeError::RetryLimitExceeded { .. }
             | RuntimeError::InboxOverflow { .. }
-    )
+    ) || is_fatal_state_error(err)
 }
 
 // ── Instance Status ─────────────────────────────────────────────────────────
@@ -215,8 +215,9 @@ impl InstanceRegistry {
         std::mem::take(&mut self.detached_finished)
     }
 
-    /// Keep the first terminal detached child error (budget or retry limit).
-    /// Ordinary errors and storage errors stay traced/discarded as before.
+    /// Keep the first terminal detached child error (budget, retry limit, inbox
+    /// overflow, or a fatal state error). Ordinary errors and aborted tasks
+    /// stay discarded as before.
     pub fn record_detached_result(
         &mut self,
         result: Result<Result<(), RuntimeError>, tokio::task::JoinError>,
@@ -677,5 +678,59 @@ mod tests {
         for handle in aborted {
             let _ = handle.await;
         }
+    }
+
+    /// #615: pruning a finished detached handle into the finished list keeps
+    /// its fatal state error.
+    #[tokio::test]
+    async fn finished_detached_storage_error_survives_pruning() {
+        let mut reg = InstanceRegistry::new();
+        let first = tokio::spawn(async {
+            Err::<(), RuntimeError>(RuntimeError::Storage {
+                key: "agent:worker:memory".to_string(),
+                message: "disk unavailable".to_string(),
+            })
+        });
+        while !first.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        reg.track_detached(first);
+
+        let second = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+        reg.track_detached(second);
+        assert_eq!(reg.detached_running(), 1);
+
+        let finished = reg.take_detached_finished();
+        assert_eq!(finished.len(), 1);
+        for handle in finished {
+            reg.record_detached_result(handle.await);
+        }
+        let err = reg
+            .take_detached_terminal_error()
+            .expect("the finished child's storage error must survive pruning");
+        assert!(
+            matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:memory"),
+            "unexpected error: {err:?}"
+        );
+        reg.abort_detached();
+    }
+
+    /// Control: an ordinary finished detached error stays discarded.
+    #[tokio::test]
+    async fn finished_detached_ordinary_error_is_not_terminal() {
+        let mut reg = InstanceRegistry::new();
+        let first = tokio::spawn(async {
+            Err::<(), RuntimeError>(RuntimeError::LLMError("ordinary".to_string()))
+        });
+        while !first.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        reg.track_detached(first);
+        let finished = reg.take_detached_finished();
+        for handle in finished {
+            reg.record_detached_result(handle.await);
+        }
+        assert!(reg.take_detached_terminal_error().is_none());
+        reg.abort_detached();
     }
 }
