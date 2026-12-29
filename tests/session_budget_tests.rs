@@ -18,6 +18,7 @@ use forge::runtime::adapter_loader::{
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
+use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use forge::runtime::session_adapter::ConfigDrivenDriver;
 use forge::runtime::session_manager::{
     default_session_dir, SessionConfig, SessionController, SessionDriver, SessionDriverEvent,
@@ -804,6 +805,116 @@ async fn llm_call_exhausting_budget_cancels_running_session_once() {
     let state = manager.session_state(&id).unwrap();
     assert_ne!(state.status, SessionStatus::Done);
     assert_eq!(state.status, SessionStatus::Cancelled);
+}
+
+#[test]
+fn run_stop_cancels_live_session_when_budget_used_up_without_awaits() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = new_manager(&temp);
+        let controller = TestController::new();
+        let hub = DriverHub::new(controller.clone());
+        manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+        let mut events = capture_events(&manager);
+        let mut config = SessionConfig::new("owned", "fake");
+        config.cancel_timeout_secs = 0;
+        let tracker = CostTracker::new(Some(1.0), 100);
+        let owner = RunOwner::new();
+        let context = SessionRunContext::new(
+            None,
+            Some(tracker.clone()),
+            Some(Tracer::with_capture()),
+            Some(owner.clone()),
+        );
+        let manager_for_run = manager.clone();
+        let run_task = tokio::spawn(async move {
+            manager_for_run
+                .run_to_completion_owned(config, Vec::new(), context)
+                .await
+        });
+        let id = spawned_session_id(&mut events).await;
+        wait_event(&mut events, |event| {
+            matches!(
+                event,
+                SessionEvent::StateChanged {
+                    status: SessionStatus::Running,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        tracker.record_usage(0, 0, 1.0).unwrap_err();
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let outstanding = owner.stop(&registry, None, Duration::from_secs(3)).await;
+
+        assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(outstanding, 0);
+        let result = run_task.await.unwrap();
+        assert!(
+            matches!(result, Err(SessionRunError::Budget(_))),
+            "{result:?}"
+        );
+        let state = manager.session_state(&id).unwrap();
+        assert_ne!(state.status, SessionStatus::Done);
+    });
+}
+
+#[test]
+fn run_stop_without_budget_exhaustion_does_not_cancel_or_wait() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = new_manager(&temp);
+        let controller = TestController::new();
+        let hub = DriverHub::new(controller.clone());
+        manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+        let mut events = capture_events(&manager);
+        let config = SessionConfig::new("owned", "fake");
+        let tracker = CostTracker::new(Some(1.0), 100);
+        let owner = RunOwner::new();
+        let context = SessionRunContext::new(
+            None,
+            Some(tracker),
+            Some(Tracer::with_capture()),
+            Some(owner.clone()),
+        );
+        let manager_for_run = manager.clone();
+        let _run_task = tokio::spawn(async move {
+            manager_for_run
+                .run_to_completion_owned(config, Vec::new(), context)
+                .await
+        });
+        let _id = spawned_session_id(&mut events).await;
+        wait_event(&mut events, |event| {
+            matches!(
+                event,
+                SessionEvent::StateChanged {
+                    status: SessionStatus::Running,
+                    ..
+                }
+            )
+        })
+        .await;
+
+        let start = tokio::time::Instant::now();
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let outstanding = owner.stop(&registry, None, Duration::from_secs(3)).await;
+
+        assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(outstanding, 0);
+        assert_eq!(tokio::time::Instant::now(), start);
+    });
 }
 
 #[tokio::test]

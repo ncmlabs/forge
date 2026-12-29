@@ -354,6 +354,25 @@ enum SessionCostUpdate {
     FinalTotal(f64),
 }
 
+/// Ensures a run whose budget was used up still cancels its live session even
+/// if the run ends before the event task's watch can run (#617). Dropping the
+/// guard (owner seal abort or stream end) performs the cancel synchronously.
+struct BudgetCancelGuard {
+    manager: SessionManager,
+    session_id: SessionId,
+    tracker: CostTracker,
+}
+
+impl Drop for BudgetCancelGuard {
+    fn drop(&mut self) {
+        if self.tracker.is_latched_exhausted() {
+            let error = self.tracker.budget_error();
+            self.manager
+                .apply_run_budget_exceeded(&self.session_id, error);
+        }
+    }
+}
+
 struct SessionManagerInner {
     sessions: HashMap<SessionId, SessionEntry>,
     listeners: HashMap<ListenerId, SessionListener>,
@@ -885,7 +904,7 @@ impl SessionManager {
             controller,
         } = handle;
 
-        let (snapshot, tracker, tracker_watch) = {
+        let (snapshot, tracker, tracker_watch, run_owner) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
@@ -903,7 +922,8 @@ impl SessionManager {
             });
             let tracker = entry.context.tracker.clone();
             let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
-            (entry.state.clone(), tracker, tracker_watch)
+            let run_owner = entry.context.run_owner.clone();
+            (entry.state.clone(), tracker, tracker_watch, run_owner)
         };
 
         self.persist_state(&snapshot)?;
@@ -912,6 +932,21 @@ impl SessionManager {
             session_id: session_id.clone(),
             status: SessionStatus::Running,
         });
+
+        let mut guard_abort = None;
+        if let (Some(tracker), Some(run_owner)) = (tracker.clone(), run_owner) {
+            let guard = BudgetCancelGuard {
+                manager: self.clone(),
+                session_id: session_id.clone(),
+                tracker,
+            };
+            if let Some(handle) = run_owner.try_spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await
+            }) {
+                guard_abort = Some(handle.abort_handle());
+            }
+        }
 
         let manager = self.clone();
         let session_id_for_events = session_id.clone();
@@ -950,6 +985,10 @@ impl SessionManager {
                             .await;
                     }
                 }
+            }
+
+            if let Some(abort) = guard_abort {
+                abort.abort();
             }
 
             if let Some(status) = manager.status(&session_id_for_events) {
@@ -1060,16 +1099,22 @@ impl SessionManager {
     }
 
     async fn handle_run_budget_exceeded(&self, session_id: &str, error: BudgetError) {
+        if self.apply_run_budget_exceeded(session_id, error) {
+            // Let the cancellation task request the driver cancel before more
+            // driver events are processed (#617).
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn apply_run_budget_exceeded(&self, session_id: &str, error: BudgetError) -> bool {
         let Some(run_owner) = self.remember_budget_error(session_id, error) else {
-            return;
+            return false;
         };
         if let Some(state) = self.session_state(session_id) {
             let _ = self.persist_state(&state);
         }
         self.spawn_cancel(session_id.to_string(), run_owner);
-        // Let the cancellation task request the driver cancel before more
-        // driver events are processed (#617).
-        tokio::task::yield_now().await;
+        true
     }
 
     fn spawn_cancel(&self, session_id: SessionId, run_owner: Option<RunOwner>) {
