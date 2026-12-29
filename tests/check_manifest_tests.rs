@@ -265,3 +265,43 @@ fn forge_config_skill_dirs_are_honoured_without_a_manifest() {
     assert_exit(&output, 0);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "OK\n");
 }
+
+#[test]
+fn manifest_check_reports_undeclared_name_in_a_composed_project() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("helper.forge"),
+        "task helper\n  needs name: Text\n  gives Text\n  do\n    give name\n",
+    )
+    .expect("write helper");
+    std::fs::write(
+        tmp.path().join("main.forge"),
+        "task entry\n  gives Text\n  do\n    x = helper(\"world\")\n    give missing\n",
+    )
+    .expect("write main");
+    std::fs::write(
+        tmp.path().join("forge.project.toml"),
+        "[project]\nname = \"names\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"main.forge\"\nsources = [\"helper.forge\"]\n",
+    )
+    .expect("write manifest");
+
+    let output = forge_in(
+        tmp.path(),
+        &["check", "--manifest", "forge.project.toml"],
+        &[],
+    );
+    assert_exit(&output, 1);
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("[E168]") && stderr.contains("undeclared name `missing`"),
+        "expected E168 for the missing name: {stderr}"
+    );
+    assert!(
+        stderr.contains("main.forge"),
+        "diagnostic must name its source file: {stderr}"
+    );
+    assert!(
+        !stderr.contains("E160"),
+        "helper declared in the sibling source must resolve: {stderr}"
+    );
+}

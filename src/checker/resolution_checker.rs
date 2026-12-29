@@ -411,9 +411,13 @@ impl Index {
     }
 
     /// Fields are only known for declared events, reserved events and
-    /// schedules; a payload for any other event is opaque.
+    /// schedules; lifecycle `start` and timer `.expired` events have no
+    /// payload fields. A payload for any other event is opaque.
     fn event_is_known(&self, event: &str) -> bool {
-        self.event_fields.contains_key(event) || reserved_event_fields(event).is_some()
+        self.event_fields.contains_key(event)
+            || reserved_event_fields(event).is_some()
+            || event == "start"
+            || event.ends_with(".expired")
     }
 
     fn add_event_bindings(&self, event: &str, names: &mut HashSet<String>) {
@@ -1585,6 +1589,184 @@ fn main
         let ds = diags(export);
         assert_eq!(codes(export), vec!["E160"], "{ds:?}");
         assert!(ds[0].message.contains("path_for"), "{:?}", ds[0].message);
+    }
+
+    // ── E168 — undeclared name reads ─────────────────────────────
+
+    #[test]
+    fn resolution_refuses_every_undeclared_name_form_from_the_issue() {
+        let cases = [
+            "task show\n  gives Text\n  do\n    give nothing\n",
+            "task t\n  gives Number\n  do\n    x = nothing + 1\n    give x\n",
+            "fn main\n  say nothing\n",
+            "task t\n  gives Text\n  do\n    give \"{nothing}\"\n",
+            "fn main\n  say nothing.field\n",
+            "fn main\n  say nothing.method()\n",
+            "fn main\n  say clock.now()\n",
+            "fn main\n  say time.now()\n",
+        ];
+        for src in cases {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{src}: {ds:?}");
+            assert!(ds[0].message.contains("undeclared name"), "{src}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_checks_names_in_every_body_kind() {
+        let cases = [
+            (
+                "task do",
+                "task t\n  gives Text\n  do\n    give missing\n",
+            ),
+            ("task is", "task t\n  is missing\n"),
+            (
+                "task if fails",
+                "task t\n  do\n    say \"ok\"\n  if fails\n    say missing\n",
+            ),
+            (
+                "pure",
+                "pure p\n  gives Text\n  do\n    give missing\n",
+            ),
+            ("flow stage", "flow f\n  stage s\n    give missing\n"),
+            (
+                "agent requires",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping\n    requires missing > 0 on fail: silent\n    say n\n",
+            ),
+            (
+                "agent handler body",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping\n    say missing\n",
+            ),
+            (
+                "stuck policy",
+                "agent a\n  on start\n    say \"ok\"\n  if stuck for 3 turns\n    say missing\n",
+            ),
+            (
+                "endpoint",
+                "endpoint status() -> Text\n  give missing\n",
+            ),
+            ("fn main", "fn main\n  say missing\n"),
+            (
+                "timer handler",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say missing\n",
+            ),
+            (
+                "session hook",
+                "agent a\n  on start\n    result = session \"helper\" agent \"claude\" prompt \"hi\" on complete -> emit Done(missing)\n    say result\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{label}: {ds:?}");
+            assert!(ds[0].message.contains("missing"), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_accepts_names_in_scope() {
+        let cases = [
+            (
+                "parameter",
+                "task t\n  needs value: Text\n  gives Text\n  do\n    give value\n",
+            ),
+            (
+                "memory",
+                "agent a\n  memory\n    note: Text\n  on start\n    say memory.note\n",
+            ),
+            (
+                "lifecycle and state name",
+                "states Phase\n  idle -> ready\n\nagent a\n  lifecycle: Phase\n  on start\n    say lifecycle\n    say idle\n    say ready\n",
+            ),
+            (
+                "event field",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping\n    say n\n",
+            ),
+            (
+                "loop variable",
+                "task t\n  gives Number\n  do\n    total = 0\n    for n in [1, 2]\n      total = total + n\n    give total\n",
+            ),
+            (
+                "pattern binding",
+                "task t\n  needs input: Text\n  gives Text\n  do\n    match input\n      value -> give value\n      _ -> give \"none\"\n",
+            ),
+            (
+                "pipe binding",
+                "pure identity\n  needs x: Text\n  gives Text\n  do\n    give x\n\ntask t\n  gives Text\n  do\n    give \"a\" >> identity(_pipe)\n",
+            ),
+            (
+                "spawn binding",
+                "agent worker\n  on start\n    say \"hi\"\n\nfn main\n  child = spawn worker as \"room\"\n  say child\n",
+            ),
+            (
+                "pool",
+                "task Worker\n  needs input: Text\n  gives Text\n  do\n    give input\n\npool workers\n  workers: Worker * 2\n  strategy: all\n\nfn main\n  say workers.send(\"go\", \"x\")\n",
+            ),
+            (
+                "namespace",
+                "fn main\n  say text.to_number(\"1\")\n",
+            ),
+            (
+                "bound on one path only",
+                "task t\n  needs cond: Bool\n  gives Text\n  do\n    if cond\n      x = \"yes\"\n    else\n      say \"no\"\n    give x\n",
+            ),
+            (
+                "bound in an earlier loop pass",
+                "task t\n  gives Text\n  do\n    for item in [1, 2]\n      say previous\n      previous = item\n    give \"done\"\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_refuses_reads_before_their_binding() {
+        let cases = [
+            (
+                "read before binding",
+                "task t\n  gives Text\n  do\n    say later\n    later = \"x\"\n    give \"ok\"\n",
+                "later",
+            ),
+            (
+                "own name on the right side",
+                "task t\n  gives Number\n  do\n    x = x + 1\n    give x\n",
+                "x",
+            ),
+        ];
+        for (label, src, name) in cases {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{label}: {ds:?}");
+            assert!(
+                ds[0].message.contains(&format!("`{name}`")),
+                "{label}: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_reports_an_undeclared_name_once_per_body() {
+        let src = "task t\n  gives Text\n  do\n    say ghost\n    say ghost\n    give \"ok\"\n  if fails\n    say ghost\n";
+        let ds = diags(src);
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        assert!(
+            ds.iter()
+                .all(|d| d.code == "E168" && d.message.contains("ghost")),
+            "{ds:?}"
+        );
+    }
+
+    #[test]
+    fn resolution_suggests_names_in_scope_and_runtime_namespaces() {
+        let scoped = "task greet\n  needs name: Text\n  gives Text\n  do\n    give nmae\n";
+        let ds = diags(scoped);
+        assert_eq!(codes(scoped), vec!["E168"], "{ds:?}");
+        assert_eq!(ds[0].help.as_deref(), Some("did you mean `name`?"));
+
+        let namespace = "fn main\n  say txt\n";
+        let ds = diags(namespace);
+        assert_eq!(codes(namespace), vec!["E168"], "{ds:?}");
+        assert_eq!(ds[0].help.as_deref(), Some("did you mean `text`?"));
     }
 
     // ── E161/E162 — impossible and case-mismatched patterns ─────
