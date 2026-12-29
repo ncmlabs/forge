@@ -855,6 +855,7 @@ impl WardedRuntime {
             }
 
             tokio::select! {
+                biased;
                 // An overflow wakes a warden even when every agent is idle.
                 _ = overflow_rx.changed() => {
                     let overflow = overflow_rx.borrow().clone();
@@ -946,7 +947,7 @@ impl WardedRuntime {
                     }
                 }
                 // Poll for completed agent tasks
-                result = poll_agents(&mut self.agents) => {
+                result = poll_agents(&mut self.agents, &self.signal_tx) => {
                     let (name, instance_id, result) = result;
                     let overflow = overflow_rx.borrow().clone();
                     if let Some(err) = overflow {
@@ -1344,6 +1345,7 @@ impl WardedRuntime {
 /// This is a helper for use in `tokio::select!`.
 async fn poll_agents(
     agents: &mut HashMap<String, ManagedAgent>,
+    signal_tx: &mpsc::Sender<AgentSignal>,
 ) -> (
     String,
     Uuid,
@@ -1352,15 +1354,20 @@ async fn poll_agents(
     // We need to poll all JoinHandles. Use a simple approach:
     // find the first completed one.
     loop {
-        for (name, agent) in agents.iter_mut() {
-            // Check if the task is finished without blocking
-            if agent.handle.is_finished() {
-                let name = name.clone();
-                let agent = agents.remove(&name).unwrap();
-                let instance_id = agent.instance_id;
-                let result = agent.handle.await;
-                // Re-insert a dummy to avoid borrow issues — actually we removed it
-                return (name, instance_id, result);
+        // A finished task's queued signals are handled before its exit: while
+        // the channel holds messages, stay pending so the biased signal branch
+        // runs first. `yield_now` wakes this future to be polled again.
+        if signal_tx.capacity() == signal_tx.max_capacity() {
+            for (name, agent) in agents.iter_mut() {
+                // Check if the task is finished without blocking
+                if agent.handle.is_finished() {
+                    let name = name.clone();
+                    let agent = agents.remove(&name).unwrap();
+                    let instance_id = agent.instance_id;
+                    let result = agent.handle.await;
+                    // Re-insert a dummy to avoid borrow issues — actually we removed it
+                    return (name, instance_id, result);
+                }
             }
         }
         // None finished yet, yield and try again

@@ -2268,28 +2268,18 @@ async fn timeout_round() -> TimeoutOutcome {
     }
 }
 
-/// A handler timeout reaches the timeout policy in either delivery order: the
-/// supervisor may read the queued `Timeout` signal first, or the agent's exit
-/// first (and then the queued signal is stale). That order is a scheduler coin
-/// flip, so the scenario is repeated: every round must end the same way —
-/// exactly one timeout action, no crash action, the worker running again — and
-/// the rounds must show both orders, or the test proved only one of them.
+/// A handler timeout's queued `Timeout` signal is always handled before the
+/// agent's exit, so every round ends the same way: exactly one timeout action,
+/// no crash action, no stale drop, and the worker running again.
 #[tokio::test(start_paused = true)]
-async fn handler_timeout_acts_once_in_either_delivery_order() {
-    let mut signal_first = 0;
-    let mut exit_first = 0;
+async fn handler_timeout_is_acted_on_once_before_exit() {
     for round in 0..20 {
         let outcome = timeout_round().await;
         assert!(
-            outcome.stale_drops <= 1,
-            "round {round}: {} stale signals for one dispatch",
+            outcome.stale_drops == 0,
+            "round {round}: the timeout signal was dropped stale {} times",
             outcome.stale_drops
         );
-        if outcome.stale_drops == 1 {
-            exit_first += 1;
-        } else {
-            signal_first += 1;
-        }
         assert_eq!(
             outcome.timeout_actions, 1,
             "round {round}: the timeout was acted on {} times, not once",
@@ -2308,11 +2298,6 @@ async fn handler_timeout_acts_once_in_either_delivery_order() {
             "round {round}: the worker is not running after its restart"
         );
     }
-    assert!(
-        signal_first > 0 && exit_first > 0,
-        "the scenario only ever took one delivery order: signal-first {signal_first}, \
-         exit-first {exit_first}"
-    );
 }
 
 // ── One dispatch that trips both detectors signals once (#679) ──────────────
@@ -3516,6 +3501,71 @@ async fn supervised_recovery_limit_is_one_stuck_action() {
     );
     let _ = signals.send(AgentSignal::Shutdown).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
+}
+
+/// An agent without open subscriptions finishes a successful recovery and
+/// exits before the supervisor is first polled: its queued `Stuck` signal is
+/// handled before its exit, every time.
+#[tokio::test]
+async fn recovery_signal_is_handled_before_a_finished_agents_exit() {
+    let program = parse_program(
+        r#"
+agent worker
+  on start
+    say "started"
+  if stuck
+    say "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: escalate, self
+  on crash: restart, self
+"#,
+    );
+    for round in 0..50 {
+        let tracer = forge::tracer::Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            warden_decl(&program, "boss"),
+            &program,
+            mock_registry(),
+            Some(tracer.clone()),
+        );
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        runtime.set_start_gate(gate_rx);
+        runtime.spawn_all().await.unwrap();
+        let registry = runtime.instance_registry().clone();
+        let context = context_of(&registry, "worker").await;
+        seed_stuck_context(&context, 0.9);
+        gate_tx.send(true).unwrap();
+        drop(gate_tx);
+        yield_until(
+            || {
+                tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "worker")
+            },
+            "the agent did not finish before the supervisor started",
+        )
+        .await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), runtime.run())
+            .await
+            .expect("the supervisor did not return");
+        assert!(
+            result.is_ok(),
+            "round {round}: supervisor error: {result:?}"
+        );
+        assert_eq!(
+            ward_actions(&tracer, "Stuck"),
+            1,
+            "round {round}: the recovery signal was not handled before the exit"
+        );
+        assert_eq!(
+            ward_actions(&tracer, "Crash"),
+            0,
+            "round {round}: the normal exit was classified as a crash"
+        );
+    }
 }
 
 /// `spawn_all` called twice leaves one live instance per name.
