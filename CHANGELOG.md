@@ -662,8 +662,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accumulates sub-microdollar charges instead of truncating each call, formats
   tiny amounts distinguishably, warns once per tracker, and emits one
   `budget_exceeded` trace event. `max_total_tokens` remains unenforced.
-  Sessions are limited by their own per-session budget and are not part of the
-  shared limit; provider health checks are not counted. See #617.
+  Session costs count against the shared limit and provider health checks spend
+  nothing. See #617.
 - `forge run` now resumes stored agent state when storage is opted into
   (#601): a non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root`
   opens the shared store and restores agent memory and lifecycle state by

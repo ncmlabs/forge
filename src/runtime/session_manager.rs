@@ -806,8 +806,8 @@ impl SessionManager {
             };
             let session_id = state.id.clone();
 
-            self.insert_persisted_state(state.clone(), context.clone());
             if state.status.is_terminal() {
+                self.insert_persisted_state(state, context.clone());
                 continue;
             }
 
@@ -821,6 +821,7 @@ impl SessionManager {
                 continue;
             }
 
+            self.insert_persisted_state(state.clone(), context.clone());
             self.trace_resume_attempted(&session_id);
             self.dispatch_event(SessionEvent::ResumeAttempted {
                 session_id: session_id.clone(),

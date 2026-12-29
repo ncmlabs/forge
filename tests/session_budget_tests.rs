@@ -504,7 +504,14 @@ async fn zero_limit_resume_refuses_without_touching_or_marking_failed() {
         bytes,
         "saved file must not change"
     );
-    assert_eq!(manager.status("resume-zero"), Some(SessionStatus::Running));
+    assert_eq!(manager.status("resume-zero"), None);
+    let err = manager.cancel("resume-zero").unwrap_err();
+    assert!(err.contains("unknown session id"), "{err}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        bytes,
+        "cancel must not change the saved file"
+    );
     match wait_event(&mut events, |event| {
         matches!(event, SessionEvent::ResumeFailed { .. })
     })
@@ -555,7 +562,14 @@ async fn used_up_limit_starts_nothing_and_refuses_resume_byte_for_byte() {
         bytes,
         "saved file must not change"
     );
-    assert_eq!(manager.status("resume-spent"), Some(SessionStatus::Running));
+    assert_eq!(manager.status("resume-spent"), None);
+    let err = manager.cancel("resume-spent").unwrap_err();
+    assert!(err.contains("unknown session id"), "{err}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        bytes,
+        "cancel must not change the saved file"
+    );
     match wait_event(&mut events, |event| {
         matches!(event, SessionEvent::ResumeFailed { .. })
     })
