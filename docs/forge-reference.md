@@ -2114,7 +2114,7 @@ A contradiction reported by a session that the body runs is a failure of its
 own; it is handled immediately and is not deferred until the body finishes.
 
 An agent with no open subscriptions (`subscribe`, `schedule`, `correlate`)
-exits right after its signal; its signal is handled before its exit, and the
+exits right after its signal; its clean exit waits for that signal, and the
 exit is a normal exit, not a crash.
 
 ### Warden Override
@@ -2465,7 +2465,9 @@ the second is dropped (`stale_signal_dropped`), otherwise both policies are
 consulted. Under a warden with a declared `if stuck` body, the body runs first:
 the warden receives the signals only after a successful body, a retiring body
 sends nothing, and a failed or timed-out body is a single `Stuck` failure (never
-`Crash` or `Hallucination`).
+`Crash` or `Hallucination`). When an agent finishes, a clean exit waits until
+the signals it queued are handled; an error exit is handled at once, so its
+queued signals become stale.
 
 ### Release and adopt
 
