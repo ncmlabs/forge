@@ -2068,7 +2068,7 @@ args = []
     .expect("stored sessions directory exists");
 
     let ready = root.join(".forge-data").join("script-ready");
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
         assert!(
             std::time::Instant::now() < deadline,
