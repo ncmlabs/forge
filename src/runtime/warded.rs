@@ -1354,20 +1354,22 @@ async fn poll_agents(
     // We need to poll all JoinHandles. Use a simple approach:
     // find the first completed one.
     loop {
-        // A finished task's queued signals are handled before its exit: while
-        // the channel holds messages, stay pending so the biased signal branch
-        // runs first. `yield_now` wakes this future to be polled again.
-        if signal_tx.capacity() == signal_tx.max_capacity() {
-            for (name, agent) in agents.iter_mut() {
-                // Check if the task is finished without blocking
-                if agent.handle.is_finished() {
-                    let name = name.clone();
-                    let agent = agents.remove(&name).unwrap();
-                    let instance_id = agent.instance_id;
-                    let result = agent.handle.await;
-                    // Re-insert a dummy to avoid borrow issues — actually we removed it
-                    return (name, instance_id, result);
-                }
+        // Find a finished task before checking the channel: a task can finish
+        // and queue its signal between an empty-channel check and
+        // `is_finished`, so checking the channel after `is_finished` is what
+        // guarantees every signal queued before the exit is handled first.
+        // While messages wait, stay pending so the biased signal branch runs;
+        // `yield_now` wakes this future to be polled again.
+        let finished = agents
+            .iter()
+            .find(|(_, agent)| agent.handle.is_finished())
+            .map(|(name, _)| name.clone());
+        if let Some(name) = finished {
+            if signal_tx.capacity() == signal_tx.max_capacity() {
+                let agent = agents.remove(&name).unwrap();
+                let instance_id = agent.instance_id;
+                let result = agent.handle.await;
+                return (name, instance_id, result);
             }
         }
         // None finished yet, yield and try again
