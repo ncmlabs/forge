@@ -2,7 +2,7 @@
 // HashMap-based field store with context serialization for LLM prompts.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
 use crate::ast::{FieldDef, Spanned, TypeName};
@@ -54,7 +54,9 @@ impl AgentMemory {
         let mut parts: Vec<String> = Vec::new();
         let mut used = 0;
 
-        for (name, val) in &self.fields {
+        let mut entries: Vec<(&String, &ConfidentValue)> = self.fields.iter().collect();
+        entries.sort_by_key(|(name, _)| name.as_str());
+        for (name, val) in entries {
             let entry = format!("{}: {}", name, val.value);
             if used + entry.len() > budget_chars && !parts.is_empty() {
                 break;
@@ -84,12 +86,15 @@ impl AgentMemory {
 
     /// Get all field names.
     pub fn field_names(&self) -> Vec<&str> {
-        self.fields.keys().map(|s| s.as_str()).collect()
+        let mut names: Vec<&str> = self.fields.keys().map(|s| s.as_str()).collect();
+        names.sort_unstable();
+        names
     }
 
     /// Serialize all memory fields to JSON for persistent storage.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&self.fields)
+        let sorted: BTreeMap<&String, &ConfidentValue> = self.fields.iter().collect();
+        serde_json::to_string(&sorted)
     }
 
     /// Restore memory from a JSON string. Fields present in JSON override
