@@ -260,8 +260,19 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn finish(self) -> (HashSet<String>, HashSet<String>) {
-        (self.names, self.reported)
+    /// Run a branch or nested expression in a forked context, merging the names
+    /// it reports back into this context's report set and returning its names.
+    fn scoped(&mut self, run: impl FnOnce(&mut Ctx<'_>)) -> HashSet<String> {
+        let (names, reported) = {
+            let mut child = self.fork();
+            run(&mut child);
+            let Ctx {
+                names, reported, ..
+            } = child;
+            (names, reported)
+        };
+        self.reported.extend(reported);
+        names
     }
 }
 
@@ -342,8 +353,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                         }
                     }
                     index.stmts_with(&handler.node.body, &mut ctx);
-                    let (names, _) = ctx.finish();
-                    all_handler_names.extend(names);
+                    all_handler_names.extend(ctx.names);
                 }
                 index.decl_exprs(d, file, &mut diagnostics);
                 if let Some(stuck) = &d.stuck_policy {
@@ -464,8 +474,7 @@ impl Index {
     ) -> HashSet<String> {
         let mut ctx = Ctx::new(names, check_names, false, file, diagnostics);
         self.stmts_with(stmts, &mut ctx);
-        let (names, _) = ctx.finish();
-        names
+        ctx.names
     }
 
     fn run_expr_no_names(
@@ -529,13 +538,10 @@ impl Index {
                 self.expr_with(src, ctx);
                 // A bare destination is a target name, not a value read.
                 let dst_check_names = ctx.check_names && !matches!(&dst.node, Expr::Ident(_));
-                let reported = {
-                    let mut dst_ctx = ctx.fork();
+                ctx.scoped(|dst_ctx| {
                     dst_ctx.check_names = dst_check_names;
-                    self.expr_with(dst, &mut dst_ctx);
-                    dst_ctx.finish().1
-                };
-                ctx.reported.extend(reported);
+                    self.expr_with(dst, dst_ctx);
+                });
             }
             Stmt::Learn(source, category) => {
                 self.learn(source, ctx);
@@ -549,84 +555,53 @@ impl Index {
                 let mut after = ctx.names.clone();
                 for arm in &m.arms {
                     self.pattern(&arm.node.pattern, values.as_ref(), &m.subject, ctx);
-                    let (names, reported) = {
-                        let mut inner = ctx.fork();
+                    let names = ctx.scoped(|inner| {
                         collect_pattern_bindings(&arm.node.pattern, &mut inner.names);
-                        self.stmt(&arm.node.body, &mut inner);
-                        inner.finish()
-                    };
+                        self.stmt(&arm.node.body, inner);
+                    });
                     after.extend(names);
-                    ctx.reported.extend(reported);
                 }
                 ctx.names = after;
             }
             Stmt::IfElse(ie) => {
                 self.expr_with(&ie.condition, ctx);
                 let mut after = ctx.names.clone();
-                let (names, reported) = {
-                    let mut branch = ctx.fork();
-                    self.stmts_with(&ie.then_body, &mut branch);
-                    branch.finish()
-                };
+                let names = ctx.scoped(|branch| self.stmts_with(&ie.then_body, branch));
                 after.extend(names);
-                ctx.reported.extend(reported);
                 for (cond, body) in &ie.else_ifs {
                     self.expr_with(cond, ctx);
-                    let (names, reported) = {
-                        let mut branch = ctx.fork();
-                        self.stmts_with(body, &mut branch);
-                        branch.finish()
-                    };
+                    let names = ctx.scoped(|branch| self.stmts_with(body, branch));
                     after.extend(names);
-                    ctx.reported.extend(reported);
                 }
                 if let Some(body) = &ie.else_body {
-                    let (names, reported) = {
-                        let mut branch = ctx.fork();
-                        self.stmts_with(body, &mut branch);
-                        branch.finish()
-                    };
+                    let names = ctx.scoped(|branch| self.stmts_with(body, branch));
                     after.extend(names);
-                    ctx.reported.extend(reported);
                 }
                 ctx.names = after;
             }
             Stmt::For(f) => {
                 self.expr_with(&f.iterable, ctx);
-                let (names, reported) = {
-                    let mut body = ctx.fork();
+                let names = ctx.scoped(|body| {
                     body.bindings.remove(&f.binding.node);
                     body.names.insert(f.binding.node.clone());
                     // The body runs for each item; a binding anywhere in the body
                     // can be present from an earlier iteration.
                     collect_bound_names_in_stmts(&f.body, &mut body.names);
-                    self.stmts_with(&f.body, &mut body);
-                    body.finish()
-                };
+                    self.stmts_with(&f.body, body);
+                });
                 ctx.names.extend(names);
-                ctx.reported.extend(reported);
             }
             Stmt::When(w) => {
                 let mut after = ctx.names.clone();
                 for clause in &w.clauses {
                     let subject = &clause.node.predicate.node.subject;
                     self.check_name_read(&subject.node, subject.span, ctx);
-                    let (names, reported) = {
-                        let mut body = ctx.fork();
-                        self.stmt(&clause.node.body, &mut body);
-                        body.finish()
-                    };
+                    let names = ctx.scoped(|body| self.stmt(&clause.node.body, body));
                     after.extend(names);
-                    ctx.reported.extend(reported);
                 }
                 if let Some(else_clause) = &w.else_body {
-                    let (names, reported) = {
-                        let mut body = ctx.fork();
-                        self.stmt(&else_clause.node.body, &mut body);
-                        body.finish()
-                    };
+                    let names = ctx.scoped(|body| self.stmt(&else_clause.node.body, body));
                     after.extend(names);
-                    ctx.reported.extend(reported);
                 }
                 ctx.names = after;
             }
@@ -721,13 +696,10 @@ impl Index {
                                 .push(raw_interp_removed(&part.span, ctx.file));
                             // Keep walking so nested E160/E163 surfaces, but
                             // raw interpolation is already rejected as a whole.
-                            let reported = {
-                                let mut raw_ctx = ctx.fork();
+                            ctx.scoped(|raw_ctx| {
                                 raw_ctx.check_names = false;
-                                self.expr_with(e, &mut raw_ctx);
-                                raw_ctx.finish().1
-                            };
-                            ctx.reported.extend(reported);
+                                self.expr_with(e, raw_ctx);
+                            });
                         }
                         TemplatePart::Text(_) => {}
                     }
@@ -790,13 +762,10 @@ impl Index {
                     if i == 0 {
                         self.expr_with(item, ctx);
                     } else {
-                        let reported = {
-                            let mut pipe_ctx = ctx.fork();
+                        ctx.scoped(|pipe_ctx| {
                             pipe_ctx.names.insert("_pipe".to_string());
-                            self.expr_with(item, &mut pipe_ctx);
-                            pipe_ctx.finish().1
-                        };
-                        ctx.reported.extend(reported);
+                            self.expr_with(item, pipe_ctx);
+                        });
                     }
                 }
             }
@@ -832,8 +801,7 @@ impl Index {
                     self.expr_with(e, ctx);
                 }
                 {
-                    let reported = {
-                        let mut hook_ctx = ctx.fork();
+                    ctx.scoped(|hook_ctx| {
                         hook_ctx.names.insert("it".to_string());
                         for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
                             if let Some(diag) =
@@ -845,12 +813,10 @@ impl Index {
                                 hook_ctx.diagnostics.push(diag);
                             }
                             for arg in &hook.node.args {
-                                self.expr_with(&arg.node.value, &mut hook_ctx);
+                                self.expr_with(&arg.node.value, hook_ctx);
                             }
                         }
-                        hook_ctx.finish().1
-                    };
-                    ctx.reported.extend(reported);
+                    });
                 }
                 if let Some(isolate) = &s.isolate {
                     self.expr_with(&isolate.branch, ctx);

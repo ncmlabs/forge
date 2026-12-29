@@ -231,9 +231,9 @@ fn check_session_hooks(expr: &Spanned<Expr>, file: &str, diagnostics: &mut Vec<D
 
 /// Visit every `emit` statement and every session `-> emit` hook in the
 /// program, including hooks nested inside expressions.
-pub fn for_each_emit<'a>(
-    program: &'a Program,
-    mut visit: impl FnMut(&'a Spanned<String>, &'a [Spanned<CallArg>]),
+pub fn for_each_emit(
+    program: &Program,
+    mut visit: impl FnMut(&Spanned<String>, &[Spanned<CallArg>]),
 ) {
     for item in &program.items {
         match &item.node {
@@ -309,18 +309,18 @@ pub fn for_each_emit<'a>(
     }
 }
 
-fn visit_stmts_emits<'a>(
-    stmts: &'a [Spanned<Stmt>],
-    visit: &mut impl FnMut(&'a Spanned<String>, &'a [Spanned<CallArg>]),
+fn visit_stmts_emits(
+    stmts: &[Spanned<Stmt>],
+    visit: &mut impl FnMut(&Spanned<String>, &[Spanned<CallArg>]),
 ) {
     for stmt in stmts {
         visit_stmt_emits(stmt, visit);
     }
 }
 
-fn visit_stmt_emits<'a>(
-    stmt: &'a Spanned<Stmt>,
-    visit: &mut impl FnMut(&'a Spanned<String>, &'a [Spanned<CallArg>]),
+fn visit_stmt_emits(
+    stmt: &Spanned<Stmt>,
+    visit: &mut impl FnMut(&Spanned<String>, &[Spanned<CallArg>]),
 ) {
     match &stmt.node {
         Stmt::Bind(_, expr) | Stmt::Say(expr) | Stmt::ExprStmt(expr) => {
@@ -419,103 +419,21 @@ fn visit_stmt_emits<'a>(
     }
 }
 
-fn visit_expr_emits<'a>(
-    expr: &'a Spanned<Expr>,
-    visit: &mut impl FnMut(&'a Spanned<String>, &'a [Spanned<CallArg>]),
+fn visit_expr_emits(
+    expr: &Spanned<Expr>,
+    visit: &mut impl FnMut(&Spanned<String>, &[Spanned<CallArg>]),
 ) {
-    match &expr.node {
-        Expr::NumberLit(_) | Expr::BoolLit(_) | Expr::Ident(_) | Expr::TypeAccess(_, _) => {}
-        Expr::Template(parts) => {
-            for part in parts {
-                match &part.node {
-                    TemplatePart::Interp(expr) | TemplatePart::RawInterp(expr) => {
-                        visit_expr_emits(expr, visit);
-                    }
-                    TemplatePart::Text(_) => {}
-                }
-            }
-        }
-        Expr::Call(call) => {
-            for arg in &call.args {
-                visit_expr_emits(&arg.node.value, visit);
-            }
-        }
-        Expr::Constructor(ctor) => {
-            for arg in &ctor.args {
-                visit_expr_emits(&arg.node.value, visit);
-            }
-        }
-        Expr::Reason(reason) => visit_expr_emits(&reason.prompt, visit),
-        Expr::Classify(classify) => visit_expr_emits(&classify.input, visit),
-        Expr::Search(e)
-        | Expr::Recall(e)
-        | Expr::Exec(e)
-        | Expr::Paren(e)
-        | Expr::GlobAccess(e) => visit_expr_emits(e, visit),
-        Expr::Command(command) => {
-            visit_expr_emits(&command.cmd, visit);
-            if let Some(dir) = &command.working_dir {
-                visit_expr_emits(dir, visit);
-            }
-            if let Some(env) = &command.env {
-                for entry in env {
-                    visit_expr_emits(&entry.node.value, visit);
-                }
-            }
-        }
-        Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
-            for arg in args {
-                visit_expr_emits(&arg.node.value, visit);
-            }
-        }
-        Expr::TryOr(a, b) | Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
-            visit_expr_emits(a, visit);
-            visit_expr_emits(b, visit);
-        }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) => visit_expr_emits(e, visit),
-        Expr::Compose(items) | Expr::FanOut(items) | Expr::ArrayLit(items) => {
-            for item in items {
-                visit_expr_emits(item, visit);
-            }
-        }
-        Expr::MethodCall(inner, _, args) => {
-            visit_expr_emits(inner, visit);
-            for arg in args {
-                visit_expr_emits(&arg.node.value, visit);
-            }
-        }
-        Expr::Session(session) => {
-            visit_expr_emits(&session.name, visit);
-            for expr in [
-                &session.agent,
-                &session.prompt,
-                &session.tools,
-                &session.budget,
-            ]
+    if let Expr::Session(session) = &expr.node {
+        for hook in [&session.on_progress, &session.on_complete]
             .into_iter()
             .flatten()
-            {
-                visit_expr_emits(expr, visit);
-            }
-            for hook in [&session.on_progress, &session.on_complete]
-                .into_iter()
-                .flatten()
-            {
-                visit(&hook.node.event, &hook.node.args);
-                for arg in &hook.node.args {
-                    visit_expr_emits(&arg.node.value, visit);
-                }
-            }
-            if let Some(isolate) = &session.isolate {
-                visit_expr_emits(&isolate.branch, visit);
-            }
-        }
-        Expr::Find(find) => {
-            if let FindKind::ByAlias(alias) = &find.kind {
-                visit_expr_emits(alias, visit);
-            }
+        {
+            visit(&hook.node.event, &hook.node.args);
         }
     }
+    crate::checker::command_gate_checker::walk_children(expr, &mut |child| {
+        visit_expr_emits(child, visit);
+    });
 }
 
 fn spawn_option_expr(option: &SpawnOption) -> Option<&Spanned<Expr>> {
