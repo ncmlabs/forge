@@ -421,6 +421,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A `session` expression without `gives AgentResult` now returns the result's
+  `plan` text, falling back to `patch_summary` and then to empty text for an
+  `AgentResult` record, instead of the newline-joined text of every result
+  field; other record and non-record values keep their old text, the confidence
+  stays, and `gives AgentResult` is unchanged (#779).
 - A handler that ends with `retire` now traces exactly one `HandlerCompleted`
   with status `success` after its state is saved; a failed save still traces
   `error` (#780).
