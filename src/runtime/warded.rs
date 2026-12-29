@@ -3,6 +3,8 @@
 // monitors for crashes/stuck, and executes warden response decisions.
 
 use std::collections::{HashMap, HashSet};
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -863,89 +865,6 @@ impl WardedRuntime {
                         return self.stop_for_overflow(err).await;
                     }
                 }
-                // Check for agent signals (stuck, timeout, hallucination, budget)
-                signal = self.signal_rx.recv() => {
-                    // A stop sealed elsewhere is not a supervision failure, and
-                    // a signal that was queued before it is stale: stop acting
-                    // and return cleanly without handling it (#655).
-                    if self
-                        .run_owner
-                        .as_ref()
-                        .is_some_and(|owner| owner.is_stopped())
-                    {
-                        return Ok(());
-                    }
-                    let Some(signal) = signal else { break };
-                    let overflow = overflow_rx.borrow().clone();
-                    if let Some(err) = overflow {
-                        return self.stop_for_overflow(err).await;
-                    }
-                    // Origin gate (#679): a signal an instance sent about
-                    // itself acts only while that instance is still the one
-                    // under its name. A nested wrapper is dropped rather than
-                    // unwrapped again; unwrapped injections pass through.
-                    let Some(signal) = self.origin_checked(signal) else {
-                        continue;
-                    };
-                    match signal {
-                        AgentSignal::Stuck { agent_name } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Stuck,
-                                detail: "stuck detector triggered".to_string(),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Timeout { agent_name } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Timeout,
-                                detail: "handler execution timed out".to_string(),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Hallucination { agent_name, detail } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Hallucination,
-                                detail,
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Contradiction { agent_name, detail, severity } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Contradiction,
-                                detail: format!("[{}] {}", severity, detail),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::BudgetExceeded { agent_name, detail } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Budget,
-                                detail,
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Crash { agent_name } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Crash,
-                                detail: "injected crash signal".to_string(),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Shutdown => {
-                            let names: Vec<String> = self.agents.keys().cloned().collect();
-                            self.stop_agents(&names).await;
-                            self.update_shared_snapshot().await;
-                            break;
-                        }
-                        // Nested wrappers never unwrap again (#679).
-                        AgentSignal::From { .. } => {}
-                    }
-                }
                 // Poll for completed agent tasks
                 result = poll_agents(&mut self.agents, &self.signal_tx) => {
                     let (name, instance_id, result) = result;
@@ -1043,6 +962,89 @@ impl WardedRuntime {
                             };
                             self.handle_signal(fs).await?;
                         }
+                    }
+                }
+                // Check for agent signals (stuck, timeout, hallucination, budget)
+                signal = self.signal_rx.recv() => {
+                    // A stop sealed elsewhere is not a supervision failure, and
+                    // a signal that was queued before it is stale: stop acting
+                    // and return cleanly without handling it (#655).
+                    if self
+                        .run_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.is_stopped())
+                    {
+                        return Ok(());
+                    }
+                    let Some(signal) = signal else { break };
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
+                        return self.stop_for_overflow(err).await;
+                    }
+                    // Origin gate (#679): a signal an instance sent about
+                    // itself acts only while that instance is still the one
+                    // under its name. A nested wrapper is dropped rather than
+                    // unwrapped again; unwrapped injections pass through.
+                    let Some(signal) = self.origin_checked(signal) else {
+                        continue;
+                    };
+                    match signal {
+                        AgentSignal::Stuck { agent_name } => {
+                            let fs = FailureSignal {
+                                agent_name,
+                                failure_type: FailureType::Stuck,
+                                detail: "stuck detector triggered".to_string(),
+                            };
+                            self.handle_signal(fs).await?;
+                        }
+                        AgentSignal::Timeout { agent_name } => {
+                            let fs = FailureSignal {
+                                agent_name,
+                                failure_type: FailureType::Timeout,
+                                detail: "handler execution timed out".to_string(),
+                            };
+                            self.handle_signal(fs).await?;
+                        }
+                        AgentSignal::Hallucination { agent_name, detail } => {
+                            let fs = FailureSignal {
+                                agent_name,
+                                failure_type: FailureType::Hallucination,
+                                detail,
+                            };
+                            self.handle_signal(fs).await?;
+                        }
+                        AgentSignal::Contradiction { agent_name, detail, severity } => {
+                            let fs = FailureSignal {
+                                agent_name,
+                                failure_type: FailureType::Contradiction,
+                                detail: format!("[{}] {}", severity, detail),
+                            };
+                            self.handle_signal(fs).await?;
+                        }
+                        AgentSignal::BudgetExceeded { agent_name, detail } => {
+                            let fs = FailureSignal {
+                                agent_name,
+                                failure_type: FailureType::Budget,
+                                detail,
+                            };
+                            self.handle_signal(fs).await?;
+                        }
+                        AgentSignal::Crash { agent_name } => {
+                            let fs = FailureSignal {
+                                agent_name,
+                                failure_type: FailureType::Crash,
+                                detail: "injected crash signal".to_string(),
+                            };
+                            self.handle_signal(fs).await?;
+                        }
+                        AgentSignal::Shutdown => {
+                            let names: Vec<String> = self.agents.keys().cloned().collect();
+                            self.stop_agents(&names).await;
+                            self.update_shared_snapshot().await;
+                            break;
+                        }
+                        // Nested wrappers never unwrap again (#679).
+                        AgentSignal::From { .. } => {}
                     }
                 }
             }
@@ -1351,25 +1353,28 @@ async fn poll_agents(
     Uuid,
     Result<Result<(), RuntimeError>, tokio::task::JoinError>,
 ) {
-    // We need to poll all JoinHandles. Use a simple approach:
-    // find the first completed one.
+    // A clean exit waits while the signal channel holds messages, so a
+    // successful recovery's `Stuck` is still handled; an error exit is reported
+    // at once, before queued signals, which then become stale. The result is
+    // read without consuming the handle; a waiting clean exit gets a fresh
+    // handle carrying the same result. Staying in the map while it waits keeps
+    // `origin_checked` seeing the instance.
     loop {
-        // Find a finished task before checking the channel: a task can finish
-        // and queue its signal between an empty-channel check and
-        // `is_finished`, so checking the channel after `is_finished` is what
-        // guarantees every signal queued before the exit is handled first.
-        // While messages wait, stay pending so the biased signal branch runs;
-        // `yield_now` wakes this future to be polled again.
         let finished = agents
             .iter()
             .find(|(_, agent)| agent.handle.is_finished())
             .map(|(name, _)| name.clone());
         if let Some(name) = finished {
-            if signal_tx.capacity() == signal_tx.max_capacity() {
+            let result = {
+                let agent = agents.get_mut(&name).unwrap();
+                poll_fn(|cx| Pin::new(&mut agent.handle).poll(cx)).await
+            };
+            if matches!(&result, Ok(Ok(()))) && signal_tx.capacity() < signal_tx.max_capacity() {
+                agents.get_mut(&name).unwrap().handle =
+                    tokio::spawn(async { Ok::<(), RuntimeError>(()) });
+            } else {
                 let agent = agents.remove(&name).unwrap();
-                let instance_id = agent.instance_id;
-                let result = agent.handle.await;
-                return (name, instance_id, result);
+                return (name, agent.instance_id, result);
             }
         }
         // None finished yet, yield and try again
