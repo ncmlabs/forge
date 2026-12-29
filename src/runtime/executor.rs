@@ -359,6 +359,51 @@ impl Clone for TaskExecutor {
     }
 }
 
+/// Accounts one paid `data.search` embedding call exactly once; `Drop` settles
+/// a call cancelled while waiting for the index lock with confidence 0.0.
+struct SearchAccounting<'a> {
+    executor: &'a TaskExecutor,
+    request_id: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    tokens_in: u32,
+    cost_usd: f32,
+    settled: bool,
+}
+
+impl SearchAccounting<'_> {
+    fn settle(mut self, confidence: f32) -> Result<(), RuntimeError> {
+        self.settled = true;
+        self.record(confidence)
+    }
+
+    fn record(&self, confidence: f32) -> Result<(), RuntimeError> {
+        if let Some(ref tracer) = self.executor.tracer {
+            tracer.llm_response(&LLMResponseInfo {
+                request_id: self.request_id,
+                operation: "search",
+                provider: self.provider,
+                model: self.model,
+                tokens_in: self.tokens_in,
+                tokens_out: 0,
+                cost_usd: self.cost_usd,
+                confidence,
+                agent_name: self.executor.agent_name.as_deref(),
+                phase: None,
+            });
+        }
+        self.executor.track_usage(self.tokens_in, 0, self.cost_usd)
+    }
+}
+
+impl Drop for SearchAccounting<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.record(0.0);
+        }
+    }
+}
+
 impl TaskExecutor {
     pub fn new(program: Program, providers: Arc<ProviderRegistry>, tracer: Option<Tracer>) -> Self {
         let mut task_map = HashMap::new();
@@ -3278,6 +3323,15 @@ impl TaskExecutor {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
                                     let query_embedding = resp.embeddings.into_iter().next();
+                                    let accounting = SearchAccounting {
+                                        executor: self,
+                                        request_id: &request_id,
+                                        provider: provider.name(),
+                                        model: &resp.model_used,
+                                        tokens_in: resp.tokens_used,
+                                        cost_usd: resp.cost_usd,
+                                        settled: false,
+                                    };
                                     let has_embedding = query_embedding.is_some();
                                     let (results, best_score) =
                                         if let Some(query_embedding) = query_embedding {
@@ -3290,23 +3344,7 @@ impl TaskExecutor {
                                             (Vec::new(), 0.0)
                                         };
 
-                                    if let Some(ref tracer) = self.tracer {
-                                        tracer.llm_response(&LLMResponseInfo {
-                                            request_id: &request_id,
-                                            operation: "search",
-                                            provider: provider.name(),
-                                            model: &resp.model_used,
-                                            tokens_in: resp.tokens_used,
-                                            tokens_out: 0,
-                                            cost_usd: resp.cost_usd,
-                                            confidence: best_score,
-                                            agent_name: self.agent_name.as_deref(),
-                                            phase: None,
-                                        });
-                                    }
-                                    let usage =
-                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
-                                    usage?;
+                                    accounting.settle(best_score)?;
                                     if !has_embedding {
                                         return Err(RuntimeError::FlowError(
                                             "data.search: no embedding returned".to_string(),
