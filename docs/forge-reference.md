@@ -3635,6 +3635,7 @@ All five built-ins are accepted in every boundary (`server`, `client`, `shared`)
 ## 24. Templates
 
 `{expr}` inserts a value into a template string. Nothing is escaped: the result is exactly what the expression renders.
+A multi-field record renders its field values separated by newlines in field-name order (a constructor's `_type` before `_value`, so the type name comes first); a single-field record renders only its value.
 
 Removed in v0.3 (#485): raw interpolation `{!expr}` was removed with the `Html` type and its auto-escaping. `{!x}` still parses — so it cannot silently turn into the negation `{ !x }` — but the checker rejects it with E163. Write `{x}` instead. `html.layout`, `html.escape` and `markdown.render` are gone with the same removal; endpoints return `Text`.
 
