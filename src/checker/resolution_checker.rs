@@ -875,7 +875,8 @@ fn is_runtime_namespace(name: &str) -> bool {
 }
 
 fn is_event_arg(name: &str) -> bool {
-    name.strip_prefix("arg")
+    name.strip_prefix("arg_")
+        .or_else(|| name.strip_prefix("arg"))
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -1918,6 +1919,13 @@ fn main
             let ds = diags(src);
             assert!(ds.is_empty(), "{label}: {ds:?}");
         }
+    }
+
+    #[test]
+    fn resolution_accepts_pool_arg_underscore_and_event_args_in_handlers() {
+        let src = "event Work\n  n: Text\n\nagent worker\n  on Work\n    say arg_0\n    say arg0\n\npool team\n  workers: worker * 1\n  strategy: all\n\nfn main\n  team.send(\"Work\", \"hello\")\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
     }
 
     // ── E161/E162 — impossible and case-mismatched patterns ─────
