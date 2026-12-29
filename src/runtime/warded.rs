@@ -559,6 +559,9 @@ impl WardedRuntime {
     pub async fn spawn_all(&mut self) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.blueprints.keys().cloned().collect();
         for name in names {
+            if self.agents.contains_key(&name) {
+                continue;
+            }
             self.spawn_one(&name).await?;
         }
         // Trace supervision tree after startup
