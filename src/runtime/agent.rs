@@ -1018,6 +1018,13 @@ impl AgentProcess {
         self
     }
 
+    /// The session manager this agent's executor started sessions on, if any.
+    pub fn session_manager_for_exit(
+        &self,
+    ) -> Option<crate::runtime::session_manager::SharedSessionManager> {
+        self.executor.session_manager_for_exit()
+    }
+
     /// Dispatch an event to the appropriate handler.
     pub async fn dispatch(
         &self,

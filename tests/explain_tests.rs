@@ -1,7 +1,10 @@
 // `forge explain` binary tests (#474): every registered diagnostic code must be
 // explainable from the CLI, and unknown codes must fail loudly.
 
-use forge::diagnostic_codes::CODES;
+use forge::checker::check_all;
+use forge::diagnostic::DiagnosticKind;
+use forge::diagnostic_codes::{lookup, CODES};
+use forge::parser::parse;
 
 fn forge(args: &[&str]) -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
@@ -82,6 +85,55 @@ fn explain_list_prints_every_code() {
             stdout.contains(&format!("{} — {}", info.code, info.title)),
             "missing {} from --list output",
             info.code
+        );
+    }
+}
+
+fn snippet_pair(code: &str) -> (String, String) {
+    let info = lookup(code).unwrap_or_else(|| panic!("{code} missing from CODES"));
+    let wrong_marker = "Wrong:\n";
+    let right_marker = "\n\nRight:\n";
+    let wrong_start = info
+        .explain
+        .find(wrong_marker)
+        .unwrap_or_else(|| panic!("{code} has no Wrong: block"))
+        + wrong_marker.len();
+    let right_rel = info.explain[wrong_start..]
+        .find(right_marker)
+        .unwrap_or_else(|| panic!("{code} has no Right: block"));
+    let wrong_end = wrong_start + right_rel;
+    let right_start = wrong_end + right_marker.len();
+    (
+        format!("{}\n", &info.explain[wrong_start..wrong_end]),
+        format!("{}\n", &info.explain[right_start..]),
+    )
+}
+
+#[test]
+fn correlate_code_snippets_report_their_code_and_right_passes_check() {
+    for code in ["E135", "E138", "E139"] {
+        let (wrong, right) = snippet_pair(code);
+
+        let program = parse(&wrong)
+            .unwrap_or_else(|e| panic!("{code} Wrong snippet does not parse: {e}\n{wrong}"));
+        let diags = check_all(&program, "wrong.forge");
+        let codes: Vec<&str> = diags
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::Error))
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![code],
+            "{code} Wrong must report only the explained correlate code: {diags:#?}"
+        );
+
+        let program = parse(&right)
+            .unwrap_or_else(|e| panic!("{code} Right snippet does not parse: {e}\n{right}"));
+        let diags = check_all(&program, "right.forge");
+        assert!(
+            diags.is_empty(),
+            "{code} Right must pass forge check, got: {diags:#?}"
         );
     }
 }
