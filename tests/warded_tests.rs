@@ -3638,6 +3638,11 @@ warden boss
     let overflow_rx = runtime.event_bus().read().await.overflow_watch();
     runtime.set_overflow_rx(overflow_rx);
     runtime.spawn_all().await.unwrap();
+    yield_until(
+        || started_count(&tracer, "first") == 1 && started_count(&tracer, "second") == 1,
+        "both agents did not start before the bus lock",
+    )
+    .await;
     let bus = runtime.event_bus().clone();
     let signals = runtime.signal_sender();
     // Hold the bus write lock before the supervisor handles Shutdown.
