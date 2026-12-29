@@ -334,9 +334,12 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     }
                 }
                 let mut all_handler_names = agent_names.clone();
+                let mut stuck_event_args = false;
+                let mut stuck_known = !unknown_lifecycle;
                 for handler in &d.handlers {
                     let event = &handler.node.event.node;
                     let known = !unknown_lifecycle && index.event_is_known(event);
+                    stuck_known &= known;
                     let mut handler_names = agent_names.clone();
                     for param in &handler.node.params {
                         handler_names.insert(param.node.name.clone());
@@ -353,6 +356,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     }
 
                     let event_args = event != "start" && !event.ends_with(".expired");
+                    stuck_event_args |= event_args;
                     let mut ctx = Ctx::new(
                         handler_names,
                         known,
@@ -374,13 +378,15 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 }
                 index.decl_exprs(d, file, &mut diagnostics);
                 if let Some(stuck) = &d.stuck_policy {
-                    index.run_body(
-                        &stuck.node.body,
+                    let mut ctx = Ctx::new(
                         all_handler_names,
-                        !unknown_lifecycle,
+                        stuck_known,
+                        stuck_event_args,
+                        true,
                         file,
                         &mut diagnostics,
                     );
+                    index.stmts_with(&stuck.node.body, &mut ctx);
                 }
             }
             TopLevel::Endpoint(d) => {
@@ -1991,6 +1997,47 @@ fn main
                 "{label}: {ds:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolution_accepts_handler_args_in_stuck_policy() {
+        let cases = [
+            (
+                "event argN",
+                "event Ping\n  n: Number\n\nagent a\n  subscribe Ping\n  on start\n    emit Ping(n: 1)\n  on Ping\n    say \"got {arg0}\"\n    emit Ping(n: 1)\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {arg0}\"\n    retire\n\nsystem s\n  use\n    a: a\n",
+            ),
+            (
+                "pool arg_N",
+                "event Ping\n  n: Number\n\nagent a\n  subscribe Ping\n  on start\n    emit Ping(n: 1)\n  on Ping\n    say \"got {arg_0}\"\n    emit Ping(n: 1)\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {arg_0}\"\n    retire\n\npool p\n  workers: a * 1\n  strategy: all\n\nsystem s\n  use\n    t: p\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_skips_stuck_policy_names_when_a_handler_payload_is_unknown() {
+        let src = "event Order\n  id: Text\n\nagent a\n  subscribe Order\n  on start\n    emit Order(id: \"1\", note: \"x\")\n  on Order\n    say \"got {arg0}\"\n    emit Order(id: \"1\")\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {note}\"\n    retire\n\nsystem s\n  use\n    a: a\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_reports_unknown_names_in_stuck_policy() {
+        let src = "event Ping\n  n: Number\n\nagent a\n  subscribe Ping\n  on Ping\n    say \"got {arg0}\"\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {ghost}\"\n    retire\n\nsystem s\n  use\n    a: a\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`ghost`"), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_reports_undeclared_names_inside_try_or() {
+        let src = "task t\n  gives Text\n  do\n    give try missing or \"fallback\"\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`missing`"), "{ds:?}");
     }
 
     #[test]
