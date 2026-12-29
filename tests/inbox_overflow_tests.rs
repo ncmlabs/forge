@@ -191,6 +191,220 @@ fn huge_inbox_capacity_is_refused_before_channel_allocation() {
     assert!(!stderr.contains("panic"), "{stderr}");
 }
 
+#[test]
+fn forge_run_full_and_healthy_agent_reports_partial_delivery() {
+    let dir = TempDir::new("full-and-healthy");
+    let config = dir.file("forge.config.toml", &config_with_capacity("1"));
+    let source = r#"event Clog
+  n: Number
+
+event Item
+  n: Number
+
+agent filler
+  on start
+    emit Clog(n: 1)
+    emit Item(n: 1)
+    retire
+
+agent full
+  subscribe Clog
+  subscribe Item
+  on start
+    exec "sleep 1"
+
+agent healthy
+  subscribe Item
+  on Item(n: Number)
+    say "healthy"
+
+system one
+  use
+    f: filler
+    full: full
+    h: healthy
+"#;
+    let program = dir.file("program.forge", source);
+    let output = forge(&config, &["run", program.to_str().unwrap()], false);
+    assert_exit(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("inbox capacity 1 exceeded"),
+        "configured capacity missing: {stderr}"
+    );
+    assert!(
+        stderr.contains("1 received the event, 1 did not receive the event"),
+        "partial-delivery counts missing: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("healthy").count(),
+        1,
+        "healthy agent must print its copy once: {stdout:?}"
+    );
+}
+
+#[tokio::test]
+async fn configured_capacity_applies_after_warden_restart() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = TempDir::new("restart-capacity");
+    let config = dir.file("forge.config.toml", &config_with_capacity("1"));
+    let source = r#"event Kick
+  n: Number
+
+event Burst
+  n: Number
+
+agent driver
+  on start
+    emit Kick(n: 1)
+    retire
+
+agent worker
+  subscribe Kick
+  subscribe Burst
+  on start
+    exec "sleep 1"
+  on Kick(n: Number)
+    say undefined_after_restart
+  on Burst(n: Number)
+    say "burst {n}"
+    if n == 2
+      retire
+
+agent coordinator
+  subscribe WardenRestarted
+  on WardenRestarted(agent_name: Text, cause: Text, attempt: Number)
+    if agent_name == "worker"
+      emit Burst(n: 1)
+      emit Burst(n: 2)
+      retire
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+
+system one
+  use
+    d: driver
+    w: worker
+    c: coordinator
+"#;
+    let program = dir.file("program.forge", source);
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.args(["run", program.to_str().unwrap()])
+        .env("FORGE_CONFIG", &config)
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_TRACE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .expect("forge run did not finish")
+        .expect("spawn forge run");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "exit code mismatch; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("InboxOverflow"),
+        "restart lost configured capacity: {stderr}"
+    );
+    assert!(
+        stderr.contains("inbox capacity 1 exceeded"),
+        "restart used the wrong capacity: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn configured_capacity_applies_under_forge_serve() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = TempDir::new("serve-capacity");
+    let config = dir.file("forge.config.toml", &config_with_capacity("1"));
+    let source = r#"event Item
+  n: Number
+
+agent keeper
+  subscribe Item
+  on start
+    emit Item(n: 1)
+    emit Item(n: 2)
+    retire
+
+system one
+  use
+    keeper: keeper
+"#;
+    let program = dir.file("program.forge", source);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args([
+            "serve",
+            program.to_str().unwrap(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .env("FORGE_CONFIG", &config)
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_TRACE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn forge serve");
+    let stderr = child.stderr.take().expect("serve stderr");
+    let mut lines = BufReader::new(stderr).lines();
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut seen = String::new();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    seen.push_str(&line);
+                    seen.push('\n');
+                    if seen.contains("InboxOverflow") {
+                        return seen;
+                    }
+                }
+                _ => return seen,
+            }
+        }
+    })
+    .await
+    .expect("forge serve did not report the overflow");
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    assert!(
+        report.contains("InboxOverflow"),
+        "serve log missing overflow: {report}"
+    );
+    assert!(
+        report.contains("inbox capacity 1 exceeded"),
+        "serve ignored configured capacity: {report}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
     use std::sync::Arc;
