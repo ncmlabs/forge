@@ -71,11 +71,13 @@ impl OverflowRecord {
     }
 }
 
-/// Counts of one publish's fan-out, used by the HTTP ingress exception (#607).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Result of one unrecorded publish (#607): the fan-out counts and the first
+/// full inbox, if any, as the same `InboxOverflow` error the run reports.
+#[derive(Debug, Clone, Default)]
 pub struct PublishOutcome {
     pub delivered: usize,
     pub not_delivered: usize,
+    pub overflow: Option<RuntimeError>,
 }
 
 #[derive(Debug, Clone)]
@@ -319,9 +321,9 @@ impl EventBus {
         self.publish_inner(payload, true).delivered
     }
 
-    /// Publish for HTTP ingress (#607): report a full inbox to the caller
-    /// instead of recording a terminal overflow that stops the server's run.
-    pub fn publish_http(&self, payload: &EventPayload) -> PublishOutcome {
+    /// Publish without recording a terminal overflow (#607): a full inbox is
+    /// reported to the caller instead of stopping the server's run.
+    pub fn publish_unrecorded(&self, payload: &EventPayload) -> PublishOutcome {
         self.publish_inner(payload, false)
     }
 
@@ -387,16 +389,17 @@ impl EventBus {
             }
         }
 
+        let overflow = first_full.map(|full| OverflowRecord {
+            event: payload.event_name.clone(),
+            target: full.target,
+            instance: full.instance,
+            capacity: full.capacity,
+            delivered,
+            not_delivered,
+        });
         if record_terminal {
-            if let Some(full) = first_full {
-                self.record_overflow(OverflowRecord {
-                    event: payload.event_name.clone(),
-                    target: full.target,
-                    instance: full.instance,
-                    capacity: full.capacity,
-                    delivered,
-                    not_delivered,
-                });
+            if let Some(record) = overflow.as_ref() {
+                self.record_overflow(record.clone());
             }
         }
 
@@ -406,6 +409,7 @@ impl EventBus {
         PublishOutcome {
             delivered,
             not_delivered,
+            overflow: overflow.map(|record| record.to_runtime_error()),
         }
     }
 

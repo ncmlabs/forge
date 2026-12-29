@@ -1483,17 +1483,10 @@ async fn handle_wake_webhook(
         {
             return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
         }
-        let outcome = guard.publish_http(&event_payload);
+        let outcome = guard.publish_unrecorded(&event_payload);
         drop(guard);
-        if outcome.not_delivered > 0 {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!(
-                    "inbox overflow for event '{}': {} received the event, {} did not receive it (partial delivery)",
-                    event_payload.event_name, outcome.delivered, outcome.not_delivered
-                ),
-            )
-                .into_response();
+        if let Some(err) = outcome.overflow {
+            return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
         }
     } else if state
         .agent_lifecycle
@@ -1691,14 +1684,19 @@ async fn dispatch_endpoint(
         }
         Err(e) => {
             let duration_ms = start.elapsed().as_millis() as u64;
+            let (status, body) = match e {
+                crate::runtime::executor::RuntimeError::InboxOverflow { .. } => {
+                    (StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+                }
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("runtime error: {e}"),
+                ),
+            };
             if let Some(tracer) = executor.tracer() {
-                tracer.http_response(endpoint_name, 500, duration_ms);
+                tracer.http_response(endpoint_name, status.as_u16(), duration_ms);
             }
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("runtime error: {e}"),
-            )
-                .into_response()
+            (status, body).into_response()
         }
     }
 }
@@ -1953,17 +1951,10 @@ async fn handle_approval_webhook(
 
     let outcome = {
         let bus_guard = bus.read().await;
-        bus_guard.publish_http(&payload)
+        bus_guard.publish_unrecorded(&payload)
     };
-    if outcome.not_delivered > 0 {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "inbox overflow for event '{}': {} received the event, {} did not receive it (partial delivery)",
-                payload.event_name, outcome.delivered, outcome.not_delivered
-            ),
-        )
-            .into_response();
+    if let Some(err) = outcome.overflow {
+        return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
     }
 
     // Update the Slack message via response_url (async, non-blocking).

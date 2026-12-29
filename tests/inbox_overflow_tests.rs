@@ -546,6 +546,191 @@ warden boss
 }
 
 #[tokio::test]
+async fn endpoint_emit_into_full_inbox_returns_503_and_system_keeps_running() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use forge::ast::TopLevel;
+    use forge::llm::registry::ProviderRegistry;
+    use forge::runtime::executor::TaskExecutor;
+    use forge::runtime::http_server::ForgeServer;
+    use forge::runtime::instance_registry::InstanceRegistry;
+    use forge::runtime::system::SystemRuntime;
+    use forge::tracer::Tracer;
+
+    let source = r#"#! boundary: server
+
+event Ping
+  n: Number
+
+agent listener
+  subscribe Ping
+  on Ping(n: Number)
+    say "heard {n}"
+
+endpoint ring(n: Number) -> Text
+  emit Ping(n: n)
+  give "sent"
+
+system one
+  use
+    listener: listener
+"#;
+    let program = forge::parser::parse(source).expect("parse");
+    let system_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("system declaration");
+    let providers = Arc::new(
+        ProviderRegistry::from_config(forge::config::ForgeConfig::default_mock_config()).unwrap(),
+    );
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(None);
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers.clone(),
+        Some(tracer.clone()),
+        None,
+    )
+    .expect("system runtime")
+    .with_shared_infrastructure(bus.clone(), registry);
+    let system_handle = tokio::spawn(async move { runtime.start().await });
+
+    // Wait until the living agent holds its subscription.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if bus
+                .read()
+                .await
+                .subscription_info()
+                .iter()
+                .any(|s| s.event_name == "Ping" && s.agent_id == "listener")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("listener never subscribed");
+
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()));
+    let server = ForgeServer::new(executor, None).with_event_bus(bus.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, server.build_router()).await;
+    });
+
+    // Make a second subscriber's inbox full without going through the bus.
+    let (full_tx, mut full_rx) = tokio::sync::mpsc::channel(1);
+    bus.write()
+        .await
+        .subscribe_into("Ping", "full", None, full_tx.clone());
+    full_tx
+        .try_send(EventPayload {
+            event_name: "Ping".to_string(),
+            args: Vec::new(),
+            source_agent: "prefill".to_string(),
+            fields: std::collections::HashMap::new(),
+        })
+        .expect("prefill full subscriber");
+
+    let client = reqwest::Client::new();
+    let first = client
+        .get(format!("{base}/ring?n=1"))
+        .send()
+        .await
+        .expect("first request");
+    assert_eq!(first.status().as_u16(), 503);
+    let body = first.text().await.unwrap();
+    assert!(body.contains("InboxOverflow"), "{body}");
+    assert!(body.contains("partial delivery"), "{body}");
+    assert!(
+        bus.read().await.overflow_record().is_none(),
+        "endpoint emit must not record a terminal overflow"
+    );
+
+    // Free the full subscriber and check the server still serves its agent.
+    let _ = full_rx.try_recv();
+    let second = client
+        .get(format!("{base}/ring?n=2"))
+        .send()
+        .await
+        .expect("second request");
+    assert_eq!(second.status().as_u16(), 200);
+    assert_eq!(second.text().await.unwrap(), "sent");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let heard = tracer
+                .captured_log()
+                .iter()
+                .any(|(name, v)| name == "say" && v["text"] == "heard 2");
+            if heard {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("living agent never received the later request");
+
+    server_handle.abort();
+    system_handle.abort();
+}
+
+#[tokio::test]
+async fn fn_main_emit_into_full_inbox_fails_the_run() {
+    use std::sync::Arc;
+
+    use forge::llm::registry::ProviderRegistry;
+    use forge::runtime::executor::{RuntimeError, TaskExecutor};
+
+    let program =
+        forge::parser::parse("event Item
+  n: Number
+
+fn main
+  emit Item(n: 1)
+")
+            .expect("parse");
+    let providers = Arc::new(
+        ProviderRegistry::from_config(forge::config::ForgeConfig::default_mock_config()).unwrap(),
+    );
+    let bus = EventBus::new_shared(None);
+    let (full_tx, _keep_full) = tokio::sync::mpsc::channel(1);
+    bus.write()
+        .await
+        .subscribe_into("Item", "full", None, full_tx.clone());
+    full_tx
+        .try_send(EventPayload {
+            event_name: "Item".to_string(),
+            args: Vec::new(),
+            source_agent: "prefill".to_string(),
+            fields: std::collections::HashMap::new(),
+        })
+        .expect("prefill full subscriber");
+    let executor = TaskExecutor::new(program, providers, None).with_event_bus(bus.clone());
+    let result = executor.run().await;
+    assert!(
+        matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+        "fn main returned {result:?}"
+    );
+    assert!(
+        bus.read().await.overflow_record().is_none(),
+        "fn main emit must not record a terminal overflow"
+    );
+}
+
+#[tokio::test]
 async fn http_overflow_returns_503_and_server_still_answers_next_request() {
     use std::sync::Arc;
 

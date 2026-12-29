@@ -932,7 +932,12 @@ impl TaskExecutor {
                 return Ok(());
             }
             // EventBus::publish traces event_emit internally (#325); don't double-trace here.
-            bus_guard.publish(&payload);
+            // No agent context (#607): an emit from an endpoint or `fn main`
+            // reports a full inbox without recording a terminal overflow.
+            let outcome = bus_guard.publish_unrecorded(&payload);
+            if let Some(err) = outcome.overflow {
+                return Err(err);
+            }
         } else {
             return Err(RuntimeError::Unsupported("emit outside agent".into()));
         }
