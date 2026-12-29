@@ -765,6 +765,26 @@ impl AgentProcess {
         }
     }
 
+    /// Send the warden this dispatch's stuck signals, `Hallucination` before
+    /// `Stuck` (#679). A supervised recovery calls this only after its body
+    /// succeeds (#692).
+    fn send_stuck_signals(&self, is_stuck: bool, is_hallucinating: bool, event: &str) {
+        let Some(ref tx) = self.warden_tx else {
+            return;
+        };
+        if is_hallucinating {
+            let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
+                agent_name: self.decl.name.node.clone(),
+                detail: format!("repeated low confidence responses in handler '{}'", event),
+            }));
+        }
+        if is_stuck {
+            let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
+                agent_name: self.decl.name.node.clone(),
+            }));
+        }
+    }
+
     /// Attach an already-acquired live identity claim (#601).
     pub fn with_live_claim(mut self, claim: LiveStateClaim) -> Self {
         self.live_claim = Some(claim);
@@ -1138,21 +1158,7 @@ impl AgentProcess {
         let recovery_first =
             is_stuck && self.warden_tx.is_some() && self.decl.stuck_policy.is_some();
         if !recovery_first {
-            if is_hallucinating {
-                if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
-                        agent_name: self.decl.name.node.clone(),
-                        detail: format!("repeated low confidence responses in handler '{}'", event),
-                    }));
-                }
-            }
-            if is_stuck {
-                if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
-                        agent_name: self.decl.name.node.clone(),
-                    }));
-                }
-            }
+            self.send_stuck_signals(is_stuck, is_hallucinating, event);
         }
         if is_stuck {
             if let Some(ref policy) = self.decl.stuck_policy {
@@ -1164,39 +1170,51 @@ impl AgentProcess {
                         ConfidentValue::deterministic(ctx.memory.to_record()),
                     );
                 }
-                if recovery_first {
+                let outcome = if recovery_first {
                     let body = self.executor.exec_stmts(&policy.node.body, &mut env);
-                    let outcome = tokio::time::timeout(handler_timeout, body).await;
-                    let give = match outcome {
-                        Ok(Ok(_)) => None,
-                        Ok(Err(RuntimeError::GiveSignal(val, ..))) => Some(val),
-                        Ok(Err(RuntimeError::RetireSignal)) => {
-                            self.persist_state()?;
-                            return Err(RuntimeError::RetireSignal);
-                        }
+                    match tokio::time::timeout(handler_timeout, body).await {
+                        Ok(Ok(_)) => Ok(None),
+                        Ok(Err(RuntimeError::GiveSignal(val, ..))) => Ok(Some(val)),
+                        Ok(Err(RuntimeError::RetireSignal)) => Err(RuntimeError::RetireSignal),
                         Ok(Err(e)) => {
                             let owner_stopped = self
                                 .run_owner
                                 .as_ref()
                                 .is_some_and(|owner| owner.is_stopped());
                             if owner_stopped || stuck_recovery_error_passthrough(&e) {
-                                return Err(e);
+                                Err(e)
+                            } else {
+                                Err(RuntimeError::StuckRecoveryFailed {
+                                    agent: self.decl.name.node.clone(),
+                                    detail: e.to_string(),
+                                })
                             }
-                            return Err(RuntimeError::StuckRecoveryFailed {
-                                agent: self.decl.name.node.clone(),
-                                detail: e.to_string(),
-                            });
                         }
-                        Err(_elapsed) => {
-                            return Err(RuntimeError::StuckRecoveryFailed {
-                                agent: self.decl.name.node.clone(),
-                                detail: format!(
-                                    "stuck recovery exceeded handler limit of {}s",
-                                    handler_timeout.as_secs()
-                                ),
-                            });
-                        }
-                    };
+                        Err(_elapsed) => Err(RuntimeError::StuckRecoveryFailed {
+                            agent: self.decl.name.node.clone(),
+                            detail: format!(
+                                "stuck recovery exceeded handler limit of {}s",
+                                handler_timeout.as_secs()
+                            ),
+                        }),
+                    }
+                } else {
+                    match self.executor.exec_stmts(&policy.node.body, &mut env).await {
+                        Ok(_) => Ok(None),
+                        Err(RuntimeError::GiveSignal(val, ..)) => Ok(Some(val)),
+                        Err(e) => Err(e),
+                    }
+                };
+                let give = match outcome {
+                    Ok(None) => None,
+                    Ok(Some(val)) => Some(val),
+                    Err(RuntimeError::RetireSignal) => {
+                        self.persist_state()?;
+                        return Err(RuntimeError::RetireSignal);
+                    }
+                    Err(e) => return Err(e),
+                };
+                if recovery_first {
                     // Persist the recovery body's memory, deliver what it
                     // emitted, and only then tell the warden. A persist or
                     // delivery failure sends nothing.
@@ -1209,35 +1227,10 @@ impl AgentProcess {
                             }
                         }
                     }
-                    if is_hallucinating {
-                        if let Some(ref tx) = self.warden_tx {
-                            let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
-                                agent_name: self.decl.name.node.clone(),
-                                detail: format!(
-                                    "repeated low confidence responses in handler '{}'",
-                                    event
-                                ),
-                            }));
-                        }
-                    }
-                    if let Some(ref tx) = self.warden_tx {
-                        let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
-                            agent_name: self.decl.name.node.clone(),
-                        }));
-                    }
-                    if let Some(val) = give {
-                        return Ok(Some(val));
-                    }
-                } else {
-                    match self.executor.exec_stmts(&policy.node.body, &mut env).await {
-                        Ok(_) => {}
-                        Err(RuntimeError::GiveSignal(val, ..)) => return Ok(Some(val)),
-                        Err(RuntimeError::RetireSignal) => {
-                            self.persist_state()?;
-                            return Err(RuntimeError::RetireSignal);
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    self.send_stuck_signals(is_stuck, is_hallucinating, event);
+                }
+                if let Some(val) = give {
+                    return Ok(Some(val));
                 }
             }
         }
