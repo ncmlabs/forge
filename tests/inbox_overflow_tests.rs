@@ -176,6 +176,21 @@ fn configured_capacity_two_passes_two_and_fails_three_and_zero_is_refused() {
     assert!(stderr.contains("inbox_capacity"), "{stderr}");
 }
 
+#[test]
+fn huge_inbox_capacity_is_refused_before_channel_allocation() {
+    let dir = TempDir::new("huge-capacity");
+    let config = dir.file(
+        "forge.config.toml",
+        &config_with_capacity("9223372036854775807"),
+    );
+    let program = dir.file("program.forge", &self_publisher_source(1, true));
+    let output = forge(&config, &["run", program.to_str().unwrap()], false);
+    assert_exit(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("inbox_capacity"), "{stderr}");
+    assert!(!stderr.contains("panic"), "{stderr}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
     use std::sync::Arc;

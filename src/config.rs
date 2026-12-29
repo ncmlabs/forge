@@ -61,21 +61,21 @@ fn deserialize_inbox_capacity<'de, D>(deserializer: D) -> Result<Option<usize>, 
 where
     D: serde::Deserializer<'de>,
 {
+    const MAX: usize = tokio::sync::Semaphore::MAX_PERMITS;
+    let invalid = |value: &dyn std::fmt::Display| {
+        serde::de::Error::custom(format!(
+            "[system] inbox_capacity must be an integer between 1 and {MAX} (got {value})"
+        ))
+    };
     let value = <Option<toml::Value> as serde::Deserialize>::deserialize(deserializer)?;
     match value {
         None => Ok(None),
         Some(toml::Value::Integer(n)) => usize::try_from(n)
             .ok()
-            .filter(|n| *n > 0)
+            .filter(|n| (1..=MAX).contains(n))
             .map(Some)
-            .ok_or_else(|| {
-                serde::de::Error::custom(format!(
-                    "[system] inbox_capacity must be a positive integer (got {n})"
-                ))
-            }),
-        Some(other) => Err(serde::de::Error::custom(format!(
-            "[system] inbox_capacity must be a positive integer (got {other})"
-        ))),
+            .ok_or_else(|| invalid(&n)),
+        Some(other) => Err(invalid(&other)),
     }
 }
 
