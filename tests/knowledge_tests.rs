@@ -763,6 +763,107 @@ fn main
 }
 
 #[tokio::test]
+async fn damaged_store_pool_fastest_with_fallback_returns_storage_error() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+    let source = format!(
+        r#"
+agent Worker
+  knowledge store: "{store_arg}"
+  on work
+    say "HANDLER-RAN"
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    say "fallback-ran"
+    give "fallback"
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = workers.send("work", "x")
+  say "pool done"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let executor = forge::runtime::executor::TaskExecutor::new(program, mock_registry(), None)
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("pool worker with a damaged store must fail");
+
+    assert_storage_naming_path(err, &store_arg);
+    assert!(
+        !executor.outputs().iter().any(|line| {
+            line.contains("HANDLER-RAN")
+                || line.contains("fallback-ran")
+                || line.contains("pool done")
+        }),
+        "neither handler nor fallback may run: {:?}",
+        executor.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+}
+
+#[tokio::test]
+async fn damaged_store_pool_fastest_without_fallback_returns_storage_error() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("ks");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let json_path = store_dir.join("knowledge.json");
+    let damaged = b"[{\"id\":\"partial\"";
+    std::fs::write(&json_path, damaged).unwrap();
+    let store_arg = store_dir.to_string_lossy().replace('\\', "/");
+    let source = format!(
+        r#"
+agent Worker
+  knowledge store: "{store_arg}"
+  on work
+    say "HANDLER-RAN"
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+
+fn main
+  result = workers.send("work", "x")
+  say "pool done"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let executor = forge::runtime::executor::TaskExecutor::new(program, mock_registry(), None)
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("pool worker with a damaged store must fail");
+
+    assert_storage_naming_path(err, &store_arg);
+    assert!(
+        !executor
+            .outputs()
+            .iter()
+            .any(|line| line.contains("HANDLER-RAN") || line.contains("pool done")),
+        "pool handler must not run: {:?}",
+        executor.outputs()
+    );
+    assert_eq!(std::fs::read(&json_path).unwrap(), damaged);
+}
+
+#[tokio::test]
 async fn damaged_memory_and_store_dispatch_reports_store_error() {
     let tmp = TempDir::new().unwrap();
     let store_dir = tmp.path().join("ks");

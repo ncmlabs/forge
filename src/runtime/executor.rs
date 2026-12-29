@@ -131,6 +131,16 @@ pub enum RuntimeError {
     Exit(i32),
 }
 
+/// A fatal state error ends supervision or a detached child: shared state
+/// could not be read or written, or two live instances claimed the same
+/// declaration (#601, #615).
+pub fn is_fatal_state_error(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Storage { .. } | RuntimeError::DuplicateAgentState { .. }
+    )
+}
+
 /// Result from executing an endpoint, including optional response metadata.
 #[derive(Debug, Clone)]
 pub struct EndpointResult {
@@ -1552,7 +1562,7 @@ impl TaskExecutor {
     /// Consume the detached registry while a `fn main` body runs (#623
     /// decision 2): take the finished handles, await them *outside* the
     /// registry lock, record their results and return the first terminal child
-    /// error (budget or retry limit).
+    /// error (budget, retry limit, inbox overflow, or a fatal state error).
     async fn drain_detached(registry: &SharedInstanceRegistry) -> Option<RuntimeError> {
         let finished = registry.write().await.take_detached_finished();
         for handle in finished {

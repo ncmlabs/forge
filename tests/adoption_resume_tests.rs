@@ -1390,16 +1390,15 @@ warden boss
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
     // Deterministic injection: corrupt the stored lifecycle value read on
-    // agent construction; the agent task fails with a storage error.
+    // agent construction; the warden rejects the start before spawning it.
     storage
         .store("agent:worker:lifecycle", "not-a-declared-state")
         .unwrap();
     runtime.set_storage(storage);
-    runtime.spawn_all().await.unwrap();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), runtime.run())
+    let err = runtime
+        .spawn_all()
         .await
-        .expect("warded run must finish");
-    let err = result.expect_err("storage error must not be absorbed by escalate");
+        .expect_err("storage error must not be absorbed by escalate");
     assert!(
         matches!(err, RuntimeError::Storage { ref key, .. } if key == "agent:worker:lifecycle"),
         "expected storage error naming the key, got {err:?}"
