@@ -2,7 +2,7 @@
 // Detects oracle results (reason/classify/search) used without
 // confidence dispatch (when/match). See issue #26.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::ast::{Expr, Pattern, Program, Spanned, Stmt, TaskBody, TopLevel};
 use crate::diagnostic::Diagnostic;
@@ -45,20 +45,74 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
 
 #[derive(Clone, Default)]
 struct State {
-    // Name -> origin (the oracle expression's `span.start`) of the oracle
-    // value it holds. Aliases share the source's origin, so clearing one
-    // name clears all of them.
-    tainted: HashMap<String, usize>,
+    // Groups of tainted names known to hold the same value. A name is in at
+    // most one group; a name in none is clean.
+    groups: BTreeSet<BTreeSet<String>>,
     // #484: names last bound directly from a foreground `command` result.
     // Their `.success` / `.exit_code` field is a deterministic verdict, so
     // branching on it satisfies the confidence gate too (see IfElse/Match).
     command_bound: HashSet<String>,
 }
 
+impl State {
+    fn leave_group(&mut self, name: &str) {
+        let Some(group) = self.group_of(name).cloned() else {
+            return;
+        };
+        self.groups.remove(&group);
+        let mut rest = group;
+        rest.remove(name);
+        if !rest.is_empty() {
+            self.groups.insert(rest);
+        }
+    }
+
+    fn taint_new(&mut self, name: &str) {
+        self.leave_group(name);
+        self.groups.insert(BTreeSet::from([name.to_owned()]));
+    }
+
+    fn alias(&mut self, name: &str, source: &str) {
+        if name == source {
+            return;
+        }
+        self.leave_group(name);
+        let Some(mut group) = self.group_of(source).cloned() else {
+            return;
+        };
+        self.groups.remove(&group);
+        group.insert(name.to_owned());
+        self.groups.insert(group);
+    }
+
+    /// Dispatch on `name` removes the whole group holding it.
+    fn dispatch(&mut self, name: &str) {
+        self.groups.retain(|group| !group.contains(name));
+    }
+
+    fn group_of(&self, name: &str) -> Option<&BTreeSet<String>> {
+        self.groups.iter().find(|group| group.contains(name))
+    }
+
+    fn is_tainted(&self, name: &str) -> bool {
+        self.group_of(name).is_some()
+    }
+}
+
+impl PartialEq for State {
+    fn eq(&self, other: &Self) -> bool {
+        self.groups == other.groups && self.command_bound == other.command_bound
+    }
+}
+
+impl Eq for State {}
+
 fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
     let mut state = State::default();
     for stmt in stmts {
-        let _ = check_stmt(stmt, &mut state, file, diagnostics);
+        if check_stmt(stmt, &mut state, file, diagnostics) {
+            break;
+        }
     }
 }
 
@@ -70,31 +124,28 @@ fn check_stmt(
 ) -> bool {
     match &stmt.node {
         Stmt::Bind(name, expr) => {
+            let name = name.node.as_str();
             if expr_is_oracle(expr) {
-                state.tainted.insert(name.node.clone(), expr.span.start);
+                state.taint_new(name);
                 // Only a foreground `command` record exposes `.success` /
                 // `.exit_code`, so only it can be dispatched by reading them.
                 if super::command_gate_checker::is_command_record(expr) {
-                    state.command_bound.insert(name.node.clone());
+                    state.command_bound.insert(name.to_owned());
                 } else {
-                    state.command_bound.remove(&name.node);
+                    state.command_bound.remove(name);
                 }
             } else if let Some(source) = plain_name(expr) {
                 // Plain alias (also parenthesised): the new name holds the
-                // same value, so it shares the source's origin. Rebinding
-                // either name later changes only that name. Aliases are not
-                // `command_bound`: `.success` / `.exit_code` gates only work
-                // through the original direct binding.
-                if let Some(&origin) = state.tainted.get(source) {
-                    state.tainted.insert(name.node.clone(), origin);
-                } else {
-                    state.tainted.remove(&name.node);
-                }
-                state.command_bound.remove(&name.node);
+                // same value, so it joins the source's group (or is clean).
+                // Rebinding either name later changes only that name.
+                // Aliases are not `command_bound`: `.success` / `.exit_code`
+                // gates only work through the original direct binding.
+                state.alias(name, source);
+                state.command_bound.remove(name);
             } else {
                 // Reassignment to non-oracle clears taint
-                state.tainted.remove(&name.node);
-                state.command_bound.remove(&name.node);
+                state.leave_group(name);
+                state.command_bound.remove(name);
             }
             false
         }
@@ -102,7 +153,7 @@ fn check_stmt(
             // Inline oracle in give: always an error
             if expr_is_oracle(expr) {
                 emit_inline_oracle_error(expr, file, diagnostics);
-            } else if let Some(name) = expr_tainted_name(expr, &state.tainted) {
+            } else if let Some(name) = expr_tainted_name(expr, state) {
                 emit_unhandled_error(&name, expr, file, diagnostics);
             }
             true
@@ -115,26 +166,23 @@ fn check_stmt(
         Stmt::When(when) => {
             // When dispatches on a confidence predicate — clear taint
             // for the subject variable and every alias of the same value.
-            let mut base = state.clone();
-            for clause in &when.clauses {
-                let subject = &clause.node.predicate.node.subject.node;
-                clear_origin(&mut base, subject);
-            }
-            // Each body starts from the cleared state and joins afterwards.
+            let mut running = state.clone();
             let mut continuations = Vec::new();
             for clause in &when.clauses {
-                let mut branch = base.clone();
+                let subject = &clause.node.predicate.node.subject.node;
+                running.dispatch(subject);
+                let mut branch = running.clone();
                 if !check_stmt(&clause.node.body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             }
             if let Some(else_clause) = &when.else_body {
-                let mut branch = base.clone();
+                let mut branch = running.clone();
                 if !check_stmt(&else_clause.node.body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             } else {
-                continuations.push(base);
+                continuations.push(running);
             }
             if continuations.is_empty() {
                 return true;
@@ -149,10 +197,9 @@ fn check_stmt(
             // Only the field itself counts, not a nested read.
             let mut base = state.clone();
             if let Some(name) = plain_name(&m.subject) {
-                clear_origin(&mut base, name);
-            }
-            if let Some(name) = match_gate_name(&m.subject, &base) {
-                clear_origin(&mut base, name);
+                base.dispatch(name);
+            } else if let Some(name) = match_gate_name(&m.subject, &base) {
+                base.dispatch(name);
             }
             let mut continuations = Vec::new();
             let mut covered = false;
@@ -181,41 +228,38 @@ fn check_stmt(
             // #484: `if x.success` / `if x.exit_code != 0` on a command result
             // is the deterministic verdict, so it also dispatches the
             // confidence uncertainty — no extra `when x.sure` gate is needed.
-            let mut base = state.clone();
-            let mut reads = HashSet::new();
-            super::command_gate_checker::collect_gate_reads(
-                &ie.condition,
-                &base.command_bound,
-                &mut reads,
-            );
-            for (cond, _) in &ie.else_ifs {
+            let mut running = state.clone();
+            let mut continuations = Vec::new();
+            let gate_reads = |expr: &Spanned<Expr>, running: &mut State| {
+                let mut reads = HashSet::new();
                 super::command_gate_checker::collect_gate_reads(
-                    cond,
-                    &base.command_bound,
+                    expr,
+                    &running.command_bound,
                     &mut reads,
                 );
-            }
-            for name in reads {
-                clear_origin(&mut base, &name);
-            }
-            let mut continuations = Vec::new();
-            let mut branch = base.clone();
+                for name in reads {
+                    running.dispatch(&name);
+                }
+            };
+            gate_reads(&ie.condition, &mut running);
+            let mut branch = running.clone();
             if !check_body(&ie.then_body, &mut branch, file, diagnostics) {
                 continuations.push(branch);
             }
-            for (_cond, body) in &ie.else_ifs {
-                let mut branch = base.clone();
+            for (cond, body) in &ie.else_ifs {
+                gate_reads(cond, &mut running);
+                let mut branch = running.clone();
                 if !check_body(body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             }
             if let Some(body) = &ie.else_body {
-                let mut branch = base.clone();
+                let mut branch = running.clone();
                 if !check_body(body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             } else {
-                continuations.push(base);
+                continuations.push(running);
             }
             if continuations.is_empty() {
                 return true;
@@ -224,36 +268,35 @@ fn check_stmt(
             false
         }
         Stmt::For(f) => {
-            let mut body = state.clone();
-            let leaves = check_body(&f.body, &mut body, file, diagnostics);
-            let mut continuations = vec![state.clone()];
-            if !leaves {
-                continuations.push(body);
+            // Fixed point without diagnostics, then check the body once with
+            // diagnostics from the stable head. A loop may run zero times.
+            let pre_loop = state.clone();
+            let mut head = pre_loop.clone();
+            loop {
+                let mut iteration = head.clone();
+                let leaves = check_body_without_diagnostics(&f.body, &mut iteration);
+                let next_head = if leaves {
+                    pre_loop.clone()
+                } else {
+                    join_states(&[pre_loop.clone(), iteration])
+                };
+                if next_head == head {
+                    break;
+                }
+                head = next_head;
             }
-            *state = join_states(&continuations);
+            let mut iteration = head.clone();
+            let leaves = check_body(&f.body, &mut iteration, file, diagnostics);
+            *state = if leaves {
+                pre_loop
+            } else {
+                join_states(&[pre_loop, iteration])
+            };
             false
         }
         // Other statements don't interact with taint tracking
         _ => false,
     }
-}
-
-/// Clear the taint of `name` and every other name bound to the same
-/// origin value.
-fn clear_origin(state: &mut State, name: &str) {
-    let Some(&origin) = state.tainted.get(name) else {
-        return;
-    };
-    let names: Vec<String> = state
-        .tainted
-        .iter()
-        .filter(|(_, o)| **o == origin)
-        .map(|(n, _)| n.clone())
-        .collect();
-    for n in &names {
-        state.command_bound.remove(n);
-    }
-    state.tainted.retain(|_, o| *o != origin);
 }
 
 fn check_body(
@@ -262,33 +305,79 @@ fn check_body(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
-    let mut leaves = false;
     for stmt in stmts {
         if check_stmt(stmt, state, file, diagnostics) {
-            leaves = true;
+            return true;
         }
     }
-    leaves
+    false
 }
 
-/// Join branch continuations: a name is tainted if tainted in any state
-/// (keeping any one origin), and command-bound only if bound in every state.
-fn join_states(states: &[State]) -> State {
-    let (first, rest) = states
-        .split_first()
-        .expect("join_states requires at least one state");
-    let mut tainted = HashMap::new();
-    for state in states {
-        for (name, origin) in &state.tainted {
-            tainted.entry(name.clone()).or_insert(*origin);
+fn check_body_without_diagnostics(stmts: &[Spanned<Stmt>], state: &mut State) -> bool {
+    for stmt in stmts {
+        if check_stmt(stmt, state, "", &mut Vec::new()) {
+            return true;
         }
     }
-    let mut command_bound = first.command_bound.clone();
-    for state in rest {
+    false
+}
+
+/// Join continuations: a name is tainted if tainted on any path. Two tainted
+/// names stay in one group only if on every path they are in the same group or
+/// both clean. `command_bound` is bound on every path.
+fn join_states(states: &[State]) -> State {
+    assert!(
+        !states.is_empty(),
+        "join_states requires at least one state"
+    );
+
+    let names: Vec<String> = states
+        .iter()
+        .flat_map(|state| state.groups.iter().flatten().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut parent: Vec<usize> = (0..names.len()).collect();
+
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+
+    for i in 0..names.len() {
+        for j in i + 1..names.len() {
+            let compatible = states.iter().all(|state| {
+                match (state.group_of(&names[i]), state.group_of(&names[j])) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                }
+            });
+            if compatible {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    let mut by_root: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (index, name) in names.into_iter().enumerate() {
+        let root = find(&mut parent, index);
+        by_root.entry(root).or_default().insert(name);
+    }
+
+    let mut command_bound = states[0].command_bound.clone();
+    for state in &states[1..] {
         command_bound.retain(|name| state.command_bound.contains(name));
     }
     State {
-        tainted,
+        groups: by_root.into_values().collect(),
         command_bound,
     }
 }
@@ -344,16 +433,16 @@ fn expr_is_oracle(expr: &Spanned<Expr>) -> bool {
 
 /// If the expression references a tainted variable (directly or via
 /// field access), return that variable's name.
-fn expr_tainted_name(expr: &Spanned<Expr>, tainted: &HashMap<String, usize>) -> Option<String> {
+fn expr_tainted_name(expr: &Spanned<Expr>, state: &State) -> Option<String> {
     match &expr.node {
         Expr::Ident(name) => {
-            if tainted.contains_key(name) {
+            if state.is_tainted(name) {
                 Some(name.clone())
             } else {
                 None
             }
         }
-        Expr::FieldAccess(inner, _) | Expr::GlobAccess(inner) => expr_tainted_name(inner, tainted),
+        Expr::FieldAccess(inner, _) | Expr::GlobAccess(inner) => expr_tainted_name(inner, state),
         _ => None,
     }
 }
@@ -413,6 +502,24 @@ mod tests {
     fn diags(src: &str) -> Vec<Diagnostic> {
         let program = parse(src).expect("parse failed");
         check(&program, "test.forge")
+    }
+
+    fn assert_alias_refused_before_dispatch() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = a
+    give b
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "give b before dispatch must be refused: {msgs:?}"
+        );
     }
 
     #[test]
@@ -484,6 +591,7 @@ task t
 
     #[test]
     fn alias_of_command_then_reason_needs_uncertainty_dispatch() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -641,6 +749,7 @@ task probe
 
     #[test]
     fn when_on_one_alias_clears_the_other_alias() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -657,6 +766,7 @@ task t
 
     #[test]
     fn when_on_alias_clears_original() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -673,6 +783,7 @@ task t
 
     #[test]
     fn alias_chain_propagates_taint() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -693,6 +804,7 @@ task t
 
     #[test]
     fn rebinding_source_to_literal_leaves_alias_tainted() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -709,6 +821,7 @@ task t
 
     #[test]
     fn rebinding_source_to_literal_clears_only_that_name() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -725,6 +838,7 @@ task t
 
     #[test]
     fn rebinding_alias_to_literal_is_clean() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -756,6 +870,7 @@ task t
 
     #[test]
     fn alias_of_command_cleared_by_gate_on_original() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -818,6 +933,7 @@ task t
 
     #[test]
     fn alias_in_then_does_not_leak_into_else() {
+        assert_alias_refused_before_dispatch();
         let clean_else = uncertain_errors(
             r#"
 task t
@@ -878,6 +994,7 @@ task t
 
     #[test]
     fn dispatch_of_alias_inside_if_does_not_clear_sibling_path() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -991,6 +1108,7 @@ task t
 
     #[test]
     fn if_success_on_alias_is_not_a_gate() {
+        assert_alias_refused_before_dispatch();
         let msgs = uncertain_errors(
             r#"
 task t
@@ -1105,6 +1223,263 @@ task t
         assert!(
             msgs[0].contains("`out`"),
             "expected E020 on out, got: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn different_values_per_path_are_not_one_alias_group() {
+        assert_alias_refused_before_dispatch();
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    x = reason "x"
+    y = reason "y"
+    if true
+      a = x
+    else
+      a = y
+    when a.sure -> give x
+    else -> give "no"
+
+fn main
+  say t()
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "a is not the same value as x on every path: {msgs:?}"
+        );
+        assert!(msgs[0].contains("`x`"), "expected E020 on x: {msgs:?}");
+    }
+
+    #[test]
+    fn loop_rebind_does_not_keep_aliases_together() {
+        assert_alias_refused_before_dispatch();
+        let msgs = uncertain_errors(
+            r#"
+task loop_alias
+  gives Text
+  do
+    x = reason "first"
+    y = reason "second"
+    a = x
+    b = x
+    for item in [1, 2]
+      a = b
+      b = y
+    when a.sure -> give x
+    else -> give "no"
+"#,
+        );
+        assert_eq!(msgs.len(), 1, "loop rebind separates a from x: {msgs:?}");
+        assert!(msgs[0].contains("`x`"), "expected E020 on x: {msgs:?}");
+    }
+
+    #[test]
+    fn loop_previous_pass_value_is_not_same_alias_group() {
+        assert_alias_refused_before_dispatch();
+        let msgs = uncertain_errors(
+            r#"
+task previous_result
+  gives Text
+  do
+    current = "seed"
+    previous = "seed"
+    for item in [1, 2]
+      previous = current
+      current = reason "new result"
+    when current.sure -> give previous
+    else -> give "no"
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "previous holds the prior pass, not the final value: {msgs:?}"
+        );
+        assert!(
+            msgs[0].contains("`previous`"),
+            "expected E020 on previous: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn later_when_clause_does_not_clear_for_earlier_body() {
+        assert_alias_refused_before_dispatch();
+        let msgs = uncertain_errors(
+            r#"
+task mixed_subjects
+  gives Text
+  do
+    x = reason "first"
+    y = reason "second"
+    a = x
+    when y.sure -> give x
+    when a.sure -> give "handled"
+    else -> give "no"
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "later clause must not clear an earlier body: {msgs:?}"
+        );
+        assert!(msgs[0].contains("`x`"), "expected E020 on x: {msgs:?}");
+    }
+
+    #[test]
+    fn nested_alias_join_refuses_give_x() {
+        assert_alias_refused_before_dispatch();
+        let msgs = uncertain_errors(
+            r#"
+task nested
+  needs c: Bool, d: Bool
+  gives Text
+  do
+    x = reason "first"
+    y = reason "second"
+    a = x
+    b = x
+    if c
+      if d
+        a = y
+        b = y
+      else
+        say "keep"
+    else
+      say "keep"
+    when a.sure -> give x
+    else -> give "no"
+"#,
+        );
+        assert_eq!(msgs.len(), 1, "a is only sometimes x: {msgs:?}");
+        assert!(msgs[0].contains("`x`"), "expected E020 on x: {msgs:?}");
+    }
+
+    #[test]
+    fn nested_alias_join_accepts_give_b() {
+        assert_alias_refused_before_dispatch();
+        let msgs = uncertain_errors(
+            r#"
+task nested
+  needs c: Bool, d: Bool
+  gives Text
+  do
+    x = reason "first"
+    y = reason "second"
+    a = x
+    b = x
+    if c
+      if d
+        a = y
+        b = y
+      else
+        say "keep"
+    else
+      say "keep"
+    when a.sure -> give b
+    else -> give "no"
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "a and b are the same value on every path: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn dispatch_only_inside_if_does_not_clear_after_it() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  needs c: Bool
+  gives Text
+  do
+    x = reason "first"
+    a = x
+    if c
+      when a.sure -> say "handled"
+    give a
+"#,
+        );
+        assert_eq!(msgs.len(), 1, "give a must still be refused: {msgs:?}");
+        assert!(msgs[0].contains("`a`"), "expected E020 on a: {msgs:?}");
+    }
+
+    #[test]
+    fn second_gate_after_join_keeps_command_bound() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = command ["true"]
+    if true
+      if r.success
+        say "ok"
+    else
+      say "no"
+    if r.success
+      give r.stdout
+    else
+      give "no"
+
+fn main
+  say t()
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "second gate must still be recognised: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn unreachable_code_after_terminal_when_gets_no_e020() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    when a.sure -> give a
+    else -> give "no"
+    give a
+
+fn main
+  say t()
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "unreachable give must not report E020: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn unreachable_code_after_nested_terminal_match_gets_no_e020() {
+        let msgs = uncertain_errors(
+            r#"
+task terminal
+  needs c: Bool
+  gives Text
+  do
+    x = reason "answer"
+    if c
+      match x
+        _ -> give x
+    else
+      match x
+        _ -> give x
+    give x
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "unreachable give must not report E020: {msgs:?}"
         );
     }
 }

@@ -417,7 +417,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- E020 now follows oracle results through plain aliases (`b = a`, also parenthesised) and treats `match` on `.success` / `.exit_code` of a direct foreground `command` as a confidence gate, as `if` already did (#621).
+- E020 now tracks groups of names known to hold the same value across branches and loops: plain aliases (`b = a`, also parenthesised) share a group cleared by one dispatch, dispatch only on some paths does not clear after the join, loops reach a fixed point, unreachable code after a terminal construct is ignored, and `match` on `.success` / `.exit_code` of a direct foreground `command` is a confidence gate, as `if` already did (#621).
 - A pool worker (agent or task) that ends with `retire` now gives no answer:
   `all` records `Unit` and continues, while `fastest`, `first`, `majority` and
   `quorum` leave it out and run their fallback or fail with the pool error

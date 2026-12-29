@@ -2920,9 +2920,11 @@ FORGE enforces **taint tracking** on LLM oracle outputs to guarantee that uncert
 | Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
 | Taint blocks `give` | A tainted value **cannot** be passed directly to `give` -- this is a compile error |
 | Clearing taint | The value must be dispatched through `when` or `match` before it can be used in `give` |
-| Taint propagates through assignment | Assigning a tainted value to a new variable with a plain name (also parenthesised) keeps it tainted, with the same origin: confidence dispatch on any alias clears all of them, while branch-local aliases do not leak into sibling branches |
+| Taint propagates through assignment | Assigning a tainted value to a new variable with a plain name (also parenthesised) keeps it tainted and puts both names in one group of names known to hold the same value; confidence dispatch on any name in the group clears the whole group |
 | Taint propagates through field access | Accessing a field on a tainted value remains tainted |
-| Reassignment clears taint | Reassigning a variable to a non-oracle expression clears its taint; a plain copy of an uncertain name (`b = a`) is not such a reassignment |
+| Reassignment clears taint | Reassigning a variable to a non-oracle expression clears its taint; a plain copy of an uncertain name (`b = a`) is not such a reassignment and joins the source's group instead |
+
+Accepted limits: after a branch or loop, a value counts as checked only if it was checked on every path, and a loop may run zero times: `for item in [1]` with the check inside, or checks under `if c` and `if not c`, need one check outside. Two names count as the same value only if they are so on every path.
 
 ### Compiler Enforcement
 
