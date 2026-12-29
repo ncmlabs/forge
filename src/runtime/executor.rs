@@ -1128,6 +1128,8 @@ impl TaskExecutor {
             // persisted key rehydrates the owning specialist BEFORE publish so
             // the rehydrated session is subscribed when the event fans out.
             // Principle I: handlers never see empty state.
+            let mut wake_guard = None;
+            let mut correlation_wake: Option<(String, Option<String>)> = None;
             if let (Some(driver), Some(lifecycle)) =
                 (&self.correlation_driver, &self.agent_lifecycle)
             {
@@ -1141,20 +1143,36 @@ impl TaskExecutor {
                                 &hit.target_alias,
                             );
                         }
-                        match lifecycle.rehydrate_or_spawn(&hit.target_alias).await {
-                            Ok(_) => {}
+                        match lifecycle
+                            .rehydrate_or_spawn_for_publish(&hit.target_alias)
+                            .await
+                        {
+                            Ok((_handle, guard)) => {
+                                wake_guard = Some(guard);
+                                correlation_wake =
+                                    Some((hit.target_alias.clone(), hit.emit.clone()));
+                            }
                             Err(e) => {
+                                let message = e.to_string();
                                 if let Some(t) = &self.tracer {
                                     t.session_rehydrate_failed(
                                         &hit.target_alias,
                                         "correlation",
-                                        &e.to_string(),
+                                        &message,
                                     );
                                 }
                                 match e {
                                     crate::runtime::agent_lifecycle::AgentLifecycleError::Storage(
                                         err,
                                     ) => return Err(err),
+                                    crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(
+                                        _,
+                                    ) => {
+                                        return Err(RuntimeError::FlowError(format!(
+                                            "correlation wake for '{}' failed: {message}",
+                                            hit.target_alias
+                                        )));
+                                    }
                                     other => eprintln!(
                                         "correlation rehydrate failed for '{}': {other}",
                                         hit.target_alias
@@ -1181,7 +1199,10 @@ impl TaskExecutor {
             // the run is stopping or this executor's lifecycle has terminated —
             // a stop that begins after a correlation rehydrate must not publish
             // into a run that is being torn down.
-            let bus_guard = bus.read().await;
+            let bus_guard = match wake_guard {
+                Some(guard) => guard,
+                None => bus.clone().read_owned().await,
+            };
             // A recorded overflow is reported before the lifecycle-stopped
             // drop (#607): an endpoint after a failed system must not answer 200.
             if let Some(err) = bus_guard.overflow_error() {
@@ -1199,11 +1220,46 @@ impl TaskExecutor {
             // EventBus::publish traces event_emit internally (#325); don't double-trace here.
             // No agent context (#607): an emit from an endpoint or `fn main`
             // reports a full inbox without recording a terminal overflow.
-            let outcome =
-                self.with_open_publish_gates(|| Ok(bus_guard.publish_unrecorded(&payload)))?;
+            let correlation_emit = correlation_wake
+                .as_ref()
+                .and_then(|(_, emit)| emit.as_ref())
+                .filter(|emit| *emit != &payload.event_name)
+                .map(|emit| {
+                    let mut emitted = payload.clone();
+                    emitted.event_name = emit.clone();
+                    emitted
+                });
+            let correlation_target = correlation_wake
+                .as_ref()
+                .map(|(_, emit)| emit.clone().unwrap_or_else(|| payload.event_name.clone()));
+            let (outcome, emit_outcome) = self.with_open_publish_gates(|| {
+                let outcome = bus_guard.publish_unrecorded(&payload);
+                if outcome.overflow.is_some() {
+                    return Ok((outcome, None));
+                }
+                let emitted = correlation_emit
+                    .as_ref()
+                    .map(|emitted| bus_guard.publish_unrecorded(emitted));
+                Ok((outcome, emitted))
+            })?;
+            let emit_delivered = emit_outcome.as_ref().map(|outcome| outcome.delivered);
             if let Some(err) = outcome.overflow {
                 latch_overflow(&err);
                 return Err(err);
+            }
+            if let Some(emitted) = emit_outcome {
+                if let Some(err) = emitted.overflow {
+                    latch_overflow(&err);
+                    return Err(err);
+                }
+            }
+            if let (Some(target_event), Some((alias, _))) = (correlation_target, correlation_wake) {
+                let delivered = emit_delivered.unwrap_or(outcome.delivered);
+                if delivered == 0 {
+                    return Err(RuntimeError::FlowError(format!(
+                        "correlation wake for '{alias}' failed: event '{target_event}' reached no subscriber"
+                    )));
+                }
             }
         } else {
             return Err(RuntimeError::Unsupported("emit outside agent".into()));
@@ -2656,6 +2712,7 @@ impl TaskExecutor {
                     // is admitted under the id the run owner and the bus both
                     // know (#639).
                     let instance_id = child_process.identity().instance_id;
+                    let process_state = child_process.process_state();
                     child_process = child_process.with_identity_token();
                     if let Some(ref owner) = owner {
                         child_process = child_process.with_run_owner(owner.clone());
@@ -2762,11 +2819,12 @@ impl TaskExecutor {
                         }
                         // e. Register and claim the child for the run.
                         if let Some(ref mut reg) = reg {
-                            reg.register_with_id_with_worktree(
+                            reg.register_with_id_with_worktree_and_state(
                                 instance_id,
                                 template_name,
                                 alias,
                                 isolate_branch.clone(),
+                                process_state.clone(),
                             );
                         }
                         if !owner.own_instance(instance_id) {
@@ -2843,11 +2901,12 @@ impl TaskExecutor {
                                 None => None,
                             };
                             let registered_id = registry.as_mut().map(|registry| {
-                                registry.register_with_id_with_worktree(
+                                registry.register_with_id_with_worktree_and_state(
                                     instance_id,
                                     template_name,
                                     alias,
                                     isolate_branch.clone(),
+                                    process_state.clone(),
                                 )
                             });
                             let handle = tokio::spawn(async move {
@@ -2860,11 +2919,12 @@ impl TaskExecutor {
                             registered_id
                         } else {
                             let registered_id = if let Some(ref ir) = self.instance_registry {
-                                let id = ir.write().await.register_with_id_with_worktree(
+                                let id = ir.write().await.register_with_id_with_worktree_and_state(
                                     instance_id,
                                     template_name,
                                     alias,
                                     isolate_branch.clone(),
+                                    process_state.clone(),
                                 );
                                 Some(id)
                             } else {

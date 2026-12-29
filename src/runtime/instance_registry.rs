@@ -4,11 +4,10 @@
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use std::sync::Mutex;
-
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::runtime::agent::AgentContext;
@@ -34,6 +33,46 @@ pub enum InstanceStatus {
     Stopping,
 }
 
+/// Lifecycle state of one agent process, shared with its registry entry
+/// (#768). `Ended` is terminal and is set by `AgentProcess::drop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessState {
+    Running,
+    Stopping,
+    Ended,
+}
+
+/// Shared cell for one process's [`ProcessState`] (#768).
+#[derive(Debug, Clone)]
+pub struct SharedProcessState {
+    state: Arc<Mutex<ProcessState>>,
+}
+
+impl SharedProcessState {
+    pub fn running() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ProcessState::Running)),
+        }
+    }
+
+    pub fn get(&self) -> ProcessState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark the process as stopping; an already-ended process stays ended.
+    pub fn mark_stopping(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == ProcessState::Running {
+            *state = ProcessState::Stopping;
+        }
+    }
+
+    /// Mark the process as ended.
+    pub fn mark_ended(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ProcessState::Ended;
+    }
+}
+
 // ── Instance Info ───────────────────────────────────────────────────────────
 
 /// Metadata about a single running agent instance.
@@ -45,6 +84,8 @@ pub struct InstanceInfo {
     pub lifecycle_state: Option<String>,
     pub spawned_at: Instant,
     pub status: InstanceStatus,
+    /// Shared with the process that owns this entry (#768).
+    pub(crate) process_state: SharedProcessState,
     /// Optional handle to the agent's runtime context (for deep introspection).
     pub context: Option<Arc<Mutex<AgentContext>>>,
     /// Worktree branch name for sandbox cleanup on unregister (issue #194).
@@ -52,6 +93,10 @@ pub struct InstanceInfo {
 }
 
 impl InstanceInfo {
+    pub fn process_state(&self) -> ProcessState {
+        self.process_state.get()
+    }
+
     /// Lightweight JSON summary (no context lock required).
     pub fn to_json_summary(&self) -> serde_json::Value {
         serde_json::json!({
@@ -122,6 +167,9 @@ pub struct InstanceRegistry {
     by_id: HashMap<Uuid, InstanceInfo>,
     by_name: HashMap<String, Vec<Uuid>>,
     by_alias: HashMap<String, Uuid>,
+    /// Version counter bumped on registry membership/status changes, so a
+    /// waiter can observe an ending instance leaving without polling.
+    changes: watch::Sender<u64>,
     /// Handles for agents spawned at runtime from inside an agent handler
     /// (fire-and-forget, issue #546). A system run must not end while any of
     /// these is still running, so the spawn site records the handle here.
@@ -148,15 +196,29 @@ impl Default for InstanceRegistry {
 
 impl InstanceRegistry {
     pub fn new() -> Self {
+        let (changes, _) = watch::channel(0);
         Self {
             by_id: HashMap::new(),
             by_name: HashMap::new(),
             by_alias: HashMap::new(),
+            changes,
             detached: Vec::new(),
             detached_finished: Vec::new(),
             detached_terminal_error: None,
             detached_closed: false,
         }
+    }
+
+    fn note_change(&self) {
+        self.changes.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+
+    /// Watch registry changes. Create the receiver before releasing the guard
+    /// used to observe an ending instance so no unregister can be missed.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// Record a fire-and-forget spawn (issue #546) so the run can wait for it.
@@ -289,7 +351,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         worktree_branch: Option<String>,
     ) -> Uuid {
-        self.register_full(None, agent_name, alias, None, worktree_branch)
+        self.register_full(None, agent_name, alias, None, worktree_branch, None)
     }
 
     /// Register an agent instance under a caller-supplied ID with a worktree branch.
@@ -300,7 +362,47 @@ impl InstanceRegistry {
         alias: Option<&str>,
         worktree_branch: Option<String>,
     ) -> Uuid {
-        self.register_full(Some(id), agent_name, alias, None, worktree_branch)
+        self.register_full(Some(id), agent_name, alias, None, worktree_branch, None)
+    }
+
+    /// Register an agent instance under a caller-supplied ID with a shared
+    /// context and the process-owned shared state (#768).
+    pub fn register_with_id_with_context_and_state(
+        &mut self,
+        id: Uuid,
+        agent_name: &str,
+        alias: Option<&str>,
+        context: Arc<Mutex<AgentContext>>,
+        process_state: SharedProcessState,
+    ) -> Uuid {
+        self.register_full(
+            Some(id),
+            agent_name,
+            alias,
+            Some(context),
+            None,
+            Some(process_state),
+        )
+    }
+
+    /// Register an agent instance under a caller-supplied ID with a worktree
+    /// branch and the process-owned shared state (#768).
+    pub fn register_with_id_with_worktree_and_state(
+        &mut self,
+        id: Uuid,
+        agent_name: &str,
+        alias: Option<&str>,
+        worktree_branch: Option<String>,
+        process_state: SharedProcessState,
+    ) -> Uuid {
+        self.register_full(
+            Some(id),
+            agent_name,
+            alias,
+            None,
+            worktree_branch,
+            Some(process_state),
+        )
     }
 
     fn register_inner(
@@ -310,7 +412,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
     ) -> Uuid {
-        self.register_full(id, agent_name, alias, context, None)
+        self.register_full(id, agent_name, alias, context, None, None)
     }
 
     fn register_full(
@@ -320,6 +422,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
         worktree_branch: Option<String>,
+        process_state: Option<SharedProcessState>,
     ) -> Uuid {
         let id = id.unwrap_or_else(Uuid::new_v4);
         if self.by_id.contains_key(&id) {
@@ -332,6 +435,7 @@ impl InstanceRegistry {
             lifecycle_state: None,
             spawned_at: Instant::now(),
             status: InstanceStatus::Running,
+            process_state: process_state.unwrap_or_else(SharedProcessState::running),
             context,
             worktree_branch,
         };
@@ -343,6 +447,7 @@ impl InstanceRegistry {
         if let Some(a) = alias {
             self.by_alias.insert(a.to_string(), id);
         }
+        self.note_change();
         id
     }
 
@@ -360,7 +465,16 @@ impl InstanceRegistry {
                     self.by_alias.remove(alias);
                 }
             }
+            self.note_change();
         }
+    }
+
+    fn with_status(&self, mut info: InstanceInfo) -> InstanceInfo {
+        info.status = match info.process_state.get() {
+            ProcessState::Running | ProcessState::Ended => InstanceStatus::Running,
+            ProcessState::Stopping => InstanceStatus::Stopping,
+        };
+        info
     }
 
     /// Find a single instance by its alias.
@@ -368,6 +482,7 @@ impl InstanceRegistry {
         self.by_alias
             .get(alias)
             .and_then(|id| self.by_id.get(id).cloned())
+            .map(|info| self.with_status(info))
     }
 
     /// Update the lifecycle state of an instance.
@@ -384,6 +499,7 @@ impl InstanceRegistry {
             .map(|ids| {
                 ids.iter()
                     .filter_map(|id| self.by_id.get(id).cloned())
+                    .map(|info| self.with_status(info))
                     .collect()
             })
             .unwrap_or_default()
@@ -397,12 +513,19 @@ impl InstanceRegistry {
 
     /// Return all live instances.
     pub fn find_all(&self) -> Vec<InstanceInfo> {
-        self.by_id.values().cloned().collect()
+        self.by_id
+            .values()
+            .cloned()
+            .map(|info| self.with_status(info))
+            .collect()
     }
 
     /// Look up a single instance by ID.
     pub fn get(&self, id: &Uuid) -> Option<InstanceInfo> {
-        self.by_id.get(id).cloned()
+        self.by_id
+            .get(id)
+            .cloned()
+            .map(|info| self.with_status(info))
     }
 
     /// Number of registered instances.

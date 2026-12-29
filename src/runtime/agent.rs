@@ -13,6 +13,7 @@ use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
+use crate::runtime::instance_registry::SharedProcessState;
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
@@ -446,12 +447,60 @@ fn stuck_recovery_error_passthrough(err: &RuntimeError) -> bool {
     )
 }
 
+/// Owns an agent's inbox receiver and traces events still queued when the
+/// receiver is dropped — whether by `shutdown`, a panic or a task abort (#768).
+struct InboxGuard {
+    inbox: Option<mpsc::Receiver<EventPayload>>,
+    tracer: Option<Tracer>,
+    agent: String,
+}
+
+impl InboxGuard {
+    fn new(inbox: mpsc::Receiver<EventPayload>, tracer: Option<Tracer>, agent: String) -> Self {
+        Self {
+            inbox: Some(inbox),
+            tracer,
+            agent,
+        }
+    }
+
+    async fn recv(&mut self) -> Option<EventPayload> {
+        match self.inbox.as_mut() {
+            Some(inbox) => inbox.recv().await,
+            None => None,
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(ref mut inbox) = self.inbox {
+            inbox.close();
+        }
+    }
+}
+
+impl Drop for InboxGuard {
+    fn drop(&mut self) {
+        let Some(mut inbox) = self.inbox.take() else {
+            return;
+        };
+        inbox.close();
+        if let Some(t) = &self.tracer {
+            while let Ok(payload) = inbox.try_recv() {
+                t.event_delivery_failed(&payload.event_name, &self.agent, "agent ended");
+            }
+        }
+    }
+}
+
 /// Runtime agent process: holds declaration, context, and executor.
 pub struct AgentProcess {
     pub decl: AgentDecl,
     context: Arc<Mutex<AgentContext>>,
     executor: TaskExecutor,
     event_bus: Option<SharedEventBus>,
+    /// Shared with this process's registry entry: stopping before shutdown
+    /// closes the inbox, ended when the process drops (#768).
+    process_state: SharedProcessState,
     /// Identity this process owns from construction (#677).
     identity: AgentIdentity,
     /// Subscribe on the bus under the identity's instance id, so stopping one
@@ -461,7 +510,7 @@ pub struct AgentProcess {
     /// One ordered inbox per agent (#575): every subscription — declared,
     /// schedule, correlate — delivers into this receiver, in publish order.
     /// Dropped on shutdown so the bus can forget the agent (#576).
-    event_inbox: Option<mpsc::Receiver<EventPayload>>,
+    event_inbox: Option<InboxGuard>,
     /// Per-agent event inbox capacity (#607), from `[system] inbox_capacity`.
     inbox_capacity: usize,
     /// Declared filters per event name, in declaration order. A published
@@ -505,6 +554,8 @@ pub struct AgentProcess {
 
 impl Drop for AgentProcess {
     fn drop(&mut self) {
+        // Dropping the guard closes the inbox and traces queued events.
+        drop(self.event_inbox.take());
         self.cleanup_resources();
         if self.armed_for_run && !self.shutdown_traced {
             let reason = if std::thread::panicking() {
@@ -516,6 +567,10 @@ impl Drop for AgentProcess {
                 t.agent_shutdown(&self.decl.name.node, reason);
             }
         }
+        // Release the live-state claim before the ended state becomes visible
+        // so a replacement can take it without a duplicate-state error (#768).
+        self.live_claim = None;
+        self.process_state.mark_ended();
     }
 }
 
@@ -714,6 +769,7 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
+            process_state: SharedProcessState::running(),
             identity,
             bus_token: false,
             event_inbox: None,
@@ -754,6 +810,11 @@ impl AgentProcess {
     /// The identity this process owns from construction (#677).
     pub fn identity(&self) -> &AgentIdentity {
         &self.identity
+    }
+
+    /// The shared state its registry entry holds (#768).
+    pub fn process_state(&self) -> SharedProcessState {
+        self.process_state.clone()
     }
 
     /// Tag a signal this process sends about itself with its own instance, so
@@ -1310,9 +1371,9 @@ impl AgentProcess {
         }
         // Correlate blocks imply a subscription on the source event — the
         // whole point is routing that event into this agent (#334). When
-        // `emit:` is declared, WakeService/CorrelationDriver publishes the
-        // emit event after rehydration; otherwise the inbound event is
-        // delivered directly, so the agent needs to be on the bus for it.
+        // `emit:` is declared, the executor publishes that event after
+        // rehydration; otherwise the inbound event is delivered directly, so
+        // the agent needs to be on the bus for it.
         for correlate in &self.decl.correlates {
             let event_name = correlate
                 .node
@@ -1321,6 +1382,21 @@ impl AgentProcess {
                 .map(|e| e.node.clone())
                 .unwrap_or_else(|| correlate.node.event_type.node.clone());
             filters.entry(event_name).or_default().push(None);
+        }
+        // A `mode: wake` webhook publishes its `emit:` event after rehydrating
+        // this agent, so it implies the subscription when the event has none
+        // yet; an explicit subscription keeps its filter (#768).
+        for webhook in &self.decl.webhooks {
+            if matches!(
+                webhook.node.mode.as_ref().map(|m| m.node),
+                Some(crate::ast::ScheduleMode::Wake)
+            ) {
+                if let Some(emit) = &webhook.node.emit {
+                    filters
+                        .entry(emit.node.clone())
+                        .or_insert_with(|| vec![None]);
+                }
+            }
         }
 
         let capacity = self.inbox_capacity;
@@ -1351,7 +1427,11 @@ impl AgentProcess {
 
         self.event_bus = Some(bus.clone());
         self.executor = self.executor.clone().with_event_bus(bus.clone());
-        self.event_inbox = Some(rx);
+        self.event_inbox = Some(InboxGuard::new(
+            rx,
+            self.executor.tracer().cloned(),
+            self.decl.name.node.clone(),
+        ));
         self.event_filters = filters;
         self
     }
@@ -1521,11 +1601,15 @@ impl AgentProcess {
         // in publish order, and there is no per-subscription forwarder task to
         // merge, race or join on the way out (#575, #576).
         let mut inbox = match self.event_inbox.take() {
-            Some(rx) => rx,
+            Some(guard) => guard,
             // No bus attached: an already-closed channel, so `run()` behaves
             // exactly as it did with no receivers — the timer arm still drives
             // the loop.
-            None => mpsc::channel(1).1,
+            None => InboxGuard::new(
+                mpsc::channel(1).1,
+                self.executor.tracer().cloned(),
+                self.decl.name.node.clone(),
+            ),
         };
 
         let shutdown_reason: &'static str;
@@ -1636,11 +1720,25 @@ impl AgentProcess {
     /// handler, error, closed channel — goes through here, so no path forgets
     /// to publish pending emits and unsubscribe.
     async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
+        // Mark the instance stopping first so wake admission never hands it a
+        // wake and waits for its registry entry to leave instead (#768).
+        self.process_state.mark_stopping();
         self.drain_event_sink().await?;
-        self.event_inbox = None;
-        if let Some(bus) = self.event_bus.clone() {
-            bus.write().await.prune_closed();
-        }
+        // Close the inbox while holding the bus write guard, then prune: no
+        // publish can slip between the close and the prune (#768).
+        let closed_inbox = if let Some(bus) = self.event_bus.clone() {
+            let mut bus_guard = bus.write().await;
+            let mut inbox = self.event_inbox.take();
+            if let Some(ref mut guard) = inbox {
+                guard.close();
+            }
+            bus_guard.prune_closed();
+            inbox
+        } else {
+            self.event_inbox.take()
+        };
+        // Dropping the guard drains accepted events the agent never read.
+        drop(closed_inbox);
         if let Some(t) = self.executor.tracer() {
             self.shutdown_traced = true;
             t.agent_shutdown(&self.decl.name.node, reason);

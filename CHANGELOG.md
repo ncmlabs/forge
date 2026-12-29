@@ -421,6 +421,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Wakes are no longer lost when their target agent is ending or has ended
+  (#768): an ended child is replaced with stored state, an ending instance is
+  waited for up to 5 s, and a wake reaching no subscriber fails (webhook `503`
+  with no `webhook_received`, correlated `emit` error). A `mode: wake` webhook
+  implies the subscription on its `emit` event unless one is already declared
+  (its `where` filter still applies; explicit `subscribe` delivers once), and a
+  `correlate ... emit: E` publishes `E` after the inbound event for the woken
+  agent; unread events dropped when an agent ends trace `agent ended`.
 - Session stops are ordered against completion, during start or resume (#763): first
   stop wins; own timeout or own budget fails its `session` expression with that error
   and no `on complete` (before: empty result and `on complete`); a final cost at the

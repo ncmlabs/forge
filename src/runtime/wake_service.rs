@@ -536,7 +536,7 @@ impl WakeService {
             return Err(message.to_string());
         };
 
-        let handle = match lifecycle.rehydrate_or_spawn(&reg.agent).await {
+        let (handle, bus_guard) = match lifecycle.rehydrate_or_spawn_for_publish(&reg.agent).await {
             Ok(h) => h,
             Err(e) => {
                 let message = e.to_string();
@@ -570,11 +570,10 @@ impl WakeService {
             source_agent: reg.agent.clone(),
             fields: std::collections::HashMap::new(),
         };
-        let bus = self.event_bus.read().await;
         if lifecycle.is_terminated() {
             return Ok(0);
         }
-        Ok(bus.publish(&payload))
+        Ok(bus_guard.publish(&payload))
     }
 
     /// Drive the service under a tokio runtime. Returns once the shutdown
