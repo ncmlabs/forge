@@ -526,4 +526,44 @@ agent bad
         let ds = diags(src);
         assert!(ds.iter().all(|d| !matches!(d.kind, DiagnosticKind::Error)));
     }
+
+    #[test]
+    fn allows_walks_skill_calls_inside_recall_query() {
+        let src = r#"
+agent code_inv
+  allows skill.github.*
+  on Ping(thread_ts: Text)
+    r = recall "{skill.slack.send_approval(1, 2, 3, 4)}"
+    say r
+"#;
+        let ds = diags(src);
+        let errs: Vec<&Diagnostic> = ds
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::Error))
+            .collect();
+        assert_eq!(
+            errs.len(),
+            1,
+            "expected denied skill in recall query: {ds:?}"
+        );
+        assert!(errs[0].message.contains("skill.slack.send_approval"));
+    }
+
+    #[test]
+    fn allows_walks_skill_calls_inside_knowledge_query_args() {
+        let src = r#"
+agent code_inv
+  allows skill.github.*
+  on Ping(thread_ts: Text)
+    r = knowledge.query(query: "{skill.slack.send_approval(1, 2, 3, 4)}", max_tokens: 10)
+    say r
+"#;
+        let ds = diags(src);
+        let errs: Vec<&Diagnostic> = ds
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::Error))
+            .collect();
+        assert_eq!(errs.len(), 1, "expected denied skill in query args: {ds:?}");
+        assert!(errs[0].message.contains("skill.slack.send_approval"));
+    }
 }

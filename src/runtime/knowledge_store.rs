@@ -629,7 +629,7 @@ impl KnowledgeStore {
     /// entries counts toward the budget; if nothing fits, the empty
     /// result (confidence 0.0) is returned.
     pub fn recall(&mut self, query: &str, token_budget: usize) -> ConfidentValue {
-        if self.entries.is_empty() {
+        if token_budget == 0 || self.entries.is_empty() {
             return ConfidentValue {
                 value: Value::Text(String::new()),
                 confidence: 0.0,
@@ -1013,7 +1013,7 @@ fn tokenize(text: &str) -> Vec<String> {
 }
 
 fn estimate_tokens(text: &str) -> usize {
-    // Rough estimate: ~4 chars per token
+    // Estimate only — not a model tokenizer: ceil(UTF-8 bytes / 4).
     text.len().div_ceil(4)
 }
 
@@ -1335,6 +1335,23 @@ mod tests {
         let result = store.recall("sample", 2000);
         assert_eq!(result.confidence, 0.0);
         assert_eq!(format!("{}", result.value), "");
+        assert_eq!(store.export_entries()[0].access_count, 0);
+    }
+
+    #[test]
+    fn test_zero_budget_returns_empty_with_zero_confidence() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp
+            .path()
+            .join("test_knowledge")
+            .to_string_lossy()
+            .to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha beta").unwrap();
+
+        let result = store.recall("alpha", 0);
+        assert_eq!(format!("{}", result.value), "");
+        assert_eq!(result.confidence, 0.0);
         assert_eq!(store.export_entries()[0].access_count, 0);
     }
 

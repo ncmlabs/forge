@@ -2812,7 +2812,7 @@ FORGE enforces **taint tracking** on LLM oracle outputs to guarantee that uncert
 
 | Rule | Description |
 |------|-------------|
-| Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
+| Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
 | Taint blocks `give` | A tainted value **cannot** be passed directly to `give` -- this is a compile error |
 | Clearing taint | The value must be dispatched through `when` or `match` before it can be used in `give` |
 | Taint propagates through assignment | Assigning a tainted value to a new variable keeps it tainted |
@@ -2855,7 +2855,7 @@ A gate evaluates its condition (checking nested sinks), then removes the gated t
 
 A `for` loop evaluates its iterable once and assigns the loop variable the iterable's `pending` with `direct = None`. The loop head is the join of the state before the loop and the back-edge state. Before joining a back-edge, every `Current(site)` whose site lies inside the loop body becomes `Historical(site)` in every `pending`, and `direct` is cleared wherever it was that token; `Historical` tokens are never removed by any gate. The loop runs to a stable head, suppresses diagnostics during the fixed-point walks, and emits diagnostics only from the walk over the stable head; after the loop the state is the join of the zero-iteration state and the promoted back-edge state.
 
-A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
+A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `knowledge.query`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
 
 The roots checked are tasks (`do`, `is` and `if_fails`), pure functions, `fn main`, endpoints, flow stages, agent handlers and `if stuck` bodies. Parameters start with empty values. At the end of a flow stage, the names the stage binds at its top level (including inside `if`/`when`, but not inside `for` bodies or `match` arms) are sinks if their flat-map value has non-empty pending, because stages export those bindings. For a handler, each `requires` condition is evaluated in order for nested sinks with no gate credit, its `on fail: give <expr>` policy is a sink, and then the body is checked.
 
@@ -2872,12 +2872,12 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 
 - Propagation is coarse: field-sensitive collection analysis, callee summaries and memory provenance are not tracked, so passing an unchecked value into a task flags the call site but the task's own body is not analysed against that caller's origin.
-- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `session` prompts are not.
+- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `knowledge.query` / `session` prompts are not.
 - `transition` statements take no value, so they are never flagged.
 - `command ... background true` handles are exempt from E150 (they are inspected through `command.status`); `when h.sure` on that status is now equivalent to a success check, because background confidence follows the process outcome (#507).
 - A name newly introduced inside a loop iteration, match arm or pipe stage is kept by the checker after that scope even though the runtime removes it; reading it there is only flagged if the runtime would already fail with an undefined variable.
@@ -3205,13 +3205,27 @@ exportable agent tutor
     retention: 365d
 ```
 
-`recall "query"` searches the agent knowledge store and returns an uncertain value:
+`recall "query"` searches the agent knowledge store and returns an uncertain value with the default 2,000-estimated-token bound:
 
 Recall returns entries whole or skips them, never clipped: an entry that does not fit the remaining recall token target (2,000 estimated tokens, `ceil(UTF-8 bytes / 4)`) is skipped, and the separator joining returned entries counts toward the target. If nothing fits, the result is empty.
 
+`knowledge.query(query: "...", max_tokens: 512)` is the caller-bounded form and returns the same uncertain result from the same retrieval path as `recall`. Both named arguments are required: `query` must be `Text`, and `max_tokens` must be a non-negative whole `Number`. Validation errors name the argument; literal argument errors surface at `forge check` when visible there and at runtime otherwise. Tokens are an estimate of `ceil(UTF-8 bytes / 4)`; entries are returned whole or skipped, the separator counts toward the bound, and `max_tokens: 0` returns empty text with confidence 0. `knowledge.query` is an oracle everywhere `recall` is: rejected in `pure`, requires the same `when`/`match` confidence dispatch, and reports the same `KnowledgeRecall` source and information-flow behavior.
+
+```forge
+task bounded_memory
+  needs question: Text
+  gives Text
+  do
+    prior = knowledge.query(query: "FORGE {question}", max_tokens: 512)
+    when prior.sure -> give prior
+    else -> give "no matching memory"
+```
+
 A knowledge store with `project_id: "<id>"` persists and recalls under
 `<store>/<id>/knowledge.json`; without it the store stays unscoped at
-`<store>/knowledge.json`. `forge export` reads the declaring agent's scope.
+`<store>/knowledge.json`. `project_id` is a store filter, not access control:
+it separates entries by repository or project, and any process that can read
+the store path can open it with another id. `forge export` reads the declaring agent's scope.
 `forge import <pkg> --into <store> [--project-id <id>]` opens `<store>` unscoped
 by default, or `<store>/<id>/` with `--project-id`, and tags every imported
 entry with that scope regardless of the package's original `project_id` (the
@@ -3328,6 +3342,7 @@ Built-in capability families:
 | Text | `text.to_number`, `text.replace`, `text.short_id` |
 | Environment | `env.get` |
 | Process | `proc.exit` |
+| Knowledge | `knowledge.query(query:, max_tokens:)` |
 | Skills | `skill.<namespace>.<capability>(...)` |
 
 Removed in v0.3 (#485): the HTML and Markdown families (`html.layout`, `html.escape`, `markdown.render`) are gone with the `Html` type — a `use` of any of them fails with E010 and a pointer to the CHANGELOG; return `Text` and build the markup yourself. In the same release the `asset()` helper and static file serving (`[server.static]`, `FORGE_STATIC_ROOT`) left core — serve assets from the app or a web server — and `forge serve --watch` hot reload went with them; run your own dev loop.

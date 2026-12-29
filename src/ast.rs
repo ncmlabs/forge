@@ -706,6 +706,108 @@ pub struct CallArg {
     pub value: Spanned<Expr>,
 }
 
+/// The validated named arguments of `knowledge.query(query:, max_tokens:)`.
+pub struct KnowledgeQueryCall<'a> {
+    pub query: &'a Spanned<CallArg>,
+    pub max_tokens: &'a Spanned<CallArg>,
+}
+
+/// One malformed `knowledge.query` argument, with the span to report.
+pub struct KnowledgeArgError {
+    pub message: String,
+    pub span: Span,
+}
+
+impl Expr {
+    /// Arguments of a `knowledge.query(...)` capability call, if this is one.
+    ///
+    /// The grammar keeps `knowledge` as an ordinary identifier, so the call
+    /// parses as a method call on that contextual namespace; no grammar rule
+    /// is added. A variable, parameter or field named `knowledge` is
+    /// unaffected unless it is called with `.query(...)`.
+    pub fn knowledge_query_args(&self) -> Option<&[Spanned<CallArg>]> {
+        let Expr::MethodCall(receiver, method, args) = self else {
+            return None;
+        };
+        if method.node != "query" {
+            return None;
+        }
+        match &receiver.node {
+            Expr::Ident(ns) if ns == "knowledge" => Some(args),
+            _ => None,
+        }
+    }
+}
+
+/// Validate the named arguments of `knowledge.query`. Both `query` and
+/// `max_tokens` are required and must appear exactly once, with their labels.
+/// Shared by the checker and the runtime so both reject the same shapes.
+pub fn parse_knowledge_query_args<'a>(
+    args: &'a [Spanned<CallArg>],
+    call_span: Span,
+) -> Result<KnowledgeQueryCall<'a>, Vec<KnowledgeArgError>> {
+    let mut query: Option<&Spanned<CallArg>> = None;
+    let mut max_tokens: Option<&Spanned<CallArg>> = None;
+    let mut errors = Vec::new();
+
+    for arg in args {
+        let Some(label) = &arg.node.label else {
+            errors.push(KnowledgeArgError {
+                message: "knowledge.query: argument must be named (`query:` or `max_tokens:`)"
+                    .to_string(),
+                span: arg.span,
+            });
+            continue;
+        };
+        match label.node.as_str() {
+            "query" => {
+                if query.is_some() {
+                    errors.push(KnowledgeArgError {
+                        message: "knowledge.query: duplicate argument `query`".to_string(),
+                        span: label.span,
+                    });
+                } else {
+                    query = Some(arg);
+                }
+            }
+            "max_tokens" => {
+                if max_tokens.is_some() {
+                    errors.push(KnowledgeArgError {
+                        message: "knowledge.query: duplicate argument `max_tokens`".to_string(),
+                        span: label.span,
+                    });
+                } else {
+                    max_tokens = Some(arg);
+                }
+            }
+            other => errors.push(KnowledgeArgError {
+                message: format!(
+                    "knowledge.query: unknown argument `{other}` (expected `query` and `max_tokens`)"
+                ),
+                span: label.span,
+            }),
+        }
+    }
+
+    if query.is_none() {
+        errors.push(KnowledgeArgError {
+            message: "knowledge.query: missing required argument `query`".to_string(),
+            span: call_span,
+        });
+    }
+    if max_tokens.is_none() {
+        errors.push(KnowledgeArgError {
+            message: "knowledge.query: missing required argument `max_tokens`".to_string(),
+            span: call_span,
+        });
+    }
+
+    match (errors.is_empty(), query, max_tokens) {
+        (true, Some(query), Some(max_tokens)) => Ok(KnowledgeQueryCall { query, max_tokens }),
+        _ => Err(errors),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConstructorExpr {
     pub type_name: Spanned<TypeName>,

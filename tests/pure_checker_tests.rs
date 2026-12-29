@@ -41,6 +41,29 @@ fn pure_rejects_search() {
 }
 
 #[test]
+fn pure_rejects_recall() {
+    let source =
+        "pure bad\n  needs q: Text\n  gives Text\n  do\n    result = recall q\n    give result\n";
+    let program = parse(source).unwrap();
+    let errors = check(&program);
+    assert_eq!(errors.len(), 1);
+    assert!(
+        matches!(&errors[0], CheckError::PureUsesLlm { name, op, .. } if name == "bad" && *op == "recall")
+    );
+}
+
+#[test]
+fn pure_rejects_knowledge_query() {
+    let source = "pure bad\n  needs q: Text\n  gives Text\n  do\n    result = knowledge.query(query: q, max_tokens: 10)\n    give result\n";
+    let program = parse(source).unwrap();
+    let errors = check(&program);
+    assert_eq!(errors.len(), 1);
+    assert!(
+        matches!(&errors[0], CheckError::PureUsesLlm { name, op, .. } if name == "bad" && *op == "knowledge.query")
+    );
+}
+
+#[test]
 fn pure_rejects_try_or() {
     let source = "pure bad\n  needs x: Text\n  gives Text\n  do\n    result = try x or \"fallback\"\n    give result\n";
     let program = parse(source).unwrap();

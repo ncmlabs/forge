@@ -26,6 +26,19 @@ fn explain_prints_title_and_snippets() {
 }
 
 #[test]
+fn explain_w073_covers_recall_and_knowledge_query() {
+    let output = forge(&["explain", "W073"]);
+    assert!(
+        output.status.success(),
+        "forge explain W073 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("recall"), "stdout: {stdout}");
+    assert!(stdout.contains("knowledge.query"), "stdout: {stdout}");
+}
+
+#[test]
 fn explain_works_for_every_registered_code() {
     for info in CODES {
         let output = forge(&["explain", info.code]);

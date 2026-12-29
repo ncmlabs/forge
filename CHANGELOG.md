@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Caller-bounded knowledge retrieval (#604): `knowledge.query(query: "...",
+  max_tokens: 512)` is a capability call with two required named arguments and
+  returns the same uncertain oracle result and `KnowledgeRecall` source as
+  `recall`. Both share `KnowledgeStore::recall(query, token_budget)`; `recall`
+  keeps the 2,000-estimated-token default. Tokens are estimated as
+  `ceil(UTF-8 bytes / 4)`, entries are returned whole or skipped, `max_tokens:
+  0` returns empty text with confidence 0, and invalid argument names or
+  literal types/ranges are reported by `forge check` (runtime otherwise) naming
+  the argument. `knowledge.query` is treated as an oracle everywhere `recall`
+  is, including `pure` rejection, confidence dispatch, requires warnings, and
+  boundary/allow-list/information-flow walking; `knowledge` is now a built-in
+  capability namespace while remaining valid as a variable, parameter, or
+  field name.
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per
