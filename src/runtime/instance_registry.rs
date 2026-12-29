@@ -3,7 +3,7 @@
 // Principle VI (Self-Reference): agents need to discover and compose with other agents.
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -123,6 +123,9 @@ pub struct InstanceRegistry {
     by_id: HashMap<Uuid, InstanceInfo>,
     by_name: HashMap<String, Vec<Uuid>>,
     by_alias: HashMap<String, Uuid>,
+    /// Instances that entered shutdown. Stored outside `by_id` so an ending
+    /// agent can mark itself without waiting for a registry write guard (#768).
+    stopping: Mutex<HashSet<Uuid>>,
     /// Version counter bumped on registry membership/status changes, so a
     /// waiter can observe an ending instance leaving without polling.
     changes: watch::Sender<u64>,
@@ -157,6 +160,7 @@ impl InstanceRegistry {
             by_id: HashMap::new(),
             by_name: HashMap::new(),
             by_alias: HashMap::new(),
+            stopping: Mutex::new(HashSet::new()),
             changes,
             detached: Vec::new(),
             detached_finished: Vec::new(),
@@ -353,6 +357,10 @@ impl InstanceRegistry {
             worktree_branch,
         };
         self.by_id.insert(id, info);
+        self.stopping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         self.by_name
             .entry(agent_name.to_string())
             .or_default()
@@ -378,20 +386,39 @@ impl InstanceRegistry {
                     self.by_alias.remove(alias);
                 }
             }
+            self.stopping
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(instance_id);
             self.note_change();
         }
     }
 
     /// Mark an instance as ending before it closes its inbox (#768).
-    pub fn mark_stopping(&mut self, instance_id: &Uuid) {
-        if let Some(info) = self.by_id.get_mut(instance_id) {
-            if info.status != InstanceStatus::Stopping {
-                info.status = InstanceStatus::Stopping;
-                self.changes.send_modify(|version| {
-                    *version = version.wrapping_add(1);
-                });
-            }
+    pub fn mark_stopping(&self, instance_id: &Uuid) {
+        if !self.by_id.contains_key(instance_id) {
+            return;
         }
+        if self
+            .stopping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*instance_id)
+        {
+            self.note_change();
+        }
+    }
+
+    fn with_status(&self, mut info: InstanceInfo) -> InstanceInfo {
+        if self
+            .stopping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&info.instance_id)
+        {
+            info.status = InstanceStatus::Stopping;
+        }
+        info
     }
 
     /// Find a single instance by its alias.
@@ -399,6 +426,7 @@ impl InstanceRegistry {
         self.by_alias
             .get(alias)
             .and_then(|id| self.by_id.get(id).cloned())
+            .map(|info| self.with_status(info))
     }
 
     /// Update the lifecycle state of an instance.
@@ -415,6 +443,7 @@ impl InstanceRegistry {
             .map(|ids| {
                 ids.iter()
                     .filter_map(|id| self.by_id.get(id).cloned())
+                    .map(|info| self.with_status(info))
                     .collect()
             })
             .unwrap_or_default()
@@ -428,12 +457,19 @@ impl InstanceRegistry {
 
     /// Return all live instances.
     pub fn find_all(&self) -> Vec<InstanceInfo> {
-        self.by_id.values().cloned().collect()
+        self.by_id
+            .values()
+            .cloned()
+            .map(|info| self.with_status(info))
+            .collect()
     }
 
     /// Look up a single instance by ID.
     pub fn get(&self, id: &Uuid) -> Option<InstanceInfo> {
-        self.by_id.get(id).cloned()
+        self.by_id
+            .get(id)
+            .cloned()
+            .map(|info| self.with_status(info))
     }
 
     /// Number of registered instances.

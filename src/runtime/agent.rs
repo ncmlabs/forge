@@ -1657,10 +1657,15 @@ impl AgentProcess {
     /// to publish pending emits and unsubscribe.
     async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
         // Mark the instance stopping first so wake admission never hands it a
-        // wake and waits for its registry entry to leave instead (#768).
+        // wake and waits for its registry entry to leave instead (#768). Mark
+        // without waiting: a contender holding the registry read guard must
+        // not stall this shutdown.
         if let Some(registry) = self.instance_registry.clone() {
-            let mut registry_guard = registry.write().await;
-            registry_guard.mark_stopping(&self.identity.instance_id);
+            if let Ok(registry_guard) = registry.try_read() {
+                registry_guard.mark_stopping(&self.identity.instance_id);
+            } else if let Ok(registry_guard) = registry.try_write() {
+                registry_guard.mark_stopping(&self.identity.instance_id);
+            }
         }
         self.drain_event_sink().await?;
         // Close the inbox while holding the bus write guard, then prune: no
