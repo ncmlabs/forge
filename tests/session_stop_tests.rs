@@ -2171,3 +2171,169 @@ fn main
     );
     assert!(!hook_ran, "completion hook must not run");
 }
+
+// ── Correction 2: own budget on the final cost ──────────────────────────────
+
+#[tokio::test]
+async fn own_budget_final_cost_exceeded_ends_failed_and_charges_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start_events(vec![SessionDriverEvent::Completed {
+                result: agent_result_with_cost(2.0),
+            }]),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let mut config = SessionConfig::new("s", "fake");
+    config.budget_usd = Some(1.0);
+    config.cancel_timeout_secs = 0;
+    let manager_run = manager.clone();
+    let tracker_run = tracker.clone();
+    let task = tokio::spawn(async move {
+        manager_run
+            .run_to_completion_owned(
+                config,
+                Vec::new(),
+                SessionRunContext::new(None, Some(tracker_run), None, None),
+            )
+            .await
+    });
+    let id = wait_spawned(&mut events).await;
+    let result = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("run timed out")
+        .unwrap();
+    match result {
+        Err(SessionRunError::Other(message)) => {
+            assert_eq!(message, "session budget exceeded: spent $2.0000 of $1.0000")
+        }
+        other => panic!("expected own budget error, got {other:?}"),
+    }
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert!(state.budget_exceeded);
+    assert_eq!(
+        state.error.as_deref(),
+        Some("session budget exceeded: spent $2.0000 of $1.0000")
+    );
+    assert!(state.output.is_none());
+    assert_eq!(state.cost_usd, 2.0_f32);
+    assert_eq!(tracker.summary().total_cost_usd, 2.0_f32);
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
+}
+
+#[tokio::test]
+async fn own_budget_final_cost_exceeded_fails_session_expression_and_try_or_uses_fallback() {
+    let direct_src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" budget 1 gives AgentResult on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let try_src = r#"
+task review
+  gives AgentResult
+  do
+    result = try session "s" agent "fake" prompt "p" budget 1 gives AgentResult on complete -> emit SessionDone(it) or AgentResult(plan: "fallback", confidence: 0.0)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller);
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start_events(vec![SessionDriverEvent::Completed {
+                result: agent_result_with_cost(2.0),
+            }]),
+        ),
+    );
+
+    let (result, outputs, hook_ran) = run_program_with_session(direct_src, manager.clone()).await;
+    let err = result.expect_err("own budget final cost must fail the session expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message.contains("session budget exceeded")),
+        "{err:?}"
+    );
+    assert!(outputs.is_empty());
+    assert!(!hook_ran, "completion hook must not run");
+
+    let (result, outputs, hook_ran) = run_program_with_session(try_src, manager).await;
+    result.expect("try ... or must catch a session own budget final cost");
+    assert!(
+        outputs.iter().any(|line| line.contains("fallback")),
+        "{outputs:?}"
+    );
+    assert!(!hook_ran, "completion hook must not run");
+}
+
+#[tokio::test]
+async fn own_budget_final_cost_at_limit_stays_done() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start_events(vec![SessionDriverEvent::Completed {
+                result: agent_result_with_cost(1.0),
+            }]),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.budget_usd = Some(1.0);
+    config.cancel_timeout_secs = 0;
+    let state = manager
+        .run_to_completion_owned(config, Vec::new(), SessionRunContext::default())
+        .await
+        .expect("exactly at the own budget must complete");
+    assert_eq!(state.status, SessionStatus::Done);
+    assert!(!state.budget_exceeded);
+    assert_eq!(state.error, None);
+    assert!(state.output.is_some());
+    assert_eq!(state.cost_usd, 1.0_f32);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (1, 0, 0), "{events:?}");
+
+    let src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" budget 1 gives AgentResult on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let (result, outputs, hook_ran) = run_program_with_session(src, manager).await;
+    result.expect("exactly at the own budget must complete the expression");
+    assert!(
+        outputs.iter().any(|line| line.contains("done")),
+        "{outputs:?}"
+    );
+    assert!(hook_ran, "completion hook must run at the limit");
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+}

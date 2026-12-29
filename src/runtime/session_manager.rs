@@ -384,6 +384,17 @@ enum CompletionDecision {
     Failed(String),
 }
 
+/// A session's own budget error when its cost exceeds its `budget`.
+fn session_budget_error(state: &SessionState) -> Option<String> {
+    let budget = state.config.budget_usd?;
+    (state.cost_usd > budget).then(|| {
+        format!(
+            "session budget exceeded: spent ${:.4} of ${:.4}",
+            state.cost_usd, budget
+        )
+    })
+}
+
 /// Ensures a run whose budget was used up still cancels its live session even
 /// if the run ends before the event task's watch can run (#617). Dropping the
 /// guard (owner seal abort or stream end) performs the cancel synchronously.
@@ -605,7 +616,7 @@ impl SessionManager {
             .spawn_with_listeners(config, local_listeners, context)
             .await?;
         let state = self.wait(&id).await?;
-        let (budget_error, forced_error) = {
+        let (budget_error, forced_error, completion_error) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(&id) else {
                 return Ok(state);
@@ -614,13 +625,23 @@ impl SessionManager {
                 .stop
                 .filter(|reason| reason.is_forced())
                 .and_then(|_| entry.state.error.clone());
-            (entry.budget_error.clone(), forced_error)
+            // A completion failed by the session's own budget is a Failed
+            // state, not an accepted stop; still report it to the expression.
+            let completion_error = (entry.state.status == SessionStatus::Failed
+                && entry.state.budget_exceeded
+                && entry.budget_error.is_none())
+            .then(|| entry.state.error.clone())
+            .flatten();
+            (entry.budget_error.clone(), forced_error, completion_error)
         };
         match budget_error {
             Some(error) => Err(SessionRunError::Budget(error)),
             None => match forced_error {
                 Some(error) => Err(SessionRunError::Other(error)),
-                None => Ok(state),
+                None => match completion_error {
+                    Some(error) => Err(SessionRunError::Other(error)),
+                    None => Ok(state),
+                },
             },
         }
     }
@@ -1466,22 +1487,18 @@ impl SessionManager {
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
-            let Some(budget) = entry.state.config.budget_usd else {
+            let Some(error) = session_budget_error(&entry.state) else {
                 return;
             };
             if entry.state.status.is_terminal()
                 || entry.stop.is_some()
                 || entry.state.budget_exceeded
-                || entry.state.cost_usd <= budget
             {
                 return;
             }
             entry.stop = Some(StopReason::Budget);
             entry.state.budget_exceeded = true;
-            entry.state.error = Some(format!(
-                "session budget exceeded: spent ${:.4} of ${:.4}",
-                entry.state.cost_usd, budget
-            ));
+            entry.state.error = Some(error);
         }
         self.ensure_stop_task(session_id, None);
     }
@@ -1540,6 +1557,11 @@ impl SessionManager {
                             entry.state.error = Some(error.to_string());
                             entry.state.updated_at = Utc::now();
                             Some(CompletionDecision::Failed(error.to_string()))
+                        } else if let Some(error) = session_budget_error(&entry.state) {
+                            entry.state.budget_exceeded = true;
+                            entry.state.error = Some(error.clone());
+                            entry.state.updated_at = Utc::now();
+                            Some(CompletionDecision::Failed(error))
                         } else {
                             entry
                                 .budget_error
