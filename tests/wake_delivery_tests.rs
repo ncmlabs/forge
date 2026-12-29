@@ -1521,3 +1521,483 @@ async fn wake_after_panicked_agent_task_replaces_stale_instance_without_waiting_
     assert_eq!(say_texts(&tracer), vec!["handled-wake".to_string()]);
     abort_detached(&registry).await;
 }
+
+// ── 7. Ended children are replaced by the next wake ─────────────────────────
+
+const SPAWN_RETIRE_SRC: &str = r#"event Kick
+  n: Number
+
+event Stop
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  subscribe Stop
+  subscribe Wake
+  on Stop(n: Number)
+    memory.note = "child"
+    retire
+  on Wake(n: Number)
+    say "handled:{memory.note}"
+
+agent parent
+  subscribe Kick
+  on Kick(n: Number)
+    spawn worker as "child"
+    say "spawned"
+"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn spawned_child_that_retires_is_replaced_by_scheduled_wake_with_stored_memory() {
+    let program = parse_program(SPAWN_RETIRE_SRC);
+    let (_dir, storage) = temp_storage();
+    seed_valid_note_memory(&storage, "worker", "old");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+
+    let mut parent = AgentProcess::new(
+        agent_decl(&program, "parent"),
+        None,
+        providers.clone(),
+        Some(tracer.clone()),
+        program.clone(),
+        Some(storage.clone()),
+        Some(registry.clone()),
+        None,
+    )
+    .with_stdout_echo(false);
+    parent = parent.with_event_bus(bus.clone()).await;
+    let parent_task = tokio::spawn(async move { parent.run().await });
+
+    assert_eq!(bus.read().await.publish(&payload("Kick")), 1);
+    yield_until("spawned child registered and running", || async {
+        !registry.read().await.find_by_name("worker").is_empty()
+    })
+    .await;
+    assert_eq!(bus.read().await.publish(&payload("Stop")), 1);
+    yield_until("child retired and task finished", || async {
+        tracer.captured_log().iter().any(|(name, value)| {
+            name == "AgentShutdown" && value["agent"] == "worker" && value["reason"] == "retire"
+        }) && registry.write().await.detached_running() == 0
+    })
+    .await;
+    assert!(!registry.read().await.find_by_name("worker").is_empty());
+
+    let lifecycle = teardown_lifecycle(&program, providers, &tracer, &bus, &registry, &storage);
+    let regs = vec![ScheduleRegistration {
+        agent: "worker".into(),
+        schedule: schedule_every("check", "Wake"),
+    }];
+    let clock = MockClock::new(0);
+    let service = WakeService::new(
+        regs.clone(),
+        bus.clone(),
+        storage.clone(),
+        Arc::new(clock.clone()) as SharedClock,
+        tracer.clone(),
+        noop_budget(),
+        fast_config(),
+    )
+    .with_lifecycle(lifecycle);
+    service.reconcile().unwrap();
+    clock.set(30_000);
+
+    let outcome = service.fire_once(&regs[0]).await.expect("scheduled wake");
+    assert!(
+        matches!(outcome, FireOutcome::Delivered { subscribers: 1 }),
+        "unexpected wake outcome: {outcome:?}"
+    );
+    yield_until("replacement handles wake", || async {
+        say_texts(&tracer).iter().any(|t| t == "handled:child")
+    })
+    .await;
+    assert_eq!(
+        say_texts(&tracer)
+            .iter()
+            .filter(|t| t.as_str() == "handled:child")
+            .count(),
+        1
+    );
+    assert_eq!(registry.read().await.find_by_name("worker").len(), 1);
+
+    abort_detached(&registry).await;
+    parent_task.abort();
+    let _ = parent_task.await;
+}
+
+const SPAWN_PANIC_SRC: &str = r#"use
+  llm.reason
+
+event Kick
+  n: Number
+
+event Boom
+  n: Number
+
+event Wake
+  n: Number
+
+event Never
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  subscribe Boom
+  subscribe Wake
+  on Boom(n: Number)
+    result = reason "boom"
+    say result
+  on Wake(n: Number)
+    say "handled:{memory.note}"
+
+agent other
+  subscribe Never
+  on Never(n: Number)
+    say "never"
+
+agent parent
+  subscribe Kick
+  on Kick(n: Number)
+    spawn worker as "child"
+    say "spawned"
+"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn spawned_child_that_panics_is_replaced_after_prune_closed() {
+    let program = parse_program(SPAWN_PANIC_SRC);
+    let (_dir, storage) = temp_storage();
+    seed_valid_note_memory(&storage, "worker", "old");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = panic_providers();
+
+    let mut parent = AgentProcess::new(
+        agent_decl(&program, "parent"),
+        None,
+        providers.clone(),
+        Some(tracer.clone()),
+        program.clone(),
+        Some(storage.clone()),
+        Some(registry.clone()),
+        None,
+    )
+    .with_stdout_echo(false);
+    parent = parent.with_event_bus(bus.clone()).await;
+    let parent_task = tokio::spawn(async move { parent.run().await });
+
+    assert_eq!(bus.read().await.publish(&payload("Kick")), 1);
+    yield_until("spawned child registered", || async {
+        !registry.read().await.find_by_name("worker").is_empty()
+    })
+    .await;
+    assert_eq!(bus.read().await.publish(&payload("Boom")), 1);
+    yield_until("child panicked and task finished", || async {
+        tracer.captured_log().iter().any(|(name, value)| {
+            name == "AgentShutdown" && value["agent"] == "worker" && value["reason"] == "panic"
+        }) && registry.write().await.detached_running() == 0
+    })
+    .await;
+
+    let mut other = AgentProcess::new(
+        agent_decl(&program, "other"),
+        None,
+        providers.clone(),
+        Some(tracer.clone()),
+        program.clone(),
+        Some(storage.clone()),
+        Some(registry.clone()),
+        None,
+    )
+    .with_stdout_echo(false);
+    other = other.with_event_bus(bus.clone()).await;
+    let other_task = tokio::spawn(async move { other.run().await });
+    assert_eq!(
+        bus.read().await.subscriber_count("Boom"),
+        0,
+        "starting another agent prunes the panicked child's closed subscriptions"
+    );
+
+    let lifecycle = teardown_lifecycle(&program, providers, &tracer, &bus, &registry, &storage);
+    let regs = vec![ScheduleRegistration {
+        agent: "worker".into(),
+        schedule: schedule_every("check", "Wake"),
+    }];
+    let clock = MockClock::new(0);
+    let service = WakeService::new(
+        regs.clone(),
+        bus.clone(),
+        storage.clone(),
+        Arc::new(clock.clone()) as SharedClock,
+        tracer.clone(),
+        noop_budget(),
+        fast_config(),
+    )
+    .with_lifecycle(lifecycle);
+    service.reconcile().unwrap();
+    clock.set(30_000);
+
+    let outcome = service.fire_once(&regs[0]).await.expect("scheduled wake");
+    assert!(
+        matches!(outcome, FireOutcome::Delivered { subscribers: 1 }),
+        "unexpected wake outcome: {outcome:?}"
+    );
+    yield_until("replacement handles wake", || async {
+        say_texts(&tracer).iter().any(|t| t == "handled:old")
+    })
+    .await;
+    assert_eq!(
+        say_texts(&tracer)
+            .iter()
+            .filter(|t| t.as_str() == "handled:old")
+            .count(),
+        1
+    );
+    assert_eq!(registry.read().await.find_by_name("worker").len(), 1);
+
+    abort_detached(&registry).await;
+    other_task.abort();
+    let _ = other_task.await;
+    parent_task.abort();
+    let _ = parent_task.await;
+}
+
+// ── 8. Webhook wake implies the `emit` subscription ─────────────────────────
+
+async fn webhook_wake_handles_once(source: &str) {
+    let program = parse_program(source);
+    let (_dir, storage) = temp_storage();
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+    let (_lifecycle, addr, _webhook_entered, _events_rx) =
+        webhook_server(&program, providers, &tracer, &bus, &registry, &storage).await;
+
+    let status = post_webhook(addr).await;
+    assert_eq!(status, 202, "webhook wake must be accepted");
+    yield_until("webhook handler ran once", || async {
+        say_texts(&tracer).iter().any(|t| t == "handled-once")
+    })
+    .await;
+    tokio::task::yield_now().await;
+    assert_eq!(say_texts(&tracer), vec!["handled-once".to_string()]);
+    abort_detached(&registry).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn webhook_wake_without_subscribe_reaches_the_handler_once() {
+    webhook_wake_handles_once(
+        r#"event Wake
+  n: Number
+
+agent worker
+  webhook trigger
+    mode: wake
+    emit: Wake
+  on Wake(n: Number)
+    say "handled-once"
+"#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn webhook_wake_with_explicit_subscribe_reaches_the_handler_once() {
+    webhook_wake_handles_once(
+        r#"event Wake
+  n: Number
+
+agent worker
+  webhook trigger
+    mode: wake
+    emit: Wake
+  subscribe Wake
+  on Wake(n: Number)
+    say "handled-once"
+"#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn webhook_wake_reaching_no_receiver_answers_503_without_webhook_received() {
+    let program = parse_program(
+        r#"event Wake
+  n: Number
+
+agent worker
+  on start
+    say "started"
+"#,
+    );
+    let (_dir, storage) = temp_storage();
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+    let (_lifecycle, addr, _webhook_entered, mut events_rx) =
+        webhook_server(&program, providers, &tracer, &bus, &registry, &storage).await;
+
+    let (status, body) = post_webhook_response(addr).await;
+    assert_eq!(status, 503);
+    assert!(
+        body.contains("reached no subscriber"),
+        "unexpected failure body: {body}"
+    );
+    let failed = events_rx
+        .try_recv()
+        .expect("webhook_rehydrate_failed must be emitted");
+    let failed: serde_json::Value = serde_json::from_str(&failed).expect("event json");
+    assert_eq!(failed["event"], "webhook_rehydrate_failed");
+    assert!(
+        events_rx.try_recv().is_err(),
+        "a failed wake must trace no webhook_received"
+    );
+    abort_detached(&registry).await;
+}
+
+// ── 9. An aborted agent traces its queued events ────────────────────────────
+
+const ABORT_QUEUE_SRC: &str = r#"use
+  llm.reason
+
+event Stop
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  subscribe Stop
+  subscribe Wake
+  on Stop(n: Number)
+    result = reason "gate"
+    say result
+  on Wake(n: Number)
+    say "handled"
+"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn aborted_agent_with_two_queued_events_traces_two_failed_deliveries() {
+    let program = parse_program(ABORT_QUEUE_SRC);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let (providers, mut entered, _gate) = gated_providers();
+    let blueprints = Arc::new(HashMap::from([(
+        "worker".to_string(),
+        blueprint_from(&program, "worker", providers, &tracer),
+    )]));
+    let lifecycle = Arc::new(AgentLifecycle::new(
+        blueprints,
+        registry.clone(),
+        bus.clone(),
+        None,
+        None,
+    ));
+
+    let _old = lifecycle
+        .rehydrate_or_spawn("worker")
+        .await
+        .expect("old instance");
+    assert_eq!(bus.read().await.publish(&payload("Stop")), 1);
+    let prompt = entered.recv().await.expect("provider channel closed");
+    assert!(prompt.contains("gate"));
+    assert_eq!(bus.read().await.publish(&payload("Wake")), 1);
+    assert_eq!(bus.read().await.publish(&payload("Wake")), 1);
+
+    abort_detached(&registry).await;
+    yield_until("two queued wakes traced as agent ended", || async {
+        dropped_events(&tracer)
+            .iter()
+            .filter(|(event, target, reason)| {
+                event == "Wake" && target == "worker" && reason == "agent ended"
+            })
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(dropped_events(&tracer).len(), 2);
+    assert!(say_texts(&tracer).is_empty());
+}
+
+// ── 10. A correlated wake that delivers to nobody errors ────────────────────
+
+const CORRELATION_NO_DELIVERY_SRC: &str = r#"event Inbound
+  thread_ts: Text
+
+event Woken
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  correlate on Inbound.thread_ts
+    mode: wake
+    emit: Woken
+  on Woken(n: Number)
+    say "woken"
+
+fn main
+  emit Inbound(thread_ts: "T1")
+"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn correlated_wake_with_no_delivery_returns_error() {
+    let program = parse_program(CORRELATION_NO_DELIVERY_SRC);
+    let (_dir, storage) = temp_storage();
+    storage
+        .upsert_correlation("worker", "thread_ts", "T1", "worker")
+        .expect("seed correlation row");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+    let lifecycle = teardown_lifecycle(
+        &program,
+        providers.clone(),
+        &tracer,
+        &bus,
+        &registry,
+        &storage,
+    );
+    let driver = CorrelationDriver::new(
+        storage.clone(),
+        vec![CorrelationRegistration {
+            agent_alias: "worker".into(),
+            event_type: "Inbound".into(),
+            field_name: "thread_ts".into(),
+            mode: ScheduleMode::Wake,
+            emit: Some("Woken".into()),
+        }],
+    );
+    let executor = TaskExecutor::new(program.clone(), providers, Some(tracer))
+        .with_stdout_echo(false)
+        .with_event_bus(bus.clone())
+        .with_storage(storage.clone())
+        .with_correlation(driver, lifecycle);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a correlated wake that reaches no subscriber must fail");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message.contains("reached no subscriber")),
+        "unexpected error: {err:?}"
+    );
+    abort_detached(&registry).await;
+}

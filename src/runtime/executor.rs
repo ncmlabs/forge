@@ -1066,6 +1066,7 @@ impl TaskExecutor {
             // the rehydrated session is subscribed when the event fans out.
             // Principle I: handlers never see empty state.
             let mut wake_guard = None;
+            let mut correlation_wake: Option<String> = None;
             if let (Some(driver), Some(lifecycle)) =
                 (&self.correlation_driver, &self.agent_lifecycle)
             {
@@ -1083,7 +1084,10 @@ impl TaskExecutor {
                             .rehydrate_or_spawn_for_publish(&hit.target_alias)
                             .await
                         {
-                            Ok((_handle, guard)) => wake_guard = Some(guard),
+                            Ok((_handle, guard)) => {
+                                wake_guard = Some(guard);
+                                correlation_wake = Some(hit.target_alias.clone());
+                            }
                             Err(e) => {
                                 let message = e.to_string();
                                 if let Some(t) = &self.tracer {
@@ -1156,6 +1160,14 @@ impl TaskExecutor {
             if let Some(err) = outcome.overflow {
                 latch_overflow(&err);
                 return Err(err);
+            }
+            if outcome.delivered == 0 {
+                if let Some(alias) = correlation_wake {
+                    return Err(RuntimeError::FlowError(format!(
+                        "correlation wake for '{alias}' failed: event '{}' reached no subscriber",
+                        payload.event_name
+                    )));
+                }
             }
         } else {
             return Err(RuntimeError::Unsupported("emit outside agent".into()));

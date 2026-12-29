@@ -34,7 +34,7 @@ use crate::runtime::agent::{declaration_has_shared_state, AgentProcess, LiveStat
 use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::RuntimeError;
 use crate::runtime::instance_registry::{
-    detached_terminal, InstanceInfo, InstanceRegistry, InstanceStatus, SharedInstanceRegistry,
+    detached_terminal, InstanceInfo, InstanceRegistry, ProcessState, SharedInstanceRegistry,
 };
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::task_owner::RunOwner;
@@ -82,6 +82,11 @@ pub enum AgentLifecycleError {
 /// failing instead of reporting a delivery that never happened (#768).
 pub const WAKE_ENDING_WAIT: Duration = Duration::from_secs(5);
 
+/// How often a waiter re-checks an ending instance: going to `Ended` changes
+/// no registry membership, so the watch channel alone would never wake it
+/// (#768).
+const WAKE_ENDING_POLL: Duration = Duration::from_millis(50);
+
 enum InstanceScan {
     Live(InstanceInfo),
     Ending,
@@ -103,12 +108,15 @@ fn scan_instances(registry: &InstanceRegistry, bus: &EventBus, agent_name: &str)
     let mut stale = Vec::new();
     let mut ending = false;
     for info in registry.find_by_name(agent_name) {
-        if info.status == InstanceStatus::Stopping {
-            ending = true;
-        } else if bus.instance_accepts_events(info.instance_id) {
-            return InstanceScan::Live(info);
-        } else {
-            stale.push(info.instance_id);
+        match info.process_state() {
+            ProcessState::Ended => stale.push(info.instance_id),
+            ProcessState::Stopping => ending = true,
+            ProcessState::Running => {
+                if bus.instance_accepts_events(info.instance_id) {
+                    return InstanceScan::Live(info);
+                }
+                stale.push(info.instance_id);
+            }
         }
     }
     if !stale.is_empty() {
@@ -644,13 +652,20 @@ impl AgentLifecycle {
         changes: &mut watch::Receiver<u64>,
         deadline: tokio::time::Instant,
     ) -> Result<(), AgentLifecycleError> {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(AgentLifecycleError::EndingTimeout(alias.to_string()));
         }
-        match tokio::time::timeout(remaining, changes.changed()).await {
+        let wait = (deadline - now).min(WAKE_ENDING_POLL);
+        match tokio::time::timeout(wait, changes.changed()).await {
             Ok(Ok(())) => Ok(()),
-            _ => Err(AgentLifecycleError::EndingTimeout(alias.to_string())),
+            Ok(Err(_)) => Ok(()),
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                Err(AgentLifecycleError::EndingTimeout(alias.to_string()))
+            }
+            // Re-inspect promptly: the instance may have gone `Ended` without
+            // touching registry membership.
+            Err(_) => Ok(()),
         }
     }
 

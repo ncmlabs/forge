@@ -1489,6 +1489,7 @@ async fn handle_wake_webhook(
         fields,
     };
 
+    let mut delivered = 0usize;
     if let Some(ref bus) = state.event_bus {
         let guard = match wake_guard {
             Some(guard) => guard,
@@ -1509,12 +1510,30 @@ async fn handle_wake_webhook(
         if let Some(err) = outcome.overflow {
             return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
         }
+        delivered = outcome.delivered;
     } else if state
         .agent_lifecycle
         .as_ref()
         .is_some_and(|lc| lc.is_terminated())
     {
         return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
+    }
+
+    if matches!(registration.mode, crate::ast::ScheduleMode::Wake) && delivered == 0 {
+        let message = format!(
+            "wake for '{agent_name}' delivered no events: event '{}' reached no subscriber",
+            registration.emit_event
+        );
+        emit_wake_event(
+            &state,
+            "webhook_rehydrate_failed",
+            serde_json::json!({
+                "agent": agent_name,
+                "trigger": trigger_name,
+                "reason": message,
+            }),
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
     }
 
     // 8. Trace the successful receipt.
