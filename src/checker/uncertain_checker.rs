@@ -16,21 +16,31 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         match &item.node {
             TopLevel::Task(d) => {
                 if let TaskBody::Do(stmts) = &d.body.node {
-                    check_stmts(stmts, file, &mut diagnostics);
+                    check_body(stmts, &mut State::default(), file, &mut diagnostics);
                 }
             }
             TopLevel::Flow(d) => {
                 for stage in &d.stages {
-                    check_stmts(&stage.node.body, file, &mut diagnostics);
+                    check_body(
+                        &stage.node.body,
+                        &mut State::default(),
+                        file,
+                        &mut diagnostics,
+                    );
                 }
             }
             TopLevel::Agent(d) => {
                 for handler in &d.handlers {
-                    check_stmts(&handler.node.body, file, &mut diagnostics);
+                    check_body(
+                        &handler.node.body,
+                        &mut State::default(),
+                        file,
+                        &mut diagnostics,
+                    );
                 }
             }
             TopLevel::FnMain(d) => {
-                check_stmts(&d.body, file, &mut diagnostics);
+                check_body(&d.body, &mut State::default(), file, &mut diagnostics);
             }
             // Pure functions can't use oracle ops (caught by pure_checker).
             // Other declarations have no statement bodies to check.
@@ -43,7 +53,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
 
 // ── Taint tracking ──────────────────────────────────────────────
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct State {
     // Groups of tainted names known to hold the same value. A name is in at
     // most one group; a name in none is clean.
@@ -96,23 +106,6 @@ impl State {
 
     fn is_tainted(&self, name: &str) -> bool {
         self.group_of(name).is_some()
-    }
-}
-
-impl PartialEq for State {
-    fn eq(&self, other: &Self) -> bool {
-        self.groups == other.groups && self.command_bound == other.command_bound
-    }
-}
-
-impl Eq for State {}
-
-fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let mut state = State::default();
-    for stmt in stmts {
-        if check_stmt(stmt, &mut state, file, diagnostics) {
-            break;
-        }
     }
 }
 
@@ -269,12 +262,13 @@ fn check_stmt(
         }
         Stmt::For(f) => {
             // Fixed point without diagnostics, then check the body once with
-            // diagnostics from the stable head. A loop may run zero times.
+            // diagnostics from the stable head, which is the after-loop state.
+            // A loop may run zero times.
             let pre_loop = state.clone();
             let mut head = pre_loop.clone();
             loop {
                 let mut iteration = head.clone();
-                let leaves = check_body_without_diagnostics(&f.body, &mut iteration);
+                let leaves = check_body(&f.body, &mut iteration, "", &mut Vec::new());
                 let next_head = if leaves {
                     pre_loop.clone()
                 } else {
@@ -286,12 +280,8 @@ fn check_stmt(
                 head = next_head;
             }
             let mut iteration = head.clone();
-            let leaves = check_body(&f.body, &mut iteration, file, diagnostics);
-            *state = if leaves {
-                pre_loop
-            } else {
-                join_states(&[pre_loop, iteration])
-            };
+            check_body(&f.body, &mut iteration, file, diagnostics);
+            *state = head;
             false
         }
         // Other statements don't interact with taint tracking
@@ -313,15 +303,6 @@ fn check_body(
     false
 }
 
-fn check_body_without_diagnostics(stmts: &[Spanned<Stmt>], state: &mut State) -> bool {
-    for stmt in stmts {
-        if check_stmt(stmt, state, "", &mut Vec::new()) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Join continuations: a name is tainted if tainted on any path. Two tainted
 /// names stay in one group only if on every path they are in the same group or
 /// both clean. `command_bound` is bound on every path.
@@ -331,45 +312,15 @@ fn join_states(states: &[State]) -> State {
         "join_states requires at least one state"
     );
 
-    let names: Vec<String> = states
+    let names: BTreeSet<String> = states
         .iter()
         .flat_map(|state| state.groups.iter().flatten().cloned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
-    let mut parent: Vec<usize> = (0..names.len()).collect();
-
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-
-    for i in 0..names.len() {
-        for j in i + 1..names.len() {
-            let compatible = states.iter().all(|state| {
-                match (state.group_of(&names[i]), state.group_of(&names[j])) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                }
-            });
-            if compatible {
-                let ri = find(&mut parent, i);
-                let rj = find(&mut parent, j);
-                if ri != rj {
-                    parent[rj] = ri;
-                }
-            }
-        }
-    }
-
-    let mut by_root: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    for (index, name) in names.into_iter().enumerate() {
-        let root = find(&mut parent, index);
-        by_root.entry(root).or_default().insert(name);
+    let mut by_signature: BTreeMap<Vec<Option<&BTreeSet<String>>>, BTreeSet<String>> =
+        BTreeMap::new();
+    for name in names {
+        let signature = states.iter().map(|state| state.group_of(&name)).collect();
+        by_signature.entry(signature).or_default().insert(name);
     }
 
     let mut command_bound = states[0].command_bound.clone();
@@ -377,7 +328,7 @@ fn join_states(states: &[State]) -> State {
         command_bound.retain(|name| state.command_bound.contains(name));
     }
     State {
-        groups: by_root.into_values().collect(),
+        groups: by_signature.into_values().collect(),
         command_bound,
     }
 }
