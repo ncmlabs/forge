@@ -484,19 +484,18 @@ fn check_pure_expr(
             check_pure_expr(fn_name, a, ctx, errors);
             check_pure_expr(fn_name, b, ctx, errors);
         }
-        // Skill calls (skill.X.method()) are LLM-mediated oracle operations — reject in pure.
-        Expr::FieldAccess(inner, _) if matches!(&inner.node, Expr::Ident(s) if s == "skill") => {
-            errors.push(CheckError::PureUsesLlm {
-                name: fn_name.to_string(),
-                op: "skill",
-                span_start: expr.span.start,
-                span_end: expr.span.end,
-            });
-        }
         Expr::UnaryOp(_, a) | Expr::Paren(a) | Expr::FieldAccess(a, _) | Expr::GlobAccess(a) => {
             check_pure_expr(fn_name, a, ctx, errors);
         }
         Expr::MethodCall(inner, method, args) => {
+            // Runtime shape for a skill call is exactly
+            // `skill.<namespace>.<method>(...)`; `skill.name` is an ordinary
+            // field access and a local named `skill` does not shadow a call.
+            let is_skill_call = matches!(
+                &inner.node,
+                Expr::FieldAccess(target, _)
+                    if matches!(&target.node, Expr::Ident(prefix) if prefix == "skill")
+            );
             // Runtime precedence: a registered namespace.method capability
             // wins over a local value named after that namespace; otherwise
             // the expression is an ordinary value method call.
@@ -506,7 +505,14 @@ fn check_pure_expr(
             } else {
                 None
             };
-            if let Some(capability) = capability {
+            if is_skill_call {
+                errors.push(CheckError::PureUsesLlm {
+                    name: fn_name.to_string(),
+                    op: "skill",
+                    span_start: expr.span.start,
+                    span_end: expr.span.end,
+                });
+            } else if let Some(capability) = capability {
                 if !is_pure_builtin(&capability) {
                     errors.push(CheckError::PureCallsImpureCapability {
                         name: fn_name.to_string(),

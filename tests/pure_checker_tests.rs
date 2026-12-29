@@ -197,14 +197,22 @@ pure bad1\n  needs x: Text\n  gives Text\n  do\n    give reason x\n\
 
 #[test]
 fn pure_rejects_skill_call() {
-    // skill.X is an LLM-mediated oracle operation — must be rejected in pure functions.
-    let source = "pure bad\n  needs x: Text\n  gives Text\n  do\n    result = skill.analyzer\n    give result\n";
+    // skill.<namespace>.<method>(...) is an LLM-mediated oracle operation.
+    let source = "pure bad\n  needs x: Text\n  gives Text\n  do\n    result = skill.analyzer.run(x)\n    give result\n";
     let program = parse(source).unwrap();
     let errors = check(&program);
     assert_eq!(errors.len(), 1);
     assert!(
         matches!(&errors[0], CheckError::PureUsesLlm { name, op, .. } if name == "bad" && *op == "skill")
     );
+}
+
+#[test]
+fn pure_allows_skill_named_field() {
+    let source = "pure ok\n  needs skill: Text\n  gives Text\n  do\n    give skill.name\n";
+    let program = parse(source).unwrap();
+    let errors = check(&program);
+    assert!(errors.is_empty(), "errors: {errors:?}");
 }
 
 // ── Side-effect statements (#593) ───────────────────────────
@@ -433,6 +441,14 @@ pure allowed
 }
 
 // ── Built-in capabilities (#759) ────────────────────────────
+
+#[test]
+fn pure_builtin_allow_list_is_exact() {
+    assert_eq!(
+        PURE_BUILTINS,
+        &["text.to_number", "text.replace", "toml.parse", "json.parse"][..]
+    );
+}
 
 fn capability_call_program(capability: &str) -> Program {
     let (namespace, method) = capability
