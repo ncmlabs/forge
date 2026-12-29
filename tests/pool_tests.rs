@@ -579,9 +579,10 @@ async fn fact_check_unanimous() {
     );
 }
 
-// ── Retiring agent workers (#751) ────────────────────────────────────────────
+// ── Retiring pool workers (#751) ─────────────────────────────────────────────
 
-async fn run_retiring_agent_pool(
+async fn run_retiring_pool(
+    worker_kind: &str,
     strategy: &str,
 ) -> (
     Result<ConfidentValue, forge::runtime::executor::RuntimeError>,
@@ -589,11 +590,23 @@ async fn run_retiring_agent_pool(
 ) {
     use forge::runtime::executor::TaskExecutor;
 
-    let source = format!(
-        r#"agent w
+    let worker_decl = match worker_kind {
+        "agent" => {
+            r#"agent w
   on ask
     say "worker done"
-    retire
+    retire"#
+        }
+        "task" => {
+            r#"task w
+  do
+    say "worker done"
+    retire"#
+        }
+        other => panic!("unknown pool worker kind: {other}"),
+    };
+    let source = format!(
+        r#"{worker_decl}
 
 pool team
   workers: w * 2
@@ -614,7 +627,7 @@ fn main
 
 #[tokio::test]
 async fn all_agent_pool_retire_finishes_workers_and_continues_caller() {
-    let (result, outputs) = run_retiring_agent_pool("all").await;
+    let (result, outputs) = run_retiring_pool("agent", "all").await;
     assert!(
         result.is_ok(),
         "a retiring worker must not fail the pool: {result:?}"
@@ -635,7 +648,41 @@ async fn all_agent_pool_retire_finishes_workers_and_continues_caller() {
 
 #[tokio::test]
 async fn fastest_agent_pool_retire_continues_caller() {
-    let (result, outputs) = run_retiring_agent_pool("fastest").await;
+    let (result, outputs) = run_retiring_pool("agent", "fastest").await;
+    assert!(
+        result.is_ok(),
+        "a retiring worker must not fail the pool: {result:?}"
+    );
+    assert!(
+        outputs.iter().any(|line| line == "after pool"),
+        "caller must continue after the retiring worker: {outputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn all_task_pool_retire_finishes_workers_and_continues_caller() {
+    let (result, outputs) = run_retiring_pool("task", "all").await;
+    assert!(
+        result.is_ok(),
+        "a retiring worker must not fail the pool: {result:?}"
+    );
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|line| line.as_str() == "worker done")
+            .count(),
+        2,
+        "both workers must run before the pool returns: {outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|line| line == "after pool"),
+        "caller must continue after the retiring workers: {outputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn fastest_task_pool_retire_continues_caller() {
+    let (result, outputs) = run_retiring_pool("task", "fastest").await;
     assert!(
         result.is_ok(),
         "a retiring worker must not fail the pool: {result:?}"

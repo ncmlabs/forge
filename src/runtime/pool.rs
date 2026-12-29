@@ -33,6 +33,18 @@ fn budget_runtime_error(tracker: &CostTracker) -> RuntimeError {
     }
 }
 
+/// A pool worker runs on its own, so `retire` ends only that worker: it
+/// resolves like a handler without `give` (`Unit`) instead of ending the
+/// caller.
+fn worker_outcome(
+    result: Result<ConfidentValue, RuntimeError>,
+) -> Result<ConfidentValue, RuntimeError> {
+    match result {
+        Err(RuntimeError::RetireSignal) => Ok(ConfidentValue::deterministic(Value::Unit)),
+        other => other,
+    }
+}
+
 // ── Worker kind ──────────────────────────────────────────────────────────────
 
 enum WorkerKind {
@@ -334,7 +346,7 @@ impl PoolExecutor {
                     let executor = self.task_executor();
                     let decl = task_decl.clone();
                     let args = args.to_vec();
-                    let fut = async move { executor.call_task(&decl, args).await };
+                    let fut = async move { worker_outcome(executor.call_task(&decl, args).await) };
                     if !self.spawn_worker(join_set, fut) {
                         return Err(self.worker_refused(join_set));
                     }
@@ -351,28 +363,25 @@ impl PoolExecutor {
                     let owner = self.run_owner.clone();
                     let event = event.to_string();
                     let args = args.to_vec();
-                    let fut = async move {
-                        let mut process = AgentProcess::new(
-                            decl, None, providers, tracer, program, None, registry, None,
-                        )
-                        .with_shared_output(output)
-                        .with_stdout_echo(stdout_echo)
-                        .with_cost_tracker_opt(cost_tracker);
-                        if let Some(owner) = owner {
-                            process = process.with_run_owner(owner);
-                        }
-                        let mut params = HashMap::new();
-                        for (i, arg) in args.into_iter().enumerate() {
-                            params.insert(format!("arg_{}", i), arg);
-                        }
-                        match process.dispatch(&event, params).await {
-                            Ok(Some(val)) => Ok(val),
-                            Ok(None) | Err(RuntimeError::RetireSignal) => {
-                                Ok(ConfidentValue::deterministic(Value::Unit))
+                    let fut =
+                        async move {
+                            let mut process = AgentProcess::new(
+                                decl, None, providers, tracer, program, None, registry, None,
+                            )
+                            .with_shared_output(output)
+                            .with_stdout_echo(stdout_echo)
+                            .with_cost_tracker_opt(cost_tracker);
+                            if let Some(owner) = owner {
+                                process = process.with_run_owner(owner);
                             }
-                            Err(e) => Err(e),
-                        }
-                    };
+                            let mut params = HashMap::new();
+                            for (i, arg) in args.into_iter().enumerate() {
+                                params.insert(format!("arg_{}", i), arg);
+                            }
+                            worker_outcome(process.dispatch(&event, params).await.map(|opt| {
+                                opt.unwrap_or(ConfidentValue::deterministic(Value::Unit))
+                            }))
+                        };
                     if !self.spawn_worker(join_set, fut) {
                         return Err(self.worker_refused(join_set));
                     }
