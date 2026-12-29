@@ -894,6 +894,7 @@ system one
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use forge::ast::TopLevel;
@@ -902,13 +903,16 @@ async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
     use forge::llm::{
         CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
     };
+    use forge::runtime::confidence::{ConfidentValue, Value};
     use forge::runtime::executor::RuntimeError;
     use forge::runtime::instance_registry::InstanceRegistry;
     use forge::runtime::system::SystemRuntime;
+    use forge::tracer::Tracer;
 
     struct GatedProvider {
         name: String,
         caps: ProviderCapabilities,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
         release: Arc<tokio::sync::Notify>,
     }
 
@@ -924,6 +928,7 @@ async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
             &self,
             _req: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
+            let _ = self.entered.send(());
             self.release.notified().await;
             Ok(CompletionResponse {
                 content: "done".to_string(),
@@ -945,22 +950,17 @@ use
 event Item
   n: Number
 
-agent emitter
-  on start
-    emit Item(n: 1)
-    emit Item(n: 2)
-    retire
-
 agent keeper
   subscribe Item
   on Item(n: Number)
     result = reason "wait"
+    emit Item(n: 2)
+    emit Item(n: 3)
     retire
 
 system one
   use
-    emitter: emitter
-    keeper: keeper
+    k: keeper
 "#;
     let program = forge::parser::parse(source).expect("parse");
     let system_decl = program
@@ -971,6 +971,7 @@ system one
             _ => None,
         })
         .expect("system declaration");
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let mut registry = ProviderRegistry::new("gated");
     registry.register(
@@ -978,6 +979,7 @@ system one
         Arc::new(GatedProvider {
             name: "gated".to_string(),
             caps: ProviderCapabilities::default(),
+            entered: entered_tx,
             release: release.clone(),
         }),
     );
@@ -986,36 +988,73 @@ system one
         max_memory_mb: None,
         inbox_capacity: Some(1),
     };
-    let bus = EventBus::new_shared(None);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
     let registry_handle = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let runtime = SystemRuntime::new(
         &system_decl,
         &program,
         Arc::new(registry),
-        None,
+        Some(tracer.clone()),
         Some(&config),
     )
     .expect("runtime")
     .with_shared_infrastructure(bus.clone(), registry_handle);
-    let mut overflow_rx = bus.read().await.overflow_watch();
     let run = tokio::spawn(async move { runtime.start().await });
 
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        overflow_rx.wait_for(|record| record.is_some()),
-    )
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tracer
+            .captured_log()
+            .iter()
+            .any(|(name, v)| name == "AgentStarted" && v["agent"] == "keeper")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .expect("overflow was not recorded")
-    .expect("overflow watch closed");
+    .expect("keeper never started");
 
-    // The bus write guard stays held while the last agent finishes: the old
-    // try_read checks would miss the overflow and end the run with Ok(()).
+    let payload = EventPayload {
+        event_name: "Item".to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields: std::collections::HashMap::from([(
+            "n".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        )]),
+    };
+    assert_eq!(
+        bus.read().await.publish(&payload),
+        1,
+        "first event must reach keeper"
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("keeper never entered its handler")
+        .expect("provider gate closed");
+
+    // Keeper is busy in the handler before the events that overflow are
+    // published; those publishes happen as it retires and drains its emits.
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tracer
+            .captured_log()
+            .iter()
+            .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "keeper")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("keeper never shut down");
+
+    // Take the guard after keeper's shutdown (which itself needs the bus write
+    // lock). The run's next monitor check must see the overflow without it.
     let guard = bus.write().await;
-    release.notify_waiters();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     drop(guard);
 
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .expect("run did not finish")
         .expect("run task panicked");
