@@ -1343,6 +1343,93 @@ mod tests {
         drop(mgr);
     }
 
+    /// A grandchild that holds the pipes after a natural exit must not keep the
+    /// readers alive past the drain bound; status becomes `completed` within
+    /// the bound, no reader task is left, and a later write is not captured
+    /// (#661, #665).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn natural_exit_stops_readers_when_grandchild_holds_pipes() {
+        use crate::runtime::task_owner::RunOwner;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let go = tmp.path().join("go.fifo");
+        mkfifo(&go);
+        let done = tmp.path().join("done.fifo");
+        mkfifo(&done);
+        let pid_file = tmp.path().join("pids");
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(
+                r#"trap '' PIPE; { read _ < "$1"; printf 'late\n'; echo done > "$2"; sleep 600; } & echo "$$ $!" > "$3"; echo early; exit 0"#,
+            )
+            .arg("sh")
+            .arg(&go)
+            .arg(&done)
+            .arg(&pid_file);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        let owner = RunOwner::new();
+        let mut mgr = CommandManager::new().with_owner(owner.clone());
+        let handle = mgr
+            .spawn_background(
+                command,
+                "background with grandchild".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+        let state = Arc::clone(&mgr.processes[&handle]);
+        assert_eq!(first_stdout_line_bounded(&state).await, "early");
+
+        let (_direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+
+        let start = Instant::now();
+        let status = poll_terminal(&state).await;
+        let elapsed = start.elapsed();
+        assert_eq!(
+            status,
+            ProcessStatus::Completed {
+                exit_code: 0,
+                success: true
+            }
+        );
+        assert!(
+            elapsed <= READER_DRAIN_TIMEOUT + Duration::from_millis(100),
+            "status took {elapsed:?} after a natural exit with grandchild pipes"
+        );
+        assert!(
+            yield_until(|| owner.running() == 0).await,
+            "owner still has {} task(s) after terminal status",
+            owner.running()
+        );
+
+        let before = output_stdout(&mgr, &handle);
+        write_fifo_line(&go);
+        let done_path = done.clone();
+        tokio::time::timeout(
+            TEST_WAIT_LIMIT,
+            tokio::task::spawn_blocking(move || {
+                std::fs::read_to_string(&done_path).expect("read done fifo")
+            }),
+        )
+        .await
+        .expect("grandchild did not write done within the limit")
+        .expect("done fifo reader");
+
+        let after = output_stdout(&mgr, &handle);
+        assert_eq!(
+            before, after,
+            "output changed after the terminal status was published"
+        );
+        assert!(!after.contains("late"));
+        drop(mgr);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_all_then_awaiting_taken_watchers_reaps_child() {
