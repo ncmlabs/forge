@@ -334,19 +334,32 @@ pub trait SessionDriver: Send + Sync {
 
 struct LiveSession {
     controller: Arc<dyn SessionController>,
-    notify: Arc<Notify>,
+}
+
+/// Why a session was stopped (#763). Recorded once, under the entry lock,
+/// before any cancellation task is spawned; not persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    Cancel,
+    Budget,
+    Timeout,
 }
 
 struct SessionEntry {
     state: SessionState,
     local_listeners: Vec<SessionListener>,
     live: Option<LiveSession>,
+    notify: Arc<Notify>,
     /// Run-bound resources this session charges and reports through (#617,
     /// #679): owner identity, cost tracker, caller tracer and run owner.
     context: SessionRunContext,
     /// The run-budget error this session hit, if any (#617). Remembered on the
     /// entry (not `SessionState`) so completion and cancellation agree.
     budget_error: Option<BudgetError>,
+    /// The first accepted stop (#763): cancel, budget or timeout.
+    stop: Option<StopReason>,
+    /// Whether a cancel task is currently running for this stop (#763).
+    stop_task_active: bool,
 }
 
 enum SessionCostUpdate {
@@ -620,8 +633,11 @@ impl SessionManager {
                     state: state.clone(),
                     local_listeners,
                     live: None,
+                    notify: Arc::new(Notify::new()),
                     context,
                     budget_error: None,
+                    stop: None,
+                    stop_task_active: false,
                 },
             );
             driver
@@ -679,67 +695,63 @@ impl SessionManager {
 
     pub fn cancel(&self, id: &str) -> Result<(), String> {
         let session_id = id.to_string();
-        let exists = self
-            .inner
-            .lock()
-            .unwrap()
-            .sessions
-            .contains_key(&session_id);
-        if !exists {
-            return Err(format!("unknown session id: {}", id));
-        }
-        let manager = self.clone();
-        tokio::spawn(async move {
-            manager.cancel_impl(session_id).await;
-        });
+        let run_owner = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(&session_id) else {
+                return Err(format!("unknown session id: {}", id));
+            };
+            if entry.state.status.is_terminal() {
+                return Ok(());
+            }
+            if entry.stop.is_none() {
+                entry.stop = Some(StopReason::Cancel);
+                entry.state.updated_at = Utc::now();
+            }
+            entry.context.run_owner.clone()
+        };
+        self.ensure_stop_task(&session_id, run_owner);
         Ok(())
     }
 
     async fn cancel_impl(&self, session_id: SessionId) {
-        let (controller, cancel_timeout, waiter, terminal) = {
-            let inner = self.inner.lock().unwrap();
-            let Some(entry) = inner.sessions.get(&session_id) else {
+        self.run_stop_task(&session_id).await;
+        if let Some(entry) = self.inner.lock().unwrap().sessions.get_mut(&session_id) {
+            entry.stop_task_active = false;
+        }
+    }
+
+    async fn run_stop_task(&self, session_id: &str) {
+        let (controller, cancel_timeout, waiter) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
-            let terminal = entry.state.status.is_terminal();
-            let live = entry.live.as_ref().map(|live| {
-                (
-                    live.controller.clone(),
-                    Duration::from_secs(entry.state.config.cancel_timeout_secs),
-                    live.notify.clone().notified_owned(),
-                )
-            });
-            match live {
-                Some((controller, timeout, waiter)) => {
-                    (Some(controller), timeout, Some(waiter), terminal)
-                }
-                None => (None, Duration::from_secs(0), None, terminal),
+            if entry.state.status.is_terminal() {
+                return;
             }
-        };
-
-        if terminal {
-            return;
-        }
-
-        let Some(controller) = controller else {
-            self.mark_cancelled(&session_id).await;
-            return;
+            if entry.stop.is_none() {
+                entry.stop = Some(StopReason::Cancel);
+                entry.state.updated_at = Utc::now();
+            }
+            let Some(live) = entry.live.as_ref() else {
+                return;
+            };
+            (
+                live.controller.clone(),
+                Duration::from_secs(entry.state.config.cancel_timeout_secs),
+                entry.notify.clone().notified_owned(),
+            )
         };
 
         if let Err(err) = controller.request_cancel().await {
-            self.mark_failed(&session_id, format!("cancel request failed: {}", err))
+            self.mark_failed(session_id, format!("cancel request failed: {}", err))
                 .await;
             return;
         }
 
-        let Some(waiter) = waiter else {
-            self.mark_cancelled(&session_id).await;
-            return;
-        };
-
         if cancel_timeout.is_zero() {
             let _ = controller.force_kill().await;
-            self.mark_cancelled(&session_id).await;
+            self.mark_cancelled(session_id).await;
             return;
         }
 
@@ -747,9 +759,43 @@ impl SessionManager {
             _ = waiter => {}
             _ = tokio::time::sleep(cancel_timeout) => {
                 let _ = controller.force_kill().await;
-                self.mark_cancelled(&session_id).await;
+                self.mark_cancelled(session_id).await;
             }
         }
+    }
+
+    fn ensure_stop_task(&self, session_id: &str, run_owner: Option<RunOwner>) {
+        let should_spawn = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.state.status.is_terminal()
+                || entry.stop.is_none()
+                || entry.live.is_none()
+                || entry.stop_task_active
+            {
+                return;
+            }
+            entry.stop_task_active = true;
+            true
+        };
+        if !should_spawn {
+            return;
+        }
+        if let Some(owner) = run_owner {
+            let manager = self.clone();
+            let sid = session_id.to_string();
+            if owner
+                .spawn_cleanup(async move { manager.cancel_impl(sid).await })
+                .is_some()
+            {
+                return;
+            }
+        }
+        let manager = self.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move { manager.cancel_impl(sid).await });
     }
 
     pub async fn wait(&self, id: &str) -> Result<SessionState, String> {
@@ -763,18 +809,9 @@ impl SessionManager {
                 if entry.state.status.is_terminal() {
                     return Ok(entry.state.clone());
                 }
-                entry
-                    .live
-                    .as_ref()
-                    .map(|live| live.notify.clone().notified_owned())
+                entry.notify.clone().notified_owned()
             };
-
-            match waiter {
-                Some(waiter) => waiter.await,
-                None => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
+            waiter.await;
         }
     }
 
@@ -889,8 +926,11 @@ impl SessionManager {
                 state,
                 local_listeners: Vec::new(),
                 live: None,
+                notify: Arc::new(Notify::new()),
                 context,
                 budget_error: None,
+                stop: None,
+                stop_task_active: false,
             });
     }
 
@@ -900,7 +940,6 @@ impl SessionManager {
         handle: SessionRuntimeHandle,
         _resumed: bool,
     ) -> Result<(), String> {
-        let notify = Arc::new(Notify::new());
         let SessionRuntimeHandle {
             external_session_id,
             process_id,
@@ -920,10 +959,7 @@ impl SessionManager {
             if !entry.state.status.is_terminal() {
                 entry.state.status = SessionStatus::Running;
             }
-            entry.live = Some(LiveSession {
-                controller,
-                notify: notify.clone(),
-            });
+            entry.live = Some(LiveSession { controller });
             let tracker = entry.context.tracker.clone();
             let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
             let run_owner = entry.context.run_owner.clone();
@@ -1020,25 +1056,22 @@ impl SessionManager {
     }
 
     async fn mark_timeout_if_still_running(&self, session_id: &str, timeout_secs: u64) {
-        let should_cancel = {
+        let accepted = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
-            if entry.state.status.is_terminal() {
+            if entry.state.status.is_terminal() || entry.stop.is_some() {
                 return;
             }
+            entry.stop = Some(StopReason::Timeout);
             entry.state.error = Some(format!("session timed out after {}s", timeout_secs));
             entry.state.updated_at = Utc::now();
-            true
+            entry.state.clone()
         };
 
-        if should_cancel {
-            if let Some(state) = self.session_state(session_id) {
-                let _ = self.persist_state(&state);
-            }
-            let _ = self.cancel(session_id);
-        }
+        let _ = self.persist_state(&accepted);
+        self.ensure_stop_task(session_id, None);
     }
 
     async fn handle_driver_event(&self, session_id: &str, event: SessionDriverEvent) {
@@ -1082,7 +1115,8 @@ impl SessionManager {
     ) -> Option<Option<RunOwner>> {
         let mut inner = self.inner.lock().unwrap();
         let entry = inner.sessions.get_mut(session_id)?;
-        if entry.state.status.is_terminal() || entry.budget_error.is_some() {
+        if entry.state.status.is_terminal() || entry.budget_error.is_some() || entry.stop.is_some()
+        {
             return None;
         }
         entry.budget_error = Some(error.clone());
@@ -1111,29 +1145,27 @@ impl SessionManager {
     }
 
     fn apply_run_budget_exceeded(&self, session_id: &str, error: BudgetError) -> bool {
-        let Some(run_owner) = self.remember_budget_error(session_id, error) else {
-            return false;
-        };
-        if let Some(state) = self.session_state(session_id) {
-            let _ = self.persist_state(&state);
-        }
-        self.spawn_cancel(session_id.to_string(), run_owner);
-        true
-    }
-
-    fn spawn_cancel(&self, session_id: SessionId, run_owner: Option<RunOwner>) {
-        if let Some(owner) = run_owner {
-            let manager = self.clone();
-            let sid = session_id.clone();
-            if owner
-                .spawn_cleanup(async move { manager.cancel_impl(sid).await })
-                .is_some()
+        let (snapshot, run_owner) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return false;
+            };
+            if entry.state.status.is_terminal()
+                || entry.budget_error.is_some()
+                || entry.stop.is_some()
             {
-                return;
+                return false;
             }
-        }
-        let manager = self.clone();
-        tokio::spawn(async move { manager.cancel_impl(session_id).await });
+            entry.stop = Some(StopReason::Budget);
+            entry.budget_error = Some(error.clone());
+            entry.state.budget_exceeded = true;
+            entry.state.error = Some(error.to_string());
+            entry.state.updated_at = Utc::now();
+            (entry.state.clone(), entry.context.run_owner.clone())
+        };
+        let _ = self.persist_state(&snapshot);
+        self.ensure_stop_task(session_id, run_owner);
+        true
     }
 
     /// The one cost helper: raise the session's cost by `increase`, emit
@@ -1292,7 +1324,7 @@ impl SessionManager {
     }
 
     async fn enforce_budget_if_needed(&self, session_id: &str) {
-        let should_cancel = {
+        let accepted = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -1300,9 +1332,14 @@ impl SessionManager {
             let Some(budget) = entry.state.config.budget_usd else {
                 return;
             };
-            if entry.state.budget_exceeded || entry.state.cost_usd <= budget {
+            if entry.state.status.is_terminal()
+                || entry.stop.is_some()
+                || entry.state.budget_exceeded
+                || entry.state.cost_usd <= budget
+            {
                 return;
             }
+            entry.stop = Some(StopReason::Budget);
             entry.state.budget_exceeded = true;
             entry.state.error = Some(format!(
                 "session budget exceeded: spent ${:.4} of ${:.4}",
@@ -1311,8 +1348,8 @@ impl SessionManager {
             true
         };
 
-        if should_cancel {
-            let _ = self.cancel(session_id);
+        if accepted {
+            self.ensure_stop_task(session_id, None);
         }
     }
 
@@ -1407,7 +1444,7 @@ impl SessionManager {
                 entry.state.output = Some(result.clone());
                 entry.state.contradiction_summary = contradiction_summary.clone();
                 entry.state.updated_at = Utc::now();
-                let notify = entry.live.as_ref().map(|live| live.notify.clone());
+                let notify = entry.notify.clone();
                 let owner = entry.context.owner.clone();
                 entry.live = None;
                 Some((entry.state.clone(), notify, owner))
@@ -1473,9 +1510,7 @@ impl SessionManager {
             session_id: session_id.to_string(),
             status: SessionStatus::Done,
         });
-        if let Some(notify) = notify {
-            notify.notify_waiters();
-        }
+        notify.notify_waiters();
     }
 
     async fn mark_failed(&self, session_id: &str, error: String) {
@@ -1495,7 +1530,7 @@ impl SessionManager {
             entry.state.status = SessionStatus::Failed;
             entry.state.error = Some(error.clone());
             entry.state.updated_at = Utc::now();
-            let notify = entry.live.as_ref().map(|live| live.notify.clone());
+            let notify = entry.notify.clone();
             entry.live = None;
             (entry.state.clone(), notify)
         };
@@ -1514,9 +1549,7 @@ impl SessionManager {
             session_id: session_id.to_string(),
             status: SessionStatus::Failed,
         });
-        if let Some(notify) = notify {
-            notify.notify_waiters();
-        }
+        notify.notify_waiters();
     }
 
     async fn mark_cancelled(&self, session_id: &str) {
@@ -1530,7 +1563,7 @@ impl SessionManager {
             }
             entry.state.status = SessionStatus::Cancelled;
             entry.state.updated_at = Utc::now();
-            let notify = entry.live.as_ref().map(|live| live.notify.clone());
+            let notify = entry.notify.clone();
             entry.live = None;
             (entry.state.clone(), notify)
         };
@@ -1544,9 +1577,7 @@ impl SessionManager {
             session_id: session_id.to_string(),
             status: SessionStatus::Cancelled,
         });
-        if let Some(notify) = notify {
-            notify.notify_waiters();
-        }
+        notify.notify_waiters();
     }
 
     fn inject_cost(
