@@ -1252,12 +1252,7 @@ impl AgentProcess {
                     tx.clone(),
                 );
             } else {
-                bus_guard.subscribe_into(
-                    event_name,
-                    &self.decl.name.node,
-                    bus_filter,
-                    tx.clone(),
-                );
+                bus_guard.subscribe_into(event_name, &self.decl.name.node, bus_filter, tx.clone());
             }
         }
         // Every live sender belongs to the bus now: dropping ours lets the

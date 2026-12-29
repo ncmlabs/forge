@@ -501,8 +501,7 @@ system one
         inbox_capacity: Some(1),
     };
     let bus = EventBus::new_shared(None);
-    let registry_handle =
-        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let registry_handle = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let runtime = SystemRuntime::new(
         &system_decl,
         &program,
@@ -923,14 +922,15 @@ async fn fn_main_emit_into_full_inbox_fails_the_run() {
     use forge::llm::registry::ProviderRegistry;
     use forge::runtime::executor::{RuntimeError, TaskExecutor};
 
-    let program =
-        forge::parser::parse("event Item
+    let program = forge::parser::parse(
+        "event Item
   n: Number
 
 fn main
   emit Item(n: 1)
-")
-            .expect("parse");
+",
+    )
+    .expect("parse");
     let providers = Arc::new(
         ProviderRegistry::from_config(forge::config::ForgeConfig::default_mock_config()).unwrap(),
     );
@@ -965,9 +965,7 @@ async fn task_history_listener_never_records_an_overflow_with_capacity_one() {
     use std::sync::Arc;
 
     use forge::runtime::confidence::{ConfidentValue, Value};
-    use forge::runtime::task_history_aggregator::{
-        spawn_task_listener, TaskHistoryAggregator,
-    };
+    use forge::runtime::task_history_aggregator::{spawn_task_listener, TaskHistoryAggregator};
 
     let bus = EventBus::new_shared_with_capacity(None, 1);
     let aggregator = Arc::new(tokio::sync::RwLock::new(TaskHistoryAggregator::new(100)));

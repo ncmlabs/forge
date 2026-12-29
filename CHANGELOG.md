@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `[system] inbox_capacity` in `forge.config.toml` (#607): a positive integer
-  (default `64`) sizing every agent's ordered event inbox across `forge run`,
-  `forge serve`, `forge agent`, `forge send`, generated programs, warden
-  restarts and rehydrated agents. `0`, a negative number or a non-integer is a
+  up to the runtime channel limit (default `64`) sizing every agent's ordered
+  event inbox across `forge run`, `forge serve`, `forge agent`, `forge send`,
+  generated programs, warden restarts and rehydrated agents. `0`, a negative
+  number, a non-integer or a value above the runtime channel limit is a
   configuration error naming `inbox_capacity`.
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
@@ -255,17 +256,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
-- An event that does not fit a full agent inbox now raises the terminal
-  `InboxOverflow` error (`event`, `target`, `instance`, `capacity`, plus the
-  partial-delivery counts in its message) instead of being silently dropped
-  (#607). The emitter never blocks and accepted deliveries to other subscribers
-  stay; `forge run` stops the agents in order and exits `1` with tracing on or
-  off, `try ... or` does not swallow it, warden policy does not run for it, a
-  warden restart does not clear it, and `--json` reports it as a runtime error.
-  HTTP webhook and approval ingress is the exception: a full inbox answers
-  `503` naming the event and stating partial delivery, the server keeps running
-  and nothing is recorded as terminal. A closed inbox (retired listener) is
-  unchanged and is not an overflow.
+- An event that does not fit a full agent inbox now ends the run with the
+  terminal `InboxOverflow` error (`event`, `target`, `instance`, `capacity`,
+  plus the partial-delivery counts in its message) instead of being silently
+  dropped (#607). The emitter never blocks and accepted deliveries to other
+  subscribers stay; `forge run` stops the agents in order and exits `1` with
+  tracing on or off, `try ... or` does not swallow it, warden policy does not
+  run for it, a warden restart does not clear it, and `--json` reports it as a
+  runtime error. A `where` filter runs in the agent, so an event it would
+  refuse also takes a place in the inbox; task-history statistics use an
+  internal fixed-capacity subscription and never count as an inbox. HTTP
+  webhook, approval and endpoint ingress is the exception: a full inbox answers
+  `503`, an `emit` in an endpoint fails that request with `503` and the same
+  `InboxOverflow` text, the server keeps running and nothing is recorded as
+  terminal. A closed inbox (retired listener) is unchanged and is not an
+  overflow.
 - Schedule cron parsing and next-fire evaluation now use croner 4; the pinned behaviour is unchanged, but croner 4 rejects non-standard shorthand steps such as `5/5` (`5-59/5` is accepted) (#672).
 - Servers (`forge serve` and generated server binaries) now open every declared
   knowledge store before listening or starting an agent, keep them alive for the
