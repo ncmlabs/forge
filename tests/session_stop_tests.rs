@@ -2041,3 +2041,133 @@ async fn verification_failure_keeps_done_result_with_error_status() {
     let events = drain_events(&mut events);
     assert_eq!(terminal_counts(&events), (1, 0, 0), "{events:?}");
 }
+
+// ── Correction 5: executor sees own timeout and budget stops ────────────────
+
+async fn run_program_with_session(
+    source: &str,
+    manager: Arc<SessionManager>,
+) -> (Result<(), RuntimeError>, Vec<String>, bool) {
+    let bus = EventBus::new_shared(None);
+    let mut hook_rx = bus
+        .write()
+        .await
+        .subscribe("SessionDone", "hook-listener", None);
+    let program = forge::parser::parse(source).unwrap();
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_event_bus(bus)
+        .with_session_manager(manager)
+        .with_cost_tracker(CostTracker::new(Some(10.0), 100));
+    let result = executor.run().await.map(|_| ());
+    let outputs = executor.outputs();
+    let hook_ran = hook_rx.try_recv().is_ok();
+    (result, outputs, hook_ran)
+}
+
+#[tokio::test]
+async fn timeout_stop_fails_session_expression_and_try_or_uses_fallback() {
+    let direct_src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" timeout 0s gives AgentResult on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let try_src = r#"
+task review
+  gives AgentResult
+  do
+    result = try session "s" agent "fake" prompt "p" timeout 0s gives AgentResult on complete -> emit SessionDone(it) or AgentResult(plan: "fallback", confidence: 0.0)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    let hub_cancel = hub.clone();
+    *controller.on_cancel.lock().unwrap() = Some(Box::new(move || {
+        hub_cancel.send(SessionDriverEvent::Cancelled);
+    }));
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub)));
+
+    let (result, outputs, hook_ran) = run_program_with_session(direct_src, manager.clone()).await;
+    let err = result.expect_err("timeout stop must fail the session expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message.contains("session timed out after 0s")),
+        "{err:?}"
+    );
+    assert!(outputs.is_empty());
+    assert!(!hook_ran, "completion hook must not run");
+
+    let (result, outputs, hook_ran) = run_program_with_session(try_src, manager).await;
+    result.expect("try ... or must catch a session timeout stop");
+    assert!(
+        outputs.iter().any(|line| line.contains("fallback")),
+        "{outputs:?}"
+    );
+    assert!(!hook_ran, "completion hook must not run");
+}
+
+#[tokio::test]
+async fn own_budget_stop_fails_session_expression_and_try_or_uses_fallback() {
+    let direct_src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" budget 2 gives AgentResult on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let try_src = r#"
+task review
+  gives AgentResult
+  do
+    result = try session "s" agent "fake" prompt "p" budget 2 gives AgentResult on complete -> emit SessionDone(it) or AgentResult(plan: "fallback", confidence: 0.0)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller);
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_events(vec![
+            SessionDriverEvent::Cost { delta_usd: 3.0 },
+            SessionDriverEvent::Completed {
+                result: agent_result_with_cost(0.0),
+            },
+        ])),
+    );
+
+    let (result, outputs, hook_ran) = run_program_with_session(direct_src, manager.clone()).await;
+    let err = result.expect_err("own budget stop must fail the session expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message.contains("session budget exceeded")),
+        "{err:?}"
+    );
+    assert!(outputs.is_empty());
+    assert!(!hook_ran, "completion hook must not run");
+
+    let (result, outputs, hook_ran) = run_program_with_session(try_src, manager).await;
+    result.expect("try ... or must catch a session own budget stop");
+    assert!(
+        outputs.iter().any(|line| line.contains("fallback")),
+        "{outputs:?}"
+    );
+    assert!(!hook_ran, "completion hook must not run");
+}

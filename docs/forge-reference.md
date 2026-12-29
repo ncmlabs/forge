@@ -1303,9 +1303,12 @@ storage errors of detached children stay traced-only (see #615).
   stopped and end `cancelled` with the budget error, even if the agent reports
   success: their `session` expressions fail with the budget error, which
   `try ... or` does not catch, with no result and no `on complete`. A session
-  whose final cost reaches the limit fails the same way. A stop accepted while
-  the session still starts or resumes is carried to its handle, and a failed
-  kill keeps the session live for a later `cancel` (see §19).
+  whose final cost reaches the limit fails the same way. A session's own
+  timeout or own budget also fails its `session` expression with that error and
+  no `on complete` (previously the program got an empty default result and
+  `on complete` ran); `try ... or` catches these two but not the run budget. A
+  stop accepted while the session still starts or resumes is carried to its
+  handle, and a failed kill keeps the session live for a later `cancel` (see §19).
 - A negative or non-finite cost counts as a used-up budget when a limit is set
   and is ignored without one.
 
@@ -3293,8 +3296,8 @@ A session goes through `starting`, `running` and `completing`, and ends in `done
 
 A stop is accepted once per session and the first reason wins:
 
-- A cancel asks the adapter to stop, waits `cancel_timeout_secs` (default 5) for a graceful end, then forces the kill. A valid result delivered during the grace period still ends the session `done` with its output and `on complete`; a failure or closed event stream after a cancel ends it `cancelled` with the error. After escalation every completion ends `cancelled`.
-- A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. A budget stop makes the `session` expression fail with the budget error.
+- A cancel asks the adapter to stop, waits `cancel_timeout_secs` (default 5) for a graceful end, then forces the kill; a valid result that is delivered and verified during the grace period still ends the session `done` with its output and `on complete`; a failure or closed event stream after a cancel ends it `cancelled` with the error. After escalation every completion ends `cancelled`.
+- A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
 - A cancel, timeout or budget accepted while the session is starting or resuming is carried to the handle once it arrives; the timeout and run budget are watched from the start of the attempt.
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
