@@ -937,17 +937,6 @@ impl AgentProcess {
         self
     }
 
-    /// Attach or keep the current session manager (#692).
-    pub fn with_session_manager_opt(
-        mut self,
-        mgr: Option<crate::runtime::session_manager::SharedSessionManager>,
-    ) -> Self {
-        if let Some(mgr) = mgr {
-            self = self.with_session_manager(mgr);
-        }
-        self
-    }
-
     /// Dispatch an event to the appropriate handler.
     pub async fn dispatch(
         &self,
