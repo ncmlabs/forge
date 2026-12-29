@@ -219,7 +219,7 @@ impl Index {
 struct Ctx<'a> {
     bindings: HashMap<String, Values>,
     names: HashSet<String>,
-    reported: &'a mut HashSet<String>,
+    reported: HashSet<String>,
     check_names: bool,
     event_args: bool,
     file: &'a str,
@@ -227,18 +227,41 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    fn new(
+        names: HashSet<String>,
+        check_names: bool,
+        event_args: bool,
+        file: &'a str,
+        diagnostics: &'a mut Vec<Diagnostic>,
+    ) -> Self {
+        Ctx {
+            bindings: HashMap::new(),
+            names,
+            reported: HashSet::new(),
+            check_names,
+            event_args,
+            file,
+            diagnostics,
+        }
+    }
+
     /// A branch or nested expression gets a copy of the visible names and
-    /// bindings but shares the per-body report set and diagnostics.
+    /// bindings, and shares diagnostics. Its reported names start from this
+    /// context's set so a name is reported once per body.
     fn fork(&mut self) -> Ctx<'_> {
         Ctx {
             bindings: self.bindings.clone(),
             names: self.names.clone(),
-            reported: &mut *self.reported,
+            reported: self.reported.clone(),
             check_names: self.check_names,
             event_args: self.event_args,
             file: self.file,
             diagnostics: &mut *self.diagnostics,
         }
+    }
+
+    fn finish(self) -> (HashSet<String>, HashSet<String>) {
+        (self.names, self.reported)
     }
 }
 
@@ -256,16 +279,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                         body_names = index.run_body(stmts, initial, true, file, &mut diagnostics);
                     }
                     TaskBody::Is(expr) => {
-                        let mut reported = HashSet::new();
-                        let mut ctx = Ctx {
-                            bindings: HashMap::new(),
-                            names: initial,
-                            reported: &mut reported,
-                            check_names: true,
-                            event_args: false,
-                            file,
-                            diagnostics: &mut diagnostics,
-                        };
+                        let mut ctx = Ctx::new(initial, true, false, file, &mut diagnostics);
                         index.expr_with(expr, &mut ctx);
                     }
                 }
@@ -318,16 +332,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                         handler_names.insert("context".to_string());
                     }
 
-                    let mut reported = HashSet::new();
-                    let mut ctx = Ctx {
-                        bindings: HashMap::new(),
-                        names: handler_names,
-                        reported: &mut reported,
-                        check_names: known,
-                        event_args: true,
-                        file,
-                        diagnostics: &mut diagnostics,
-                    };
+                    let mut ctx = Ctx::new(handler_names, known, true, file, &mut diagnostics);
                     for requires in &handler.node.requires {
                         index.expr_with(&requires.node.condition, &mut ctx);
                         if let Some(on_fail) = &requires.node.on_fail {
@@ -337,7 +342,8 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                         }
                     }
                     index.stmts_with(&handler.node.body, &mut ctx);
-                    all_handler_names.extend(ctx.names);
+                    let (names, _) = ctx.finish();
+                    all_handler_names.extend(names);
                 }
                 index.decl_exprs(d, file, &mut diagnostics);
                 if let Some(stuck) = &d.stuck_policy {
@@ -377,16 +383,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     initial.insert(binding.node.alias.clone());
                     initial.insert(binding.node.target.clone());
                 }
-                let mut reported = HashSet::new();
-                let mut ctx = Ctx {
-                    bindings: HashMap::new(),
-                    names: initial,
-                    reported: &mut reported,
-                    check_names: true,
-                    event_args: false,
-                    file,
-                    diagnostics: &mut diagnostics,
-                };
+                let mut ctx = Ctx::new(initial, true, false, file, &mut diagnostics);
                 for wire in &d.wiring {
                     index.expr_with(wire, &mut ctx);
                 }
@@ -429,16 +426,7 @@ impl Index {
                 let known = self.event_is_known(event);
                 let mut names = HashSet::from(["memory".to_string()]);
                 self.add_event_bindings(event, &mut names);
-                let mut reported = HashSet::new();
-                let mut ctx = Ctx {
-                    bindings: HashMap::new(),
-                    names,
-                    reported: &mut reported,
-                    check_names: known,
-                    event_args: false,
-                    file,
-                    diagnostics,
-                };
+                let mut ctx = Ctx::new(names, known, false, file, diagnostics);
                 self.expr_with(filter, &mut ctx);
             }
         }
@@ -474,18 +462,10 @@ impl Index {
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> HashSet<String> {
-        let mut reported = HashSet::new();
-        let mut ctx = Ctx {
-            bindings: HashMap::new(),
-            names,
-            reported: &mut reported,
-            check_names,
-            event_args: false,
-            file,
-            diagnostics,
-        };
+        let mut ctx = Ctx::new(names, check_names, false, file, diagnostics);
         self.stmts_with(stmts, &mut ctx);
-        ctx.names
+        let (names, _) = ctx.finish();
+        names
     }
 
     fn run_expr_no_names(
@@ -494,16 +474,7 @@ impl Index {
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let mut reported = HashSet::new();
-        let mut ctx = Ctx {
-            bindings: HashMap::new(),
-            names: HashSet::new(),
-            reported: &mut reported,
-            check_names: false,
-            event_args: false,
-            file,
-            diagnostics,
-        };
+        let mut ctx = Ctx::new(HashSet::new(), false, false, file, diagnostics);
         self.expr_with(expr, &mut ctx);
     }
 
@@ -558,9 +529,13 @@ impl Index {
                 self.expr_with(src, ctx);
                 // A bare destination is a target name, not a value read.
                 let dst_check_names = ctx.check_names && !matches!(&dst.node, Expr::Ident(_));
-                let mut dst_ctx = ctx.fork();
-                dst_ctx.check_names = dst_check_names;
-                self.expr_with(dst, &mut dst_ctx);
+                let reported = {
+                    let mut dst_ctx = ctx.fork();
+                    dst_ctx.check_names = dst_check_names;
+                    self.expr_with(dst, &mut dst_ctx);
+                    dst_ctx.finish().1
+                };
+                ctx.reported.extend(reported);
             }
             Stmt::Learn(source, category) => {
                 self.learn(source, ctx);
@@ -574,37 +549,51 @@ impl Index {
                 let mut after = ctx.names.clone();
                 for arm in &m.arms {
                     self.pattern(&arm.node.pattern, values.as_ref(), &m.subject, ctx);
-                    let mut inner = ctx.fork();
-                    collect_pattern_bindings(&arm.node.pattern, &mut inner.names);
-                    self.stmt(&arm.node.body, &mut inner);
-                    after.extend(inner.names);
+                    let (names, reported) = {
+                        let mut inner = ctx.fork();
+                        collect_pattern_bindings(&arm.node.pattern, &mut inner.names);
+                        self.stmt(&arm.node.body, &mut inner);
+                        inner.finish()
+                    };
+                    after.extend(names);
+                    ctx.reported.extend(reported);
                 }
                 ctx.names = after;
             }
             Stmt::IfElse(ie) => {
                 self.expr_with(&ie.condition, ctx);
                 let mut after = ctx.names.clone();
-                {
+                let (names, reported) = {
                     let mut branch = ctx.fork();
                     self.stmts_with(&ie.then_body, &mut branch);
-                    after.extend(branch.names);
-                }
+                    branch.finish()
+                };
+                after.extend(names);
+                ctx.reported.extend(reported);
                 for (cond, body) in &ie.else_ifs {
                     self.expr_with(cond, ctx);
-                    let mut branch = ctx.fork();
-                    self.stmts_with(body, &mut branch);
-                    after.extend(branch.names);
+                    let (names, reported) = {
+                        let mut branch = ctx.fork();
+                        self.stmts_with(body, &mut branch);
+                        branch.finish()
+                    };
+                    after.extend(names);
+                    ctx.reported.extend(reported);
                 }
                 if let Some(body) = &ie.else_body {
-                    let mut branch = ctx.fork();
-                    self.stmts_with(body, &mut branch);
-                    after.extend(branch.names);
+                    let (names, reported) = {
+                        let mut branch = ctx.fork();
+                        self.stmts_with(body, &mut branch);
+                        branch.finish()
+                    };
+                    after.extend(names);
+                    ctx.reported.extend(reported);
                 }
                 ctx.names = after;
             }
             Stmt::For(f) => {
                 self.expr_with(&f.iterable, ctx);
-                let body_names = {
+                let (names, reported) = {
                     let mut body = ctx.fork();
                     body.bindings.remove(&f.binding.node);
                     body.names.insert(f.binding.node.clone());
@@ -612,23 +601,32 @@ impl Index {
                     // can be present from an earlier iteration.
                     collect_bound_names_in_stmts(&f.body, &mut body.names);
                     self.stmts_with(&f.body, &mut body);
-                    body.names
+                    body.finish()
                 };
-                ctx.names.extend(body_names);
+                ctx.names.extend(names);
+                ctx.reported.extend(reported);
             }
             Stmt::When(w) => {
                 let mut after = ctx.names.clone();
                 for clause in &w.clauses {
                     let subject = &clause.node.predicate.node.subject;
                     self.check_name_read(&subject.node, subject.span, ctx);
-                    let mut body = ctx.fork();
-                    self.stmt(&clause.node.body, &mut body);
-                    after.extend(body.names);
+                    let (names, reported) = {
+                        let mut body = ctx.fork();
+                        self.stmt(&clause.node.body, &mut body);
+                        body.finish()
+                    };
+                    after.extend(names);
+                    ctx.reported.extend(reported);
                 }
                 if let Some(else_clause) = &w.else_body {
-                    let mut body = ctx.fork();
-                    self.stmt(&else_clause.node.body, &mut body);
-                    after.extend(body.names);
+                    let (names, reported) = {
+                        let mut body = ctx.fork();
+                        self.stmt(&else_clause.node.body, &mut body);
+                        body.finish()
+                    };
+                    after.extend(names);
+                    ctx.reported.extend(reported);
                 }
                 ctx.names = after;
             }
@@ -723,9 +721,13 @@ impl Index {
                                 .push(raw_interp_removed(&part.span, ctx.file));
                             // Keep walking so nested E160/E163 surfaces, but
                             // raw interpolation is already rejected as a whole.
-                            let mut raw_ctx = ctx.fork();
-                            raw_ctx.check_names = false;
-                            self.expr_with(e, &mut raw_ctx);
+                            let reported = {
+                                let mut raw_ctx = ctx.fork();
+                                raw_ctx.check_names = false;
+                                self.expr_with(e, &mut raw_ctx);
+                                raw_ctx.finish().1
+                            };
+                            ctx.reported.extend(reported);
                         }
                         TemplatePart::Text(_) => {}
                     }
@@ -788,9 +790,13 @@ impl Index {
                     if i == 0 {
                         self.expr_with(item, ctx);
                     } else {
-                        let mut pipe_ctx = ctx.fork();
-                        pipe_ctx.names.insert("_pipe".to_string());
-                        self.expr_with(item, &mut pipe_ctx);
+                        let reported = {
+                            let mut pipe_ctx = ctx.fork();
+                            pipe_ctx.names.insert("_pipe".to_string());
+                            self.expr_with(item, &mut pipe_ctx);
+                            pipe_ctx.finish().1
+                        };
+                        ctx.reported.extend(reported);
                     }
                 }
             }
@@ -826,19 +832,25 @@ impl Index {
                     self.expr_with(e, ctx);
                 }
                 {
-                    let mut hook_ctx = ctx.fork();
-                    hook_ctx.names.insert("it".to_string());
-                    for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
-                        if let Some(diag) = crate::checker::emit_checker::reserved_event_diagnostic(
-                            &hook.node.event,
-                            hook_ctx.file,
-                        ) {
-                            hook_ctx.diagnostics.push(diag);
+                    let reported = {
+                        let mut hook_ctx = ctx.fork();
+                        hook_ctx.names.insert("it".to_string());
+                        for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
+                            if let Some(diag) =
+                                crate::checker::emit_checker::reserved_event_diagnostic(
+                                    &hook.node.event,
+                                    hook_ctx.file,
+                                )
+                            {
+                                hook_ctx.diagnostics.push(diag);
+                            }
+                            for arg in &hook.node.args {
+                                self.expr_with(&arg.node.value, &mut hook_ctx);
+                            }
                         }
-                        for arg in &hook.node.args {
-                            self.expr_with(&arg.node.value, &mut hook_ctx);
-                        }
-                    }
+                        hook_ctx.finish().1
+                    };
+                    ctx.reported.extend(reported);
                 }
                 if let Some(isolate) = &s.isolate {
                     self.expr_with(&isolate.branch, ctx);

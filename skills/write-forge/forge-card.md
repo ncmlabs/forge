@@ -6,8 +6,7 @@
 
 FORGE is a language for oracle-augmented computation: LLM calls are primitives, uncertainty is a compile-time type, and independent work runs in parallel. Deterministic logic lives in `pure`, stochastic logic in `task`, and agents are first-class with memory, lifecycle states, events, and supervision.
 
-Authoring loop, in this order: `forge check app.forge` (parse + resolve + check — fix every error first) → `forge run --dry-run app.forge` (the static plan: LLM operations, cost, effect sites — nothing runs) → `FORGE_MOCK=1 forge run app.forge` (the whole program on the mock provider: no API key, no tokens, no cost) → `forge run app.forge` (only once the mock run is clean). A program driving FORGE should prefer `forge check --json app.forge`: one JSON envelope on stdout, diagnostics with `code`/`line`/`col`, and semantic exit codes (`0` clean, `1` errors, `2` warnings only) — see `docs/forge-reference.md` §27.
-New project: `forge init <dir> --template pipeline|agent|webhook-bot`. Introspect the CLI: `forge schema <cmd>` for a command's envelope schema, `forge help --json` for every command, flag, exit code and env var.
+Authoring loop: `forge check app.forge` (parse + resolve + check — fix every error first) → `forge run --dry-run app.forge` (static plan: LLM operations, cost, effect sites — nothing runs) → `FORGE_MOCK=1 forge run app.forge` (whole program on the mock provider — no API key, tokens or cost) → `forge run app.forge` (only once the mock run is clean). Prefer `forge check --json app.forge`: one JSON envelope on stdout, diagnostics with `code`/`line`/`col`, exit codes `0` clean / `1` errors / `2` warnings only — see `docs/forge-reference.md` §27. New project: `forge init <dir> --template pipeline|agent|webhook-bot`; CLI introspection: `forge schema <cmd>`, `forge help --json`.
 
 ## 2. Syntax rules that trip agents
 
@@ -277,6 +276,7 @@ task load_host
 ```
 
 ## 6. Common errors
+
 - `expected statement` — bad indentation (3 spaces, a tab) or `when` without `->`; use exact 2-space levels and one-line `when x.sure -> ...`.
 - `expected eoi, top level` — a blank line inside `do`, a handler, or `fn main`; delete the blank line.
 - ``unhandled uncertain: ...`` — an oracle result reached `give` raw or inline; bind it, then dispatch with `when x.sure` / `.unsure` / `else`.
