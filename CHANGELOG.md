@@ -421,6 +421,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Ended child agents now report status `ended` in `find` and
+  `/__forge/inspect/agents` instead of `running`, and no longer count toward
+  `max_agents`, so a later wake or spawn is not refused after a child has
+  finished. Their registry entries stay so `fn main` can read their result and
+  `retire` by alias works as before (#778).
 - Wakes are no longer lost when their target agent is ending or has ended
   (#768): an ended child is replaced with stored state, an ending instance is
   waited for up to 5 s, and a wake reaching no subscriber fails (webhook `503`

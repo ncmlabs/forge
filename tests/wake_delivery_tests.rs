@@ -1518,7 +1518,7 @@ async fn wake_after_panicked_agent_task_replaces_stale_instance_without_waiting_
             .read()
             .await
             .get(&old_id)
-            .is_some_and(|info| info.status == InstanceStatus::Running),
+            .is_some_and(|info| info.status == InstanceStatus::Ended),
         "the stale registry entry remains after the task drops without shutdown"
     );
 
