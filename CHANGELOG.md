@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Sessions count against the run budget (#617). With a zero or used-up
+  `max_cost_usd` no session starts or resumes; a saved session stays as it is
+  for a later run. A session's reported cost is charged once, as it is
+  reported, also when the session fails, and appears in the run summary under
+  the agent that started it. When the budget is used up, the run's sessions are
+  cancelled, and a session that finishes at the limit fails without a result.
 - `[system] inbox_capacity` in `forge.config.toml` (#607): a positive integer
   up to the runtime channel limit (default `64`) sizing every agent's ordered
   event inbox across `forge run`, `forge serve`, `forge agent`, `forge send`,
@@ -412,6 +418,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - E020 now follows oracle results through plain aliases (`b = a`, also parenthesised) and treats `match` on `.success` / `.exit_code` of a direct foreground `command` as a confidence gate, as `if` already did (#621).
+- A pool worker (agent or task) that ends with `retire` now gives no answer:
+  `all` records `Unit` and continues, while `fastest`, `first`, `majority` and
+  `quorum` leave it out and run their fallback or fail with the pool error
+  instead of ending the caller silently (#751).
+- A handler that ends with `retire` is a normal end in `forge send`, the
+  `forge agent` REPL and generated agent binaries (#618): no
+  `error: retire signal (internal)` line and exit 0 (`forge send --json` emits
+  a success envelope with `result: null`), and the REPL stops instead of
+  dispatching the next event.
 - Provider health checks no longer send a paid completion (#617). A generated
   server now asks OpenAI-compatible and Anthropic providers for their model
   list. A server without that route (`404`, `405`) counts as reachable; other
@@ -657,8 +672,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accumulates sub-microdollar charges instead of truncating each call, formats
   tiny amounts distinguishably, warns once per tracker, and emits one
   `budget_exceeded` trace event. `max_total_tokens` remains unenforced.
-  Sessions are limited by their own per-session budget and are not part of the
-  shared limit; provider health checks are not counted. See #617.
+  Session costs count against the shared limit and provider health checks spend
+  nothing. See #617.
 - `forge run` now resumes stored agent state when storage is opted into
   (#601): a non-empty `FORGE_STORAGE_ROOT` or a configured `[storage] root`
   opens the shared store and restores agent memory and lifecycle state by

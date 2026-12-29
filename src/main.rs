@@ -12,6 +12,7 @@ use forge::portability::{
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::command_manager::CommandManager;
 use forge::runtime::confidence::{ConfidentValue, Value};
+use forge::runtime::executor::RuntimeError;
 use forge::runtime::knowledge_store::{open_server_stores, KnowledgeStore};
 
 /// Result of building an executor: (executor, config, skill_sigs, skill_exec).
@@ -2308,8 +2309,11 @@ async fn run_program(
             out.done(&env);
         }
     };
-    let session_mgr =
-        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
+        Some(tracer.clone()),
+        Some(cost_tracker.clone()),
+    )
+    .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program,
@@ -2502,8 +2506,11 @@ async fn run_manifest(
             out.done(&env);
         }
     };
-    let session_mgr =
-        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
+        Some(tracer.clone()),
+        Some(cost_tracker.clone()),
+    )
+    .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
@@ -3369,6 +3376,8 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         match agent.dispatch(event_name, params).await {
             Ok(Some(val)) => println!("→ {}", val.value),
             Ok(None) => {}
+            // A retiring handler finishes the agent; leave the REPL like `exit`.
+            Err(RuntimeError::RetireSignal) => break,
             Err(e) => eprintln!("error: {}", e),
         }
         println!();
@@ -3661,7 +3670,11 @@ async fn send_to_agent(
         }
     }
 
-    match agent.dispatch(event, params).await {
+    let result = match agent.dispatch(event, params).await {
+        Err(RuntimeError::RetireSignal) => Ok(None),
+        result => result,
+    };
+    match result {
         Ok(result) => {
             if !out.json {
                 if let Some(v) = &result {

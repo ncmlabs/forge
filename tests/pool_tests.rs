@@ -578,3 +578,190 @@ async fn fact_check_unanimous() {
         result.source
     );
 }
+
+// ── Retiring pool workers (#751) ─────────────────────────────────────────────
+
+async fn run_retiring_pool(
+    worker_kind: &str,
+    strategy: &str,
+    fallback: bool,
+) -> (
+    Result<ConfidentValue, forge::runtime::executor::RuntimeError>,
+    Vec<String>,
+) {
+    use forge::runtime::executor::TaskExecutor;
+
+    let worker_decl = match worker_kind {
+        "agent" => {
+            r#"agent w
+  on ask
+    say "worker done"
+    retire"#
+        }
+        "task" => {
+            r#"task w
+  do
+    say "worker done"
+    retire"#
+        }
+        other => panic!("unknown pool worker kind: {other}"),
+    };
+    let fallback_decl = if fallback {
+        r#"task backup
+  needs input: Text
+  gives Text
+  do
+    say "fallback ran"
+    give "fallback value"
+
+"#
+    } else {
+        ""
+    };
+    let fallback_line = if fallback { "  fallback: backup\n" } else { "" };
+    let source = format!(
+        r#"{worker_decl}
+
+{fallback_decl}pool team
+  workers: w * 2
+  strategy: {strategy}
+{fallback_line}
+fn main
+  r = team.send("ask", "x")
+  say "after pool"
+  give r
+"#
+    );
+    let program = forge::parser::parse(&source).expect("retiring pool program must parse");
+    let executor =
+        TaskExecutor::new(program, mock_registry_default("unused"), None).with_stdout_echo(false);
+    let result = executor.run().await;
+    let outputs = executor.outputs();
+    (result, outputs)
+}
+
+#[tokio::test]
+async fn all_agent_pool_retire_finishes_workers_and_continues_caller() {
+    let (result, outputs) = run_retiring_pool("agent", "all", false).await;
+    let value = result
+        .expect("a retiring worker must not fail the pool")
+        .value;
+    let Value::Array(items) = value else {
+        panic!("expected Array of Unit, got {value:?}");
+    };
+    assert_eq!(items.len(), 2, "each worker must have an entry");
+    assert!(
+        items.iter().all(|item| matches!(item.value, Value::Unit)),
+        "a retired worker's entry must be Unit: {items:?}"
+    );
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|line| line.as_str() == "worker done")
+            .count(),
+        2,
+        "both workers must run before the pool returns: {outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|line| line == "after pool"),
+        "caller must continue after the retiring workers: {outputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn all_task_pool_retire_finishes_workers_and_continues_caller() {
+    let (result, outputs) = run_retiring_pool("task", "all", false).await;
+    let value = result
+        .expect("a retiring worker must not fail the pool")
+        .value;
+    let Value::Array(items) = value else {
+        panic!("expected Array of Unit, got {value:?}");
+    };
+    assert_eq!(items.len(), 2, "each worker must have an entry");
+    assert!(
+        items.iter().all(|item| matches!(item.value, Value::Unit)),
+        "a retired worker's entry must be Unit: {items:?}"
+    );
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|line| line.as_str() == "worker done")
+            .count(),
+        2,
+        "both workers must run before the pool returns: {outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|line| line == "after pool"),
+        "caller must continue after the retiring workers: {outputs:?}"
+    );
+}
+
+async fn assert_retiring_worker_gives_no_answer(worker_kind: &str, strategy: &str) {
+    let (result, outputs) = run_retiring_pool(worker_kind, strategy, true).await;
+    let value = result
+        .unwrap_or_else(|e| {
+            panic!("{worker_kind} {strategy}: fallback must resolve the pool: {e:?}")
+        })
+        .value;
+    assert!(
+        matches!(value, Value::Text(ref text) if text == "fallback value"),
+        "{worker_kind} {strategy}: fallback value must be the result, got {value:?}: {outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|line| line == "fallback ran"),
+        "{worker_kind} {strategy}: fallback must run: {outputs:?}"
+    );
+
+    let (result, outputs) = run_retiring_pool(worker_kind, strategy, false).await;
+    let err = result.err().unwrap_or_else(|| {
+        panic!("{worker_kind} {strategy}: without a fallback the caller must fail")
+    });
+    assert!(
+        matches!(err, forge::runtime::executor::RuntimeError::PoolError(_)),
+        "{worker_kind} {strategy}: expected PoolError, got {err:?}"
+    );
+    assert!(
+        !outputs.iter().any(|line| line == "after pool"),
+        "{worker_kind} {strategy}: caller must not continue after the pool failed: {outputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn fastest_agent_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("agent", "fastest").await;
+}
+
+#[tokio::test]
+async fn fastest_task_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("task", "fastest").await;
+}
+
+#[tokio::test]
+async fn first_agent_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("agent", "first(1)").await;
+}
+
+#[tokio::test]
+async fn first_task_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("task", "first(1)").await;
+}
+
+#[tokio::test]
+async fn majority_agent_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("agent", "majority").await;
+}
+
+#[tokio::test]
+async fn majority_task_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("task", "majority").await;
+}
+
+#[tokio::test]
+async fn quorum_agent_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("agent", "quorum(2)").await;
+}
+
+#[tokio::test]
+async fn quorum_task_pool_retire_gives_no_answer() {
+    assert_retiring_worker_gives_no_answer("task", "quorum(2)").await;
+}
