@@ -7,7 +7,7 @@ use std::time::Duration as StdDuration;
 
 use forge::ast::{AgentDecl, Program, ScheduleMode, TopLevel};
 use forge::llm::registry::ProviderRegistry;
-use forge::runtime::agent::LiveStateClaim;
+use forge::runtime::agent::{AgentProcess, LiveStateClaim};
 use forge::runtime::agent_lifecycle::{AgentLifecycle, AgentLifecycleError};
 use forge::runtime::clock::{MockClock, SharedClock};
 use forge::runtime::correlation_driver::{CorrelationDriver, CorrelationRegistration};
@@ -201,6 +201,158 @@ async fn concurrent_wake_without_owner_keeps_one_instance() {
 #[tokio::test(flavor = "current_thread")]
 async fn concurrent_wake_with_owner_keeps_one_instance() {
     concurrent_wake_keeps_one_instance(true).await;
+}
+
+const LOST_UPDATE_SRC: &str = r#"event Hold
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  on start
+    say "note={memory.note}"
+    retire
+
+agent blocker
+  subscribe Hold
+  on Hold(n: Number)
+    say "hold"
+"#;
+
+const LOST_UPDATE_WRITER_SRC: &str = r#"agent worker
+  memory persistent
+    note: Text
+  on start
+    memory.note = "new"
+    retire
+"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn wake_restores_state_written_while_another_instance_registers_and_ends() {
+    let program = parse_program(LOST_UPDATE_SRC);
+    let (_dir, storage) = temp_storage();
+    seed_valid_note_memory(&storage, "worker", "old");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let blueprints = Arc::new(HashMap::from([
+        (
+            "worker".to_string(),
+            blueprint_from(&program, "worker", Some(tracer.clone())),
+        ),
+        (
+            "blocker".to_string(),
+            blueprint_from(&program, "blocker", None),
+        ),
+    ]));
+    let lifecycle = Arc::new(AgentLifecycle::new(
+        blueprints,
+        registry.clone(),
+        bus.clone(),
+        Some(storage.clone()),
+        None,
+    ));
+
+    // Hold the bus write guard so the blocker wake takes the lifecycle's
+    // admission mutex and suspends before registration, and wake A suspends
+    // behind it (before its process read in the fixed order, after it in the
+    // old one).
+    let bus_guard = bus.write().await;
+    let blocker = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.rehydrate_or_spawn("blocker").await }
+    });
+    tokio::task::yield_now().await;
+    let wake_a = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.rehydrate_or_spawn("worker").await }
+    });
+    tokio::task::yield_now().await;
+
+    // Another instance of the declaration registers, writes a newer value and
+    // ends while wake A is held between its start and its registration.
+    let writer_program = parse_program(LOST_UPDATE_WRITER_SRC);
+    let mut writer = AgentProcess::new(
+        agent_decl(&writer_program, "worker"),
+        None,
+        mock_providers(),
+        None,
+        writer_program,
+        Some(storage.clone()),
+        Some(registry.clone()),
+        None,
+    );
+    let writer_id = writer.identity().instance_id;
+    registry.write().await.register_with_id_with_context(
+        writer_id,
+        "worker",
+        Some("worker"),
+        writer.context().clone(),
+    );
+    writer
+        .run()
+        .await
+        .expect("the other instance writes and ends cleanly");
+    drop(writer);
+    registry.write().await.unregister(&writer_id);
+
+    drop(bus_guard);
+    let (blocker, wake_a) = tokio::time::timeout(StdDuration::from_secs(2), async {
+        let (blocker, wake_a) = tokio::join!(blocker, wake_a);
+        (
+            blocker.expect("blocker join").expect("blocker wake"),
+            wake_a.expect("wake A join").expect("wake A"),
+        )
+    })
+    .await
+    .expect("both wakes must finish after the bus guard is released");
+    assert!(!wake_a.was_already_live);
+    assert_eq!(wake_a.agent_name, "worker");
+    assert_eq!(blocker.agent_name, "blocker");
+
+    tokio::time::timeout(StdDuration::from_secs(2), async {
+        loop {
+            if registry.read().await.find_by_name("worker").is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the agent woken by wake A must finish");
+
+    let says: Vec<String> = tracer
+        .captured_log()
+        .into_iter()
+        .filter_map(|(name, value)| {
+            (name == "say").then(|| value["text"].as_str().unwrap_or_default().to_string())
+        })
+        .collect();
+    assert!(
+        says.iter().any(|text| text == "note=new"),
+        "the agent woken by A must see the newer value, got {says:?}"
+    );
+    assert!(
+        !says.iter().any(|text| text == "note=old"),
+        "the agent woken by A must not restore stale state, got {says:?}"
+    );
+    let stored: serde_json::Value = serde_json::from_str(
+        &storage
+            .get("agent:worker:memory")
+            .unwrap()
+            .expect("memory remains stored"),
+    )
+    .unwrap();
+    assert_eq!(
+        stored["note"]["value"]["Text"], "new",
+        "the wake must not overwrite the newer stored value"
+    );
+
+    let handles = registry.write().await.abort_detached();
+    for handle in handles {
+        let _ = handle.await;
+    }
 }
 
 async fn claim_held_blocks_wake_until_released(with_owner: bool) {

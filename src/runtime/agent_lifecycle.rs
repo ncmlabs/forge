@@ -93,9 +93,11 @@ pub struct AgentLifecycle {
     /// The owning run's shared cost tracker (#602): a wake-created agent's LLM
     /// calls count against the same budget as the rest of the run.
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
-    /// Serialises wake admission so only one admission is inside the
-    /// alternating registry/bus lock loop at a time (#650). Never held
-    /// together with an awaited registry or bus lock by any other path.
+    /// Serialises wake admission from the live check through registration
+    /// (#615, #650): it is held across process construction and the registry/bus
+    /// lock loop, so a second wake waits and then returns the live handle.
+    /// No path holds an awaited registry or bus guard while taking this mutex,
+    /// and nothing called under it re-enters this lifecycle.
     admission: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -259,7 +261,13 @@ impl AgentLifecycle {
         };
         let agent_name = blueprint.decl.name.node.clone();
 
-        // Fast path: already live?
+        // Admission covers the live check through registration (#615): process
+        // construction must not read stored state before a concurrent live
+        // instance writes and ends. A second wake waits here and then reuses
+        // the registered instance without building a process.
+        let admission = self.admission.lock().await;
+
+        // Already live?
         let existing = {
             let reg = self.instance_registry.read().await;
             reg.find_by_name(&agent_name).into_iter().next()
@@ -286,6 +294,45 @@ impl AgentLifecycle {
             }
         }
 
+        // Take the live-state claim before reading stored state and building
+        // the process (#615), as SystemRuntime::spawn_unsupervised does. If the
+        // claim is held, another path may have registered the declaration
+        // between the live check above and the claim attempt.
+        let live_claim = match self.storage.as_ref() {
+            Some(storage) => {
+                let has_shared_state = declaration_has_shared_state(storage, &blueprint.decl)
+                    .map_err(AgentLifecycleError::Storage)?;
+                if has_shared_state {
+                    match LiveStateClaim::acquire(storage.clone(), &agent_name) {
+                        Some(claim) => Some(claim),
+                        None => {
+                            let existing = {
+                                let reg = self.instance_registry.read().await;
+                                reg.find_by_name(&agent_name).into_iter().next()
+                            };
+                            if let Some(info) = existing {
+                                return Ok(AgentHandle {
+                                    alias: alias.to_string(),
+                                    agent_name,
+                                    instance_id: info.instance_id,
+                                    memory_keys_restored: Vec::new(),
+                                    was_already_live: true,
+                                });
+                            }
+                            return Err(AgentLifecycleError::Storage(
+                                RuntimeError::DuplicateAgentState {
+                                    agent: agent_name.clone(),
+                                },
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
         // Peek at persisted memory so we can report which keys were actually
         // restored (intersection of stored JSON keys with declared fields).
         let memory_keys_restored = self.peek_restored_keys(&agent_name, &blueprint.decl.memory);
@@ -302,6 +349,9 @@ impl AgentLifecycle {
             None,
         )
         .with_inbox_capacity(self.inbox_capacity);
+        if let Some(claim) = live_claim {
+            process = process.with_live_claim(claim);
+        }
         if let Some(ref tracker) = self.cost_tracker {
             process = process.with_cost_tracker_opt(Some(tracker.clone()));
         }
@@ -328,7 +378,6 @@ impl AgentLifecycle {
         // (b) Keep the lock that was waited for and try the other without
         // blocking, so concurrent admissions cannot livelock re-trying.
         // The admission mutex serialises this loop (#650).
-        let admission = self.admission.lock().await;
         let (mut registry, mut bus_guard) = loop {
             let registry = self.instance_registry.write().await;
             if let Ok(bus_guard) = self.event_bus.try_write() {
@@ -341,13 +390,12 @@ impl AgentLifecycle {
             }
             drop(bus_guard);
         };
-        drop(admission);
         if self.is_terminated() {
             return Err(AgentLifecycleError::Terminated(alias.to_string()));
         }
-        // Re-check under the registration guard: a concurrent wake may have
-        // registered while this call built its process. The losing process is
-        // dropped without having been subscribed or registered.
+        // Another path (a warded spawn or a stateless declaration without a
+        // claim) can still register between the claim and this guard; reuse
+        // that live instance without subscribing or registering this process.
         if let Some(info) = registry.find_by_name(&agent_name).into_iter().next() {
             return Ok(AgentHandle {
                 alias: alias.to_string(),
@@ -357,34 +405,10 @@ impl AgentLifecycle {
                 was_already_live: true,
             });
         }
-        // Take the live-state claim before subscribing or registering (#615),
-        // as SystemRuntime::spawn_unsupervised does. Checking for a live
-        // instance first means a wake that loses a concurrent race returns the
-        // winner's handle rather than DuplicateAgentState.
-        let live_claim = match self.storage.as_ref() {
-            Some(storage) => {
-                let has_shared_state = declaration_has_shared_state(storage, &blueprint.decl)
-                    .map_err(AgentLifecycleError::Storage)?;
-                if has_shared_state {
-                    Some(
-                        LiveStateClaim::acquire(storage.clone(), &agent_name).ok_or_else(|| {
-                            AgentLifecycleError::Storage(RuntimeError::DuplicateAgentState {
-                                agent: agent_name.clone(),
-                            })
-                        })?,
-                    )
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        if let Some(claim) = live_claim {
-            process = process.with_live_claim(claim);
-        }
 
         process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
         registry.register_with_id_with_context(instance_id, &agent_name, Some(alias), context_ref);
+        drop(admission);
 
         if let Some(owner) = self.run_owner.clone() {
             if !owner.own_instance(instance_id) {

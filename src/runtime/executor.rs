@@ -1078,26 +1078,15 @@ impl TaskExecutor {
                                         &e.to_string(),
                                     );
                                 }
-                                let terminal = match &e {
+                                match e {
                                     crate::runtime::agent_lifecycle::AgentLifecycleError::Storage(
                                         err,
-                                    ) if matches!(
-                                        err,
-                                        RuntimeError::Storage { .. }
-                                            | RuntimeError::DuplicateAgentState { .. }
-                                    ) =>
-                                    {
-                                        Some(err.clone())
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(err) = terminal {
-                                    return Err(err);
+                                    ) => return Err(err),
+                                    other => eprintln!(
+                                        "correlation rehydrate failed for '{}': {other}",
+                                        hit.target_alias
+                                    ),
                                 }
-                                eprintln!(
-                                    "correlation rehydrate failed for '{}': {e}",
-                                    hit.target_alias
-                                );
                             }
                         }
                     }
