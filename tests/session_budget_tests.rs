@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use forge::llm::cost_tracker::CostTracker;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+#[cfg(unix)]
 use forge::runtime::adapter_loader::{
     AdapterConfig, OutputFormat, ProgressConfig, PromptDelivery, ResultMappingConfig,
 };
@@ -19,6 +20,7 @@ use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+#[cfg(unix)]
 use forge::runtime::session_adapter::ConfigDrivenDriver;
 use forge::runtime::session_manager::{
     default_session_dir, SessionConfig, SessionController, SessionDriver, SessionDriverEvent,
@@ -1546,6 +1548,7 @@ async fn failed_session_reported_cost_is_charged() {
     assert_eq!(tracker.summary().total_cost_usd, 0.25_f32);
 }
 
+#[cfg(unix)] // starts /bin/sh
 #[tokio::test]
 async fn adapter_failure_sends_reported_cost_before_failed() {
     let adapter = AdapterConfig {
