@@ -92,7 +92,7 @@ async fn drain_readers(readers: &mut Vec<JoinHandle<()>>, stop: &watch::Sender<b
             .is_err()
         {
             pending.push(reader);
-            pending.extend(readers.drain(..));
+            pending.append(readers);
             break;
         }
     }
