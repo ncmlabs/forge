@@ -227,6 +227,7 @@ struct Ctx<'a> {
     reported: HashSet<String>,
     check_names: bool,
     event_args: bool,
+    pool_args: bool,
     file: &'a str,
     diagnostics: &'a mut Vec<Diagnostic>,
 }
@@ -236,6 +237,7 @@ impl<'a> Ctx<'a> {
         names: HashSet<String>,
         check_names: bool,
         event_args: bool,
+        pool_args: bool,
         file: &'a str,
         diagnostics: &'a mut Vec<Diagnostic>,
     ) -> Self {
@@ -245,6 +247,7 @@ impl<'a> Ctx<'a> {
             reported: HashSet::new(),
             check_names,
             event_args,
+            pool_args,
             file,
             diagnostics,
         }
@@ -260,6 +263,7 @@ impl<'a> Ctx<'a> {
             reported: self.reported.clone(),
             check_names: self.check_names,
             event_args: self.event_args,
+            pool_args: self.pool_args,
             file: self.file,
             diagnostics: &mut *self.diagnostics,
         }
@@ -295,7 +299,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                         body_names = index.run_body(stmts, initial, true, file, &mut diagnostics);
                     }
                     TaskBody::Is(expr) => {
-                        let mut ctx = Ctx::new(initial, true, false, file, &mut diagnostics);
+                        let mut ctx = Ctx::new(initial, true, false, false, file, &mut diagnostics);
                         index.expr_with(expr, &mut ctx);
                     }
                 }
@@ -349,8 +353,14 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     }
 
                     let event_args = event != "start" && !event.ends_with(".expired");
-                    let mut ctx =
-                        Ctx::new(handler_names, known, event_args, file, &mut diagnostics);
+                    let mut ctx = Ctx::new(
+                        handler_names,
+                        known,
+                        event_args,
+                        true,
+                        file,
+                        &mut diagnostics,
+                    );
                     for requires in &handler.node.requires {
                         index.expr_with(&requires.node.condition, &mut ctx);
                         if let Some(on_fail) = &requires.node.on_fail {
@@ -399,7 +409,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 for binding in &d.bindings {
                     initial.insert(binding.node.alias.clone());
                 }
-                let mut ctx = Ctx::new(initial, true, false, file, &mut diagnostics);
+                let mut ctx = Ctx::new(initial, true, false, false, file, &mut diagnostics);
                 for wire in &d.wiring {
                     index.expr_with(wire, &mut ctx);
                 }
@@ -442,7 +452,7 @@ impl Index {
                 let known = self.event_is_known(event);
                 let mut names = HashSet::from(["memory".to_string()]);
                 self.add_event_bindings(event, &mut names);
-                let mut ctx = Ctx::new(names, known, false, file, diagnostics);
+                let mut ctx = Ctx::new(names, known, false, false, file, diagnostics);
                 self.expr_with(filter, &mut ctx);
             }
         }
@@ -478,7 +488,7 @@ impl Index {
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> HashSet<String> {
-        let mut ctx = Ctx::new(names, check_names, false, file, diagnostics);
+        let mut ctx = Ctx::new(names, check_names, false, false, file, diagnostics);
         self.stmts_with(stmts, &mut ctx);
         ctx.names
     }
@@ -489,7 +499,7 @@ impl Index {
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        let mut ctx = Ctx::new(HashSet::new(), false, false, file, diagnostics);
+        let mut ctx = Ctx::new(HashSet::new(), false, false, false, file, diagnostics);
         self.expr_with(expr, &mut ctx);
     }
 
@@ -655,6 +665,7 @@ impl Index {
             || ctx.names.contains(name)
             || name.starts_with(|c: char| c.is_uppercase())
             || (ctx.event_args && is_event_arg(name))
+            || (ctx.pool_args && is_pool_arg(name))
         {
             return;
         }
@@ -876,8 +887,12 @@ fn is_runtime_namespace(name: &str) -> bool {
 }
 
 fn is_event_arg(name: &str) -> bool {
+    name.strip_prefix("arg")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_pool_arg(name: &str) -> bool {
     name.strip_prefix("arg_")
-        .or_else(|| name.strip_prefix("arg"))
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -1938,15 +1953,30 @@ fn main
 
     #[test]
     fn resolution_accepts_and_rejects_arg_names_by_handler_kind() {
-        let accepted = "event Ping\n  n: Text\n\nagent a\n  on Ping\n    say \"{arg0} {arg_0}\"\n";
-        assert!(diags(accepted).is_empty(), "{:?}", diags(accepted));
+        let accepted = [
+            (
+                "event handler",
+                "event Ping\n  n: Text\n\nagent a\n  on Ping\n    say \"{arg0} {arg_0}\"\n",
+            ),
+            (
+                "start pool arg",
+                "agent a\n  on start\n    say arg_0\n",
+            ),
+            (
+                "pool dispatches start",
+                "agent worker\n  on start\n    say \"got {arg_0}\"\n    give arg_0\n\npool team\n  workers: worker * 1\n  strategy: fastest\n\nfn main\n  r = team.send(\"start\", \"hello\")\n  say \"result {r}\"\n",
+            ),
+            (
+                "expired pool arg",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say arg_0\n",
+            ),
+        ];
+        for (label, src) in accepted {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
         let reported = [
             ("start arg0", "agent a\n  on start\n    say arg0\n", "arg0"),
-            (
-                "start arg_0",
-                "agent a\n  on start\n    say arg_0\n",
-                "arg_0",
-            ),
             (
                 "expired arg1",
                 "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say arg1\n",
