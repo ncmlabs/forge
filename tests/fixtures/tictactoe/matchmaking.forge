@@ -24,12 +24,12 @@ flow matchmaking
 
   stage select_best
     needs find_opponents.candidates
-    pick = classify candidates into ["ideal", "good", "acceptable"]
+    pick = classify (find_opponents.candidates) into ["ideal", "good", "acceptable"]
     when pick.sure -> give pick
     when pick.unsure -> give pick
     else -> give "random"
 
   stage create_match
     needs select_best.pick
-    emit MatchFound(player_a: request.player, player_b: pick, room: "lobby")
-    give MatchFound(player_a: request.player, player_b: pick, room: "lobby")
+    emit MatchFound(player_a: request.player, player_b: select_best.pick, room: "lobby")
+    give MatchFound(player_a: request.player, player_b: select_best.pick, room: "lobby")
