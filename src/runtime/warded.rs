@@ -1088,23 +1088,14 @@ impl WardedRuntime {
         let agent_name = signal.agent_name();
         let managed = agent_name.is_some_and(|name| self.blueprints.contains_key(name));
         let budget = matches!(*signal, AgentSignal::BudgetExceeded { .. });
-        let current = agent_name.and_then(|name| self.agents.get(name));
-        if (managed || budget) && current.is_some_and(|instance| instance.instance_id == origin) {
+        let current = if managed || budget {
+            agent_name.and_then(|name| self.agents.get(name))
+        } else {
+            None
+        };
+        if current.is_some_and(|instance| instance.instance_id == origin) {
             return Some(*signal);
         }
-        if !managed && !budget {
-            if let Some(tracer) = self.warden.tracer() {
-                tracer.stale_signal_dropped(
-                    &self.warden.decl.name.node,
-                    agent_name,
-                    signal.failure_kind(),
-                    origin,
-                    None,
-                );
-            }
-            return None;
-        }
-        let current = if managed { current } else { None };
         if let Some(tracer) = self.warden.tracer() {
             tracer.stale_signal_dropped(
                 &self.warden.decl.name.node,
