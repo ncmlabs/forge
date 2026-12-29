@@ -420,6 +420,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - E020 now keeps a copy of an uncertain name uncertain, counts a value as
   checked only if it was checked on every path, and treats `match` on
   `.success` / `.exit_code` of a `command` as a gate (#621).
+- `forge check` now rejects a system that binds the same agent more than once
+  when a warden manages that agent (#739). A warden supervises one instance
+  per name, so all but one instance would have started unsupervised; the new
+  `E093` error, reported at the second binding, names the agent, all its
+  bindings and the warden, and suggests binding it once or declaring a second
+  agent. Two bindings of an unmanaged agent, and one binding per system, are
+  unchanged.
 - A pool worker (agent or task) that ends with `retire` now gives no answer:
   `all` records `Unit` and continues, while `fastest`, `first`, `majority` and
   `quorum` leave it out and run their fallback or fail with the pool error
