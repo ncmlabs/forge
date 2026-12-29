@@ -3,7 +3,8 @@
 // cover the process-level contract: one JSON document on stdout, and the
 // documented exit code.
 
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 use forge::portability::{build_package, load_package};
 use forge::runtime::knowledge_store::KnowledgeStore;
@@ -22,6 +23,26 @@ fn forge_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
         cmd.env(k, v);
     }
     cmd.output().expect("failed to execute forge binary")
+}
+
+fn forge_env_stdin(args: &[&str], envs: &[(&str, &str)], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(args)
+        .envs(envs.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to execute forge binary");
+    child
+        .stdin
+        .as_mut()
+        .expect("child stdin")
+        .write_all(stdin.as_bytes())
+        .expect("write child stdin");
+    child
+        .wait_with_output()
+        .expect("failed to execute forge binary")
 }
 
 fn parse_stdout(output: &Output) -> serde_json::Value {
@@ -2768,6 +2789,147 @@ fn send_json_keeps_the_handler_say_out_of_stdout() {
     assert!(
         stdout.contains("handler says ping") && stdout.contains("pong"),
         "human send should print the say and the value: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_retire_is_success_and_persists_memory() {
+    let dir = temp_dir("send-retire");
+    let storage = dir.join("storage");
+    let program = dir.join("retire_agent.forge");
+    std::fs::write(
+        &program,
+        r#"agent saver
+  memory
+    note: Text
+  on remember
+    memory.note = "kept"
+    say "remembered"
+    retire
+  on report
+    say "note={memory.note}"
+    give memory.note
+"#,
+    )
+    .unwrap();
+    let envs = [
+        ("FORGE_MOCK", "1"),
+        ("FORGE_STORAGE_ROOT", storage.to_str().unwrap()),
+    ];
+    let program_arg = program.to_str().unwrap();
+
+    let remember = forge_env(&["send", program_arg, "remember"], &envs);
+    assert_exit(&remember, 0);
+    assert!(
+        String::from_utf8_lossy(&remember.stdout).contains("remembered"),
+        "retiring handler output must be shown: {}",
+        String::from_utf8_lossy(&remember.stdout)
+    );
+    assert!(
+        remember.stderr.is_empty(),
+        "a retire is not an error: {}",
+        String::from_utf8_lossy(&remember.stderr)
+    );
+
+    let report = forge_env(&["send", program_arg, "report"], &envs);
+    assert_exit(&report, 0);
+    assert!(
+        String::from_utf8_lossy(&report.stdout).contains("note=kept"),
+        "retire must persist memory: {}",
+        String::from_utf8_lossy(&report.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_json_retire_is_a_success_envelope_and_persists_memory() {
+    let dir = temp_dir("send-retire-json");
+    let storage = dir.join("storage");
+    let program = dir.join("retire_agent.forge");
+    std::fs::write(
+        &program,
+        r#"agent saver
+  memory
+    note: Text
+  on remember
+    memory.note = "kept"
+    say "remembered"
+    retire
+  on report
+    say "note={memory.note}"
+    give memory.note
+"#,
+    )
+    .unwrap();
+    let envs = [
+        ("FORGE_MOCK", "1"),
+        ("FORGE_STORAGE_ROOT", storage.to_str().unwrap()),
+    ];
+    let program_arg = program.to_str().unwrap();
+
+    let remember = forge_env(&["send", "--json", program_arg, "remember"], &envs);
+    assert_exit(&remember, 0);
+    assert!(
+        remember.stderr.is_empty(),
+        "a retire is not an error: {}",
+        String::from_utf8_lossy(&remember.stderr)
+    );
+    let doc = parse_stdout(&remember);
+    assert_eq!(doc["status"], "success");
+    assert_eq!(doc["command"], "send");
+    assert!(
+        doc["data"]["result"].is_null(),
+        "a retire has no result: {doc}"
+    );
+    assert_eq!(doc["data"]["output"], serde_json::json!(["remembered"]));
+
+    let report = forge_env(&["send", "--json", program_arg, "report"], &envs);
+    assert_exit(&report, 0);
+    let doc = parse_stdout(&report);
+    assert_eq!(doc["status"], "success");
+    assert_eq!(doc["data"]["result"], "kept");
+    assert_eq!(doc["data"]["output"], serde_json::json!(["note=kept"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_repl_retire_stops_the_loop_without_an_error() {
+    let dir = temp_dir("agent-repl-retire");
+    let program = dir.join("repl_retire.forge");
+    std::fs::write(
+        &program,
+        r#"agent repl
+  on fire
+    say "fired"
+    retire
+  on after
+    say "SECOND-RAN"
+    give "second"
+"#,
+    )
+    .unwrap();
+
+    let output = forge_env_stdin(
+        &["agent", program.to_str().unwrap()],
+        &[("FORGE_MOCK", "1")],
+        "fire\nafter\n",
+    );
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("fired"), "handler output missing: {stdout}");
+    assert!(
+        !stdout.contains("SECOND-RAN"),
+        "the event after retire must not run: {stdout}"
+    );
+    assert!(
+        !stderr.contains("error"),
+        "retire must not print an error line: {stderr}"
+    );
+    assert!(
+        stdout.contains("bye!"),
+        "the REPL must still close with bye!: {stdout}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

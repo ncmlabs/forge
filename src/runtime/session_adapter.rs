@@ -538,6 +538,11 @@ impl ConfigDrivenDriver {
                     let _ = tx.send(SessionDriverEvent::Completed { result });
                 }
                 Err(error) => {
+                    // A failed or unsuccessful result can still report its cost; do not
+                    // drop it (#617).
+                    if let Some(total_usd) = reported_cost(&adapter_config, &collected_stdout) {
+                        let _ = tx.send(SessionDriverEvent::TotalCost { total_usd });
+                    }
                     let _ = tx.send(SessionDriverEvent::Failed { error });
                 }
             }
@@ -572,6 +577,18 @@ impl SessionDriver for ConfigDrivenDriver {
             None => Ok(None),
         }
     }
+}
+
+/// Extract a cost reported by a failed result event, before `parse_final`
+/// returns its error (#617).
+fn reported_cost(adapter: &AdapterConfig, stdout: &str) -> Option<f64> {
+    let result_json = match adapter.output_format {
+        OutputFormat::Json => serde_json::from_str::<serde_json::Value>(stdout.trim()).ok(),
+        OutputFormat::StreamJson | OutputFormat::Jsonl => find_result_event(adapter, stdout),
+        OutputFormat::Text => None,
+    }?;
+    let path = adapter.result_mapping.cost_usd.as_ref()?;
+    extract_json_path(&result_json, path)?.as_f64()
 }
 
 // ── Tests ────────────────────────────────────────────────────
