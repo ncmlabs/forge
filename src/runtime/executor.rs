@@ -1552,7 +1552,7 @@ impl TaskExecutor {
     /// Consume the detached registry while a `fn main` body runs (#623
     /// decision 2): take the finished handles, await them *outside* the
     /// registry lock, record their results and return the first terminal child
-    /// error (budget or retry limit).
+    /// error (budget, retry limit, inbox overflow, or a fatal state error).
     async fn drain_detached(registry: &SharedInstanceRegistry) -> Option<RuntimeError> {
         let finished = registry.write().await.take_detached_finished();
         for handle in finished {
