@@ -396,6 +396,11 @@ fn extract_error_from_output(stdout: &str, stderr: &str) -> Option<String> {
 /// matching `command_manager::READER_DRAIN_TIMEOUT` (#763).
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Maximum bytes read after the post-exit stop signal: the largest pipe size an
+/// unprivileged process can set on Linux, enough for everything the agent wrote
+/// before exiting (#763).
+const STOP_READ_LIMIT: usize = 1024 * 1024;
+
 enum ControlRequest {
     Cancel {
         reply: oneshot::Sender<Result<(), String>>,
@@ -531,21 +536,6 @@ fn send_sigint(_child: &Child) -> Result<(), String> {
     Ok(())
 }
 
-fn deliver_lines(bytes: &[u8], on_line: &mut impl FnMut(&str)) {
-    let mut rest = bytes;
-    while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
-        let mut line = &rest[..pos];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
-        on_line(&String::from_utf8_lossy(line));
-        rest = &rest[pos + 1..];
-    }
-    if !rest.is_empty() {
-        on_line(&String::from_utf8_lossy(rest));
-    }
-}
-
 async fn read_stream<R>(
     stream: R,
     mut stop: watch::Receiver<bool>,
@@ -556,28 +546,89 @@ where
 {
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
-    let mut buf = Vec::new();
+    let mut pending = Vec::new();
+    let mut scanned = 0usize;
+    let mut stopped = false;
+    let mut read_after_stop = 0usize;
+
     loop {
-        let result = tokio::select! {
-            biased;
-            res = reader.read_until(b'\n', &mut buf) => Some(res),
-            _ = stop.changed() => None,
+        if !stopped && *stop.borrow() {
+            stopped = true;
+        }
+        if stopped && read_after_stop >= STOP_READ_LIMIT {
+            break;
+        }
+        let limit = if stopped {
+            STOP_READ_LIMIT - read_after_stop
+        } else {
+            usize::MAX
         };
-        match result {
-            Some(Ok(n)) if n > 0 => {
-                bytes.extend_from_slice(&buf);
-                deliver_lines(&buf, &mut on_line);
-                buf.clear();
+        let filled = if stopped {
+            tokio::select! {
+                biased;
+                res = reader.fill_buf() => Some(res),
+                _ = std::future::ready(()) => None,
             }
-            _ => {
-                buf.extend_from_slice(reader.buffer());
-                bytes.extend_from_slice(&buf);
-                deliver_lines(&buf, &mut on_line);
+        } else {
+            tokio::select! {
+                biased;
+                res = reader.fill_buf() => Some(res),
+                _ = stop.changed() => None,
+            }
+        };
+        let Some(filled) = filled else {
+            if stopped {
                 break;
             }
+            stopped = true;
+            continue;
+        };
+        let input = match filled {
+            Ok([]) => break,
+            Ok(input) => input,
+            Err(_) => break,
+        };
+        let chunk_len = input.len();
+        let take = chunk_len.min(limit);
+        bytes.extend_from_slice(&input[..take]);
+        pending.extend_from_slice(&input[..take]);
+        reader.consume(take);
+        deliver_buffered_lines(&mut pending, &mut scanned, &mut on_line);
+
+        if stopped || *stop.borrow() {
+            stopped = true;
+            read_after_stop += take;
+        }
+        if take < chunk_len || (stopped && read_after_stop >= STOP_READ_LIMIT) {
+            break;
         }
     }
+    if !pending.is_empty() {
+        on_line(&String::from_utf8_lossy(&pending));
+    }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn deliver_buffered_lines(
+    pending: &mut Vec<u8>,
+    scanned: &mut usize,
+    on_line: &mut impl FnMut(&str),
+) {
+    let mut line_start = 0;
+    while let Some(pos_rel) = pending[*scanned..].iter().position(|&b| b == b'\n') {
+        let pos = *scanned + pos_rel;
+        let mut line = &pending[line_start..pos];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        on_line(&String::from_utf8_lossy(line));
+        line_start = pos + 1;
+        *scanned = line_start;
+    }
+    if line_start > 0 {
+        pending.drain(..line_start);
+    }
+    *scanned = pending.len();
 }
 
 async fn drain_output_readers(
@@ -1165,6 +1216,22 @@ cost_usd = "total_cost_usd"
     }
 
     #[cfg(unix)]
+    async fn wait_for_pid(path: &Path) -> i32 {
+        tokio::time::timeout(PROCESS_TEST_TIMEOUT, async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(pid) = text.trim().parse::<i32>() {
+                        break pid;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for pid in {}", path.display()))
+    }
+
+    #[cfg(unix)]
     fn assert_pid_gone(pid: i32) {
         let result = unsafe { libc::kill(pid, 0) };
         assert_eq!(result, -1, "process {pid} still exists");
@@ -1490,6 +1557,86 @@ printf '{"type":"result","subtype":"success","result":"ok"}\n'
             }
         }
         assert!(saw_progress, "invalid UTF-8 progress line was dropped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flooded_stdout_with_newlines_completes_with_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer_pid_path = dir.path().join("writer.pid");
+        let script = format!(
+            r#"yes &
+echo $! > {}
+printf '{{"type":"result","subtype":"success","result":"ok"}}\n'
+exit 0
+"#,
+            shell_path(&writer_pid_path),
+        );
+        let driver = ConfigDrivenDriver::new(claude_config());
+        let mut handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+        let writer_pid = wait_for_pid(&writer_pid_path).await;
+        let _guard = KillOnDrop(writer_pid);
+
+        let result = with_timeout("flooded session", async {
+            loop {
+                match next_event(&mut handle.events).await {
+                    Some(SessionDriverEvent::Completed { result }) => break result,
+                    Some(SessionDriverEvent::Failed { error }) => {
+                        panic!("flooded session failed: {error}")
+                    }
+                    Some(_) => {}
+                    None => panic!("event stream closed before completion"),
+                }
+            }
+        })
+        .await;
+        let _ = unsafe { libc::kill(writer_pid, libc::SIGKILL) };
+        wait_pid_gone(writer_pid).await;
+
+        let Value::Record(fields) = result.value else {
+            panic!("expected record result");
+        };
+        let Some(cv) = fields.get("plan") else {
+            panic!("missing plan field");
+        };
+        assert!(matches!(&cv.value, Value::Text(s) if s.as_str() == "ok"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flooded_stdout_without_newlines_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer_pid_path = dir.path().join("writer.pid");
+        let script = format!(
+            r#"tr -d '\n' < /dev/zero &
+echo $! > {}
+printf '{{"type":"result","subtype":"success","result":"ok"}}\n'
+exit 0
+"#,
+            shell_path(&writer_pid_path),
+        );
+        let driver = ConfigDrivenDriver::new(claude_config());
+        let mut handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+        let writer_pid = wait_for_pid(&writer_pid_path).await;
+        let _guard = KillOnDrop(writer_pid);
+
+        let event = with_timeout("flooded session", next_event(&mut handle.events)).await;
+        let _ = unsafe { libc::kill(writer_pid, libc::SIGKILL) };
+        wait_pid_gone(writer_pid).await;
+
+        match event {
+            Some(SessionDriverEvent::Completed { .. }) => {}
+            Some(SessionDriverEvent::Failed { error }) => {
+                panic!("flooded session failed: {error}")
+            }
+            _ => panic!("expected completion for flooded session"),
+        }
     }
 
     #[cfg(unix)]

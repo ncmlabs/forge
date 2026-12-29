@@ -420,8 +420,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A session adapter's process is owned by one task: a forced stop reaches the
   agent even after it closes stdout and stderr, and a signal-ended process fails
   with its signal number; stdout and stderr are read concurrently with a bounded
-  post-exit drain. When `forge` ends normally, a running session's process is
-  stopped and its saved state stays `running` for the next start (#763).
+  post-exit drain (#763).
 - Concurrent wakes of a dormant stateful declaration take the live-state claim
   before restoring state, then register one instance and return its handle to
   every caller; a held claim fails with `DuplicateAgentState`. A correlated emit

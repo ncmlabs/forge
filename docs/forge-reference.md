@@ -1306,10 +1306,6 @@ storage errors of detached children stay traced-only (see #615).
 - A negative or non-finite cost counts as a used-up budget when a limit is set
   and is ignored without one.
 
-When the `forge` process ends normally, a session still running has its agent
-process stopped; the session's saved state stays `running` and resumes at the
-next start.
-
 Limits: a cost that the external agent never reports is unknown. A session can
 exceed the budget, because many agents report their cost only at the end. A
 resumed session that uses up the budget is stopped and further paid calls are
