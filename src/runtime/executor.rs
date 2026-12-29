@@ -5865,6 +5865,82 @@ fn main
         assert!(rx.try_recv().is_err(), "a closed gate delivered an event");
     }
 
+    /// The stage scope of a wave carries the outer task's gates too: work
+    /// started inline in a stage (an executor with no gates of its own) that
+    /// calls a two-stage flow must refuse its stages' emits behind a closed
+    /// outer gate even while the inner wave's own gate is open.
+    #[tokio::test]
+    async fn inner_flow_stage_scope_inherits_a_closed_outer_wave_gate() {
+        use crate::runtime::event_bus::EventBus;
+        use tokio::sync::mpsc;
+
+        let source = r#"use
+  llm.reason
+
+event Item
+  n: Number
+
+flow inner
+  gives Text
+
+  stage one
+    result = reason "one probe"
+    emit Item(n: 1)
+    give result
+
+  stage two
+    result = reason "two probe"
+    emit Item(n: 2)
+    give result
+"#;
+        let program = parser::parse(source).expect("parse failed");
+        let flow_decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Flow(flow) => Some(flow.clone()),
+                _ => None,
+            })
+            .expect("flow declaration");
+        let tracer = Tracer::with_capture();
+        let bus = EventBus::new_shared(Some(tracer.clone()));
+        let (tx, mut rx) = mpsc::channel(4);
+        bus.write()
+            .await
+            .subscribe_into("Item", "outside", None, tx);
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(MockProvider::new("mock").with_default("mock response")),
+        );
+        let executor = TaskExecutor::new(program, Arc::new(providers), Some(tracer.clone()))
+            .with_event_bus(bus.clone());
+        let outer_gate = PublishGate::new();
+        outer_gate.close();
+
+        let result = ACTIVE_PUBLISH_GATES
+            .scope(vec![outer_gate], async {
+                executor.call_flow(&flow_decl, Vec::new()).await
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "an inner stage behind a closed outer gate must fail its emit"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "an inner stage behind a closed outer gate published an event"
+        );
+        assert!(
+            !tracer
+                .captured_log()
+                .iter()
+                .any(|(name, value)| name == "event_emit" && value["event_name"] == "Item"),
+            "an inner stage behind a closed outer gate traced an emit"
+        );
+        assert!(bus.read().await.overflow_error().is_none());
+    }
+
     // ── split / join tests ──────────────────────────────────────────
 
     #[tokio::test]
