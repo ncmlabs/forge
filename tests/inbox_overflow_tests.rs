@@ -201,12 +201,6 @@ fn forge_run_full_and_healthy_agent_reports_partial_delivery() {
 event Item
   n: Number
 
-agent filler
-  on start
-    emit Clog(n: 1)
-    emit Item(n: 1)
-    retire
-
 agent full
   subscribe Clog
   subscribe Item
@@ -215,12 +209,13 @@ agent full
 
 agent healthy
   subscribe Item
-  on Item(n: Number)
+  on start
+    emit Clog(n: 1)
+    emit Item(n: 1)
     say "healthy"
 
 system one
   use
-    f: filler
     full: full
     h: healthy
 "#;
