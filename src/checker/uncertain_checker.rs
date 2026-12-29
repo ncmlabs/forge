@@ -264,6 +264,9 @@ fn check_stmt(
             // Fixed point without diagnostics, then check the body once with
             // diagnostics from the stable head, which is the after-loop state.
             // A loop may run zero times.
+            // shortcut: nested loops are solved again on every outer pass, slow for
+            // dozens of names shifted through two loops; cache per loop as in
+            // `command_gate_checker` if a real program needs it.
             let pre_loop = state.clone();
             let mut head = pre_loop.clone();
             loop {
