@@ -154,6 +154,7 @@ async fn read_output<R: AsyncRead + Unpin>(
         };
         match result {
             None => {
+                deliver_line(&mut buf, &state, stderr);
                 break;
             }
             Some(Ok(0)) => break,
@@ -1427,6 +1428,109 @@ mod tests {
             "output changed after the terminal status was published"
         );
         assert!(!after.contains("late"));
+        drop(mgr);
+    }
+
+    /// A partial last line without a newline that the reader already consumed
+    /// survives a cancel stop at the drain bound (#665).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_keeps_partial_line_without_newline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let go = tmp.path().join("go.fifo");
+        mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
+        let mut mgr = CommandManager::new();
+        let (handle, state) = spawn_partial_line(&mut mgr, &go, &pid_file, None);
+        assert_eq!(first_stdout_line_bounded(&state).await, "first");
+        assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
+
+        let (_direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+        mgr.cancel(&handle).unwrap();
+
+        let status = poll_terminal(&state).await;
+        let output = output_stdout(&mgr, &handle);
+        assert_eq!(status, ProcessStatus::Cancelled);
+        assert!(
+            output.lines().any(|line| line == "first")
+                && output.lines().any(|line| line == "ready"),
+            "cancel dropped the partial line: {output:?}"
+        );
+        drop(mgr);
+    }
+
+    /// A partial last line without a newline survives a timeout stop at the
+    /// drain bound (#665).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeout_keeps_partial_line_without_newline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let go = tmp.path().join("go.fifo");
+        mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
+        let mut mgr = CommandManager::new();
+        let (handle, state) =
+            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_millis(300)));
+        assert_eq!(first_stdout_line_bounded(&state).await, "first");
+        assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
+
+        let (_direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+
+        let status = poll_terminal(&state).await;
+        let output = output_stdout(&mgr, &handle);
+        assert_eq!(status, ProcessStatus::TimedOut);
+        assert!(
+            output.lines().any(|line| line == "first")
+                && output.lines().any(|line| line == "ready"),
+            "timeout dropped the partial line: {output:?}"
+        );
+        drop(mgr);
+    }
+
+    /// A partial last line without a newline survives a natural-exit stop at
+    /// the drain bound while a grandchild holds the pipe open (#665).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn natural_exit_keeps_partial_line_without_newline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pids");
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(r#"sleep 600 & echo "$$ $!" > "$1"; printf 'first\nready' | cat; exit 0"#)
+            .arg("sh")
+            .arg(&pid_file);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        let mut mgr = CommandManager::new();
+        let handle = mgr
+            .spawn_background(command, "partial; exit".to_string(), None, None)
+            .unwrap();
+        let state = Arc::clone(&mgr.processes[&handle]);
+        assert_eq!(first_stdout_line_bounded(&state).await, "first");
+        assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
+
+        let (_direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+
+        let status = poll_terminal(&state).await;
+        let output = output_stdout(&mgr, &handle);
+        assert_eq!(
+            status,
+            ProcessStatus::Completed {
+                exit_code: 0,
+                success: true
+            }
+        );
+        assert!(
+            output.lines().any(|line| line == "first")
+                && output.lines().any(|line| line == "ready"),
+            "natural exit dropped the partial line: {output:?}"
+        );
         drop(mgr);
     }
 

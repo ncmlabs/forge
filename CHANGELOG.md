@@ -387,9 +387,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cancelled`, or `timed_out`) only after its output readers have drained
   within the 200 ms bound and stopped, so polling `command.status(handle)`
   until it leaves `running` and then reading `command.output(handle)` once
-  returns the whole tail. A natural exit uses the same bound: readers stop even
-  when a grandchild keeps the pipes open, and what that grandchild writes later
-  is not captured (#661, #665).
+  returns the whole tail, including a trailing partial line without a newline.
+  A natural exit uses the same bound: readers stop even when a grandchild keeps
+  the pipes open, and what that grandchild writes later is not captured
+  (#661, #665).
 - A `data.search` cancelled while waiting for the vector-index lock after the
   paid embedding provider returned is now accounted exactly once (#686): its
   `llm_response` is traced with confidence `0.0` and its tokens and cost are
