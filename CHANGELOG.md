@@ -421,6 +421,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent even after it closes stdout and stderr, and a signal-ended process fails
   with its signal number; stdout and stderr are read concurrently with a bounded
   post-exit drain (#763).
+- Records and skill arguments render in field-name order instead of random
+  `HashMap` order (#764): templates, `say`, prompts, persisted JSON and skill
+  prompts (positional `_0`..`_10` numerically); type errors print values with
+  `{}`; `_type` sorts before `_value`, single-field records print only the value.
 - Concurrent wakes of a dormant stateful declaration take the live-state claim
   before restoring state, then register one instance and return its handle to
   every caller; a held claim fails with `DuplicateAgentState`. A correlated emit
