@@ -486,6 +486,9 @@ struct SessionManagerInner {
     sessions: HashMap<SessionId, SessionEntry>,
     listeners: HashMap<ListenerId, SessionListener>,
     drivers: HashMap<String, Arc<dyn SessionDriver>>,
+    /// Set by `stop_for_exit` (#763): no new sessions, no further state,
+    /// file or trace changes, and late handles are killed on arrival.
+    stopping_for_exit: bool,
 }
 
 #[derive(Clone)]
@@ -514,6 +517,7 @@ impl SessionManager {
                 sessions: HashMap::new(),
                 listeners: HashMap::new(),
                 drivers: HashMap::new(),
+                stopping_for_exit: false,
             })),
             verification_engine: None,
         }
@@ -640,6 +644,79 @@ impl SessionManager {
         self.inner.lock().unwrap().listeners.remove(id);
     }
 
+    fn stopping_for_exit(&self) -> bool {
+        self.inner.lock().unwrap().stopping_for_exit
+    }
+
+    /// Stop live agent processes before the process exits (#763).
+    ///
+    /// From here on new sessions are refused, driver events change neither
+    /// state nor file nor trace, and a handle that arrives for a session still
+    /// in `start`/`resume` is killed. Stored state and worktrees stay as they
+    /// were so the session can be resumed later.
+    pub async fn stop_for_exit(&self) {
+        let live: Vec<(SessionId, Arc<dyn SessionController>)> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.stopping_for_exit = true;
+            inner
+                .sessions
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry
+                        .live
+                        .as_ref()
+                        .map(|live| (id.clone(), live.controller.clone()))
+                })
+                .collect()
+        };
+        if live.is_empty() {
+            return;
+        }
+
+        let (results_tx, mut results_rx) =
+            mpsc::unbounded_channel::<(SessionId, Result<(), String>)>();
+        let mut handles = Vec::with_capacity(live.len());
+        let mut pending: Vec<SessionId> = Vec::with_capacity(live.len());
+        for (session_id, controller) in live {
+            pending.push(session_id.clone());
+            let results_tx = results_tx.clone();
+            handles.push(tokio::spawn(async move {
+                let result = controller.force_kill().await;
+                let _ = results_tx.send((session_id, result));
+            }));
+        }
+        drop(results_tx);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pending.is_empty() {
+            match tokio::time::timeout_at(deadline, results_rx.recv()).await {
+                Ok(Some((session_id, result))) => {
+                    pending.retain(|id| id != &session_id);
+                    if let Err(error) = result {
+                        eprintln!("session {}: force kill failed: {}", session_id, error);
+                    }
+                }
+                Ok(None) => {
+                    for session_id in pending.drain(..) {
+                        eprintln!(
+                            "session {}: force kill failed: process owner is gone",
+                            session_id
+                        );
+                    }
+                }
+                Err(_) => {
+                    for session_id in pending.drain(..) {
+                        eprintln!("session {}: force kill timed out after 5s", session_id);
+                    }
+                }
+            }
+        }
+        for handle in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
     pub async fn spawn(&self, config: SessionConfig) -> Result<SessionId, String> {
         self.spawn_with_listeners(config, Vec::new(), SessionRunContext::default())
             .await
@@ -720,12 +797,22 @@ impl SessionManager {
         local_listeners: Vec<SessionListener>,
         context: SessionRunContext,
     ) -> Result<SessionId, SessionRunError> {
+        if self.stopping_for_exit() {
+            return Err(SessionRunError::Other(
+                "session manager is stopping for exit".to_string(),
+            ));
+        }
         Self::admit(&context)?;
         let session_id = Uuid::new_v4().to_string();
         let state = SessionState::new(session_id.clone(), config.clone());
         let budget_tracker = context.tracker.clone();
         let driver = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return Err(SessionRunError::Other(
+                    "session manager is stopping for exit".to_string(),
+                ));
+            }
             let driver = match inner.drivers.get(&config.agent).cloned() {
                 Some(d) => d,
                 None => {
@@ -1026,11 +1113,17 @@ impl SessionManager {
     /// driver and never marks the session failed.
     pub async fn resume_all_with_context(&self, context: SessionRunContext) -> Vec<SessionId> {
         let mut resumed = Vec::new();
+        if self.stopping_for_exit() {
+            return resumed;
+        }
         let Ok(entries) = fs::read_dir(&self.base_dir) else {
             return resumed;
         };
 
         for dir_entry in entries.flatten() {
+            if self.stopping_for_exit() {
+                break;
+            }
             let path = dir_entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
@@ -1162,25 +1255,35 @@ impl SessionManager {
             controller,
         } = handle;
 
-        let (snapshot, tracker, tracker_watch, run_owner) = {
+        let attached = {
             let mut inner = self.inner.lock().unwrap();
-            let entry = inner
-                .sessions
-                .get_mut(&session_id)
-                .ok_or_else(|| format!("unknown session id: {}", session_id))?;
-            entry.state.external_session_id = external_session_id;
-            entry.state.process_id = process_id;
-            entry.state.updated_at = Utc::now();
-            if !entry.state.status.is_terminal() {
-                entry.state.status = SessionStatus::Running;
+            if inner.stopping_for_exit {
+                None
+            } else {
+                let entry = inner
+                    .sessions
+                    .get_mut(&session_id)
+                    .ok_or_else(|| format!("unknown session id: {}", session_id))?;
+                entry.state.external_session_id = external_session_id;
+                entry.state.process_id = process_id;
+                entry.state.updated_at = Utc::now();
+                if !entry.state.status.is_terminal() {
+                    entry.state.status = SessionStatus::Running;
+                }
+                entry.live = Some(LiveSession {
+                    controller: controller.clone(),
+                });
+                let tracker = entry.context.tracker.clone();
+                let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
+                let run_owner = entry.context.run_owner.clone();
+                Some((entry.state.clone(), tracker, tracker_watch, run_owner))
             }
-            entry.live = Some(LiveSession {
-                controller: controller.clone(),
-            });
-            let tracker = entry.context.tracker.clone();
-            let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
-            let run_owner = entry.context.run_owner.clone();
-            (entry.state.clone(), tracker, tracker_watch, run_owner)
+        };
+        let Some((snapshot, tracker, tracker_watch, run_owner)) = attached else {
+            if let Err(error) = controller.force_kill().await {
+                eprintln!("session {}: force kill failed: {}", session_id, error);
+            }
+            return Err("session manager is stopping for exit".to_string());
         };
 
         if let Err(storage_error) = self.persist_state(&snapshot) {
@@ -1314,6 +1417,9 @@ impl SessionManager {
     async fn mark_timeout_if_still_running(&self, session_id: &str, timeout_secs: u64) {
         let accepted = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1331,6 +1437,9 @@ impl SessionManager {
     }
 
     async fn handle_driver_event(&self, session_id: &str, event: SessionDriverEvent) {
+        if self.stopping_for_exit() {
+            return;
+        }
         match event {
             SessionDriverEvent::Progress {
                 payload,
@@ -1364,6 +1473,9 @@ impl SessionManager {
     fn apply_run_budget_exceeded(&self, session_id: &str, error: BudgetError) -> bool {
         let (snapshot, run_owner) = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return false;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return false;
             };
@@ -1459,6 +1571,9 @@ impl SessionManager {
     ) {
         {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1517,6 +1632,9 @@ impl SessionManager {
     async fn handle_cost_update(&self, session_id: &str, update: SessionCostUpdate) {
         {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1543,6 +1661,9 @@ impl SessionManager {
     async fn enforce_budget_if_needed(&self, session_id: &str) {
         {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1565,6 +1686,9 @@ impl SessionManager {
     fn transition_status(&self, session_id: &str, status: SessionStatus) {
         let maybe_snapshot = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1595,6 +1719,9 @@ impl SessionManager {
 
         let early = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1657,6 +1784,9 @@ impl SessionManager {
 
         let done = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1756,6 +1886,9 @@ impl SessionManager {
     async fn finish_without_output(&self, session_id: &str, fallback: Ending) {
         let (failed, snapshot, notify) = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
@@ -1820,6 +1953,9 @@ impl SessionManager {
     async fn finish_stream_closed(&self, session_id: &str) {
         let controller = {
             let inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get(session_id) else {
                 return;
             };
@@ -1861,6 +1997,9 @@ impl SessionManager {
     fn record_kill_failure(&self, session_id: &str, error: String, stop_task_failed: bool) {
         let snapshot = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return;
+            }
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };

@@ -2414,3 +2414,210 @@ fn main
     assert_eq!(controller.cancel_count(), 0);
     assert_eq!(controller.kill_count(), 0);
 }
+
+#[tokio::test]
+async fn stop_for_exit_kills_live_sessions_and_keeps_state_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let tracer = Tracer::with_capture();
+    let manager = new_manager_with_tracer(&temp, tracer.clone());
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let id = manager
+        .spawn(SessionConfig::new("s", "fake"))
+        .await
+        .unwrap();
+    let state_path = default_session_dir(temp.path()).join(format!("{id}.json"));
+    let before = fs::read(&state_path).unwrap();
+
+    manager.stop_for_exit().await;
+
+    assert_eq!(controller.kill_count(), 1);
+    assert_eq!(
+        manager.session_state(&id).unwrap().status,
+        SessionStatus::Running
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), before);
+    let log_before = tracer.captured_log().len();
+
+    hub.send(SessionDriverEvent::Progress {
+        payload: text_value("late"),
+        cost_delta_usd: 0.0,
+    });
+    hub.send(SessionDriverEvent::Completed {
+        result: text_value("late success"),
+    });
+    hub.send(SessionDriverEvent::Failed {
+        error: "late failure".to_string(),
+    });
+    hub.close_events();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        manager.session_state(&id).unwrap().status,
+        SessionStatus::Running
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), before);
+    assert_eq!(tracer.captured_log().len(), log_before);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 0), "{events:?}");
+    assert_eq!(controller.kill_count(), 1);
+
+    let files_before = fs::read_dir(default_session_dir(temp.path()))
+        .unwrap()
+        .count();
+    let err = manager
+        .spawn(SessionConfig::new("new", "fake"))
+        .await
+        .expect_err("a new session after stop_for_exit must be refused");
+    assert!(err.contains("stopping for exit"), "{err}");
+    assert_eq!(
+        fs::read_dir(default_session_dir(temp.path()))
+            .unwrap()
+            .count(),
+        files_before,
+        "a refused spawn must not write a session file"
+    );
+}
+
+#[tokio::test]
+async fn stop_for_exit_kills_handle_that_arrives_after_start_returns() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    let gate = Gate::new();
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_gate(gate.clone())),
+    );
+    let mut events = capture_events(&manager);
+    let spawn_task = {
+        let manager = manager.clone();
+        tokio::spawn(async move { manager.spawn(SessionConfig::new("late", "fake")).await })
+    };
+
+    gate.entered().await;
+    manager.stop_for_exit().await;
+    gate.release();
+    let result = spawn_task.await.unwrap();
+    assert!(
+        result.is_err(),
+        "a late handle must not attach after stop_for_exit: {result:?}"
+    );
+    assert_eq!(controller.kill_count(), 1);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 0), "{events:?}");
+    let states = fs::read_dir(default_session_dir(temp.path())).unwrap();
+    for entry in states.flatten() {
+        let state: SessionState =
+            serde_json::from_str(&fs::read_to_string(entry.path()).unwrap()).unwrap();
+        assert_eq!(state.status, SessionStatus::Starting);
+    }
+}
+
+#[cfg(unix)]
+struct KillOnDrop(i32);
+
+#[cfg(unix)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn forge_run_stops_running_session_process_and_keeps_state_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("forge.config.toml"),
+        "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("adapters/bash-agent")).unwrap();
+    fs::write(
+        root.join("adapters/bash-agent/ADAPTER.toml"),
+        "[adapter]\nname = \"bash-agent\"\ncommand = \"sh\"\nargs = [\"agent.sh\"]\nprompt_delivery = \"stdin\"\noutput_format = \"text\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("agent.sh"),
+        "#!/bin/sh\necho $$ > agent.pid\nexec sleep 600\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("race.forge"),
+        r#"flow race
+  gives Text
+
+  stage wait_session
+    result = session "slow" agent "bash-agent" prompt "hello"
+    when result.sure -> give "done"
+    else -> give "fallback"
+
+  stage fail
+    exec "while [ ! -f agent.pid ]; do sleep 0.01; done"
+    broken = 1 / 0
+    give broken
+
+fn main
+  say race()
+"#,
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg("run")
+        .arg("race.forge")
+        .current_dir(root)
+        .env_remove("FORGE_CONFIG")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_TRACE")
+        .output()
+        .expect("failed to execute forge binary");
+
+    let pid: i32 = fs::read_to_string(root.join("agent.pid"))
+        .unwrap_or_else(|e| {
+            panic!(
+                "agent pid file missing: {e}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .trim()
+        .parse()
+        .expect("agent pid is a number");
+    let _guard = KillOnDrop(pid);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gone = unsafe { libc::kill(pid, 0) };
+    assert_eq!(gone, -1, "agent process {pid} still exists");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH),
+        "agent process {pid} was not reaped"
+    );
+    let sessions_dir = default_session_dir(root);
+    let states: Vec<SessionState> = fs::read_dir(&sessions_dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        .map(|entry| serde_json::from_str(&fs::read_to_string(entry.path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(states[0].status, SessionStatus::Running, "{:?}", states[0]);
+}

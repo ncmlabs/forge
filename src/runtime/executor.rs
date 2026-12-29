@@ -353,6 +353,25 @@ pub async fn resume_default_sessions_if_present(
     Some(manager)
 }
 
+/// Stop live session processes before the process leaves through `exit` (#763).
+/// `process::exit` runs no destructors, so `kill_on_drop` never fires; stored
+/// state and worktrees stay as they were for a later resume.
+pub async fn stop_sessions_for_exit(manager: Option<SharedSessionManager>) {
+    if let Some(manager) = manager {
+        manager.stop_for_exit().await;
+    }
+}
+
+/// Stop live session processes and then leave through `exit` (#763).
+pub async fn stop_sessions_and_exit(
+    manager: Option<SharedSessionManager>,
+    exit: impl FnOnce(),
+) -> ! {
+    stop_sessions_for_exit(manager).await;
+    exit();
+    unreachable!("exit handler returned")
+}
+
 pub struct TaskExecutor {
     program: Program,
     providers: Arc<ProviderRegistry>,
@@ -925,6 +944,14 @@ impl TaskExecutor {
     /// Get a reference to the session manager.
     pub fn session_manager(&self) -> Option<&SharedSessionManager> {
         self.session_manager.as_ref()
+    }
+
+    /// The session manager holding this executor's sessions, including a
+    /// lazily created default manager (#763).
+    pub fn session_manager_for_exit(&self) -> Option<SharedSessionManager> {
+        self.session_manager
+            .clone()
+            .or_else(|| self.lazy_session_manager.get().cloned())
     }
 
     /// Attach a warden signal (used by agents) to sessions, lazily if the

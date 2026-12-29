@@ -2350,7 +2350,13 @@ async fn run_program(
             let env =
                 run_error_envelope(command, &fname, executor.outputs(), e.to_string(), &summary)
                     .with_warnings(warnings.clone());
-            out.done(&env);
+            forge::runtime::executor::stop_sessions_and_exit(
+                executor.session_manager_for_exit(),
+                || {
+                    out.done(&env);
+                },
+            )
+            .await;
         }
     }
 
@@ -2376,7 +2382,10 @@ async fn run_program(
     summary.report(out);
     let env = run_envelope(command, &fname, output, cached_result, &summary)
         .with_warnings(warnings.clone());
-    out.done(&env);
+    forge::runtime::executor::stop_sessions_and_exit(executor.session_manager_for_exit(), || {
+        out.done(&env);
+    })
+    .await;
 }
 
 async fn run_manifest(
@@ -2547,7 +2556,13 @@ async fn run_manifest(
             let env =
                 run_error_envelope(command, &fname, executor.outputs(), e.to_string(), &summary)
                     .with_warnings(warnings.clone());
-            out.done(&env);
+            forge::runtime::executor::stop_sessions_and_exit(
+                executor.session_manager_for_exit(),
+                || {
+                    out.done(&env);
+                },
+            )
+            .await;
         }
     }
 
@@ -2555,7 +2570,10 @@ async fn run_manifest(
     summary.report(out);
     let env = run_envelope(command, &fname, executor.outputs(), cached_result, &summary)
         .with_warnings(warnings.clone());
-    out.done(&env);
+    forge::runtime::executor::stop_sessions_and_exit(executor.session_manager_for_exit(), || {
+        out.done(&env);
+    })
+    .await;
 }
 
 struct BuildProgramOptions<'a> {
@@ -3150,6 +3168,7 @@ async fn serve_program(
     )
     .await;
 
+    let session_manager_for_exit = executor.session_manager_for_exit();
     let mut server =
         forge::runtime::http_server::ForgeServer::new(executor, config.server.as_ref())
             .with_event_bus(event_bus)
@@ -3206,6 +3225,7 @@ async fn serve_program(
     }
 
     let result = server.run().await;
+    forge::runtime::executor::stop_sessions_for_exit(session_manager_for_exit).await;
     drop(declared_stores);
     result
 }
@@ -3383,6 +3403,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         println!();
     }
 
+    forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
     println!("bye!");
     Ok(())
 }
@@ -3696,7 +3717,13 @@ async fn send_to_agent(
                 format!("dispatched {event} to {}", agent_decl.name.node),
             )
             .with_cost(cost_tracker.summary().total_cost_usd as f64);
-            out.done(&env);
+            forge::runtime::executor::stop_sessions_and_exit(
+                agent.session_manager_for_exit(),
+                || {
+                    out.done(&env);
+                },
+            )
+            .await;
         }
         Err(e) => {
             if !out.json {
@@ -3718,7 +3745,13 @@ async fn send_to_agent(
             // failed; the tracker holds whatever it spent.
             .with_cost(cost_tracker.summary().total_cost_usd as f64)
             .with_next_steps(vec![format!("forge agent-inspect {}", file.display())]);
-            out.done(&env);
+            forge::runtime::executor::stop_sessions_and_exit(
+                agent.session_manager_for_exit(),
+                || {
+                    out.done(&env);
+                },
+            )
+            .await;
         }
     }
 }
