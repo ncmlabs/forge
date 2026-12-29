@@ -3223,8 +3223,13 @@ impl TaskExecutor {
                                             embedding,
                                             std::collections::HashMap::new(),
                                         )
-                                        .map_err(|e| {
-                                            RuntimeError::FlowError(format!("data.embed: {e}"))
+                                        .map_err(|e| match e {
+                                            RuntimeError::FlowError(message) => {
+                                                RuntimeError::FlowError(format!(
+                                                    "data.embed: {message}"
+                                                ))
+                                            }
+                                            other => other,
                                         })?;
 
                                     return Ok(ConfidentValue::deterministic(Value::Text(id)));
