@@ -3323,7 +3323,7 @@ A stop is accepted once per session and the first reason wins:
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
-When a run ends through an exit (`forge run`, `forge trace`, a generated binary, success or error), it force-kills the session processes it started, including a handle that arrives from a driver still in `start`/`resume`; a session with an accepted stop records `cancelled`, while other stored state and worktrees stay as they were so a later run can resume a running session. Ctrl-C and SIGTERM do not do this yet (#643).
+When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills the session processes it started, including a handle that arrives from a driver still in `start`/`resume`; the stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
 
 ### AgentResult
 

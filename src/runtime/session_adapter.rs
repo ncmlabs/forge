@@ -635,6 +635,9 @@ async fn drain_output_readers(
     stop: watch::Sender<bool>,
 ) -> Result<(String, String), String> {
     let deadline = tokio::time::Instant::now() + READER_DRAIN_TIMEOUT;
+    let reading_failed = |err: tokio::task::JoinError| {
+        format!("adapter '{}': reading output failed: {}", adapter_name, err)
+    };
     let mut stdout_done = false;
     let mut stderr_done = false;
     let mut stdout = String::new();
@@ -643,15 +646,11 @@ async fn drain_output_readers(
         tokio::select! {
             res = &mut stdout_task, if !stdout_done => {
                 stdout_done = true;
-                stdout = res.map_err(|err| {
-                    format!("adapter '{}': reading output failed: {}", adapter_name, err)
-                })?;
+                stdout = res.map_err(reading_failed)?;
             }
             res = &mut stderr_task, if !stderr_done => {
                 stderr_done = true;
-                stderr = res.map_err(|err| {
-                    format!("adapter '{}': reading output failed: {}", adapter_name, err)
-                })?;
+                stderr = res.map_err(reading_failed)?;
             }
             _ = tokio::time::sleep_until(deadline) => break,
         }
@@ -659,14 +658,10 @@ async fn drain_output_readers(
     if !(stdout_done && stderr_done) {
         let _ = stop.send(true);
         if !stdout_done {
-            stdout = stdout_task.await.map_err(|err| {
-                format!("adapter '{}': reading output failed: {}", adapter_name, err)
-            })?;
+            stdout = stdout_task.await.map_err(reading_failed)?;
         }
         if !stderr_done {
-            stderr = stderr_task.await.map_err(|err| {
-                format!("adapter '{}': reading output failed: {}", adapter_name, err)
-            })?;
+            stderr = stderr_task.await.map_err(reading_failed)?;
         }
     }
     Ok((stdout, stderr))
@@ -1332,6 +1327,20 @@ cost_usd = "total_cost_usd"
     }
 
     #[cfg(unix)]
+    struct PidFileGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for PidFileGuard {
+        fn drop(&mut self) {
+            if let Ok(text) = std::fs::read_to_string(&self.0) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
     async fn with_timeout<F: std::future::Future>(label: &str, future: F) -> F::Output {
         tokio::time::timeout(PROCESS_TEST_TIMEOUT, future)
             .await
@@ -1706,6 +1715,7 @@ exit 0
     async fn large_prompt_does_not_block_start_and_force_kill_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
+        let _guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path),);
         let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
             "test-agent",
@@ -1721,7 +1731,6 @@ exit 0
         });
 
         let pid = wait_for_pid(&pid_path).await;
-        let _guard = KillOnDrop(pid);
         let handle = with_timeout("spawn_process", async {
             spawn_task.await.expect("spawn task panicked")
         })
@@ -1739,6 +1748,7 @@ exit 0
     async fn dropping_handle_while_writing_large_prompt_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
+        let _guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
         let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
             "test-agent",
@@ -1754,7 +1764,6 @@ exit 0
         });
 
         let pid = wait_for_pid(&pid_path).await;
-        let _guard = KillOnDrop(pid);
         let handle = with_timeout("spawn_process", async {
             spawn_task.await.expect("spawn task panicked")
         })
@@ -1774,6 +1783,7 @@ exit 0
 
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
+        let _guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
         let manager = SessionManager::new(default_session_dir(dir.path()));
         manager.register_driver(
@@ -1790,7 +1800,6 @@ exit 0
             async move { manager.spawn(config).await }
         });
         let pid = wait_for_pid(&pid_path).await;
-        let _guard = KillOnDrop(pid);
         let id = with_timeout("spawn", async {
             spawn_task.await.expect("spawn task panicked")
         })

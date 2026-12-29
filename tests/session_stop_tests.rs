@@ -2435,7 +2435,9 @@ async fn stop_for_exit_kills_live_sessions_and_keeps_state_running() {
 
     assert_eq!(controller.kill_count(), 1);
     assert_eq!(
-        manager.session_state(&id).unwrap().status,
+        serde_json::from_slice::<SessionState>(&fs::read(&state_path).unwrap())
+            .unwrap()
+            .status,
         SessionStatus::Running
     );
     assert_eq!(fs::read(&state_path).unwrap(), before);
@@ -2457,7 +2459,9 @@ async fn stop_for_exit_kills_live_sessions_and_keeps_state_running() {
     }
 
     assert_eq!(
-        manager.session_state(&id).unwrap().status,
+        serde_json::from_slice::<SessionState>(&fs::read(&state_path).unwrap())
+            .unwrap()
+            .status,
         SessionStatus::Running
     );
     assert_eq!(fs::read(&state_path).unwrap(), before);
@@ -2557,12 +2561,16 @@ async fn stop_for_exit_cancels_session_with_accepted_stop_and_keeps_other_runnin
 }
 
 #[cfg(unix)]
-struct KillOnDrop(i32);
+struct PidFileGuard(std::path::PathBuf);
 
 #[cfg(unix)]
-impl Drop for KillOnDrop {
+impl Drop for PidFileGuard {
     fn drop(&mut self) {
-        let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+        if let Ok(text) = fs::read_to_string(&self.0) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
     }
 }
 
@@ -2598,7 +2606,7 @@ async fn forge_run_stops_running_session_process_and_keeps_state_running() {
     else -> give "fallback"
 
   stage fail
-    exec "while [ ! -f agent.pid ]; do sleep 0.01; done"
+    exec "i=0; while [ ! -f agent.pid ] && [ $i -lt 500 ]; do i=$((i + 1)); sleep 0.01; done"
     broken = 1 / 0
     give broken
 
@@ -2608,18 +2616,23 @@ fn main
     )
     .unwrap();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+    let _guard = PidFileGuard(root.join("agent.pid"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"));
+    command
         .arg("run")
         .arg("race.forge")
         .current_dir(root)
+        .kill_on_drop(true)
         .env_remove("FORGE_CONFIG")
         .env_remove("FORGE_APP_CONFIG")
         .env_remove("FORGE_PROVIDER")
         .env_remove("FORGE_MOCK")
         .env_remove("FORGE_BUDGET")
         .env_remove("FORGE_OUTPUT")
-        .env_remove("FORGE_TRACE")
-        .output()
+        .env_remove("FORGE_TRACE");
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .expect("forge run timed out")
         .expect("failed to execute forge binary");
 
     let pid: i32 = fs::read_to_string(root.join("agent.pid"))
@@ -2633,7 +2646,6 @@ fn main
         .trim()
         .parse()
         .expect("agent pid is a number");
-    let _guard = KillOnDrop(pid);
 
     assert_eq!(
         output.status.code(),

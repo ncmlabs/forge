@@ -742,6 +742,7 @@ async fn dispatch(
             std::process::exit(1);
         }}
     }}
+    forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
     Ok(())
 }}
 

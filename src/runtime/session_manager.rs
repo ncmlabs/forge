@@ -486,8 +486,9 @@ struct SessionManagerInner {
     sessions: HashMap<SessionId, SessionEntry>,
     listeners: HashMap<ListenerId, SessionListener>,
     drivers: HashMap<String, Arc<dyn SessionDriver>>,
-    /// Set by `stop_for_exit` (#763): no new sessions, no further state,
-    /// file or trace changes, and late handles are killed on arrival.
+    /// Set by `stop_for_exit` (#763): new sessions are refused, entries are
+    /// removed so state and file writes stop, and late handles are killed.
+    /// Traces and events published after the stop are harmless.
     stopping_for_exit: bool,
 }
 
@@ -651,9 +652,10 @@ impl SessionManager {
     /// Stop live agent processes before the process exits (#763).
     ///
     /// From here on new sessions are refused, entries are gone so driver
-    /// events change neither state nor file nor trace, and a handle arriving
-    /// for a session still in `start`/`resume` is killed. Stored state and
-    /// worktrees stay so the session can be resumed later.
+    /// events change neither state nor file, and a handle arriving for a
+    /// session still in `start`/`resume` is killed. Stored state stays as it
+    /// was except that a session with an accepted stop records `cancelled`
+    /// unless its process could not be killed; worktrees stay.
     pub async fn stop_for_exit(&self) {
         let mut entries = {
             let mut inner = self.inner.lock().unwrap();
@@ -662,57 +664,50 @@ impl SessionManager {
         };
 
         let mut kills = tokio::task::JoinSet::new();
-        let mut kill_sessions: HashMap<tokio::task::Id, SessionId> = HashMap::new();
+        let mut failed_kills: HashSet<SessionId> = HashSet::new();
         for (session_id, entry) in entries.iter_mut() {
             if let Some(live) = entry.live.take() {
-                let result_id = session_id.clone();
-                let abort = kills.spawn(async move {
-                    let result = live.controller.force_kill().await;
-                    (result_id, result)
+                let session_id = session_id.clone();
+                failed_kills.insert(session_id.clone());
+                kills.spawn(async move {
+                    let result = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        live.controller.force_kill(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err("timed out after 5s".to_string()),
+                    };
+                    (session_id, result)
                 });
-                kill_sessions.insert(abort.id(), session_id.clone());
             }
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut failed_kills: HashSet<SessionId> = HashSet::new();
-        loop {
-            let next = match tokio::time::timeout_at(deadline, kills.join_next_with_id()).await {
-                Ok(next) => next,
-                Err(_) => {
-                    for session_id in kill_sessions.into_values() {
-                        eprintln!("session {}: force kill timed out after 5s", session_id);
-                        failed_kills.insert(session_id);
-                    }
-                    kills.abort_all();
-                    break;
-                }
-            };
-            let Some(joined) = next else { break };
+        while let Some(joined) = kills.join_next().await {
             match joined {
-                Ok((task_id, (session_id, result))) => {
-                    kill_sessions.remove(&task_id);
-                    if let Err(error) = result {
-                        eprintln!("session {}: force kill failed: {}", session_id, error);
-                        failed_kills.insert(session_id);
+                Ok((session_id, result)) => match result {
+                    Ok(()) => {
+                        failed_kills.remove(&session_id);
                     }
-                }
+                    Err(error) => {
+                        eprintln!("session {}: force kill failed: {}", session_id, error);
+                    }
+                },
                 Err(error) => {
-                    if let Some(session_id) = kill_sessions.remove(&error.id()) {
-                        eprintln!("session {}: force kill failed: {}", session_id, error);
-                        failed_kills.insert(session_id);
-                    }
+                    eprintln!("session force kill failed: {}", error);
                 }
             }
         }
 
+        let _inner = self.inner.lock().unwrap();
         for (session_id, mut entry) in entries {
             if entry.stop.is_some()
                 && !entry.state.status.is_terminal()
                 && !failed_kills.contains(&session_id)
             {
                 let (_, snapshot, _) = entry.finish_ending(Ending::Cancelled(None));
-                let _ = self.persist_state(&snapshot);
+                let _ = self.write_state(&snapshot);
             }
         }
     }
@@ -954,16 +949,12 @@ impl SessionManager {
     }
 
     pub fn session_state(&self, id: &str) -> Option<SessionState> {
-        let inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.sessions.get(id) {
-            return Some(entry.state.clone());
-        }
-        if !inner.stopping_for_exit {
-            return None;
-        }
-        drop(inner);
-        let contents = fs::read_to_string(self.state_path(id)).ok()?;
-        serde_json::from_str(&contents).ok()
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(id)
+            .map(|entry| entry.state.clone())
     }
 
     /// Whether any non-terminal session uses this working directory (#763).
@@ -2133,6 +2124,14 @@ impl SessionManager {
     }
 
     fn persist_state(&self, state: &SessionState) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap();
+        if inner.stopping_for_exit {
+            return Ok(());
+        }
+        self.write_state(state)
+    }
+
+    fn write_state(&self, state: &SessionState) -> Result<(), String> {
         fs::create_dir_all(&self.base_dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
         fs::write(self.state_path(&state.id), json).map_err(|e| e.to_string())
@@ -2894,5 +2893,36 @@ mod tests {
         assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
         assert_eq!(controller.kill_requests.load(Ordering::SeqCst), 0);
         assert_eq!(tokio::time::Instant::now(), start);
+    }
+
+    #[tokio::test]
+    async fn persist_after_stop_for_exit_does_not_overwrite_cancelled_state() {
+        let (_dir, manager) = temp_manager();
+        let controller = Arc::new(TestController::default());
+        let driver_controller = controller.clone();
+        manager.register_driver(
+            "fake",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(move || runtime_keepalive(driver_controller.clone())),
+                resume_factory: None,
+            }),
+        );
+        let mut config = SessionConfig::new("review", "fake");
+        config.cancel_timeout_secs = 30;
+        let id = manager.spawn(config).await.unwrap();
+        let snapshot_before_stop = manager.session_state(&id).unwrap();
+        manager.cancel(&id).unwrap();
+        manager.stop_for_exit().await;
+
+        let path = manager.state_path(&id);
+        let cancelled: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cancelled.status, SessionStatus::Cancelled);
+        assert_eq!(controller.kill_requests.load(Ordering::SeqCst), 1);
+
+        manager.persist_state(&snapshot_before_stop).unwrap();
+        let after: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after.status, SessionStatus::Cancelled);
     }
 }
