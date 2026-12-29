@@ -108,6 +108,11 @@ pub enum RuntimeError {
         seconds: u64,
     },
 
+    /// A supervised agent's own `if stuck` recovery failed or exceeded the
+    /// handler limit (#692). Classified as `Stuck`, never `Crash`.
+    #[error("agent '{agent}' stuck recovery failed: {detail}")]
+    StuckRecoveryFailed { agent: String, detail: String },
+
     // Control flow — not a real error, used to propagate `give` values
     #[error("give signal (internal)")]
     GiveSignal(ConfidentValue, Option<u16>, Option<String>),
