@@ -563,18 +563,15 @@ where
         } else {
             usize::MAX
         };
-        let filled = if stopped {
-            tokio::select! {
-                biased;
-                res = reader.fill_buf() => Some(res),
-                _ = std::future::ready(()) => None,
+        let stop_wait = async {
+            if !stopped {
+                let _ = stop.changed().await;
             }
-        } else {
-            tokio::select! {
-                biased;
-                res = reader.fill_buf() => Some(res),
-                _ = stop.changed() => None,
-            }
+        };
+        let filled = tokio::select! {
+            biased;
+            res = reader.fill_buf() => Some(res),
+            _ = stop_wait => None,
         };
         let Some(filled) = filled else {
             if stopped {
@@ -632,10 +629,11 @@ fn deliver_buffered_lines(
 }
 
 async fn drain_output_readers(
+    adapter_name: &str,
     mut stdout_task: JoinHandle<String>,
     mut stderr_task: JoinHandle<String>,
     stop: watch::Sender<bool>,
-) -> (String, String) {
+) -> Result<(String, String), String> {
     let deadline = tokio::time::Instant::now() + READER_DRAIN_TIMEOUT;
     let mut stdout_done = false;
     let mut stderr_done = false;
@@ -645,11 +643,15 @@ async fn drain_output_readers(
         tokio::select! {
             res = &mut stdout_task, if !stdout_done => {
                 stdout_done = true;
-                stdout = res.unwrap_or_default();
+                stdout = res.map_err(|err| {
+                    format!("adapter '{}': reading output failed: {}", adapter_name, err)
+                })?;
             }
             res = &mut stderr_task, if !stderr_done => {
                 stderr_done = true;
-                stderr = res.unwrap_or_default();
+                stderr = res.map_err(|err| {
+                    format!("adapter '{}': reading output failed: {}", adapter_name, err)
+                })?;
             }
             _ = tokio::time::sleep_until(deadline) => break,
         }
@@ -657,13 +659,17 @@ async fn drain_output_readers(
     if !(stdout_done && stderr_done) {
         let _ = stop.send(true);
         if !stdout_done {
-            stdout = stdout_task.await.unwrap_or_default();
+            stdout = stdout_task.await.map_err(|err| {
+                format!("adapter '{}': reading output failed: {}", adapter_name, err)
+            })?;
         }
         if !stderr_done {
-            stderr = stderr_task.await.unwrap_or_default();
+            stderr = stderr_task.await.map_err(|err| {
+                format!("adapter '{}': reading output failed: {}", adapter_name, err)
+            })?;
         }
     }
-    (stdout, stderr)
+    Ok((stdout, stderr))
 }
 
 fn spawn_reader(
@@ -691,7 +697,13 @@ fn spawn_reader(
         }
         let outcome = outcome_rx.borrow().clone();
         let (collected_stdout, collected_stderr) =
-            drain_output_readers(stdout_task, stderr_task, stop_tx).await;
+            match drain_output_readers(&adapter.name, stdout_task, stderr_task, stop_tx).await {
+                Ok(output) => output,
+                Err(error) => {
+                    let _ = tx.send(SessionDriverEvent::Failed { error });
+                    return;
+                }
+            };
 
         match parse_outcome(&adapter, &collected_stdout, &collected_stderr, outcome) {
             Ok((result, _external_id)) => {
@@ -1167,6 +1179,21 @@ mod tests {
         let adapter = generic_fallback_adapter("test");
         let err = parse_final(&adapter, "", "", Some(1)).unwrap_err();
         assert!(err.contains("exited with code 1"));
+    }
+
+    #[tokio::test]
+    async fn reader_panic_fails_output_drain() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let stdout_task: JoinHandle<String> = tokio::spawn(async { panic!("reader failed") });
+        let stderr_task = tokio::spawn(async { "stderr".to_string() });
+
+        let error = drain_output_readers("json-agent", stdout_task, stderr_task, stop_tx)
+            .await
+            .expect_err("a panicking reader must fail the drain");
+        assert!(
+            error.starts_with("adapter 'json-agent': reading output failed: "),
+            "{error}"
+        );
     }
 
     // ── Process control tests (#763) ─────────────────────────
