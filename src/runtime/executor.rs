@@ -362,16 +362,6 @@ pub async fn stop_sessions_for_exit(manager: Option<SharedSessionManager>) {
     }
 }
 
-/// Stop live session processes and then leave through `exit` (#763).
-pub async fn stop_sessions_and_exit(
-    manager: Option<SharedSessionManager>,
-    exit: impl FnOnce(),
-) -> ! {
-    stop_sessions_for_exit(manager).await;
-    exit();
-    unreachable!("exit handler returned")
-}
-
 pub struct TaskExecutor {
     program: Program,
     providers: Arc<ProviderRegistry>,

@@ -533,13 +533,8 @@ async fn main() -> anyhow::Result<()> {{
         }}
         Err(e) => {{
             eprintln!("runtime error: {{}}", e);
-            forge::runtime::executor::stop_sessions_and_exit(
-                executor.session_manager_for_exit(),
-                || {{
-                    std::process::exit(1);
-                }},
-            )
-            .await;
+            forge::runtime::executor::stop_sessions_for_exit(executor.session_manager_for_exit()).await;
+            std::process::exit(1);
         }}
     }}
 }}
@@ -738,23 +733,13 @@ async fn dispatch(
         // error-formatting path — the handler has already emitted any
         // user-facing message via `say`.
         Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
-            forge::runtime::executor::stop_sessions_and_exit(
-                agent.session_manager_for_exit(),
-                || {{
-                    std::process::exit(code);
-                }},
-            )
-            .await;
+            forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
+            std::process::exit(code);
         }}
         Err(e) => {{
             eprintln!("error: {{}}", e);
-            forge::runtime::executor::stop_sessions_and_exit(
-                agent.session_manager_for_exit(),
-                || {{
-                    std::process::exit(1);
-                }},
-            )
-            .await;
+            forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
+            std::process::exit(1);
         }}
     }}
     Ok(())

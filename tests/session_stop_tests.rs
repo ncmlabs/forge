@@ -2519,6 +2519,43 @@ async fn stop_for_exit_kills_handle_that_arrives_after_start_returns() {
     }
 }
 
+#[tokio::test]
+async fn stop_for_exit_cancels_session_with_accepted_stop_and_keeps_other_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub)));
+
+    let mut cancelled_config = SessionConfig::new("cancelled", "fake");
+    cancelled_config.cancel_timeout_secs = 30;
+    let cancelled_id = manager.spawn(cancelled_config).await.unwrap();
+    let running_id = manager
+        .spawn(SessionConfig::new("running", "fake"))
+        .await
+        .unwrap();
+    let sessions_dir = default_session_dir(temp.path());
+    let cancelled_path = sessions_dir.join(format!("{cancelled_id}.json"));
+    let running_path = sessions_dir.join(format!("{running_id}.json"));
+    let running_before = fs::read(&running_path).unwrap();
+
+    manager.cancel(&cancelled_id).unwrap();
+    wait_until(|| controller.cancel_count() == 1).await;
+    let cancelled_before: SessionState =
+        serde_json::from_str(&fs::read_to_string(&cancelled_path).unwrap()).unwrap();
+    assert_eq!(cancelled_before.status, SessionStatus::Running);
+
+    manager.stop_for_exit().await;
+
+    let cancelled_after: SessionState =
+        serde_json::from_str(&fs::read_to_string(&cancelled_path).unwrap()).unwrap();
+    assert_eq!(cancelled_after.status, SessionStatus::Cancelled);
+    assert_eq!(fs::read(&running_path).unwrap(), running_before);
+    let running_after: SessionState =
+        serde_json::from_str(&fs::read_to_string(&running_path).unwrap()).unwrap();
+    assert_eq!(running_after.status, SessionStatus::Running);
+}
+
 #[cfg(unix)]
 struct KillOnDrop(i32);
 
