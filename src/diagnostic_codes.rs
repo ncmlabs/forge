@@ -1372,16 +1372,28 @@ agent a
     },
     CodeInfo {
         code: "E135",
-        title: "wake correlate delivers nothing",
-        explain: r#"`mode: wake` must deliver an event: add `emit:` with a matching handler, or an `on <event>` handler on the agent.
+        title: "correlate delivers no handled event",
+        explain: r#"Every correlate block must deliver an event the agent handles, in both `mode: wake` and `mode: spawn`: either provide `emit: SomeEvent` with an `on SomeEvent` handler in the same agent, or handle the inbound event with `on <inbound event>`.
 
 Wrong:
+event SlackMention
+  thread_ts: Text
+
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
+  on start
+    say "ready"
 
 Right:
+event SlackMention
+  thread_ts: Text
+
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
   on SlackMention
@@ -1419,6 +1431,80 @@ Right:
 agent a
   correlate on SlackMention.thread_ts
     mode: wake"#,
+    },
+    CodeInfo {
+        code: "E138",
+        title: "correlate emits an unknown event",
+        explain: r#"The event named in a correlate block's `emit:` has no top-level `event` declaration.
+
+Wrong:
+event SlackMention
+  thread_ts: Text
+
+agent a
+  memory persistent
+    thread_ts: Text
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply
+  on start
+    say "ready"
+
+Right:
+event SlackMention
+  thread_ts: Text
+
+event SlackReply
+  thread_ts: Text
+
+agent a
+  memory persistent
+    thread_ts: Text
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply
+  on SlackReply
+    say "matched""#,
+    },
+    CodeInfo {
+        code: "E139",
+        title: "correlate emitted event field mismatch",
+        explain: r#"A correlated `emit:` event receives the inbound event's fields, so every field it declares must exist on the inbound event with the same type.
+
+Wrong:
+event SlackMention
+  thread_ts: Text
+
+event SlackReply
+  thread_ts: Text
+  channel: Text
+
+agent a
+  memory persistent
+    thread_ts: Text
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply
+  on SlackReply
+    say "matched"
+
+Right:
+event SlackMention
+  thread_ts: Text
+  channel: Text
+
+event SlackReply
+  thread_ts: Text
+  channel: Text
+
+agent a
+  memory persistent
+    thread_ts: Text
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply
+  on SlackReply
+    say "matched""#,
     },
     CodeInfo {
         code: "E140",
