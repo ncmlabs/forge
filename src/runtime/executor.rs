@@ -254,8 +254,8 @@ impl Drop for PublishGateGuard {
 
 tokio::task_local! {
     /// Gates of the wave whose stage is running in this task (#741). It also
-    /// covers work a stage starts inline in its own task; a detached agent
-    /// runs in a new task and inherits neither the gates nor this scope.
+    /// covers work a stage starts inline in its own task, such as a child of
+    /// an endpoint flow; a detached agent runs in a new task without this scope.
     static ACTIVE_PUBLISH_GATES: Vec<Arc<PublishGate>>;
 }
 
