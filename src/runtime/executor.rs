@@ -1055,6 +1055,7 @@ impl TaskExecutor {
             // persisted key rehydrates the owning specialist BEFORE publish so
             // the rehydrated session is subscribed when the event fans out.
             // Principle I: handlers never see empty state.
+            let mut wake_guard = None;
             if let (Some(driver), Some(lifecycle)) =
                 (&self.correlation_driver, &self.agent_lifecycle)
             {
@@ -1068,20 +1069,32 @@ impl TaskExecutor {
                                 &hit.target_alias,
                             );
                         }
-                        match lifecycle.rehydrate_or_spawn(&hit.target_alias).await {
-                            Ok(_) => {}
+                        match lifecycle
+                            .rehydrate_or_spawn_for_publish(&hit.target_alias)
+                            .await
+                        {
+                            Ok((_handle, guard)) => wake_guard = Some(guard),
                             Err(e) => {
+                                let message = e.to_string();
                                 if let Some(t) = &self.tracer {
                                     t.session_rehydrate_failed(
                                         &hit.target_alias,
                                         "correlation",
-                                        &e.to_string(),
+                                        &message,
                                     );
                                 }
                                 match e {
                                     crate::runtime::agent_lifecycle::AgentLifecycleError::Storage(
                                         err,
                                     ) => return Err(err),
+                                    crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(
+                                        _,
+                                    ) => {
+                                        return Err(RuntimeError::FlowError(format!(
+                                            "correlation wake for '{}' failed: {message}",
+                                            hit.target_alias
+                                        )));
+                                    }
                                     other => eprintln!(
                                         "correlation rehydrate failed for '{}': {other}",
                                         hit.target_alias
@@ -1108,7 +1121,10 @@ impl TaskExecutor {
             // the run is stopping or this executor's lifecycle has terminated —
             // a stop that begins after a correlation rehydrate must not publish
             // into a run that is being torn down.
-            let bus_guard = bus.read().await;
+            let bus_guard = match wake_guard {
+                Some(guard) => guard,
+                None => bus.clone().read_owned().await,
+            };
             // A recorded overflow is reported before the lifecycle-stopped
             // drop (#607): an endpoint after a failed system must not answer 200.
             if let Some(err) = bus_guard.overflow_error() {

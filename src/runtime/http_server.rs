@@ -1409,13 +1409,18 @@ async fn handle_wake_webhook(
     // 6. If `mode: wake`, rehydrate the target agent before publishing so the
     // rehydrated specialist is subscribed when the event fans out.
     let mut rehydrated = false;
+    let mut wake_guard = None;
     if matches!(registration.mode, crate::ast::ScheduleMode::Wake) {
         if let Some(ref lc) = state.agent_lifecycle {
-            match lc.rehydrate_or_spawn(&registration.agent).await {
-                Ok(handle) => {
+            match lc.rehydrate_or_spawn_for_publish(&registration.agent).await {
+                Ok((handle, guard)) => {
                     rehydrated = !handle.was_already_live;
+                    wake_guard = Some(guard);
                 }
-                Err(crate::runtime::agent_lifecycle::AgentLifecycleError::Terminated(_)) => {
+                Err(
+                    crate::runtime::agent_lifecycle::AgentLifecycleError::Terminated(_)
+                    | crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(_),
+                ) => {
                     return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
                 }
                 Err(e) => {
@@ -1475,7 +1480,10 @@ async fn handle_wake_webhook(
     };
 
     if let Some(ref bus) = state.event_bus {
-        let guard = bus.read().await;
+        let guard = match wake_guard {
+            Some(guard) => guard,
+            None => bus.clone().read_owned().await,
+        };
         if let Some(err) = guard.overflow_error() {
             return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
         }

@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use std::sync::Mutex;
 
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::runtime::agent::AgentContext;
@@ -122,6 +123,9 @@ pub struct InstanceRegistry {
     by_id: HashMap<Uuid, InstanceInfo>,
     by_name: HashMap<String, Vec<Uuid>>,
     by_alias: HashMap<String, Uuid>,
+    /// Version counter bumped on registry membership/status changes, so a
+    /// waiter can observe an ending instance leaving without polling.
+    changes: watch::Sender<u64>,
     /// Handles for agents spawned at runtime from inside an agent handler
     /// (fire-and-forget, issue #546). A system run must not end while any of
     /// these is still running, so the spawn site records the handle here.
@@ -148,15 +152,29 @@ impl Default for InstanceRegistry {
 
 impl InstanceRegistry {
     pub fn new() -> Self {
+        let (changes, _) = watch::channel(0);
         Self {
             by_id: HashMap::new(),
             by_name: HashMap::new(),
             by_alias: HashMap::new(),
+            changes,
             detached: Vec::new(),
             detached_finished: Vec::new(),
             detached_terminal_error: None,
             detached_closed: false,
         }
+    }
+
+    fn note_change(&self) {
+        self.changes.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+
+    /// Watch registry changes. Create the receiver before releasing the guard
+    /// used to observe an ending instance so no unregister can be missed.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// Record a fire-and-forget spawn (issue #546) so the run can wait for it.
@@ -342,6 +360,7 @@ impl InstanceRegistry {
         if let Some(a) = alias {
             self.by_alias.insert(a.to_string(), id);
         }
+        self.note_change();
         id
     }
 
@@ -358,6 +377,19 @@ impl InstanceRegistry {
                 if self.by_alias.get(alias) == Some(instance_id) {
                     self.by_alias.remove(alias);
                 }
+            }
+            self.note_change();
+        }
+    }
+
+    /// Mark an instance as ending before it closes its inbox (#768).
+    pub fn mark_stopping(&mut self, instance_id: &Uuid) {
+        if let Some(info) = self.by_id.get_mut(instance_id) {
+            if info.status != InstanceStatus::Stopping {
+                info.status = InstanceStatus::Stopping;
+                self.changes.send_modify(|version| {
+                    *version = version.wrapping_add(1);
+                });
             }
         }
     }

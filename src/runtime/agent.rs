@@ -452,6 +452,9 @@ pub struct AgentProcess {
     context: Arc<Mutex<AgentContext>>,
     executor: TaskExecutor,
     event_bus: Option<SharedEventBus>,
+    /// Registry holding this process's instance entry, used to mark it
+    /// `Stopping` before the inbox closes on shutdown (#768).
+    instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
     /// Identity this process owns from construction (#677).
     identity: AgentIdentity,
     /// Subscribe on the bus under the identity's instance id, so stopping one
@@ -505,6 +508,21 @@ pub struct AgentProcess {
 
 impl Drop for AgentProcess {
     fn drop(&mut self) {
+        // A run loop that ends without `shutdown()` (panic, abort, early
+        // error) still drops its receiver; trace queued events as dropped
+        // instead of losing them silently (#768).
+        if let Some(mut inbox) = self.event_inbox.take() {
+            inbox.close();
+            if let Some(t) = self.executor.tracer() {
+                while let Ok(payload) = inbox.try_recv() {
+                    t.event_delivery_failed(
+                        &payload.event_name,
+                        &self.decl.name.node,
+                        "agent ended",
+                    );
+                }
+            }
+        }
         self.cleanup_resources();
         if self.armed_for_run && !self.shutdown_traced {
             let reason = if std::thread::panicking() {
@@ -686,6 +704,7 @@ impl AgentProcess {
         let cmd_mgr = Arc::new(Mutex::new(
             crate::runtime::command_manager::CommandManager::new(),
         ));
+        let process_registry = instance_registry.clone();
         let mut executor = TaskExecutor::new(program, registry, tracer)
             .with_identity(identity.clone())
             .with_agent_context(context.clone())
@@ -714,6 +733,7 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
+            instance_registry: process_registry,
             identity,
             bus_token: false,
             event_inbox: None,
@@ -1636,10 +1656,40 @@ impl AgentProcess {
     /// handler, error, closed channel — goes through here, so no path forgets
     /// to publish pending emits and unsubscribe.
     async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
+        // Mark the instance stopping first so wake admission never hands it a
+        // wake and waits for its registry entry to leave instead (#768).
+        if let Some(registry) = self.instance_registry.clone() {
+            let mut registry_guard = registry.write().await;
+            registry_guard.mark_stopping(&self.identity.instance_id);
+        }
         self.drain_event_sink().await?;
-        self.event_inbox = None;
-        if let Some(bus) = self.event_bus.clone() {
-            bus.write().await.prune_closed();
+        // Close the inbox while holding the bus write guard, then prune: no
+        // publish can slip between the close and the prune (#768).
+        let mut closed_inbox = if let Some(bus) = self.event_bus.clone() {
+            let mut bus_guard = bus.write().await;
+            let inbox = self.event_inbox.take().map(|mut inbox| {
+                inbox.close();
+                inbox
+            });
+            bus_guard.prune_closed();
+            inbox
+        } else {
+            self.event_inbox.take().map(|mut inbox| {
+                inbox.close();
+                inbox
+            })
+        };
+        // Accepted events the agent never read are dropped, not lost silently.
+        if let Some(ref mut inbox) = closed_inbox {
+            if let Some(t) = self.executor.tracer() {
+                while let Ok(payload) = inbox.try_recv() {
+                    t.event_delivery_failed(
+                        &payload.event_name,
+                        &self.decl.name.node,
+                        "agent ended",
+                    );
+                }
+            }
         }
         if let Some(t) = self.executor.tracer() {
             self.shutdown_traced = true;

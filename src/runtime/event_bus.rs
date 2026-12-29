@@ -247,6 +247,25 @@ impl EventBus {
         });
     }
 
+    /// Whether `instance_id` can still accept a publish: true when it has no
+    /// subscriptions at all (a live agent that subscribes to nothing keeps
+    /// today's "nothing delivered" result) or holds at least one open sender;
+    /// false when every subscription it still has is closed (a dropped task).
+    pub fn instance_accepts_events(&self, instance_id: Uuid) -> bool {
+        let mut found = false;
+        for subs in self.subscribers.values() {
+            for sub in subs {
+                if sub.instance_id == Some(instance_id) {
+                    found = true;
+                    if !sub.sender.is_closed() {
+                        return true;
+                    }
+                }
+            }
+        }
+        !found
+    }
+
     /// Forget subscribers whose receiver is gone: a retired agent (#576) or an
     /// aborted run loop. Without this the bus keeps `try_send`ing into dead
     /// channels and traces `subscriber disconnected` on every publish.
