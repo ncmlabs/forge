@@ -107,6 +107,12 @@ struct EmptyEmbeddingProvider {
     cost_usd: f32,
 }
 
+struct SignallingEmbeddingProvider {
+    calls: Arc<AtomicUsize>,
+    returned: Arc<tokio::sync::Notify>,
+    cost_usd: f32,
+}
+
 struct BudgetTextFailingProvider {
     calls: Arc<AtomicUsize>,
 }
@@ -222,6 +228,28 @@ impl EmbeddingProvider for EmptyEmbeddingProvider {
         Ok(EmbeddingResponse {
             embeddings: vec![],
             model_used: "empty-embed-model".to_string(),
+            tokens_used: 10,
+            cost_usd: self.cost_usd,
+        })
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for SignallingEmbeddingProvider {
+    fn name(&self) -> &str {
+        "signalling-embed"
+    }
+
+    fn embedding_dimensions(&self) -> usize {
+        4
+    }
+
+    async fn embed(&self, _request: EmbeddingRequest) -> Result<EmbeddingResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.returned.notify_one();
+        Ok(EmbeddingResponse {
+            embeddings: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            model_used: "signalling-embed-model".to_string(),
             tokens_used: 10,
             cost_usd: self.cost_usd,
         })
@@ -1138,6 +1166,227 @@ fn main
         llm_pos < budget_pos,
         "response trace must precede budget_exceeded: {log:?}"
     );
+}
+
+#[tokio::test]
+async fn cancelled_search_after_provider_return_is_accounted_once() {
+    let program = parse_program(
+        r#"
+use
+  data.search
+
+fn main
+  results = data.search("query", 1)
+  say "done"
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let returned = Arc::new(tokio::sync::Notify::new());
+    let embed_provider: forge::llm::BoxedEmbeddingProvider =
+        Arc::new(SignallingEmbeddingProvider {
+            calls: calls.clone(),
+            returned: returned.clone(),
+            cost_usd: 0.01,
+        });
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(embed_provider, vector_index.clone())
+        .with_stdout_echo(false);
+
+    let lock = vector_index.lock().await;
+    let handle = tokio::spawn(async move { executor.run().await });
+    returned.notified().await;
+    handle.abort();
+    assert!(handle.await.is_err(), "the search task must be cancelled");
+    drop(lock);
+
+    let log = tracer.captured_log();
+    let responses: Vec<_> = log
+        .iter()
+        .filter(|(name, data)| name == "llm_response" && data["operation"] == "search")
+        .collect();
+    assert_eq!(
+        responses.len(),
+        1,
+        "cancelled search must be traced exactly once: {log:?}"
+    );
+    assert_eq!(responses[0].1["confidence"].as_f64().unwrap(), 0.0);
+    assert_eq!(responses[0].1["tokens_in"].as_u64().unwrap(), 10);
+    assert!((responses[0].1["cost_usd"].as_f64().unwrap() - 0.01).abs() < 1e-6);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let summary = tracker.summary();
+    assert!((summary.total_cost_usd - 0.01).abs() < 1e-6);
+    assert_eq!(summary.total_tokens_in, 10);
+    assert_eq!(summary.total_tokens_out, 0);
+}
+
+#[tokio::test]
+async fn cancelled_search_crossing_budget_is_traced_once_and_exhausts_the_run() {
+    let program = parse_program(
+        r#"
+use
+  data.search
+
+fn main
+  results = data.search("query", 1)
+  say "done"
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let returned = Arc::new(tokio::sync::Notify::new());
+    let embed_provider: forge::llm::BoxedEmbeddingProvider =
+        Arc::new(SignallingEmbeddingProvider {
+            calls: calls.clone(),
+            returned: returned.clone(),
+            cost_usd: 0.01,
+        });
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(embed_provider, vector_index.clone())
+        .with_stdout_echo(false);
+
+    let lock = vector_index.lock().await;
+    let handle = tokio::spawn(async move { executor.run().await });
+    returned.notified().await;
+    handle.abort();
+    assert!(handle.await.is_err(), "the search task must be cancelled");
+    drop(lock);
+
+    let log = tracer.captured_log();
+    assert_eq!(
+        log.iter()
+            .filter(|(name, data)| name == "llm_response" && data["operation"] == "search")
+            .count(),
+        1,
+        "cancelled crossing search must be traced exactly once: {log:?}"
+    );
+    let llm_pos = log
+        .iter()
+        .position(|(name, data)| name == "llm_response" && data["operation"] == "search")
+        .expect("search response trace");
+    let budget_pos = log
+        .iter()
+        .position(|(name, _)| name == "budget_exceeded")
+        .expect("budget trace");
+    assert!(
+        llm_pos < budget_pos,
+        "response trace must precede budget_exceeded: {log:?}"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|(name, _)| name == "budget_exceeded")
+            .count(),
+        1,
+        "one budget_exceeded event"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let summary = tracker.summary();
+    assert!((summary.total_cost_usd - 0.01).abs() < 1e-6);
+    assert_eq!(summary.total_tokens_in, 10);
+    assert!(tracker.is_exhausted());
+
+    let later_calls = Arc::new(AtomicUsize::new(0));
+    let later_provider: forge::llm::BoxedEmbeddingProvider = Arc::new(PricedEmbeddingProvider {
+        calls: later_calls.clone(),
+        cost_usd: 0.01,
+    });
+    let later_vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
+    let later_executor = TaskExecutor::new(
+        parse_program(
+            r#"
+use
+  data.embed
+
+fn main
+  id = data.embed("hello")
+  say id
+"#,
+        ),
+        priced_providers("unused").0,
+        None,
+    )
+    .with_cost_tracker(tracker.clone())
+    .with_embeddings(later_provider, later_vector_index)
+    .with_stdout_echo(false);
+    let err = later_executor
+        .run()
+        .await
+        .expect_err("a later paid call must be refused after the crossing");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        later_calls.load(Ordering::SeqCst),
+        0,
+        "the refused call must not reach the provider"
+    );
+    let summary = tracker.summary();
+    assert!((summary.total_cost_usd - 0.01).abs() < 1e-6);
+    assert_eq!(summary.total_tokens_in, 10);
+}
+
+#[tokio::test]
+async fn normal_search_settles_usage_once() {
+    let program = parse_program(
+        r#"
+use
+  data.search
+
+fn main
+  results = data.search("query", 1)
+  say "done"
+"#,
+    );
+    let (providers, _) = priced_providers("unused");
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let returned = Arc::new(tokio::sync::Notify::new());
+    let embed_provider: forge::llm::BoxedEmbeddingProvider =
+        Arc::new(SignallingEmbeddingProvider {
+            calls: calls.clone(),
+            returned,
+            cost_usd: 0.01,
+        });
+    let mut index = VectorIndex::new(4, None).unwrap();
+    index
+        .insert("doc-1", "content", vec![1.0, 0.0, 0.0, 0.0], HashMap::new())
+        .unwrap();
+    let vector_index = Arc::new(tokio::sync::Mutex::new(index));
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_cost_tracker(tracker.clone())
+        .with_embeddings(embed_provider, vector_index)
+        .with_stdout_echo(false);
+
+    executor.run().await.expect("search succeeds");
+    let log = tracer.captured_log();
+    let responses: Vec<_> = log
+        .iter()
+        .filter(|(name, data)| name == "llm_response" && data["operation"] == "search")
+        .collect();
+    assert_eq!(
+        responses.len(),
+        1,
+        "normal search must trace exactly one response: {log:?}"
+    );
+    assert!(
+        (responses[0].1["confidence"].as_f64().unwrap() - 1.0).abs() < 1e-4,
+        "confidence must be the best score"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let summary = tracker.summary();
+    assert!((summary.total_cost_usd - 0.01).abs() < 1e-6);
+    assert_eq!(summary.total_tokens_in, 10);
+    assert_eq!(summary.total_tokens_out, 0);
 }
 
 // ── Wake-created agent shares the run's tracker (decision 17) ───────────────
