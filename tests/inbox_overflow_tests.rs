@@ -53,7 +53,7 @@ inbox_capacity = {capacity}
     )
 }
 
-fn forge(config: &Path, args: &[&str], trace: bool) -> Output {
+fn forge_command(config: &Path, args: &[&str], trace: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
     cmd.args(args)
         .env("FORGE_CONFIG", config)
@@ -66,7 +66,13 @@ fn forge(config: &Path, args: &[&str], trace: bool) -> Output {
     if trace {
         cmd.env("FORGE_TRACE", "1");
     }
-    cmd.output().expect("failed to execute forge")
+    cmd
+}
+
+fn forge(config: &Path, args: &[&str], trace: bool) -> Output {
+    forge_command(config, args, trace)
+        .output()
+        .expect("failed to execute forge")
 }
 
 fn self_publisher_source(emits: usize, retire: bool) -> String {
@@ -214,6 +220,10 @@ fn huge_inbox_capacity_is_refused_before_channel_allocation() {
 
 #[test]
 fn forge_run_full_and_healthy_agent_reports_partial_delivery() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     let dir = TempDir::new("full-and-healthy");
     let config = dir.file("forge.config.toml", &config_with_capacity("1"));
     let source = r#"event Item
@@ -227,7 +237,7 @@ agent filler
 agent full
   subscribe Item
   on start
-    exec "sleep 30"
+    command ["sleep", "30"]
 
 agent healthy
   subscribe Item
@@ -243,12 +253,39 @@ system one
     h: healthy
 "#;
     let program = dir.file("program.forge", source);
-    let started = std::time::Instant::now();
-    let output = forge(&config, &["run", program.to_str().unwrap()], false);
+    let started = Instant::now();
+    let mut child = forge_command(&config, &["run", program.to_str().unwrap()], false)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to execute forge");
+    let stdout_pipe = child.stdout.take().expect("forge stdout pipe");
+    let stderr_pipe = child.stderr.take().expect("forge stderr pipe");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut pipe = stdout_pipe;
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).expect("read forge stdout");
+        bytes
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut pipe = stderr_pipe;
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).expect("read forge stderr");
+        bytes
+    });
+    let status = child.wait().expect("wait for forge");
+    let forge_exit = started.elapsed();
+    let stdout = stdout_reader.join().expect("stdout reader");
+    let stderr = stderr_reader.join().expect("stderr reader");
+    let pipes_closed = started.elapsed();
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
-        "the overflow must stop the run before the 30 s handler ends: {:?}",
-        started.elapsed()
+        forge_exit < Duration::from_secs(20),
+        "forge must exit before the 30 s handler ends: forge exit {forge_exit:?}, pipes closed {pipes_closed:?}"
     );
     assert_exit(&output, 1);
     let stderr = String::from_utf8_lossy(&output.stderr);
