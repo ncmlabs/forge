@@ -3,7 +3,6 @@
 // calls LLM providers. See issue #9.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
@@ -208,25 +207,19 @@ const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 /// of every wave that encloses it. The lock orders a publish that has begun
 /// with the close, so a close waits for it and nothing publishes after.
 struct PublishGate {
-    closed: AtomicBool,
-    lock: Mutex<()>,
+    closed: Mutex<bool>,
 }
 
 impl PublishGate {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            closed: AtomicBool::new(false),
-            lock: Mutex::new(()),
+            closed: Mutex::new(false),
         })
     }
 
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
-    }
-
-    fn lock_open(&self) -> Result<std::sync::MutexGuard<'_, ()>, RuntimeError> {
-        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_closed() {
+    fn lock_open(&self) -> Result<std::sync::MutexGuard<'_, bool>, RuntimeError> {
+        let guard = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
             return Err(RuntimeError::FlowError(
                 "publish refused: the flow stage has ended".to_string(),
             ));
@@ -235,8 +228,7 @@ impl PublishGate {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
     }
 }
 
@@ -5812,7 +5804,7 @@ fn main
             .recv_timeout(std::time::Duration::from_secs(1))
             .expect("the close must finish after the publish");
         closer.join().expect("closer thread");
-        assert!(gate.is_closed());
+        assert!(gate.lock_open().is_err(), "the gate must be closed");
     }
 
     /// An emit behind a closed gate ends with an error, records no overflow and
