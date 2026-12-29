@@ -10,7 +10,9 @@ use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::http_server::ForgeServer;
-use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+use forge::runtime::instance_registry::{
+    InstanceRegistry, SharedInstanceRegistry, SharedProcessState,
+};
 use forge::runtime::memory::AgentMemory;
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::system::TopologySnapshot;
@@ -123,6 +125,43 @@ async fn inspect_agents_with_populated_registry() {
         assert!(agent.get("uptime_ms").is_some());
         assert_eq!(agent["status"], "running");
     }
+}
+
+#[tokio::test]
+async fn inspect_agents_reports_ended_status() {
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let process_state = SharedProcessState::running();
+    let id = {
+        let mut guard = registry.write().await;
+        guard.register_with_id_with_worktree_and_state(
+            uuid::Uuid::new_v4(),
+            "ended_agent",
+            Some("ended_alias"),
+            None,
+            process_state.clone(),
+        )
+    };
+    process_state.mark_ended();
+
+    let base = spawn_inspect_server(Some(registry), None, None, None, None).await;
+    let resp = reqwest::get(format!("{base}/__forge/inspect/agents"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
+    let agent = body
+        .iter()
+        .find(|agent| agent["id"] == id.to_string())
+        .expect("ended agent in list");
+    assert_eq!(agent["status"], "ended");
+
+    let resp = reqwest::get(format!("{base}/__forge/inspect/agents/{id}"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let detail: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(detail["status"], "ended");
 }
 
 // ── /inspect/agents/:id ────────────────────────────────────────
