@@ -208,8 +208,13 @@ fn split_frontmatter(content: &str) -> Result<(SkillFrontmatter, String), String
 }
 
 fn parse_frontmatter(yaml: &str) -> Result<SkillFrontmatter, String> {
-    let frontmatter: SkillFrontmatter =
-        serde_saphyr::from_str(yaml).map_err(|e| format!("invalid SKILL.md frontmatter: {e}"))?;
+    let options = serde_saphyr::options! { null_as_string: true };
+    let frontmatter: Option<SkillFrontmatter> =
+        serde_saphyr::from_str_with_options(yaml, options)
+            .map_err(|e| format!("invalid SKILL.md frontmatter: {e}"))?;
+    let Some(frontmatter) = frontmatter else {
+        return Err("SKILL.md frontmatter must have a 'name' field".to_string());
+    };
     if frontmatter.name.trim().is_empty() {
         return Err("SKILL.md frontmatter must have a 'name' field".to_string());
     }
@@ -565,11 +570,39 @@ Body.
 
     #[test]
     fn reject_empty_frontmatter_with_prefix() {
-        let err = split_frontmatter("---\n---\nBody.\n").unwrap_err();
-        assert!(
-            err.starts_with("invalid SKILL.md frontmatter: "),
-            "unexpected error: {err}"
-        );
+        for content in ["---\n---\nBody.\n", "---\n# only a comment\n---\nBody.\n"] {
+            let err = split_frontmatter(content).unwrap_err();
+            assert_eq!(
+                err, "SKILL.md frontmatter must have a 'name' field",
+                "unexpected error for {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_empty_name_value() {
+        let err = split_frontmatter("---\nname:\n---\nBody.\n").unwrap_err();
+        assert_eq!(err, "SKILL.md frontmatter must have a 'name' field");
+    }
+
+    #[test]
+    fn parse_null_like_names_as_text() {
+        for (yaml, expected) in [("name: ~", "~"), ("name: null", "null")] {
+            let (fm, _) = split_frontmatter(&format!("---\n{yaml}\n---\nBody.\n")).unwrap();
+            assert_eq!(fm.name, expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn parse_valueless_optional_fields_as_unset() {
+        let content =
+            "---\nname: demo\ndescription:\ntimeout:\nallowed-tools:\ncapabilities:\n---\nBody.\n";
+        let (fm, _) = split_frontmatter(content).unwrap();
+        assert_eq!(fm.name, "demo");
+        assert!(fm.description.is_none());
+        assert_eq!(fm.timeout, None);
+        assert!(fm.allowed_tools.is_empty());
+        assert!(fm.capabilities.is_none());
     }
 
     #[test]
