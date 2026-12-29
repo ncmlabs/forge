@@ -534,7 +534,7 @@ impl SystemRuntime {
 
         // Enforce max_agents limit
         if let Some(max) = self.max_agents {
-            let current_count = self.instance_registry.read().await.len();
+            let current_count = self.instance_registry.read().await.active_count();
             if current_count >= max {
                 return Err(RuntimeError::Unsupported(format!(
                     "system '{}': max_agents limit ({}) reached",
