@@ -29,6 +29,13 @@ pub enum CheckError {
         span_start: usize,
         span_end: usize,
     },
+    /// side-effecting statement inside a pure function
+    PurePerformsSideEffect {
+        name: String,
+        statement: &'static str,
+        span_start: usize,
+        span_end: usize,
+    },
     /// call to a task from a pure function
     PureCallsTask {
         name: String,
@@ -81,6 +88,22 @@ impl CheckError {
                 "`escalate` is a side effect, not allowed in pure functions",
             )
             .with_help("move escalation logic to a `task` instead"),
+            CheckError::PurePerformsSideEffect {
+                name,
+                statement,
+                span_start,
+                span_end,
+            } => Diagnostic::error(
+                "E034",
+                file,
+                format!("pure function `{}` cannot use `{}`", name, statement),
+                *span_start..*span_end,
+                format!(
+                    "`{}` is a side effect, not allowed in pure functions",
+                    statement
+                ),
+            )
+            .with_help("move side effects to a `task` instead"),
             CheckError::PureCallsTask {
                 name,
                 callee,
@@ -197,11 +220,38 @@ fn check_pure_stmt(
         Stmt::Forward(a, b) => {
             check_pure_expr(fn_name, a, task_names, errors);
             check_pure_expr(fn_name, b, task_names, errors);
+            side_effect(fn_name, "forward", stmt, errors);
         }
         Stmt::Emit(_, args) => {
             for arg in args {
                 check_pure_expr(fn_name, &arg.node.value, task_names, errors);
             }
+            side_effect(fn_name, "emit", stmt, errors);
+        }
+        Stmt::MemoryUpdate(_, index, value) => {
+            if let Some(index) = index {
+                check_pure_expr(fn_name, index, task_names, errors);
+            }
+            check_pure_expr(fn_name, value, task_names, errors);
+            side_effect(fn_name, "memory update", stmt, errors);
+        }
+        Stmt::TransitionTo(_) => {
+            side_effect(fn_name, "transition", stmt, errors);
+        }
+        Stmt::StartTimer { context, .. } => {
+            if let Some(context) = context {
+                check_pure_expr(fn_name, context, task_names, errors);
+            }
+            side_effect(fn_name, "start timer", stmt, errors);
+        }
+        Stmt::CancelTimer { context, .. } => {
+            if let Some(context) = context {
+                check_pure_expr(fn_name, context, task_names, errors);
+            }
+            side_effect(fn_name, "cancel timer", stmt, errors);
+        }
+        Stmt::ResetTimer(_) => {
+            side_effect(fn_name, "reset timer", stmt, errors);
         }
         Stmt::Learn(..) => {
             errors.push(CheckError::PureUsesLlm {
@@ -219,8 +269,30 @@ fn check_pure_stmt(
                 span_end: stmt.span.end,
             });
         }
-        _ => {}
+        Stmt::Retire(retire) => {
+            if let Some(target) = &retire.target {
+                check_pure_expr(fn_name, target, task_names, errors);
+            }
+            if let Some(export) = &retire.knowledge_export {
+                check_pure_expr(fn_name, export, task_names, errors);
+            }
+            side_effect(fn_name, "retire", stmt, errors);
+        }
     }
+}
+
+fn side_effect(
+    fn_name: &str,
+    statement: &'static str,
+    stmt: &Spanned<Stmt>,
+    errors: &mut Vec<CheckError>,
+) {
+    errors.push(CheckError::PurePerformsSideEffect {
+        name: fn_name.to_string(),
+        statement,
+        span_start: stmt.span.start,
+        span_end: stmt.span.end,
+    });
 }
 
 fn check_pure_expr(
