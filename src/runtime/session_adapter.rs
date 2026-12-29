@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -420,74 +420,49 @@ pub struct ProcessController {
 
 impl ProcessController {
     pub fn new(child: Child) -> Self {
-        let (controller, _pid) = Self::spawn_owned(child);
-        controller
-    }
-
-    fn spawn_owned(child: Child) -> (Self, oneshot::Receiver<Option<u32>>) {
         let (requests, requests_rx) = mpsc::unbounded_channel();
         let (outcome_tx, outcome_rx) = watch::channel(None);
-        let (pid_tx, pid_rx) = oneshot::channel();
-        tokio::spawn(run_process_owner(child, requests_rx, outcome_tx, pid_tx));
-        (
-            Self {
-                requests,
-                outcome: outcome_rx,
-            },
-            pid_rx,
-        )
+        tokio::spawn(run_process_owner(child, requests_rx, outcome_tx));
+        Self {
+            requests,
+            outcome: outcome_rx,
+        }
     }
 
-    fn send_request(&self, request: ControlRequest) -> Result<(), String> {
-        self.requests
-            .send(request)
-            .map_err(|_| "process owner is gone".to_string())
+    async fn request(
+        &self,
+        make_request: impl FnOnce(oneshot::Sender<Result<(), String>>) -> ControlRequest,
+        on_outcome: impl Fn(ProcessOutcome) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(outcome) = self.outcome.borrow().clone() {
+            return on_outcome(outcome);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let sent = self.requests.send(make_request(reply_tx)).is_ok();
+        let reply = if sent { reply_rx.await.ok() } else { None };
+        match reply {
+            Some(result) => result,
+            None => match self.outcome.borrow().clone() {
+                Some(outcome) => on_outcome(outcome),
+                None => Err("process owner is gone".to_string()),
+            },
+        }
     }
 }
 
 #[async_trait]
 impl SessionController for ProcessController {
     async fn request_cancel(&self) -> Result<(), String> {
-        if self.outcome.borrow().is_some() {
-            return Ok(());
-        }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .send_request(ControlRequest::Cancel { reply: reply_tx })
-            .is_err()
-        {
-            return if self.outcome.borrow().is_some() {
-                Ok(())
-            } else {
-                Err("process owner is gone".to_string())
-            };
-        }
-        reply_rx
+        self.request(|reply| ControlRequest::Cancel { reply }, |_| Ok(()))
             .await
-            .map_err(|_| "process owner is gone".to_string())?
     }
 
     async fn force_kill(&self) -> Result<(), String> {
-        if let Some(outcome) = self.outcome.borrow().clone() {
-            return outcome.map(|_| ());
-        }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .send_request(ControlRequest::Kill { reply: reply_tx })
-            .is_err()
-        {
-            return match self.outcome.borrow().clone() {
-                Some(outcome) => outcome.map(|_| ()),
-                None => Err("process owner is gone".to_string()),
-            };
-        }
-        match reply_rx.await {
-            Ok(result) => result,
-            Err(_) => match self.outcome.borrow().clone() {
-                Some(outcome) => outcome.map(|_| ()),
-                None => Err("process owner is gone".to_string()),
-            },
-        }
+        self.request(
+            |reply| ControlRequest::Kill { reply },
+            |outcome| outcome.map(|_| ()),
+        )
+        .await
     }
 }
 
@@ -497,9 +472,7 @@ async fn run_process_owner(
     mut child: Child,
     mut requests: mpsc::UnboundedReceiver<ControlRequest>,
     outcome_tx: watch::Sender<Option<ProcessOutcome>>,
-    pid_tx: oneshot::Sender<Option<u32>>,
 ) {
-    let _ = pid_tx.send(child.id());
     let mut outcome: Option<ProcessOutcome> = None;
 
     while outcome.is_none() {
@@ -536,23 +509,6 @@ async fn run_process_owner(
             }
         }
     }
-
-    // The exit has been published; keep answering control requests until the
-    // controller is dropped, so late or concurrent callers see the same exit.
-    while let Some(request) = requests.recv().await {
-        match request {
-            ControlRequest::Cancel { reply } => {
-                let _ = reply.send(Ok(()));
-            }
-            ControlRequest::Kill { reply } => {
-                let result = match outcome.as_ref() {
-                    Some(status) => status.clone().map(|_| ()),
-                    None => Err("process owner is gone".to_string()),
-                };
-                let _ = reply.send(result);
-            }
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -575,112 +531,48 @@ fn send_sigint(_child: &Child) -> Result<(), String> {
     Ok(())
 }
 
-fn emit_stdout_line(
-    line: &str,
-    adapter: &AdapterConfig,
-    tx: &mpsc::UnboundedSender<SessionDriverEvent>,
-    collected: &mut String,
-) {
-    collected.push_str(line);
-    collected.push('\n');
-    if let Some(event) = parse_line(adapter, line) {
-        let _ = tx.send(event);
-    }
-}
-
-fn emit_stdout_bytes(
-    bytes: &[u8],
-    adapter: &AdapterConfig,
-    tx: &mpsc::UnboundedSender<SessionDriverEvent>,
-    collected: &mut String,
-) {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    let mut rest = text;
-    while let Some(pos) = rest.find('\n') {
-        let line = &rest[..pos];
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        emit_stdout_line(line, adapter, tx, collected);
+fn deliver_lines(bytes: &[u8], on_line: &mut impl FnMut(&str)) {
+    let mut rest = bytes;
+    while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+        let mut line = &rest[..pos];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        on_line(&String::from_utf8_lossy(line));
         rest = &rest[pos + 1..];
     }
     if !rest.is_empty() {
-        emit_stdout_line(rest, adapter, tx, collected);
+        on_line(&String::from_utf8_lossy(rest));
     }
 }
 
-async fn read_stdout(
-    stream: ChildStdout,
-    adapter: AdapterConfig,
-    tx: mpsc::UnboundedSender<SessionDriverEvent>,
+async fn read_stream<R>(
+    stream: R,
     mut stop: watch::Receiver<bool>,
-) -> String {
-    let mut reader = BufReader::new(stream);
-    let mut collected = String::new();
-    let mut buf = Vec::new();
-    loop {
-        let result = tokio::select! {
-            _ = stop.changed() => None,
-            res = reader.read_until(b'\n', &mut buf) => Some(res),
-        };
-        match result {
-            None => {
-                buf.extend_from_slice(reader.buffer());
-                emit_stdout_bytes(&buf, &adapter, &tx, &mut collected);
-                break;
-            }
-            Some(Ok(0)) => {
-                emit_stdout_bytes(&buf, &adapter, &tx, &mut collected);
-                break;
-            }
-            Some(Ok(_)) => {
-                let mut end = buf.len();
-                if end > 0 && buf[end - 1] == b'\n' {
-                    end -= 1;
-                    if end > 0 && buf[end - 1] == b'\r' {
-                        end -= 1;
-                    }
-                }
-                let Ok(line) = std::str::from_utf8(&buf[..end]) else {
-                    break;
-                };
-                emit_stdout_line(line, &adapter, &tx, &mut collected);
-                buf.clear();
-            }
-            Some(Err(_)) => {
-                emit_stdout_bytes(&buf, &adapter, &tx, &mut collected);
-                break;
-            }
-        }
-    }
-    collected
-}
-
-async fn read_stderr(stream: ChildStderr, mut stop: watch::Receiver<bool>) -> String {
+    mut on_line: impl FnMut(&str),
+) -> String
+where
+    R: AsyncRead + Unpin,
+{
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
     let mut buf = Vec::new();
     loop {
         let result = tokio::select! {
-            _ = stop.changed() => None,
+            biased;
             res = reader.read_until(b'\n', &mut buf) => Some(res),
+            _ = stop.changed() => None,
         };
         match result {
-            None => {
+            Some(Ok(n)) if n > 0 => {
                 bytes.extend_from_slice(&buf);
-                bytes.extend_from_slice(reader.buffer());
-                break;
-            }
-            Some(Ok(0)) => {
-                bytes.extend_from_slice(&buf);
-                break;
-            }
-            Some(Ok(_)) => {
-                bytes.extend_from_slice(&buf);
+                deliver_lines(&buf, &mut on_line);
                 buf.clear();
             }
-            Some(Err(_)) => {
+            _ => {
+                buf.extend_from_slice(reader.buffer());
                 bytes.extend_from_slice(&buf);
+                deliver_lines(&buf, &mut on_line);
                 break;
             }
         }
@@ -732,13 +624,14 @@ fn spawn_reader(
 ) {
     tokio::spawn(async move {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let stdout_task = tokio::spawn(read_stdout(
-            stdout,
-            adapter.clone(),
-            tx.clone(),
-            stop_rx.clone(),
-        ));
-        let stderr_task = tokio::spawn(read_stderr(stderr, stop_rx));
+        let stdout_adapter = adapter.clone();
+        let stdout_tx = tx.clone();
+        let stdout_task = tokio::spawn(read_stream(stdout, stop_rx.clone(), move |line| {
+            if let Some(event) = parse_line(&stdout_adapter, line) {
+                let _ = stdout_tx.send(event);
+            }
+        }));
+        let stderr_task = tokio::spawn(read_stream(stderr, stop_rx, |_| {}));
 
         while outcome_rx.borrow().is_none() {
             if outcome_rx.changed().await.is_err() {
@@ -835,7 +728,8 @@ impl ConfigDrivenDriver {
         let stdout = child.stdout.take().ok_or("failed to capture stdout")?;
         let stderr = child.stderr.take().ok_or("failed to capture stderr")?;
 
-        let (controller, pid_rx) = ProcessController::spawn_owned(child);
+        let process_id = child.id();
+        let controller = ProcessController::new(child);
         let reader_outcome = controller.outcome.clone();
         let controller = Arc::new(controller);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -847,12 +741,8 @@ impl ConfigDrivenDriver {
             reader_outcome,
         );
 
-        let process_id = pid_rx
-            .await
-            .map_err(|_| "process owner stopped before reporting its pid".to_string())?;
-
         // Write prompt to stdin if needed, then close. The owner already owns
-        // the child, so dropping this future ends the process (#761).
+        // the child, so dropping this future ends the process (#763).
         if let (Some(payload), Some(mut stdin)) = (cmd.stdin_payload, stdin) {
             let _ = stdin.write_all(payload.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -1529,6 +1419,77 @@ exec sleep 600
             }
             _ => panic!("expected Completed after large stderr"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_json_result_is_not_lost_after_exit() {
+        let script = r#"printf '{"result":"'
+head -c 262144 /dev/zero | tr '\000' x
+printf '","total_cost_usd":0.42}\n'
+"#;
+        for _ in 0..8 {
+            let driver = ConfigDrivenDriver::new(json_test_adapter());
+            let mut handle = driver
+                .spawn_process(shell_command(script, None))
+                .await
+                .unwrap();
+
+            match next_event(&mut handle.events).await {
+                Some(SessionDriverEvent::Completed { result }) => {
+                    let Value::Record(fields) = result.value else {
+                        panic!("expected record result");
+                    };
+                    let Some(cv) = fields.get("plan") else {
+                        panic!("missing plan field");
+                    };
+                    let Value::Text(plan) = &cv.value else {
+                        panic!("expected text plan");
+                    };
+                    assert_eq!(plan.len(), 262144, "large result was truncated");
+                    assert!(
+                        plan.bytes().all(|b| b == b'x'),
+                        "large result content changed"
+                    );
+                }
+                _ => panic!("expected Completed for large JSON result"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_utf8_progress_line_then_valid_result_completes() {
+        let script = r#"printf '{"type":"assistant","message":"bad\377"}\n'
+printf '{"type":"result","subtype":"success","result":"ok"}\n'
+"#;
+        let driver = ConfigDrivenDriver::new(claude_config());
+        let mut handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        let mut saw_progress = false;
+        loop {
+            match next_event(&mut handle.events).await {
+                Some(SessionDriverEvent::Progress { .. }) => saw_progress = true,
+                Some(SessionDriverEvent::Completed { result }) => {
+                    let Value::Record(fields) = result.value else {
+                        panic!("expected record result");
+                    };
+                    let Some(cv) = fields.get("plan") else {
+                        panic!("missing plan field");
+                    };
+                    assert!(matches!(&cv.value, Value::Text(s) if s.as_str() == "ok"));
+                    break;
+                }
+                Some(SessionDriverEvent::Failed { error }) => {
+                    panic!("expected completion, got failure: {error}")
+                }
+                _ => panic!("expected progress and completion"),
+            }
+        }
+        assert!(saw_progress, "invalid UTF-8 progress line was dropped");
     }
 
     #[cfg(unix)]
