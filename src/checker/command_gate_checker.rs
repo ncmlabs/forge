@@ -1390,7 +1390,7 @@ fn base_name(expr: &Spanned<Expr>) -> Option<&str> {
     }
 }
 
-fn walk_children(expr: &Spanned<Expr>, f: &mut impl FnMut(&Spanned<Expr>)) {
+pub(crate) fn walk_children(expr: &Spanned<Expr>, f: &mut impl FnMut(&Spanned<Expr>)) {
     match &expr.node {
         Expr::NumberLit(_) | Expr::BoolLit(_) | Expr::Ident(_) | Expr::TypeAccess(_, _) => {}
         Expr::Template(parts) => {

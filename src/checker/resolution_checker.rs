@@ -5,19 +5,37 @@
 // E162: a tag pattern whose case differs from the known tag.
 // E163: `{!expr}` raw interpolation, removed in v0.3 (#485).
 // E164: the `Html` type, removed in v0.3 (#485).
+// E168: a plain name that is read before any path can bind it.
 //
 // Scrutinees with unknown value sets are never flagged: the checker only
 // reasons about values it can prove statically (classify labels, all-literal
 // `give`s, and records built by a declared type constructor).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
+use crate::resolver::CapabilityRegistry;
 
 /// Bare `Call` targets the runtime dispatches itself — see `Expr::Call` in
 /// `src/runtime/executor.rs`.
 pub const BUILTIN_CALLS: &[&str] = &["winning_lines"];
+
+/// Capability / skill namespace receivers the runtime resolves before looking
+/// them up in `Env` (see `Expr::MethodCall` in `src/runtime/executor.rs`).
+fn runtime_namespaces() -> &'static HashSet<String> {
+    static NAMESPACES: OnceLock<HashSet<String>> = OnceLock::new();
+    NAMESPACES.get_or_init(|| {
+        let mut namespaces: HashSet<String> = CapabilityRegistry::builtin()
+            .names()
+            .filter_map(|name| name.split_once('.').map(|(ns, _)| ns.to_string()))
+            .collect();
+        // Skills are a runtime namespace even when none are installed.
+        namespaces.insert("skill".to_string());
+        namespaces
+    })
+}
 
 /// Built-in type names (grammar `builtin_type`) a pattern may legitimately name.
 pub const BUILTIN_TYPES: &[&str] = &[
@@ -69,10 +87,21 @@ struct Index {
     /// carries a boundary directive), so an unresolved name may be declared in
     /// a sibling source the checker cannot see.
     composed: bool,
+    /// `states` declaration name -> every state name in its transitions.
+    states: HashMap<String, HashSet<String>>,
+    /// Event name -> payload fields known to be bound: fields declared on the
+    /// event (or a schedule's `prompt`) when no webhook emits the event, no
+    /// emit uses an undeclared label, and this is a complete program rather
+    /// than one composed source.
+    event_fields: HashMap<String, HashSet<String>>,
+    /// Declared pool names — valid as the receiver of `.send(...)`.
+    pools: HashSet<String>,
 }
 
 impl Index {
     fn build(program: &Program) -> Self {
+        let mut event_fields: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut webhook_emits: HashSet<String> = HashSet::new();
         let mut index = Self {
             callable: HashSet::new(),
             types: BUILTIN_TYPES.iter().map(|s| s.to_string()).collect(),
@@ -82,6 +111,9 @@ impl Index {
                     .items
                     .iter()
                     .any(|i| matches!(i.node, TopLevel::Import(_))),
+            states: HashMap::new(),
+            event_fields: HashMap::new(),
+            pools: HashSet::new(),
         };
         for item in &program.items {
             match &item.node {
@@ -102,12 +134,78 @@ impl Index {
                 }
                 TopLevel::Pool(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index.pools.insert(d.name.node.clone());
                 }
                 TopLevel::TypeDef(d) => {
                     index.types.insert(d.name.node.clone());
                 }
-                _ => {}
+                TopLevel::Agent(d) => {
+                    for schedule in &d.schedules {
+                        if schedule
+                            .node
+                            .mode
+                            .as_ref()
+                            .is_none_or(|m| m.node == ScheduleMode::Spawn)
+                        {
+                            event_fields
+                                .entry(schedule.node.name.node.clone())
+                                .or_default()
+                                .insert("prompt".to_string());
+                        }
+                    }
+                    for webhook in &d.webhooks {
+                        if let Some(emit) = &webhook.node.emit {
+                            webhook_emits.insert(emit.node.clone());
+                        }
+                    }
+                }
+                TopLevel::Event(d) => {
+                    let fields = event_fields.entry(d.name.node.clone()).or_default();
+                    for field in &d.fields {
+                        fields.insert(field.node.name.clone());
+                    }
+                    if d.name.node == "ApprovalResponse" {
+                        for field in ["request_id", "approved", "comment"] {
+                            fields.insert(field.to_string());
+                        }
+                    }
+                }
+                TopLevel::States(d) => {
+                    let states = index.states.entry(d.name.node.clone()).or_default();
+                    for transition in &d.transitions {
+                        states.insert(transition.node.from.node.clone());
+                        states.insert(transition.node.to.node.clone());
+                    }
+                }
+                TopLevel::Endpoint(_)
+                | TopLevel::Warden(_)
+                | TopLevel::Contract(_)
+                | TopLevel::System(_)
+                | TopLevel::Import(_)
+                | TopLevel::Use(_)
+                | TopLevel::FnMain(_) => {}
             };
+        }
+        let mut opaque_events = webhook_emits;
+        crate::checker::emit_checker::for_each_emit(program, |name, args| {
+            let Some(fields) = event_fields.get(&name.node) else {
+                return;
+            };
+            let has_undeclared_label = args.iter().any(|arg| {
+                arg.node
+                    .label
+                    .as_ref()
+                    .is_some_and(|label| !fields.contains(&label.node))
+            });
+            if has_undeclared_label {
+                opaque_events.insert(name.node.clone());
+            }
+        });
+        if !index.composed {
+            index.event_fields = event_fields
+                .into_iter()
+                .filter(|(event, _)| !opaque_events.contains(event))
+                .collect();
         }
         index
     }
@@ -121,6 +219,72 @@ impl Index {
     }
 }
 
+/// State threaded through one body walk: the names and bound values visible at
+/// the current point, the diagnostics sink, and whether E168 applies.
+struct Ctx<'a> {
+    bindings: HashMap<String, Values>,
+    names: HashSet<String>,
+    reported: HashSet<String>,
+    check_names: bool,
+    event_args: bool,
+    pool_args: bool,
+    file: &'a str,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(
+        names: HashSet<String>,
+        check_names: bool,
+        event_args: bool,
+        pool_args: bool,
+        file: &'a str,
+        diagnostics: &'a mut Vec<Diagnostic>,
+    ) -> Self {
+        Ctx {
+            bindings: HashMap::new(),
+            names,
+            reported: HashSet::new(),
+            check_names,
+            event_args,
+            pool_args,
+            file,
+            diagnostics,
+        }
+    }
+
+    /// A branch or nested expression gets a copy of the visible names and
+    /// bindings, and shares diagnostics. Its reported names start from this
+    /// context's set so a name is reported once per body.
+    fn fork(&mut self) -> Ctx<'_> {
+        Ctx {
+            bindings: self.bindings.clone(),
+            names: self.names.clone(),
+            reported: self.reported.clone(),
+            check_names: self.check_names,
+            event_args: self.event_args,
+            pool_args: self.pool_args,
+            file: self.file,
+            diagnostics: &mut *self.diagnostics,
+        }
+    }
+
+    /// Run a branch or nested expression in a forked context, merging the names
+    /// it reports back into this context's report set and returning its names.
+    fn scoped(&mut self, run: impl FnOnce(&mut Ctx<'_>)) -> HashSet<String> {
+        let (names, reported) = {
+            let mut child = self.fork();
+            run(&mut child);
+            let Ctx {
+                names, reported, ..
+            } = child;
+            (names, reported)
+        };
+        self.reported.extend(reported);
+        names
+    }
+}
+
 /// Run the resolution checker over every statement body in `program`.
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     let index = Index::build(program);
@@ -128,42 +292,132 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     for item in &program.items {
         match &item.node {
             TopLevel::Task(d) => {
+                let initial = param_names(&d.needs);
+                let mut body_names = initial.clone();
                 match &d.body.node {
-                    TaskBody::Do(stmts) => index.stmts(stmts, file, &mut diagnostics),
-                    TaskBody::Is(expr) => index.expr(expr, file, &mut diagnostics),
+                    TaskBody::Do(stmts) => {
+                        body_names = index.run_body(stmts, initial, true, file, &mut diagnostics);
+                    }
+                    TaskBody::Is(expr) => {
+                        let mut ctx = Ctx::new(initial, true, false, false, file, &mut diagnostics);
+                        index.expr_with(expr, &mut ctx);
+                    }
                 }
                 if let Some(if_fails) = &d.if_fails {
-                    index.stmts(if_fails, file, &mut diagnostics);
+                    index.run_body(if_fails, body_names, true, file, &mut diagnostics);
                 }
             }
-            TopLevel::Pure(d) => index.stmts(&d.body, file, &mut diagnostics),
+            TopLevel::Pure(d) => {
+                let initial = param_names(&d.needs);
+                index.run_body(&d.body, initial, true, file, &mut diagnostics);
+            }
             TopLevel::Flow(d) => {
+                let flow_params = param_names(&d.needs);
                 for stage in &d.stages {
-                    index.stmts(&stage.node.body, file, &mut diagnostics);
+                    let mut initial = flow_params.clone();
+                    for needs in &stage.node.needs {
+                        initial.insert(needs.node.stage.clone());
+                    }
+                    index.run_body(&stage.node.body, initial, true, file, &mut diagnostics);
                 }
             }
             TopLevel::Agent(d) => {
+                let unknown_lifecycle = d
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|lifecycle| !index.states.contains_key(&lifecycle.node));
+                let mut agent_names = HashSet::from(["memory".to_string()]);
+                if let Some(lifecycle) = &d.lifecycle {
+                    if let Some(states) = index.states.get(&lifecycle.node) {
+                        agent_names.insert("lifecycle".to_string());
+                        agent_names.extend(states.iter().cloned());
+                    }
+                }
+                let mut all_handler_names = agent_names.clone();
+                let mut stuck_event_args = false;
+                let mut stuck_known = !unknown_lifecycle;
                 for handler in &d.handlers {
-                    index.stmts(&handler.node.body, file, &mut diagnostics);
+                    let event = &handler.node.event.node;
+                    let known = !unknown_lifecycle && index.event_is_known(event);
+                    stuck_known &= known;
+                    let mut handler_names = agent_names.clone();
+                    for param in &handler.node.params {
+                        handler_names.insert(param.node.name.clone());
+                    }
+                    index.add_event_bindings(event, &mut handler_names);
+                    if event == "start" {
+                        handler_names.remove("event");
+                    }
+                    if event.ends_with(".expired") {
+                        handler_names.remove("event");
+                    }
+                    if event.ends_with(".expired") && handler.node.params.is_empty() {
+                        handler_names.insert("context".to_string());
+                    }
+
+                    let event_args = event != "start" && !event.ends_with(".expired");
+                    stuck_event_args |= event_args;
+                    let mut ctx = Ctx::new(
+                        handler_names,
+                        known,
+                        event_args,
+                        true,
+                        file,
+                        &mut diagnostics,
+                    );
+                    for requires in &handler.node.requires {
+                        index.expr_with(&requires.node.condition, &mut ctx);
+                        if let Some(on_fail) = &requires.node.on_fail {
+                            if let FailPolicy::Give(expr) = &on_fail.node {
+                                index.expr_with(expr, &mut ctx);
+                            }
+                        }
+                    }
+                    index.stmts_with(&handler.node.body, &mut ctx);
+                    all_handler_names.extend(ctx.names);
                 }
                 index.decl_exprs(d, file, &mut diagnostics);
                 if let Some(stuck) = &d.stuck_policy {
-                    index.stmts(&stuck.node.body, file, &mut diagnostics);
+                    let mut ctx = Ctx::new(
+                        all_handler_names,
+                        stuck_known,
+                        stuck_event_args,
+                        true,
+                        file,
+                        &mut diagnostics,
+                    );
+                    index.stmts_with(&stuck.node.body, &mut ctx);
                 }
             }
-            TopLevel::Endpoint(d) => index.stmts(&d.body, file, &mut diagnostics),
-            TopLevel::FnMain(d) => index.stmts(&d.body, file, &mut diagnostics),
-            TopLevel::Import(d) => index.expr(&d.source, file, &mut diagnostics),
+            TopLevel::Endpoint(d) => {
+                let mut initial = param_names(&d.params);
+                initial.insert("request".to_string());
+                index.run_body(&d.body, initial, true, file, &mut diagnostics);
+            }
+            TopLevel::FnMain(d) => {
+                index.run_body(&d.body, HashSet::new(), true, file, &mut diagnostics);
+            }
+            TopLevel::Import(d) => {
+                index.run_expr_no_names(&d.source, file, &mut diagnostics);
+            }
             TopLevel::States(d) => {
                 for t in &d.transitions {
                     if let Some(cond) = &t.node.condition {
-                        index.expr(cond, file, &mut diagnostics);
+                        // Transition guards are not evaluated by the runtime
+                        // yet (`StateMachine::new` drops them), so there is no
+                        // Env to resolve names against.
+                        index.run_expr_no_names(cond, file, &mut diagnostics);
                     }
                 }
             }
             TopLevel::System(d) => {
+                let mut initial = HashSet::new();
+                for binding in &d.bindings {
+                    initial.insert(binding.node.alias.clone());
+                }
+                let mut ctx = Ctx::new(initial, true, false, false, file, &mut diagnostics);
                 for wire in &d.wiring {
-                    index.expr(wire, file, &mut diagnostics);
+                    index.expr_with(wire, &mut ctx);
                 }
             }
             // No expression or type slots to walk; `removed_types` already
@@ -181,56 +435,83 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
 
 impl Index {
     /// Declaration-level expressions that no statement body owns: knowledge
-    /// store paths and project ids, schedule prompts, subscribe filters and
-    /// handler `requires` guards. A `{!expr}` in any of them would otherwise
-    /// slip past E163 — and a schedule prompt would be dropped silently by
-    /// `extract_prompt_text` at wake time.
+    /// store paths and project ids, schedule prompts and subscribe filters. A
+    /// `{!expr}` in any of them would otherwise slip past E163 — and a schedule
+    /// prompt would be dropped silently by `extract_prompt_text` at wake time.
     fn decl_exprs(&self, agent: &AgentDecl, file: &str, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(knowledge) = &agent.knowledge {
-            self.expr(&knowledge.node.store_path, file, diagnostics);
+            // These slots are read as text only by `resolve_store_config`; no
+            // Env exists for their interpolations.
+            self.run_expr_no_names(&knowledge.node.store_path, file, diagnostics);
             if let Some(project_id) = &knowledge.node.project_id {
-                self.expr(project_id, file, diagnostics);
+                self.run_expr_no_names(project_id, file, diagnostics);
             }
         }
         for schedule in &agent.schedules {
             if let Some(prompt) = &schedule.node.prompt {
-                self.expr(prompt, file, diagnostics);
+                self.run_expr_no_names(prompt, file, diagnostics);
             }
         }
         for subscription in &agent.subscriptions {
             if let Some(filter) = &subscription.node.filter {
-                self.expr(filter, file, diagnostics);
+                let event = &subscription.node.event_name.node;
+                let known = self.event_is_known(event);
+                let mut names = HashSet::from(["memory".to_string()]);
+                self.add_event_bindings(event, &mut names);
+                let mut ctx = Ctx::new(names, known, false, false, file, diagnostics);
+                self.expr_with(filter, &mut ctx);
             }
         }
-        for handler in &agent.handlers {
-            for requires in &handler.node.requires {
-                self.expr(&requires.node.condition, file, diagnostics);
-                if let Some(on_fail) = &requires.node.on_fail {
-                    match &on_fail.node {
-                        FailPolicy::Give(expr) => self.expr(expr, file, diagnostics),
-                        // No expression payload.
-                        FailPolicy::Silent
-                        | FailPolicy::Log
-                        | FailPolicy::Escalate
-                        | FailPolicy::Crash => {}
-                    }
-                }
-            }
-        }
-    }
-    fn stmts(&self, stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
-        self.stmts_with(stmts, &mut HashMap::new(), file, diagnostics);
     }
 
-    fn stmts_with(
+    /// Fields are only known for declared events, reserved events and
+    /// schedules; lifecycle `start` and timer `.expired` events have no
+    /// payload fields. A payload for any other event is opaque.
+    fn event_is_known(&self, event: &str) -> bool {
+        self.event_fields.contains_key(event)
+            || reserved_event_fields(event).is_some()
+            || event == "start"
+            || event.ends_with(".expired")
+    }
+
+    fn add_event_bindings(&self, event: &str, names: &mut HashSet<String>) {
+        names.insert("event".to_string());
+        if let Some(fields) = self.event_fields.get(event) {
+            names.extend(fields.iter().cloned());
+        }
+        if let Some(schema) = reserved_event_fields(event) {
+            for (field, _) in schema {
+                names.insert((*field).to_string());
+            }
+        }
+    }
+
+    fn run_body(
         &self,
         stmts: &[Spanned<Stmt>],
-        bindings: &mut HashMap<String, Values>,
+        names: HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> HashSet<String> {
+        let mut ctx = Ctx::new(names, check_names, false, false, file, diagnostics);
+        self.stmts_with(stmts, &mut ctx);
+        ctx.names
+    }
+
+    fn run_expr_no_names(
+        &self,
+        expr: &Spanned<Expr>,
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        let mut ctx = Ctx::new(HashSet::new(), false, false, false, file, diagnostics);
+        self.expr_with(expr, &mut ctx);
+    }
+
+    fn stmts_with(&self, stmts: &[Spanned<Stmt>], ctx: &mut Ctx) {
         for stmt in stmts {
-            self.stmt(stmt, bindings, file, diagnostics);
+            self.stmt(stmt, ctx);
         }
     }
 
@@ -238,132 +519,134 @@ impl Index {
     /// purpose: a new statement kind with an expression field cannot be added
     /// without a compile error here, so no template can hide in a discarded
     /// field (`{!expr}` in one would slip past E163).
-    fn stmt(
-        &self,
-        stmt: &Spanned<Stmt>,
-        bindings: &mut HashMap<String, Values>,
-        file: &str,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
+    fn stmt(&self, stmt: &Spanned<Stmt>, ctx: &mut Ctx) {
         match &stmt.node {
             Stmt::Bind(name, expr) => {
+                self.expr_with(expr, ctx);
                 match bind_value(expr, self) {
-                    Some(values) => bindings.insert(name.node.clone(), values),
-                    None => bindings.remove(&name.node),
+                    Some(values) => ctx.bindings.insert(name.node.clone(), values),
+                    None => ctx.bindings.remove(&name.node),
                 };
-                self.expr(expr, file, diagnostics);
+                ctx.names.insert(name.node.clone());
             }
             Stmt::Give(e, metas) => {
-                self.expr(e, file, diagnostics);
+                self.expr_with(e, ctx);
                 // `give x with key: value` — metadata values are ordinary
                 // expressions, so `{!y}` there must be rejected as well.
                 for meta in metas {
-                    self.expr(&meta.node.value, file, diagnostics);
+                    self.expr_with(&meta.node.value, ctx);
                 }
             }
-            Stmt::Say(e) | Stmt::ExprStmt(e) => self.expr(e, file, diagnostics),
+            Stmt::Say(e) | Stmt::ExprStmt(e) => {
+                self.expr_with(e, ctx);
+            }
             Stmt::MemoryUpdate(_, index, value) => {
                 if let Some(i) = index {
-                    self.expr(i, file, diagnostics);
+                    self.expr_with(i, ctx);
                 }
-                self.expr(value, file, diagnostics);
+                self.expr_with(value, ctx);
             }
             Stmt::Emit(name, args) => {
                 if let Some(diag) =
-                    crate::checker::emit_checker::reserved_event_diagnostic(name, file)
+                    crate::checker::emit_checker::reserved_event_diagnostic(name, ctx.file)
                 {
-                    diagnostics.push(diag);
+                    ctx.diagnostics.push(diag);
                 }
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(&arg.node.value, ctx);
                 }
             }
             Stmt::Forward(src, dst) => {
-                self.expr(src, file, diagnostics);
-                self.expr(dst, file, diagnostics);
+                self.expr_with(src, ctx);
+                self.expr_with(dst, ctx);
             }
             Stmt::Learn(source, category) => {
-                self.learn(source, file, diagnostics);
+                self.learn(source, ctx);
                 if let Some(c) = category {
-                    self.expr(c, file, diagnostics);
+                    self.expr_with(c, ctx);
                 }
             }
             Stmt::Match(m) => {
-                self.expr(&m.subject, file, diagnostics);
-                let values = scrutinee_values(&m.subject, bindings);
+                self.expr_with(&m.subject, ctx);
+                let values = scrutinee_values(&m.subject, &ctx.bindings);
+                let mut after = ctx.names.clone();
                 for arm in &m.arms {
-                    self.pattern(
-                        &arm.node.pattern,
-                        values.as_ref(),
-                        &m.subject,
-                        file,
-                        diagnostics,
-                    );
-                    let mut inner = bindings.clone();
-                    self.stmt(&arm.node.body, &mut inner, file, diagnostics);
+                    self.pattern(&arm.node.pattern, values.as_ref(), &m.subject, ctx);
+                    let names = ctx.scoped(|inner| {
+                        collect_pattern_bindings(&arm.node.pattern, &mut inner.names);
+                        self.stmt(&arm.node.body, inner);
+                    });
+                    after.extend(names);
                 }
+                ctx.names = after;
             }
             Stmt::IfElse(ie) => {
-                self.expr(&ie.condition, file, diagnostics);
-                let mut then_b = bindings.clone();
-                self.stmts_with(&ie.then_body, &mut then_b, file, diagnostics);
+                self.expr_with(&ie.condition, ctx);
+                let mut after = ctx.names.clone();
+                let names = ctx.scoped(|branch| self.stmts_with(&ie.then_body, branch));
+                after.extend(names);
                 for (cond, body) in &ie.else_ifs {
-                    self.expr(cond, file, diagnostics);
-                    let mut b = bindings.clone();
-                    self.stmts_with(body, &mut b, file, diagnostics);
+                    self.expr_with(cond, ctx);
+                    let names = ctx.scoped(|branch| self.stmts_with(body, branch));
+                    after.extend(names);
                 }
                 if let Some(body) = &ie.else_body {
-                    let mut b = bindings.clone();
-                    self.stmts_with(body, &mut b, file, diagnostics);
+                    let names = ctx.scoped(|branch| self.stmts_with(body, branch));
+                    after.extend(names);
                 }
+                ctx.names = after;
             }
             Stmt::For(f) => {
-                self.expr(&f.iterable, file, diagnostics);
-                let mut body_b = bindings.clone();
-                body_b.remove(&f.binding.node);
-                self.stmts_with(&f.body, &mut body_b, file, diagnostics);
+                self.expr_with(&f.iterable, ctx);
+                let names = ctx.scoped(|body| {
+                    body.bindings.remove(&f.binding.node);
+                    body.names.insert(f.binding.node.clone());
+                    // The body runs for each item; a binding anywhere in the body
+                    // can be present from an earlier iteration.
+                    collect_bound_names_in_stmts(&f.body, &mut body.names);
+                    self.stmts_with(&f.body, body);
+                });
+                ctx.names.extend(names);
             }
             Stmt::When(w) => {
+                let mut after = ctx.names.clone();
                 for clause in &w.clauses {
-                    let mut body_b = bindings.clone();
-                    self.stmts_with(
-                        std::slice::from_ref(&clause.node.body),
-                        &mut body_b,
-                        file,
-                        diagnostics,
-                    );
+                    let subject = &clause.node.predicate.node.subject;
+                    self.check_name_read(&subject.node, subject.span, ctx);
+                    let names = ctx.scoped(|body| self.stmt(&clause.node.body, body));
+                    after.extend(names);
                 }
                 if let Some(else_clause) = &w.else_body {
-                    let mut body_b = bindings.clone();
-                    self.stmts_with(
-                        std::slice::from_ref(&else_clause.node.body),
-                        &mut body_b,
-                        file,
-                        diagnostics,
-                    );
+                    let names = ctx.scoped(|body| self.stmt(&else_clause.node.body, body));
+                    after.extend(names);
                 }
+                ctx.names = after;
             }
             Stmt::StartTimer { context, .. } | Stmt::CancelTimer { context, .. } => {
                 if let Some(c) = context {
-                    self.expr(c, file, diagnostics);
+                    self.expr_with(c, ctx);
                 }
             }
             Stmt::Retire(r) => {
                 if let Some(target) = &r.target {
-                    self.expr(target, file, diagnostics);
+                    self.expr_with(target, ctx);
                 }
                 if let Some(path) = &r.knowledge_export {
-                    self.expr(path, file, diagnostics);
+                    self.expr_with(path, ctx);
                 }
             }
             Stmt::Spawn(s) => {
                 if let Some(alias) = &s.alias {
-                    self.expr(alias, file, diagnostics);
+                    self.expr_with(alias, ctx);
                 }
                 for option in &s.options {
                     if let Some(e) = spawn_option_expr(&option.node) {
-                        self.expr(e, file, diagnostics);
+                        self.expr_with(e, ctx);
                     }
+                }
+                if let Some(binding) = &s.binding {
+                    ctx.bindings.remove(&binding.node);
+                    ctx.names.insert(binding.node.clone());
                 }
             }
             // Plain names with no expression slot: `escalate to x`,
@@ -372,41 +655,69 @@ impl Index {
         }
     }
 
-    fn learn(&self, source: &Spanned<LearnSource>, file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    fn learn(&self, source: &Spanned<LearnSource>, ctx: &mut Ctx) {
         match &source.node {
-            LearnSource::Direct(e) | LearnSource::FromDocument(e) => {
-                self.expr(e, file, diagnostics)
-            }
+            LearnSource::Direct(e) | LearnSource::FromDocument(e) => self.expr_with(e, ctx),
             LearnSource::FromInteraction(args) => {
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(&arg.node.value, ctx);
                 }
             }
         }
     }
 
-    /// E160 — a plain call whose target resolves to nothing.
-    fn expr(&self, expr: &Spanned<Expr>, file: &str, diagnostics: &mut Vec<Diagnostic>) {
-        if let Expr::Call(call) = &expr.node {
-            if !self.is_callable(&call.name.node) {
-                diagnostics.push(undefined_call(&call.name, self, file));
-            }
+    fn check_name_read(&self, name: &str, span: Span, ctx: &mut Ctx) {
+        if !ctx.check_names
+            || ctx.names.contains(name)
+            || name.starts_with(|c: char| c.is_uppercase())
+            || (ctx.event_args && is_event_arg(name))
+            || (ctx.pool_args && is_pool_arg(name))
+        {
+            return;
         }
-        self.walk_expr(expr, file, diagnostics);
+        if !ctx.reported.insert(name.to_string()) {
+            return;
+        }
+        let diag = undefined_name(name, span, &ctx.names, self.composed, ctx.file);
+        ctx.diagnostics.push(diag);
     }
 
-    fn walk_expr(&self, expr: &Spanned<Expr>, file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    /// E160 — a plain call whose target resolves to nothing, and E168 — a
+    /// plain name read before any path in the same body can bind it.
+    fn expr_with(&self, expr: &Spanned<Expr>, ctx: &mut Ctx) {
+        if let Expr::Call(call) = &expr.node {
+            if !self.is_callable(&call.name.node) {
+                ctx.diagnostics
+                    .push(undefined_call(&call.name, self, ctx.file));
+            }
+        }
+        self.walk_expr(expr, ctx);
+    }
+
+    fn walk_expr(&self, expr: &Spanned<Expr>, ctx: &mut Ctx) {
         match &expr.node {
-            Expr::NumberLit(_) | Expr::BoolLit(_) | Expr::Ident(_) => {}
-            Expr::TypeAccess(type_name, _) => push_removed_type(type_name, file, diagnostics),
+            Expr::NumberLit(_) | Expr::BoolLit(_) => {}
+            Expr::Ident(name) => {
+                self.check_name_read(name, expr.span, ctx);
+            }
+            Expr::TypeAccess(type_name, _) => {
+                push_removed_type(type_name, ctx.file, ctx.diagnostics)
+            }
             Expr::Template(parts) => {
                 for part in parts {
                     match &part.node {
-                        TemplatePart::Interp(e) => self.expr(e, file, diagnostics),
+                        TemplatePart::Interp(e) => {
+                            self.expr_with(e, ctx);
+                        }
                         TemplatePart::RawInterp(e) => {
-                            diagnostics.push(raw_interp_removed(&part.span, file));
-                            // Keep walking so nested problems still surface.
-                            self.expr(e, file, diagnostics);
+                            ctx.diagnostics
+                                .push(raw_interp_removed(&part.span, ctx.file));
+                            // Keep walking so nested E160/E163 surfaces, but
+                            // raw interpolation is already rejected as a whole.
+                            ctx.scoped(|raw_ctx| {
+                                raw_ctx.check_names = false;
+                                self.expr_with(e, raw_ctx);
+                            });
                         }
                         TemplatePart::Text(_) => {}
                     }
@@ -414,85 +725,126 @@ impl Index {
             }
             Expr::Call(c) => {
                 for arg in &c.args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(&arg.node.value, ctx);
                 }
             }
             Expr::Constructor(c) => {
-                push_removed_type(&c.type_name, file, diagnostics);
+                push_removed_type(&c.type_name, ctx.file, ctx.diagnostics);
                 for arg in &c.args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(&arg.node.value, ctx);
                 }
             }
-            Expr::Reason(r) => self.expr(&r.prompt, file, diagnostics),
-            Expr::Classify(c) => self.expr(&c.input, file, diagnostics),
+            Expr::Reason(r) => {
+                self.expr_with(&r.prompt, ctx);
+            }
+            Expr::Classify(c) => {
+                self.expr_with(&c.input, ctx);
+            }
             Expr::Search(e)
             | Expr::Recall(e)
             | Expr::Exec(e)
             | Expr::Paren(e)
-            | Expr::GlobAccess(e) => self.expr(e, file, diagnostics),
+            | Expr::GlobAccess(e) => {
+                self.expr_with(e, ctx);
+            }
             Expr::Command(c) => {
-                self.expr(&c.cmd, file, diagnostics);
+                self.expr_with(&c.cmd, ctx);
                 if let Some(dir) = &c.working_dir {
-                    self.expr(dir, file, diagnostics);
+                    self.expr_with(dir, ctx);
                 }
                 if let Some(env) = &c.env {
                     for entry in env {
-                        self.expr(&entry.node.value, file, diagnostics);
+                        self.expr_with(&entry.node.value, ctx);
                     }
                 }
             }
             Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(&arg.node.value, ctx);
                 }
             }
             Expr::TryOr(a, b) | Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
-                self.expr(a, file, diagnostics);
-                self.expr(b, file, diagnostics);
+                self.expr_with(a, ctx);
+                self.expr_with(b, ctx);
             }
-            Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) => self.expr(e, file, diagnostics),
-            Expr::Compose(items) | Expr::FanOut(items) | Expr::ArrayLit(items) => {
+            Expr::UnaryOp(_, e) => {
+                self.expr_with(e, ctx);
+            }
+            Expr::FieldAccess(e, _) => {
+                if !matches!(&e.node, Expr::Ident(name) if name == "skill") {
+                    self.expr_with(e, ctx);
+                }
+            }
+            Expr::Compose(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i == 0 {
+                        self.expr_with(item, ctx);
+                    } else {
+                        ctx.scoped(|pipe_ctx| {
+                            pipe_ctx.names.insert("_pipe".to_string());
+                            self.expr_with(item, pipe_ctx);
+                        });
+                    }
+                }
+            }
+            Expr::FanOut(items) | Expr::ArrayLit(items) => {
                 for item in items {
-                    self.expr(item, file, diagnostics);
+                    self.expr_with(item, ctx);
                 }
             }
             Expr::MethodCall(inner, _, args) => {
                 if expr.node.knowledge_query_args().is_some() {
-                    check_knowledge_query_args(expr, args, file, diagnostics);
+                    check_knowledge_query_args(expr, args, ctx.file, ctx.diagnostics);
                 }
-                self.expr(inner, file, diagnostics);
+                let exempt_receiver = match &inner.node {
+                    Expr::Ident(ns) => is_runtime_namespace(ns) || self.pools.contains(ns),
+                    Expr::FieldAccess(target, _) => {
+                        matches!(&target.node, Expr::Ident(prefix) if prefix == "skill")
+                    }
+                    _ => false,
+                };
+                if !exempt_receiver {
+                    self.expr_with(inner, ctx);
+                }
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(&arg.node.value, ctx);
                 }
             }
             Expr::Session(s) => {
-                self.expr(&s.name, file, diagnostics);
+                self.expr_with(&s.name, ctx);
                 for e in [&s.agent, &s.prompt, &s.tools, &s.budget]
                     .into_iter()
                     .flatten()
                 {
-                    self.expr(e, file, diagnostics);
+                    self.expr_with(e, ctx);
                 }
-                for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
-                    if let Some(diag) = crate::checker::emit_checker::reserved_event_diagnostic(
-                        &hook.node.event,
-                        file,
-                    ) {
-                        diagnostics.push(diag);
-                    }
-                    for arg in &hook.node.args {
-                        self.expr(&arg.node.value, file, diagnostics);
-                    }
+                {
+                    ctx.scoped(|hook_ctx| {
+                        hook_ctx.names.insert("it".to_string());
+                        for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
+                            if let Some(diag) =
+                                crate::checker::emit_checker::reserved_event_diagnostic(
+                                    &hook.node.event,
+                                    hook_ctx.file,
+                                )
+                            {
+                                hook_ctx.diagnostics.push(diag);
+                            }
+                            for arg in &hook.node.args {
+                                self.expr_with(&arg.node.value, hook_ctx);
+                            }
+                        }
+                    });
                 }
                 if let Some(isolate) = &s.isolate {
-                    self.expr(&isolate.branch, file, diagnostics);
+                    self.expr_with(&isolate.branch, ctx);
                 }
             }
             Expr::Find(f) => {
                 // `find "spec_{topic}"` — the alias is a template, so any call
                 // inside its interpolations still has to resolve.
                 if let FindKind::ByAlias(alias) = &f.kind {
-                    self.expr(alias, file, diagnostics);
+                    self.expr_with(alias, ctx);
                 }
             }
         }
@@ -504,8 +856,7 @@ impl Index {
         pattern: &Spanned<Pattern>,
         values: Option<&Values>,
         subject: &Spanned<Expr>,
-        file: &str,
-        diagnostics: &mut Vec<Diagnostic>,
+        ctx: &mut Ctx,
     ) {
         let (Some(values), Pattern::Constructor(name, _)) = (values, &pattern.node) else {
             return;
@@ -516,17 +867,99 @@ impl Index {
                     return;
                 }
                 if let Some(exact) = literals.iter().find(|l| l.eq_ignore_ascii_case(name)) {
-                    diagnostics.push(case_mismatch(name, exact, pattern, file));
+                    ctx.diagnostics
+                        .push(case_mismatch(name, exact, pattern, ctx.file));
                 } else if !self.types.contains(name) {
-                    diagnostics.push(impossible_pattern(name, subject, values, pattern, file));
+                    ctx.diagnostics
+                        .push(impossible_pattern(name, subject, values, pattern, ctx.file));
                 }
             }
             Values::Record(type_name) => {
                 if type_name != name && !self.types.contains(name) {
-                    diagnostics.push(impossible_pattern(name, subject, values, pattern, file));
+                    ctx.diagnostics
+                        .push(impossible_pattern(name, subject, values, pattern, ctx.file));
                 }
             }
         }
+    }
+}
+
+fn param_names(params: &[Spanned<Param>]) -> HashSet<String> {
+    params.iter().map(|param| param.node.name.clone()).collect()
+}
+
+fn is_runtime_namespace(name: &str) -> bool {
+    runtime_namespaces().contains(name)
+}
+
+fn is_event_arg(name: &str) -> bool {
+    name.strip_prefix("arg")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_pool_arg(name: &str) -> bool {
+    name.strip_prefix("arg_")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn collect_pattern_bindings(pattern: &Spanned<Pattern>, names: &mut HashSet<String>) {
+    match &pattern.node {
+        Pattern::Wildcard => {}
+        Pattern::Binding(name) => {
+            names.insert(name.clone());
+        }
+        Pattern::Constructor(_, patterns) => {
+            for pattern in patterns {
+                collect_pattern_bindings(pattern, names);
+            }
+        }
+    }
+}
+
+fn collect_bound_names_in_stmts(stmts: &[Spanned<Stmt>], names: &mut HashSet<String>) {
+    for stmt in stmts {
+        collect_bound_names_in_stmt(stmt, names);
+    }
+}
+
+fn collect_bound_names_in_stmt(stmt: &Spanned<Stmt>, names: &mut HashSet<String>) {
+    match &stmt.node {
+        Stmt::Bind(name, _) => {
+            names.insert(name.node.clone());
+        }
+        Stmt::IfElse(ie) => {
+            collect_bound_names_in_stmts(&ie.then_body, names);
+            for (_, body) in &ie.else_ifs {
+                collect_bound_names_in_stmts(body, names);
+            }
+            if let Some(body) = &ie.else_body {
+                collect_bound_names_in_stmts(body, names);
+            }
+        }
+        Stmt::Match(m) => {
+            for arm in &m.arms {
+                collect_pattern_bindings(&arm.node.pattern, names);
+                collect_bound_names_in_stmt(&arm.node.body, names);
+            }
+        }
+        Stmt::For(f) => {
+            names.insert(f.binding.node.clone());
+            collect_bound_names_in_stmts(&f.body, names);
+        }
+        Stmt::When(w) => {
+            for clause in &w.clauses {
+                collect_bound_names_in_stmt(&clause.node.body, names);
+            }
+            if let Some(else_clause) = &w.else_body {
+                collect_bound_names_in_stmt(&else_clause.node.body, names);
+            }
+        }
+        Stmt::Spawn(s) => {
+            if let Some(binding) = &s.binding {
+                names.insert(binding.node.clone());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -891,6 +1324,43 @@ fn undefined_call(name: &Spanned<String>, index: &Index, file: &str) -> Diagnost
     .with_help(help)
 }
 
+fn undefined_name(
+    name: &str,
+    span: Span,
+    names: &HashSet<String>,
+    composed: bool,
+    file: &str,
+) -> Diagnostic {
+    let closest = names
+        .iter()
+        .map(|candidate| (edit_distance(name, candidate), 0u8, candidate.as_str()))
+        .chain(
+            runtime_namespaces()
+                .iter()
+                .filter(|candidate| candidate.as_str() != name)
+                .map(|candidate| (edit_distance(name, candidate), 1u8, candidate.as_str())),
+        )
+        .filter(|(distance, _, _)| *distance <= 2)
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)))
+        .map(|(_, _, candidate)| candidate);
+    let mut help = match closest {
+        Some(closest) => format!("did you mean `{closest}`?"),
+        None => format!("bind `{name}` before reading it"),
+    };
+    if composed {
+        help.push(' ');
+        help.push_str(PROJECT_HINT);
+    }
+    Diagnostic::error(
+        "E168",
+        file,
+        format!("undeclared name `{name}`"),
+        span.start..span.end,
+        "no parameter, binding, loop variable or built-in matches this name",
+    )
+    .with_help(help)
+}
+
 fn impossible_pattern(
     name: &str,
     subject: &Spanned<Expr>,
@@ -1166,6 +1636,434 @@ fn main
         assert!(ds[0].message.contains("path_for"), "{:?}", ds[0].message);
     }
 
+    // ── E168 — undeclared name reads ─────────────────────────────
+
+    #[test]
+    fn resolution_refuses_every_undeclared_name_form_from_the_issue() {
+        let cases = [
+            "task show\n  gives Text\n  do\n    give nothing\n",
+            "task t\n  gives Number\n  do\n    x = nothing + 1\n    give x\n",
+            "fn main\n  say nothing\n",
+            "task t\n  gives Text\n  do\n    give \"{nothing}\"\n",
+            "fn main\n  say nothing.field\n",
+            "fn main\n  say nothing.method()\n",
+            "fn main\n  say clock.now()\n",
+            "fn main\n  say time.now()\n",
+        ];
+        for src in cases {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{src}: {ds:?}");
+            assert!(ds[0].message.contains("undeclared name"), "{src}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_checks_names_in_every_body_kind() {
+        let cases = [
+            (
+                "task do",
+                "task t\n  gives Text\n  do\n    give missing\n",
+            ),
+            ("task is", "task t\n  is missing\n"),
+            (
+                "task if fails",
+                "task t\n  do\n    say \"ok\"\n  if fails\n    say missing\n",
+            ),
+            (
+                "pure",
+                "pure p\n  gives Text\n  do\n    give missing\n",
+            ),
+            ("flow stage", "flow f\n  stage s\n    give missing\n"),
+            (
+                "agent requires",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping\n    requires missing > 0 on fail: silent\n    say n\n",
+            ),
+            (
+                "agent handler body",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping\n    say missing\n",
+            ),
+            (
+                "stuck policy",
+                "agent a\n  on start\n    say \"ok\"\n  if stuck for 3 turns\n    say missing\n",
+            ),
+            (
+                "endpoint",
+                "endpoint status() -> Text\n  give missing\n",
+            ),
+            ("fn main", "fn main\n  say missing\n"),
+            (
+                "timer handler",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say missing\n",
+            ),
+            (
+                "session hook",
+                "agent a\n  on start\n    result = session \"helper\" agent \"claude\" prompt \"hi\" on complete -> emit Done(missing)\n    say result\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{label}: {ds:?}");
+            assert!(ds[0].message.contains("missing"), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_accepts_names_in_scope() {
+        let cases = [
+            (
+                "parameter",
+                "task t\n  needs value: Text\n  gives Text\n  do\n    give value\n",
+            ),
+            (
+                "memory",
+                "agent a\n  memory\n    note: Text\n  on start\n    say memory.note\n",
+            ),
+            (
+                "lifecycle and state name",
+                "states Phase\n  idle -> ready\n\nagent a\n  lifecycle: Phase\n  on start\n    say lifecycle\n    say idle\n    say ready\n",
+            ),
+            (
+                "event field",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping\n    say n\n",
+            ),
+            (
+                "loop variable",
+                "task t\n  gives Number\n  do\n    total = 0\n    for n in [1, 2]\n      total = total + n\n    give total\n",
+            ),
+            (
+                "pattern binding",
+                "task t\n  needs input: Text\n  gives Text\n  do\n    match input\n      value -> give value\n      _ -> give \"none\"\n",
+            ),
+            (
+                "pipe binding",
+                "pure identity\n  needs x: Text\n  gives Text\n  do\n    give x\n\ntask t\n  gives Text\n  do\n    give \"a\" >> identity(_pipe)\n",
+            ),
+            (
+                "spawn binding",
+                "agent worker\n  on start\n    say \"hi\"\n\nfn main\n  child = spawn worker as \"room\"\n  say child\n",
+            ),
+            (
+                "pool",
+                "task Worker\n  needs input: Text\n  gives Text\n  do\n    give input\n\npool workers\n  workers: Worker * 2\n  strategy: all\n\nfn main\n  say workers.send(\"go\", \"x\")\n",
+            ),
+            (
+                "namespace",
+                "fn main\n  say text.to_number(\"1\")\n",
+            ),
+            (
+                "bound on one path only",
+                "task t\n  needs cond: Bool\n  gives Text\n  do\n    if cond\n      x = \"yes\"\n    else\n      say \"no\"\n    give x\n",
+            ),
+            (
+                "bound in an earlier loop pass",
+                "task t\n  gives Text\n  do\n    for item in [1, 2]\n      say previous\n      previous = item\n    give \"done\"\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_refuses_reads_before_their_binding() {
+        let cases = [
+            (
+                "read before binding",
+                "task t\n  gives Text\n  do\n    say later\n    later = \"x\"\n    give \"ok\"\n",
+                "later",
+            ),
+            (
+                "own name on the right side",
+                "task t\n  gives Number\n  do\n    x = x + 1\n    give x\n",
+                "x",
+            ),
+        ];
+        for (label, src, name) in cases {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{label}: {ds:?}");
+            assert!(
+                ds[0].message.contains(&format!("`{name}`")),
+                "{label}: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_reports_an_undeclared_name_once_per_body() {
+        let src = "task t\n  gives Text\n  do\n    say ghost\n    say ghost\n    give \"ok\"\n  if fails\n    say ghost\n";
+        let ds = diags(src);
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        assert!(
+            ds.iter()
+                .all(|d| d.code == "E168" && d.message.contains("ghost")),
+            "{ds:?}"
+        );
+    }
+
+    #[test]
+    fn resolution_suggests_names_in_scope_and_runtime_namespaces() {
+        let scoped = "task greet\n  needs name: Text\n  gives Text\n  do\n    give nmae\n";
+        let ds = diags(scoped);
+        assert_eq!(codes(scoped), vec!["E168"], "{ds:?}");
+        assert_eq!(ds[0].help.as_deref(), Some("did you mean `name`?"));
+
+        let namespace = "fn main\n  say txt\n";
+        let ds = diags(namespace);
+        assert_eq!(codes(namespace), vec!["E168"], "{ds:?}");
+        assert_eq!(ds[0].help.as_deref(), Some("did you mean `text`?"));
+    }
+
+    #[test]
+    fn resolution_ignores_declared_event_fields_when_payload_is_opaque() {
+        let cases = [
+            (
+                "emit carries an undeclared label",
+                "event Order\n  id: Text\n\nagent a\n  subscribe Order\n  on Order(id: Text)\n    say \"{id} {note}\"\n\nagent b\n  on start\n    emit Order(id: \"1\", note: \"n\")\n\nsystem s\n  use\n    a: a\n    b: b\n",
+            ),
+            (
+                "session hook emit carries an undeclared label",
+                "event Order\n  id: Text\n\nagent a\n  on Order\n    say note\n\nagent b\n  on start\n    s = session \"helper\" agent \"claude\" prompt \"hi\" on complete -> emit Order(note: \"n\")\n    say s\n",
+            ),
+            (
+                "webhook emits the event",
+                "event Order\n  id: Text\n\nagent a\n  webhook hook\n    mode: spawn\n    emit: Order\n  on Order\n    say note\n",
+            ),
+            (
+                "composed source may have sibling emits",
+                "#! boundary: server\n\nevent Order\n  id: Text\n\nagent a\n  on Order\n    say note\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_checks_declared_event_fields_when_emits_use_declared_labels() {
+        let src = "event Order\n  id: Text\n\nagent a\n  on Order\n    say id\n    say bogus\n\nagent b\n  on start\n    emit Order(id: \"1\")\n\nsystem s\n  use\n    a: a\n    b: b\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`bogus`"), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_skips_names_for_agent_with_undeclared_lifecycle() {
+        let src = "agent cross\n  lifecycle: MissingPhase\n  on start\n    requires lifecycle == idle on fail: silent\n    say lifecycle\n    say idle\n  if stuck for 3 turns\n    say idle\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_composed_help_points_at_merge() {
+        let src = "#! boundary: server\n\nfn main\n  r = workers.send(\"x\")\n  say r\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        let help = ds[0].help.as_deref().expect("help");
+        assert!(
+            help.starts_with("bind `workers` before reading it"),
+            "{help}"
+        );
+        assert!(help.contains("--merge"), "{help}");
+        assert!(help.contains("--manifest forge.project.toml"), "{help}");
+    }
+
+    #[test]
+    fn resolution_accepts_names_bound_only_at_runtime() {
+        let cases = [
+            (
+                "uppercase variant",
+                "fn main\n  say Continue\n",
+            ),
+            (
+                "type access variant",
+                "fn main\n  say AgentResult.default\n",
+            ),
+            (
+                "when subject",
+                "task t\n  needs ready: Bool\n  gives Text\n  do\n    when ready.sure -> give \"yes\"\n    else -> give \"no\"\n",
+            ),
+            (
+                "constructor pattern binding",
+                "type Box\n  value: Text\n\ntask t\n  gives Text\n  do\n    b = Box(\"x\")\n    match b\n      Box(v) -> give v\n      _ -> give \"none\"\n",
+            ),
+            (
+                "pure parameter",
+                "pure identity\n  needs value: Text\n  gives Text\n  do\n    give value\n",
+            ),
+            (
+                "flow parameters and stage record",
+                "flow f\n  needs input: Text\n  gives Text\n  stage first\n    give input\n  stage second\n    needs first.out\n    give first\n",
+            ),
+            (
+                "endpoint request and parameter",
+                "endpoint status(id: Text) -> Text\n  give \"{id} {request}\"\n",
+            ),
+            (
+                "handler parameter and positional args",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping(n: Number)\n    say \"{n} {arg0}\"\n",
+            ),
+            (
+                "subscribe filter payload field and memory",
+                "event Order\n  id: Text\n\nagent a\n  memory\n    threshold: Number\n  subscribe Order where id == \"1\" and memory.threshold >= 0\n  on Order\n    say id\n",
+            ),
+            (
+                "timer handler context",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say context\n",
+            ),
+            (
+                "timer handler parameter",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired(value: Text)\n    say value\n",
+            ),
+            (
+                "stuck policy memory, lifecycle and state",
+                "states Phase\n  idle -> ready\n\nagent a\n  lifecycle: Phase\n  memory\n    note: Text\n  on start\n    say \"ok\"\n  if stuck for 3 turns\n    say \"{memory.note} {lifecycle} {idle}\"\n",
+            ),
+            (
+                "session hook it",
+                "agent a\n  on start\n    result = session \"helper\" agent \"claude\" prompt \"hi\" on complete -> emit Done(it)\n    say result\n",
+            ),
+            (
+                "system wiring aliases",
+                "agent a\n  on start\n    say \"a\"\n\nagent b\n  on start\n    say \"b\"\n\nsystem s\n  use\n    x: a\n    y: b\n  x >> y\n",
+            ),
+            (
+                "memory update",
+                "agent a\n  memory\n    note: Text\n  on start\n    memory.note = \"x\"\n    say memory.note\n",
+            ),
+            (
+                "skill namespace receiver",
+                "fn main\n  say skill.demo.run()\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_accepts_pool_arg_underscore_and_event_args_in_handlers() {
+        let src = "event Work\n  n: Text\n\nagent worker\n  on Work\n    say arg_0\n    say arg0\n\npool team\n  workers: worker * 1\n  strategy: all\n\nfn main\n  team.send(\"Work\", \"hello\")\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_accepts_approval_response_runtime_fields() {
+        let src = "event ApprovalResponse\n  note: Text\n\nagent approver\n  on ApprovalResponse\n    say \"{request_id} {approved} {comment} {note}\"\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_accepts_and_rejects_arg_names_by_handler_kind() {
+        let accepted = [
+            (
+                "event handler",
+                "event Ping\n  n: Text\n\nagent a\n  on Ping\n    say \"{arg0} {arg_0}\"\n",
+            ),
+            (
+                "start pool arg",
+                "agent a\n  on start\n    say arg_0\n",
+            ),
+            (
+                "pool dispatches start",
+                "agent worker\n  on start\n    say \"got {arg_0}\"\n    give arg_0\n\npool team\n  workers: worker * 1\n  strategy: fastest\n\nfn main\n  r = team.send(\"start\", \"hello\")\n  say \"result {r}\"\n",
+            ),
+            (
+                "expired pool arg",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say arg_0\n",
+            ),
+        ];
+        for (label, src) in accepted {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+        let reported = [
+            ("start arg0", "agent a\n  on start\n    say arg0\n", "arg0"),
+            (
+                "expired arg1",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say arg1\n",
+                "arg1",
+            ),
+        ];
+        for (label, src, name) in reported {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{label}: {ds:?}");
+            assert!(
+                ds[0].message.contains(&format!("`{name}`")),
+                "{label}: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_accepts_handler_args_in_stuck_policy() {
+        let cases = [
+            (
+                "event argN",
+                "event Ping\n  n: Number\n\nagent a\n  subscribe Ping\n  on start\n    emit Ping(n: 1)\n  on Ping\n    say \"got {arg0}\"\n    emit Ping(n: 1)\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {arg0}\"\n    retire\n\nsystem s\n  use\n    a: a\n",
+            ),
+            (
+                "pool arg_N",
+                "event Ping\n  n: Number\n\nagent a\n  subscribe Ping\n  on start\n    emit Ping(n: 1)\n  on Ping\n    say \"got {arg_0}\"\n    emit Ping(n: 1)\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {arg_0}\"\n    retire\n\npool p\n  workers: a * 1\n  strategy: all\n\nsystem s\n  use\n    t: p\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_skips_stuck_policy_names_when_a_handler_payload_is_unknown() {
+        let src = "event Order\n  id: Text\n\nagent a\n  subscribe Order\n  on start\n    emit Order(id: \"1\", note: \"x\")\n  on Order\n    say \"got {arg0}\"\n    emit Order(id: \"1\")\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {note}\"\n    retire\n\nsystem s\n  use\n    a: a\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_reports_unknown_names_in_stuck_policy() {
+        let src = "event Ping\n  n: Number\n\nagent a\n  subscribe Ping\n  on Ping\n    say \"got {arg0}\"\n    give \"same\"\n  if stuck for 2 turns\n    say \"stuck {ghost}\"\n    retire\n\nsystem s\n  use\n    a: a\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`ghost`"), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_reports_undeclared_names_inside_try_or() {
+        let src = "task t\n  gives Text\n  do\n    give try missing or \"fallback\"\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`missing`"), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_forward_target_is_a_name_read() {
+        let accepted =
+            "agent a\n  on start\n    x = \"a\"\n    target = \"sink\"\n    forward x to target\n";
+        assert!(diags(accepted).is_empty(), "{:?}", diags(accepted));
+
+        let reported = "agent a\n  on start\n    x = \"a\"\n    forward x to sink\n";
+        let ds = diags(reported);
+        assert_eq!(codes(reported), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`sink`"), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_system_wiring_binds_only_aliases() {
+        let accepted = "agent a\n  on start\n    say \"a\"\n\nagent b\n  on start\n    say \"b\"\n\nsystem s\n  use\n    x: a\n    y: b\n  x >> y\n";
+        assert!(diags(accepted).is_empty(), "{:?}", diags(accepted));
+
+        let reported =
+            "agent a\n  on start\n    say \"a\"\n\nsystem s\n  use\n    x: a\n  x >> a\n";
+        let ds = diags(reported);
+        assert_eq!(codes(reported), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`a`"), "{ds:?}");
+    }
+
     // ── E161/E162 — impossible and case-mismatched patterns ─────
 
     const CLASSIFY_TASK: &str = "task t\n  needs pick: Text\n  gives Text\n  do\n";
@@ -1374,7 +2272,10 @@ fn main
                 "memory update index",
                 "agent a\n  memory\n    f: Text\n  on start\n    memory.f[\"{!y}\"] = \"x\"\n",
             ),
-            ("forward", "fn main\n  forward \"{!y}\" to out\n"),
+            (
+                "forward",
+                "fn main\n  out = \"x\"\n  forward \"{!y}\" to out\n",
+            ),
             ("learn", "fn main\n  learn \"{!y}\"\n"),
             ("learn category", "fn main\n  learn \"fact\" category: \"{!y}\"\n"),
             (

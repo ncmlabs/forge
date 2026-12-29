@@ -22,6 +22,7 @@
 //! | E150–E159   | command gate checker  |
 //! | E160–E164   | resolution checker    |
 //! | E165–E167   | emit checker          |
+//! | E168        | resolution checker    |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -1705,6 +1706,24 @@ agent supervisor
   subscribe WardenEscalated
   on WardenEscalated(attempt: Number, terminal: Bool)
     say "escalated""#,
+    },
+    CodeInfo {
+        code: "E168",
+        title: "undeclared name",
+        explain: r#"A plain name is read where no parameter, binding, loop variable, pattern binding, built-in or injected scope name can have bound it on any path first, so the read can only fail at runtime with `undefined variable`. The help suggests the closest name in scope or runtime namespace; a name bound on any path in the same body, or in an earlier loop pass, is accepted.
+
+Wrong:
+task show
+  gives Text
+  do
+    give nothing
+
+Right:
+task show
+  gives Text
+  do
+    nothing = "value"
+    give nothing"#,
     },
 ];
 

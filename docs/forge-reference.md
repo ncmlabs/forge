@@ -3093,7 +3093,7 @@ The `match` construct forces structural dispatch, which clears the taint on each
 
 Without this enforcement, an LLM hallucination could propagate silently through a program and be returned as authoritative output. By requiring explicit confidence dispatch, FORGE guarantees that every oracle result is acknowledged as uncertain before it can influence program output. This is a compile-time guarantee, not a runtime check.
 
-### Resolution Checks (E160–E164)
+### Resolution Checks (E160–E164, E168)
 
 Dispatching on a name that cannot exist is the same silent-failure class: the code reads as if it works and never does. The resolution checker (`src/checker/resolution_checker.rs`) rejects the shapes below.
 
@@ -3104,12 +3104,15 @@ Dispatching on a name that cannot exist is the same silent-failure class: the co
 | `E162` | The same, but the pattern differs from a known tag only in case — emitted instead of `E161` |
 | `E163` | Raw interpolation `{!expr}`, removed in v0.3 with the `Html` type (see "Templates"). Checked in every expression slot, including declaration-level ones such as `schedule` prompts, `knowledge store`, `subscribe ... where` and `requires` |
 | `E164` | The `Html` type name, removed in v0.3 with the `Html` type. `Html` parses as a custom type name, so it is rejected by name in every type slot of a declaration — `needs`/`gives` (including `flow`), params, payloads, fields, contract returns and arrays |
+| `E168` | A plain name read where no parameter, binding, loop variable, pattern binding, `_pipe`, memory/lifecycle/state name, known event field, pool or runtime namespace can have bound it on any path first. Reported once per name per body, with the closest in-scope name or runtime namespace within edit distance 2 as a suggestion |
 
 The scrutinee's value set is known in exactly three cases: it is bound from `classify ... into [labels]` (the value set is the labels), it is bound from a call to a `pure`/`task` whose every `give` is a Text literal, or it is bound from a call to a declared type name (the value set is that record's `_type`). Anything else — a parameter, an oracle result, a field — is not flagged, so legitimate tag matching keeps working.
 
-Patterns naming a declared or built-in type are never flagged, and neither are `_` or bindings. `E160` suggests the closest declared name within edit distance 2.
+Patterns naming a declared or built-in type are never flagged, and neither are `_` or bindings. `E160` suggests the closest declared name within edit distance 2; `E168` suggests the closest name in scope or runtime namespace within edit distance 2.
 
-`forge check` only sees the files it is handed, so a call that looks undeclared may live in a sibling source of the same project (a `forge.project.toml` `sources` entry). When the file imports a package or carries a boundary directive — or when no close name is found at all — the `E160` help adds: *if it is declared in another file of this project, check the files together: `forge check --merge <files>` or `forge check --manifest forge.project.toml`*.
+For `E168` the runtime is the reference for what is in scope: parameters, bindings, loop variables, pattern bindings, `_pipe`, memory, lifecycle and state names, event fields, event-bus `argN` (`arg0`, `arg1`, ...), pool `arg_N` (`arg_0`, `arg_1`, ...) and runtime namespaces. The check accepts both forms in every handler where one can occur (`arg_N` in every handler, `argN` in event handlers but not `on start` or timer `.expired` handlers) and does not follow which way an event arrives. A name bound on only one branch, or in an earlier loop pass, is not reported. An assignment reads its right side before binding its left, so `x = x + 1` reports the right-hand `x`. A name that is not declared is also reported inside `try ... or`, although the run would use the fallback. A declared event's fields are known only when no webhook emits the event and every `emit` statement or session hook of it uses declared labels only; names are not reported in a handler or `subscribe ... where` filter whose event payload is unknown, including any declared event in a composed source (a `#! boundary:` directive or an `import`), because a sibling may emit more fields. Reserved warden events, a declared `ApprovalResponse` (whose approval webhook delivers `request_id`, `approved` and `comment`; an `emit` carries only what it writes), a schedule's `prompt`, lifecycle `start` and timer `.expired` events keep their known fields. If an agent's `lifecycle` `states` block is not declared here, names are not reported in its handlers, `requires` or stuck policy, because `lifecycle` and the state names are not bound until that block is visible (for example in a merged check). `clock.now()` and `time.now()` are not built-ins and are reported. Not reported, because whether the name is bound depends on the path the program takes, are a timer `context` when the timer was started without one, a declared event field that an `emit` leaves out, and an unknown method or field on a runtime namespace.
+
+`forge check` only sees the files it is handed, so a call or name that looks undeclared may live in a sibling source of the same project (a `forge.project.toml` `sources` entry). When the file imports a package or carries a boundary directive — or, for `E160`, when no close name is found at all — the help adds: *if it is declared in another file of this project, check the files together: `forge check --merge <files>` or `forge check --manifest forge.project.toml`*. A merged check sees every source, so a boundary directive in one file does not hide its declared event fields from a sibling.
 
 ```forge
 task route
@@ -3700,6 +3703,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build` and `forge
 | `E165` | emit checker (`emit` in `fn main`) |
 | `E166` | emit checker (reserved warden event name declared or emitted) |
 | `E167` | emit checker (invalid handler for a reserved warden event) |
+| `E168` | resolution checker (undeclared name read) |
 
 Warnings reuse the same range with a `W` prefix (for example `W070` is the "requires clause uses an LLM operation" warning).
 

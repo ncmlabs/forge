@@ -6,8 +6,7 @@
 
 FORGE is a language for oracle-augmented computation: LLM calls are primitives, uncertainty is a compile-time type, and independent work runs in parallel. Deterministic logic lives in `pure`, stochastic logic in `task`, and agents are first-class with memory, lifecycle states, events, and supervision.
 
-Authoring loop, in this order: `forge check app.forge` (parse + resolve + check — fix every error first) → `forge run --dry-run app.forge` (the static plan: LLM operations, cost, effect sites — nothing runs) → `FORGE_MOCK=1 forge run app.forge` (the whole program on the mock provider: no API key, no tokens, no cost) → `forge run app.forge` (only once the mock run is clean). A program driving FORGE should prefer `forge check --json app.forge`: one JSON envelope on stdout, diagnostics with `code`/`line`/`col`, and semantic exit codes (`0` clean, `1` errors, `2` warnings only) — see `docs/forge-reference.md` §27.
-New project: `forge init <dir> --template pipeline|agent|webhook-bot`. Introspect the CLI: `forge schema <cmd>` for a command's envelope schema, `forge help --json` for every command, flag, exit code and env var.
+Authoring loop: `forge check app.forge` (parse + resolve + check — fix every error first) → `forge run --dry-run app.forge` (static plan: LLM operations, cost, effect sites — nothing runs) → `FORGE_MOCK=1 forge run app.forge` (whole program on the mock provider — no API key, tokens or cost) → `forge run app.forge` (only once the mock run is clean). Prefer `forge check --json app.forge`: one JSON envelope on stdout, diagnostics with `code`/`line`/`col`, exit codes `0` clean / `1` errors / `2` warnings only — see `docs/forge-reference.md` §27. New project: `forge init <dir> --template pipeline|agent|webhook-bot`; CLI introspection: `forge schema <cmd>`, `forge help --json`.
 
 ## 2. Syntax rules that trip agents
 
@@ -287,6 +286,7 @@ task load_host
 - ``unguarded transition to `<s>` in handler `<h>` `` — add `requires lifecycle == <from>` as the handler's first line.
 - ``unknown capability `<name>` `` — the `use` list names something that is not built in and not in the project manifest; fix the name.
 - ``call to undeclared function `<f>` `` — `f` is not a declared `task`/`pure`/`flow`/`pool` (`winning_lines` is the only builtin call, `main` is not callable, and uppercase names are type constructors); declare it, fix the name, or — if `f` lives in another file of the project — check the files together with `forge check --merge <files>` or `forge check --manifest forge.project.toml`.
+- ``undeclared name `<x>` `` — no parameter, binding, loop variable, pattern binding, memory/lifecycle/state name, event field, pool or namespace can bind `x` here; bind it first or fix the name (the help suggests the closest name in scope or runtime namespace).
 - ``pattern `<P>` never matches ...`` — the arm is dead code: `P` is not a declared or builtin type and not in the scrutinee's known values (`classify` labels, literal `give`s), or it differs only in case from a label — tags compare exact text, so `Positive` never matches `"positive"`.
 - `file.read() is not allowed in shared boundary` — add `#! boundary: server` as line 1 (`search`, `data.*`, and `endpoint` are server-only too).
 
