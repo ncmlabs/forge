@@ -1348,6 +1348,72 @@ async fn budget_exceeded_is_traced_once_when_session_hits_limit_first() {
 }
 
 #[tokio::test]
+async fn failed_resumed_session_charges_only_total_excess() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let saved = saved_state("resume-failed", "fake", SessionStatus::Running, 0.25);
+    write_saved_state(&temp, &saved);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub.clone()).with_resume(vec![
+            SessionDriverEvent::TotalCost { total_usd: 0.5 },
+            SessionDriverEvent::Failed {
+                error: "failed after total".to_string(),
+            },
+        ])),
+    );
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let tracer = Tracer::with_capture();
+    let resumed = manager
+        .resume_all_with_context(SessionRunContext::new(
+            None,
+            Some(tracker.clone()),
+            Some(tracer.clone()),
+            None,
+        ))
+        .await;
+    assert_eq!(resumed, vec!["resume-failed".to_string()]);
+    let state = manager.wait("resume-failed").await.unwrap();
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_close(state.cost_usd, 0.5);
+    assert_close(tracker.summary().total_cost_usd, 0.25);
+    let frames = session_cost_frames(&tracer);
+    assert_eq!(frames.len(), 1);
+    assert_close(frames[0]["cost_delta_usd"].as_f64().unwrap() as f32, 0.25);
+}
+
+#[tokio::test]
+async fn failed_session_total_after_increment_is_charged_once() {
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let tracer = Tracer::with_capture();
+    let (result, _temp, _manager, _hub) = run_scripted(
+        SessionConfig::new("failed-total", "fake"),
+        vec![
+            SessionDriverEvent::Progress {
+                payload: text_value("p"),
+                cost_delta_usd: 0.20,
+            },
+            SessionDriverEvent::TotalCost { total_usd: 0.20 },
+            SessionDriverEvent::Failed {
+                error: "adapter failed".to_string(),
+            },
+        ],
+        Some(tracker.clone()),
+        Some(tracer.clone()),
+        None,
+    )
+    .await;
+    let state = result.expect("failed session without a limit returns its state");
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_close(state.cost_usd, 0.20);
+    assert_close(tracker.summary().total_cost_usd, 0.20);
+    let frames = session_cost_frames(&tracer);
+    assert_eq!(frames.len(), 1);
+    assert_close(frames[0]["cost_delta_usd"].as_f64().unwrap() as f32, 0.20);
+}
+
+#[tokio::test]
 async fn failed_session_reported_cost_is_charged() {
     let tracker = CostTracker::new(Some(10.0), 100);
     let (result, _temp, _manager, _hub) = run_scripted(
@@ -1410,12 +1476,14 @@ async fn adapter_failure_sends_reported_cost_before_failed() {
         .expect("script starts");
     let first = handle.events.recv().await.expect("cost event");
     match first {
-        SessionDriverEvent::Cost { delta_usd } => assert_close(delta_usd, 0.25),
-        _ => panic!("expected Cost before Failed"),
+        SessionDriverEvent::TotalCost { total_usd } => {
+            assert!((total_usd - 0.25).abs() < 1e-9, "{total_usd}");
+        }
+        _ => panic!("expected TotalCost before Failed"),
     }
     let second = handle.events.recv().await.expect("failed event");
     match second {
         SessionDriverEvent::Failed { error } => assert!(error.contains("boom"), "{error}"),
-        _ => panic!("expected Failed after Cost"),
+        _ => panic!("expected Failed after TotalCost"),
     }
 }

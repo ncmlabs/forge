@@ -280,6 +280,11 @@ pub enum SessionDriverEvent {
     Cost {
         delta_usd: f32,
     },
+    /// The session's reported total cost, sent when a failed result still
+    /// carries its authoritative total (#617).
+    TotalCost {
+        total_usd: f64,
+    },
     Completing,
     Completed {
         result: ConfidentValue,
@@ -1005,6 +1010,10 @@ impl SessionManager {
             SessionDriverEvent::Cost { delta_usd } => {
                 self.handle_cost_delta(session_id, delta_usd).await;
             }
+            SessionDriverEvent::TotalCost { total_usd } => {
+                self.handle_cost_update(session_id, SessionCostUpdate::FinalTotal(total_usd))
+                    .await;
+            }
             SessionDriverEvent::Completing => {
                 self.transition_status(session_id, SessionStatus::Completing);
             }
@@ -1201,6 +1210,11 @@ impl SessionManager {
     }
 
     async fn handle_cost_delta(&self, session_id: &str, delta_usd: f32) {
+        self.handle_cost_update(session_id, SessionCostUpdate::Delta(delta_usd))
+            .await;
+    }
+
+    async fn handle_cost_update(&self, session_id: &str, update: SessionCostUpdate) {
         {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
@@ -1209,9 +1223,7 @@ impl SessionManager {
             entry.state.updated_at = Utc::now();
         }
 
-        let Some((snapshot, budget_error)) =
-            self.charge_session_cost(session_id, SessionCostUpdate::Delta(delta_usd))
-        else {
+        let Some((snapshot, budget_error)) = self.charge_session_cost(session_id, update) else {
             return;
         };
 
