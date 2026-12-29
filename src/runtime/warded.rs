@@ -759,6 +759,33 @@ impl WardedRuntime {
         &mut self,
         names: &[String],
     ) -> Vec<(String, JoinHandle<Result<(), RuntimeError>>)> {
+        if self.run_owner.is_none() {
+            let mut stopped: Vec<(String, ManagedAgent)> = Vec::new();
+            for name in names {
+                if let Some(agent) = self.agents.remove(name) {
+                    agent.handle.abort();
+                    stopped.push((name.clone(), agent));
+                }
+            }
+            if !stopped.is_empty() {
+                {
+                    let mut registry = self.instance_registry.write().await;
+                    for (_, agent) in &stopped {
+                        registry.unregister(&agent.instance_id);
+                    }
+                }
+                {
+                    let mut bus = self.event_bus.write().await;
+                    for (_, agent) in &stopped {
+                        bus.unsubscribe_instance(&agent.instance_id);
+                    }
+                }
+            }
+            return stopped
+                .into_iter()
+                .map(|(name, agent)| (name, agent.handle))
+                .collect();
+        }
         let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
         for name in names {
             if let Some(agent) = self.agents.remove(name) {
