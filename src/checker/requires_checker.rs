@@ -95,6 +95,18 @@ fn check_requires_expr(
                 .with_help("use a `pure` function instead"),
             );
         }
+        Expr::MethodCall(_, _, _) if expr.node.knowledge_query_args().is_some() => {
+            diagnostics.push(
+                Diagnostic::warning(
+                    "W073",
+                    file,
+                    "requires clause uses knowledge operation `knowledge.query`",
+                    expr.span.start..expr.span.end,
+                    "knowledge retrieval is non-deterministic — preconditions should be deterministic",
+                )
+                .with_help("use a `pure` function instead"),
+            );
+        }
         Expr::TryOr(a, b) => {
             diagnostics.push(
                 Diagnostic::warning(

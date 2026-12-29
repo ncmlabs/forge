@@ -364,6 +364,11 @@ paths = ["tests/fixtures/engineering_team/knowledge/same-scope.forge"]
 check = "ok"
 
 [[cases]]
+name = "knowledge query: caller-chosen max_tokens (#604)"
+paths = ["examples/knowledge/query.forge"]
+check = "ok"
+
+[[cases]]
 name = "engineering team: verification boundary (#582)"
 paths = ["tests/fixtures/engineering_team/verification.forge"]
 check = "ok"

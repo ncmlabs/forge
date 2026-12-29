@@ -457,6 +457,9 @@ impl Index {
                 }
             }
             Expr::MethodCall(inner, _, args) => {
+                if expr.node.knowledge_query_args().is_some() {
+                    check_knowledge_query_args(expr, args, file, diagnostics);
+                }
                 self.expr(inner, file, diagnostics);
                 for arg in args {
                     self.expr(&arg.node.value, file, diagnostics);
@@ -524,6 +527,119 @@ impl Index {
                 }
             }
         }
+    }
+}
+
+/// E014 — validate `knowledge.query(query:, max_tokens:)` argument names and
+/// every value whose type is visible in the AST. Dynamic values are left to
+/// the runtime.
+fn check_knowledge_query_args(
+    expr: &Spanned<Expr>,
+    args: &[Spanned<CallArg>],
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let parsed = match parse_knowledge_query_args(args, expr.span) {
+        Ok(parsed) => parsed,
+        Err(errors) => {
+            for err in errors {
+                diagnostics.push(Diagnostic::error(
+                    "E014",
+                    file,
+                    err.message,
+                    err.span.start..err.span.end,
+                    "invalid knowledge.query argument",
+                ));
+            }
+            return;
+        }
+    };
+
+    let query_span = parsed.query.node.value.span;
+    if let Some(kind) = static_type(&parsed.query.node.value) {
+        if kind != "Text" {
+            diagnostics.push(Diagnostic::error(
+                "E014",
+                file,
+                format!("knowledge.query: argument `query` must be Text, got {kind}"),
+                query_span.start..query_span.end,
+                "knowledge.query requires a Text query",
+            ));
+        }
+    }
+
+    let tokens_expr = &parsed.max_tokens.node.value;
+    let tokens_span = tokens_expr.span;
+    if let Some(n) = static_number_literal(tokens_expr) {
+        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+            diagnostics.push(Diagnostic::error(
+                "E014",
+                file,
+                format!("knowledge.query: argument `max_tokens` must be a non-negative integer, got {n}"),
+                tokens_span.start..tokens_span.end,
+                "max_tokens is a whole-number token estimate",
+            ));
+        }
+    } else if let Some(kind) = static_type(tokens_expr) {
+        if kind != "Number" {
+            diagnostics.push(Diagnostic::error(
+                "E014",
+                file,
+                format!("knowledge.query: argument `max_tokens` must be a Number, got {kind}"),
+                tokens_span.start..tokens_span.end,
+                "max_tokens takes a non-negative integer",
+            ));
+        }
+    }
+}
+
+fn static_type(expr: &Spanned<Expr>) -> Option<&'static str> {
+    match &expr.node {
+        Expr::Paren(inner) => static_type(inner),
+        Expr::Template(_) => Some("Text"),
+        Expr::NumberLit(_) => Some("Number"),
+        Expr::BoolLit(_) => Some("Bool"),
+        Expr::ArrayLit(_) => Some("Array"),
+        Expr::UnaryOp(op, inner) => match op.node {
+            UnaryOp::Not => Some("Bool"),
+            UnaryOp::Neg => (static_type(inner) == Some("Number")).then_some("Number"),
+        },
+        Expr::BinOp(a, op, b) => match op.node {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => Some("Bool"),
+            BinOp::And | BinOp::Or => Some("Bool"),
+            BinOp::Add => match (static_type(a), static_type(b)) {
+                (Some("Number"), Some("Number")) => Some("Number"),
+                (Some("Text"), Some("Text")) => Some("Text"),
+                (Some("Array"), Some("Array")) => Some("Array"),
+                _ => None,
+            },
+            BinOp::Sub | BinOp::Mul | BinOp::Div => (static_type(a) == Some("Number")
+                && static_type(b) == Some("Number"))
+            .then_some("Number"),
+        },
+        _ => None,
+    }
+}
+
+fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
+    match &expr.node {
+        Expr::Paren(inner) => static_number_literal(inner),
+        Expr::NumberLit(n) => Some(*n),
+        Expr::UnaryOp(op, inner) if op.node == UnaryOp::Neg => {
+            static_number_literal(inner).map(|n| -n)
+        }
+        Expr::BinOp(a, op, b) => {
+            let left = static_number_literal(a)?;
+            let right = static_number_literal(b)?;
+            match op.node {
+                BinOp::Add => Some(left + right),
+                BinOp::Sub => Some(left - right),
+                BinOp::Mul => Some(left * right),
+                BinOp::Div => Some(left / right),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1392,6 +1508,119 @@ fn main
     #[test]
     fn resolution_leaves_ordinary_command_env_clean() {
         let src = "fn main\n  result = command \"echo\" env { X: \"ok\" }\n  say result\n";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
+    }
+
+    #[test]
+    fn resolution_walks_recall_and_knowledge_query_arguments() {
+        let cases = [
+            (
+                "recall raw interpolation",
+                "fn main\n  r = recall \"{!y}\"\n  give r\n",
+                "E163",
+            ),
+            (
+                "knowledge.query raw interpolation",
+                "fn main\n  r = knowledge.query(query: \"{!y}\", max_tokens: 10)\n  give r\n",
+                "E163",
+            ),
+            (
+                "recall undeclared call",
+                "fn main\n  r = recall \"{judge(1)}\"\n  give r\n",
+                "E160",
+            ),
+            (
+                "knowledge.query undeclared call",
+                "fn main\n  r = knowledge.query(query: \"{judge(1)}\", max_tokens: 10)\n  give r\n",
+                "E160",
+            ),
+        ];
+        for (name, src, code) in cases {
+            assert_eq!(codes(src), vec![code], "{name}: {:?}", diags(src));
+        }
+    }
+
+    #[test]
+    fn resolution_validates_knowledge_query_arguments_visible_in_source() {
+        let cases = [
+            (
+                "missing max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\")\n  give r\n",
+                "max_tokens",
+            ),
+            (
+                "missing query",
+                "fn main\n  r = knowledge.query(max_tokens: 10)\n  give r\n",
+                "query",
+            ),
+            (
+                "unknown argument",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 10, foo: 1)\n  give r\n",
+                "foo",
+            ),
+            (
+                "duplicate argument",
+                "fn main\n  r = knowledge.query(query: \"q\", query: \"p\", max_tokens: 10)\n  give r\n",
+                "duplicate",
+            ),
+            (
+                "non-Text query",
+                "fn main\n  r = knowledge.query(query: 1, max_tokens: 10)\n  give r\n",
+                "`query`",
+            ),
+            (
+                "arithmetic non-Text query",
+                "fn main\n  r = knowledge.query(query: 1 + 2, max_tokens: 10)\n  give r\n",
+                "`query`",
+            ),
+            (
+                "negative max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: -1)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "fractional max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 1.5)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "non-number max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: \"10\")\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "computed fractional max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 1 + 1.5)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "infinite max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 1 / 0)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "NaN max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 0 / 0)\n  give r\n",
+                "`max_tokens`",
+            ),
+        ];
+        for (name, src, needle) in cases {
+            let ds = diags(src);
+            assert!(!ds.is_empty(), "{name}: expected E014 for {src}");
+            assert!(
+                ds.iter().all(|d| d.code == "E014"),
+                "{name}: unexpected codes {ds:?}"
+            );
+            assert!(
+                ds.iter().any(|d| d.message.contains(needle)),
+                "{name}: messages must name {needle}: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_accepts_valid_knowledge_query_arguments() {
+        let src = "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 512)\n  give r\n";
         assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
     }
 }

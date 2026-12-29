@@ -2987,6 +2987,45 @@ async fn serve_program(
     // change state (#721). The first is the endpoint and mastery store (#309).
     let declared_stores = open_server_stores(executor.program())?;
 
+    // Build embedding provider and open the vector index before storage is
+    // opened or content seeded, so a damaged index stops startup (#708).
+    let executor = if let Some(ref embed_config) = config.embeddings {
+        match config.providers.get(&embed_config.provider) {
+            Some(provider_config) => {
+                match forge::llm::providers::build_embedding_provider(provider_config, embed_config)
+                {
+                    Ok(embed_provider) => {
+                        let dimensions = embed_provider.embedding_dimensions();
+                        let vectors_path = file
+                            .parent()
+                            .unwrap_or(std::path::Path::new("."))
+                            .join(".forge-data/vectors.json");
+                        let vector_index = std::sync::Arc::new(tokio::sync::Mutex::new(
+                            forge::runtime::vector_index::VectorIndex::new(
+                                dimensions,
+                                Some(&vectors_path),
+                            )?,
+                        ));
+                        executor.with_embeddings(embed_provider, vector_index)
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: could not build embedding provider: {e}");
+                        executor
+                    }
+                }
+            }
+            None => {
+                eprintln!(
+                    "Warning: [embeddings] references unknown provider '{}'",
+                    embed_config.provider
+                );
+                executor
+            }
+        }
+    } else {
+        executor
+    };
+
     // Create shared infrastructure for both HTTP server and system runtime (#140).
     // Inject the executor's tracer so agent-originated emits reach SSE (#325):
     // without this, EventBus::publish has no tracer and the agent-handler emit
@@ -3029,44 +3068,6 @@ async fn serve_program(
             eprintln!("Warning: could not open wake storage: {e}");
             None
         }
-    };
-
-    // Build embedding provider if [embeddings] is configured (#50)
-    let executor = if let Some(ref embed_config) = config.embeddings {
-        match config.providers.get(&embed_config.provider) {
-            Some(provider_config) => {
-                match forge::llm::providers::build_embedding_provider(provider_config, embed_config)
-                {
-                    Ok(embed_provider) => {
-                        let dimensions = embed_provider.embedding_dimensions();
-                        let vectors_path = file
-                            .parent()
-                            .unwrap_or(std::path::Path::new("."))
-                            .join(".forge-data/vectors.json");
-                        let vector_index = std::sync::Arc::new(tokio::sync::Mutex::new(
-                            forge::runtime::vector_index::VectorIndex::new(
-                                dimensions,
-                                Some(&vectors_path),
-                            ),
-                        ));
-                        executor.with_embeddings(embed_provider, vector_index)
-                    }
-                    Err(e) => {
-                        eprintln!("Warning: could not build embedding provider: {e}");
-                        executor
-                    }
-                }
-            }
-            None => {
-                eprintln!(
-                    "Warning: [embeddings] references unknown provider '{}'",
-                    embed_config.provider
-                );
-                executor
-            }
-        }
-    } else {
-        executor
     };
 
     // Attach the first declared store as the endpoint and mastery store (#309).

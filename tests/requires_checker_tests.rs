@@ -199,3 +199,33 @@ agent room
     assert!(warns[0].message.contains("session"));
     assert!(warns[0].message.contains("external agent"));
 }
+
+#[test]
+fn recall_in_requires_is_warning() {
+    let source = "\
+agent room
+  on move(player: Text, cell: Number)
+    requires recall \"\" == \"\"
+    say \"ok\"
+";
+    let diags = check(source);
+    let warns = warnings(&diags);
+    assert_eq!(warns.len(), 1, "got: {:?}", diags);
+    assert!(warns[0].message.contains("recall"));
+    assert!(warns[0].message.contains("knowledge"));
+}
+
+#[test]
+fn knowledge_query_in_requires_is_warning() {
+    let source = "\
+agent room
+  on move(player: Text, cell: Number)
+    requires knowledge.query(query: \"\", max_tokens: 10) == \"\"
+    say \"ok\"
+";
+    let diags = check(source);
+    let warns = warnings(&diags);
+    assert_eq!(warns.len(), 1, "got: {:?}", diags);
+    assert!(warns[0].message.contains("knowledge.query"));
+    assert!(warns[0].message.contains("knowledge"));
+}

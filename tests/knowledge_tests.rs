@@ -590,6 +590,54 @@ agent dyn_agent
     );
 }
 
+#[tokio::test]
+async fn agent_without_store_rejects_knowledge_query_like_recall() {
+    let source = r#"
+agent keeper
+  on ping
+    r = recall "fact"
+    say r
+  on ask
+    r = knowledge.query(query: "fact", max_tokens: 10)
+    say r
+"#;
+    let program = forge::parser::parse(source).expect("parse failed");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+    let agent = forge::runtime::agent::AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        None,
+        program,
+        None,
+        None,
+        None,
+    );
+
+    let recall_err = agent
+        .dispatch("ping", std::collections::HashMap::new())
+        .await
+        .expect_err("recall without a store must error");
+    let query_err = agent
+        .dispatch("ask", std::collections::HashMap::new())
+        .await
+        .expect_err("knowledge.query without a store must error");
+    assert_eq!(recall_err.to_string(), query_err.to_string());
+    assert!(
+        recall_err
+            .to_string()
+            .contains("recall and knowledge.query require an agent with a knowledge store"),
+        "unexpected error: {recall_err}"
+    );
+}
+
 fn mock_registry() -> std::sync::Arc<forge::llm::registry::ProviderRegistry> {
     let mock = forge::llm::providers::mock::MockProvider::new("mock").with_default("mock response");
     let mut registry = forge::llm::registry::ProviderRegistry::new("mock");

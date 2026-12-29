@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generated programs, warden restarts and rehydrated agents. `0`, a negative
   number, a non-integer or a value above the runtime channel limit is a
   configuration error naming `inbox_capacity`.
+- Caller-bounded knowledge retrieval (#604): `knowledge.query(query: "...",
+  max_tokens: 512)` is a capability call with two required named arguments and
+  returns the same uncertain oracle result and `KnowledgeRecall` source as
+  `recall`. Both share `KnowledgeStore::recall(query, token_budget)`; `recall`
+  keeps the 2,000-estimated-token default. Tokens are estimated as
+  `ceil(UTF-8 bytes / 4)`, entries are returned whole or skipped, `max_tokens:
+  0` returns empty text with confidence 0, and invalid argument names or
+  literal types/ranges are reported by `forge check` (runtime otherwise) naming
+  the argument. `knowledge.query` is treated as an oracle everywhere `recall`
+  is, including `pure` rejection, confidence dispatch, requires warnings, and
+  boundary/allow-list/information-flow walking; `knowledge` is now a built-in
+  capability namespace while remaining valid as a variable, parameter, or
+  field name.
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per
@@ -391,6 +404,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A failed vector-index write or a damaged index file is now an error (#708):
+  `data.embed` reports a failed write as a storage error naming the index path
+  and rolls back the in-memory change (including an upsert of an existing id),
+  non-finite embeddings are refused before any change, the paid embedding call
+  is still accounted, writes go through a temporary file and rename so the
+  existing index survives, and a symlinked index file keeps its link. A
+  damaged, unreadable or dangling index file fails
+  `VectorIndex::new` with a storage error naming the path, leaves the file
+  untouched, and makes `forge serve` exit non-zero before storing or seeding
+  content and before listening.
 - Knowledge transferred by a filtered `spawn child ... with knowledge where`
   now takes the child store's `project_id` (#727): a scoped child receives its
   transferred entries tagged with its own scope and recalls them, an unscoped

@@ -179,7 +179,7 @@ fn expr_is_oracle(expr: &Spanned<Expr>) -> bool {
             | Expr::Session(_)
             | Expr::CommandMethod(_, _)
             | Expr::SessionMethod(_, _)
-    )
+    ) || expr.node.knowledge_query_args().is_some()
 }
 
 /// If the expression references a tainted variable (directly or via
@@ -248,6 +248,11 @@ mod tests {
             .filter(|d| d.code == "E020")
             .map(|d| d.message)
             .collect()
+    }
+
+    fn diags(src: &str) -> Vec<Diagnostic> {
+        let program = parse(src).expect("parse failed");
+        check(&program, "test.forge")
     }
 
     #[test]
@@ -336,5 +341,86 @@ task t
                 .any(|m| m.contains("E020") || m.contains("uncertain")),
             "expected E020, got: {msgs:?}"
         );
+    }
+
+    #[test]
+    fn recall_inline_give_is_e021() {
+        let ds = diags("task t\n  gives Text\n  do\n    give recall \"q\"\n");
+        assert!(ds.iter().any(|d| d.code == "E021"), "{ds:?}");
+    }
+
+    #[test]
+    fn knowledge_query_inline_give_is_e021() {
+        let ds = diags(
+            "task t\n  gives Text\n  do\n    give knowledge.query(query: \"q\", max_tokens: 10)\n",
+        );
+        assert!(ds.iter().any(|d| d.code == "E021"), "{ds:?}");
+    }
+
+    #[test]
+    fn recall_result_needs_dispatch_after_binding() {
+        let msgs =
+            uncertain_errors("task t\n  gives Text\n  do\n    r = recall \"q\"\n    give r\n");
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+    }
+
+    #[test]
+    fn knowledge_query_result_needs_dispatch_after_binding() {
+        let msgs = uncertain_errors(
+            "task t\n  gives Text\n  do\n    r = knowledge.query(query: \"q\", max_tokens: 10)\n    give r\n",
+        );
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+    }
+
+    #[test]
+    fn recall_dispatch_clears_uncertainty() {
+        let msgs = uncertain_errors(
+            "task t\n  gives Text\n  do\n    r = recall \"q\"\n    when r.sure -> give r\n    else -> give \"\"\n",
+        );
+        assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    #[test]
+    fn knowledge_query_dispatch_clears_uncertainty() {
+        let msgs = uncertain_errors(
+            "task t\n  gives Text\n  do\n    r = knowledge.query(query: \"q\", max_tokens: 10)\n    when r.sure -> give r\n    else -> give \"\"\n",
+        );
+        assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    #[test]
+    fn recall_query_gate_read_clears_command_taint() {
+        // The condition walks into the recall query template through
+        // command_gate_checker::walk_children.
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if recall "{x.success}" == "true"
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+        assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    #[test]
+    fn knowledge_query_gate_read_clears_command_taint() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    if knowledge.query(query: "{x.success}", max_tokens: 10) == "true"
+      give x.stdout
+    else
+      give "no"
+"#,
+        );
+        assert!(msgs.is_empty(), "{msgs:?}");
     }
 }

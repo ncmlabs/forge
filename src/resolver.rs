@@ -334,6 +334,16 @@ impl CapabilityRegistry {
                 output: ForgeType::Results,
             },
         );
+        // knowledge.query(query:, max_tokens:) -> Text — caller-bounded
+        // retrieval from the agent knowledge store (#604). Named arguments are
+        // validated by the resolution checker and runtime.
+        caps.insert(
+            "knowledge.query".into(),
+            CapabilitySignature {
+                inputs: vec![ForgeType::Text, ForgeType::Number],
+                output: ForgeType::Text,
+            },
+        );
 
         // command.status / command.output / command.cancel — issue #162
         caps.insert(
@@ -878,6 +888,7 @@ mod tests {
         assert!(registry.resolve("data.store").is_some());
         assert!(registry.resolve("data.get").is_some());
         assert!(registry.resolve("data.list").is_some());
+        assert!(registry.resolve("knowledge.query").is_some());
         assert!(registry.resolve("data.delete").is_some());
         assert!(registry.resolve("data.embed").is_some());
         assert!(registry.resolve("data.search").is_some());
