@@ -417,6 +417,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A `pure` function now rejects every side-effecting statement, not just LLM
+  operations (#593): `emit`, `forward`, memory updates, `transition to`,
+  `start`/`cancel`/`reset` timer and `retire` fail `forge check` with the new
+  `E034` ("pure function performs a side effect"), which names the statement
+  and points at moving side effects to a `task`. `learn`, `spawn` (`E030`) and
+  `escalate` (`E032`) keep their codes. `check_pure_stmt` matches every
+  statement kind explicitly, and `when` clauses and nested `if`/`for`/`match`
+  bodies go through the same check. `docs/forge-reference.md` lists the
+  allowed and forbidden operations.
 - `forge check` now rejects a system that binds the same agent more than once
   when a warden manages that agent (#739). A warden supervises one instance
   per name, so all but one instance would have started unsupervised; the new
