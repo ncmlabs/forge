@@ -419,7 +419,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `forge check` now rejects a system that binds the same agent more than once
   when a warden manages that agent (#739). A warden supervises one instance
-  per name, so the extra binding would have started unsupervised; the new
+  per name, so all but one instance would have started unsupervised; the new
   `E093` error, reported at the second binding, names the agent, all its
   bindings and the warden, and suggests binding it once or declaring a second
   agent. Two bindings of an unmanaged agent, and one binding per system, are

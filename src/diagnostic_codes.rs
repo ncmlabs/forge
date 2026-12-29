@@ -921,7 +921,7 @@ warden supervisor
     CodeInfo {
         code: "E093",
         title: "system binds a supervised agent more than once",
-        explain: r#"A warden supervises one instance per name, so a system may bind a managed agent only once; a second binding would start unsupervised.
+        explain: r#"A warden supervises one instance per name, so a system may bind a managed agent only once; otherwise only one of the instances would be supervised.
 
 Wrong:
 warden supervisor
