@@ -553,6 +553,39 @@ async fn attach_save_failure_kill_failure_then_reported_success_stays_failed() {
     assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
 }
 
+// ── Correction 2: first save failure ────────────────────────────────────────
+
+#[tokio::test]
+async fn spawn_first_save_failure_marks_session_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut events = capture_events(&manager);
+    let sessions_dir = default_session_dir(temp.path());
+    let backup = temp.path().join("sessions-backup");
+    break_sessions_dir(&sessions_dir, &backup);
+    let storage_error = manager
+        .spawn(SessionConfig::new("s", "fake"))
+        .await
+        .expect_err("first save failure must fail spawn");
+    assert!(!storage_error.is_empty());
+    let SessionEvent::Failed {
+        session_id: id,
+        error,
+    } = wait_event(&mut events, |event| {
+        matches!(event, SessionEvent::Failed { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error, storage_error);
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some(storage_error.as_str()));
+    assert!(state.output.is_none());
+    assert_eq!(manager.status(&id), Some(SessionStatus::Failed));
+}
+
 #[tokio::test]
 async fn cancel_then_driver_failure_ends_cancelled() {
     let temp = tempfile::tempdir().unwrap();

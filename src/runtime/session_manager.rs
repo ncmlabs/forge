@@ -671,7 +671,10 @@ impl SessionManager {
             driver
         };
 
-        self.persist_state(&state)?;
+        if let Err(storage_error) = self.persist_state(&state) {
+            self.mark_failed(&session_id, storage_error.clone()).await;
+            return Err(SessionRunError::Other(storage_error));
+        }
         self.trace_spawned(&session_id);
         self.dispatch_event(SessionEvent::Spawned {
             session_id: session_id.clone(),
