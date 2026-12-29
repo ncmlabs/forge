@@ -15,7 +15,7 @@ use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::executor::{RuntimeError, TaskExecutor};
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::task_owner::RunOwner;
-use crate::tracer::Tracer;
+use crate::tracer::{AgentIdentity, Tracer};
 
 /// Bound on waiting for aborted workers to end (#664).
 const ABORT_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -62,6 +62,9 @@ pub struct PoolExecutor {
     /// fire-and-forget wiring for a directly built pool.
     instance_registry: Option<SharedInstanceRegistry>,
     run_owner: Option<RunOwner>,
+    /// The session-owning agent identity task workers inherit (#692); agent
+    /// workers keep the identity their own `AgentProcess` owns.
+    identity: Option<AgentIdentity>,
 }
 
 impl PoolExecutor {
@@ -107,6 +110,7 @@ impl PoolExecutor {
             cost_tracker: None,
             instance_registry: None,
             run_owner: None,
+            identity: None,
         })
     }
 
@@ -153,6 +157,12 @@ impl PoolExecutor {
         if let Some(owner) = owner {
             self.run_owner = Some(owner);
         }
+        self
+    }
+
+    /// Let task workers inherit the session-owning agent identity (#692).
+    pub fn with_identity_opt(mut self, identity: Option<AgentIdentity>) -> Self {
+        self.identity = identity;
         self
     }
 
@@ -439,6 +449,7 @@ impl PoolExecutor {
             self.providers.clone(),
             self.tracer.clone(),
         )
+        .with_identity_opt(self.identity.clone())
         .with_command_manager(cmd_mgr.clone())
         .with_shared_output(self.output.clone())
         .with_stdout_echo(self.stdout_echo)

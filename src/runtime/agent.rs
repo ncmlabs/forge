@@ -687,6 +687,7 @@ impl AgentProcess {
             crate::runtime::command_manager::CommandManager::new(),
         ));
         let mut executor = TaskExecutor::new(program, registry, tracer)
+            .with_identity(identity.clone())
             .with_agent_context(context.clone())
             .with_timer_engine(timer_engine.clone())
             .with_command_manager(cmd_mgr);
