@@ -417,6 +417,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge check` now rejects a system that binds the same agent more than once
+  when a warden manages that agent (#739). A warden supervises one instance
+  per name, so the extra binding would have started unsupervised; the new
+  `E093` error, reported at the second binding, names the agent, all its
+  bindings and the warden, and suggests binding it once or declaring a second
+  agent. Two bindings of an unmanaged agent, and one binding per system, are
+  unchanged.
 - A handler that ends with `retire` is a normal end in `forge send`, the
   `forge agent` REPL and generated agent binaries (#618): no
   `error: retire signal (internal)` line and exit 0 (`forge send --json` emits
