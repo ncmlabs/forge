@@ -861,7 +861,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
         Command::Cost { file } => {
             let source = read_source(&file)?;
             let program = parse_or_exit(&source, &file, "cost", out);
-            let config = forge::config::ForgeConfig::load_or_default();
+            let config = forge::config::ForgeConfig::load_or_default()?;
             let estimate = forge::cost_estimator::estimate(&program, &config);
             if !out.json {
                 print!("{}", estimate);
@@ -1357,7 +1357,7 @@ fn run_store_command(
             let root = match root {
                 Some(r) => r,
                 None => {
-                    let config = forge::config::ForgeConfig::load_or_default();
+                    let config = forge::config::ForgeConfig::load_or_default()?;
                     std::path::PathBuf::from(
                         config
                             .storage
@@ -1450,7 +1450,7 @@ fn run_store_command(
 
 fn run_wake_command(action: WakeAction, out: &forge::cli_output::OutputMode) -> anyhow::Result<()> {
     use std::io::Read;
-    let config = forge::config::ForgeConfig::load_or_default();
+    let config = forge::config::ForgeConfig::load_or_default()?;
     let storage = open_forge_storage(&config)?;
 
     match action {
@@ -1747,7 +1747,7 @@ fn dry_run_program(file: &Path, out: &forge::cli_output::OutputMode) -> anyhow::
     }
 
     let estimate =
-        forge::cost_estimator::estimate(&program, &forge::config::ForgeConfig::load_or_default());
+        forge::cost_estimator::estimate(&program, &forge::config::ForgeConfig::load_or_default()?);
     let mut data = plan_json(file, &estimate);
     data["dry_run"] = serde_json::Value::Bool(true);
 

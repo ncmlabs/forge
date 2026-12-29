@@ -1318,8 +1318,7 @@ tracked in #643; #613 stays open until that lands.
 
 Under `forge serve`, an agent woken after its system has already finished runs
 unobserved: its budget error is recorded and later paid calls are refused, but
-nothing is stopped (#632). A `FORGE_CONFIG` path that does not exist is ignored
-(#625).
+nothing is stopped (#632).
 
 ### Environment Variable Overrides
 
@@ -1327,7 +1326,7 @@ Environment variables override configuration file settings:
 
 | Variable | Purpose |
 |----------|---------|
-| `FORGE_CONFIG=path` | Specify a custom configuration file path |
+| `FORGE_CONFIG=path` | Specify a custom configuration file path; if set, a missing, unreadable, or invalid file fails startup naming the path (an empty value is treated as missing, unless `FORGE_MOCK=1` or `FORGE_PROVIDER=mock` explicitly selects mock) |
 | `FORGE_MOCK=1` | Enable mock provider (deterministic, for testing) |
 | `FORGE_PROVIDER=name` | Override the default provider at runtime |
 | `FORGE_BUDGET=usd` | Override `[llm.budget].max_cost_usd` (finite, non-negative) |
