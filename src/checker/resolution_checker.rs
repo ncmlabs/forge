@@ -348,7 +348,9 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                         handler_names.insert("context".to_string());
                     }
 
-                    let mut ctx = Ctx::new(handler_names, known, true, file, &mut diagnostics);
+                    let event_args = event != "start" && !event.ends_with(".expired");
+                    let mut ctx =
+                        Ctx::new(handler_names, known, event_args, file, &mut diagnostics);
                     for requires in &handler.node.requires {
                         index.expr_with(&requires.node.condition, &mut ctx);
                         if let Some(on_fail) = &requires.node.on_fail {
@@ -1938,6 +1940,33 @@ fn main
         let src = "event ApprovalResponse\n  note: Text\n\nagent approver\n  on ApprovalResponse\n    say \"{request_id} {approved} {comment} {note}\"\n";
         let ds = diags(src);
         assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_accepts_and_rejects_arg_names_by_handler_kind() {
+        let accepted = "event Ping\n  n: Text\n\nagent a\n  on Ping\n    say \"{arg0} {arg_0}\"\n";
+        assert!(diags(accepted).is_empty(), "{:?}", diags(accepted));
+        let reported = [
+            ("start arg0", "agent a\n  on start\n    say arg0\n", "arg0"),
+            (
+                "start arg_0",
+                "agent a\n  on start\n    say arg_0\n",
+                "arg_0",
+            ),
+            (
+                "expired arg1",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say arg1\n",
+                "arg1",
+            ),
+        ];
+        for (label, src, name) in reported {
+            let ds = diags(src);
+            assert_eq!(codes(src), vec!["E168"], "{label}: {ds:?}");
+            assert!(
+                ds[0].message.contains(&format!("`{name}`")),
+                "{label}: {ds:?}"
+            );
+        }
     }
 
     // ── E161/E162 — impossible and case-mismatched patterns ─────
