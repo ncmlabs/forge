@@ -1682,7 +1682,8 @@ An agent's inbox holds `[system] inbox_capacity` events (default `64`). An
 event that does not fit a full inbox is a terminal `InboxOverflow` error naming
 the event, target agent, instance and capacity: the emitter never blocks, the
 deliveries other subscribers already accepted are kept, and the error message
-reports how many subscribers received the event and how many did not. `forge
+reports how many deliveries were accepted and how many were not (deliveries,
+not agents: an agent reached by both a subscription and a route counts twice). `forge
 run` stops the agents and exits `1`, with tracing on or off; the first overflow
 is kept in the bus, warden policy does not run for it and a warden restart does
 not clear it. A closed inbox — a retired listener — is not an overflow: that
