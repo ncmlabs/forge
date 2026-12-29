@@ -2898,7 +2898,7 @@ FORGE enforces **taint tracking** on LLM oracle outputs to guarantee that uncert
 | Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
 | Taint blocks `give` | A tainted value **cannot** be passed directly to `give` -- this is a compile error |
 | Clearing taint | The value must be dispatched through `when` or `match` before it can be used in `give` |
-| Taint propagates through assignment | Assigning a tainted value to a new variable keeps it tainted |
+| Taint propagates through assignment | Assigning a tainted value to a new variable with a plain name (also parenthesised) keeps it tainted, with the same origin: dispatching on any alias clears all of them |
 | Taint propagates through field access | Accessing a field on a tainted value remains tainted |
 | Reassignment clears taint | Reassigning a variable to a non-oracle expression clears its taint |
 
@@ -2955,7 +2955,7 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 

@@ -411,6 +411,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- E020 now follows oracle results through plain aliases (`b = a`, also parenthesised) and treats `match` on `.success` / `.exit_code` of a direct foreground `command` as a confidence gate, as `if` already did (#621).
 - Provider health checks no longer send a paid completion (#617). A generated
   server now asks OpenAI-compatible and Anthropic providers for their model
   list. A server without that route (`404`, `405`) counts as reachable; other
