@@ -1947,7 +1947,7 @@ FORGE cron is strict 5-field. Seconds-first (6-field) cron strings are a compile
 | `mode: spawn` | `prompt: "..."` | Starts a **stateless turn**. The prompt text is the agent's only input for that turn — no prior memory state, no conversation history. Use when the work is a self-contained reassessment. |
 | `mode: wake` | `emit: EventName` **or** an `on <schedule_name>.tick` handler | **Rehydrates** the agent's `memory persistent` state and publishes an event. Use when the scheduled work must consult or update long-lived memory. |
 
-`mode: wake` never recreates a warden-supervised agent that has no live instance: the wake is refused and nothing is published.
+`mode: wake` never recreates a warden-supervised agent that has no live instance: the wake is refused, the refusal is reported on stderr, and nothing is published.
 
 The pairing requirement for `mode: wake` is compile-time enforced:
 

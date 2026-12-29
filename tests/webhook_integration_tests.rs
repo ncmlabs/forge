@@ -368,6 +368,7 @@ system guarded
         None,
     )
     .unwrap();
+    let registry = runtime.instance_registry().clone();
     let lifecycle = runtime.ensure_lifecycle();
     let driver = runtime
         .build_webhook_driver()
@@ -406,5 +407,10 @@ system guarded
     assert!(
         reason.contains("Supervised") && reason.contains("worker"),
         "refusal reason was lost: {reason}"
+    );
+    assert_eq!(
+        registry.read().await.len(),
+        0,
+        "a refused webhook wake must not create an instance"
     );
 }

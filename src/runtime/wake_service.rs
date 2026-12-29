@@ -417,16 +417,17 @@ impl WakeService {
             scheduled_at_ms,
             now_ms,
         );
-        let delivered = self.dispatch(reg, mode).await;
+        let (delivered, dispatch_error) = self.dispatch(reg, mode).await;
 
         // 4. Update state based on delivery outcome.
         let outcome = if delivered == 0 {
             state.consecutive_errors = state.consecutive_errors.saturating_add(1);
             state.last_status = ScheduleStatus::Error;
+            let reason = dispatch_error.as_deref().unwrap_or("no subscribers");
             self.tracer.schedule_errored(
                 &reg.agent,
                 &reg.schedule.name.node,
-                "no subscribers",
+                reason,
                 state.consecutive_errors,
             );
             if state.consecutive_errors >= self.config.max_consecutive_errors {
@@ -466,10 +467,17 @@ impl WakeService {
         Ok(())
     }
 
-    async fn dispatch(&self, reg: &ScheduleRegistration, mode: ScheduleMode) -> usize {
+    async fn dispatch(
+        &self,
+        reg: &ScheduleRegistration,
+        mode: ScheduleMode,
+    ) -> (usize, Option<String>) {
         match mode {
-            ScheduleMode::Spawn => self.dispatch_spawn(reg).await,
-            ScheduleMode::Wake => self.dispatch_wake(reg).await,
+            ScheduleMode::Spawn => (self.dispatch_spawn(reg).await, None),
+            ScheduleMode::Wake => match self.dispatch_wake(reg).await {
+                Ok(delivered) => (delivered, None),
+                Err(reason) => (0, Some(reason)),
+            },
         }
     }
 
@@ -513,28 +521,32 @@ impl WakeService {
     /// Event name is `schedule.emit` if declared, otherwise the default
     /// paired handler name `{schedule_name}.tick` (the checker enforces that
     /// at least one of these exists for `mode: wake`).
-    async fn dispatch_wake(&self, reg: &ScheduleRegistration) -> usize {
+    async fn dispatch_wake(&self, reg: &ScheduleRegistration) -> Result<usize, String> {
         // Without a lifecycle helper we cannot rehydrate a dormant agent.
         // Trace the failure and decline to publish (delivery == 0 → the fire
         // is counted as an error by the caller).
         let Some(lifecycle) = self.lifecycle.as_ref() else {
-            self.tracer.session_rehydrate_failed(
-                &reg.agent,
-                &reg.schedule.name.node,
-                "wake dispatcher has no AgentLifecycle wired",
+            let message = "wake dispatcher has no AgentLifecycle wired";
+            self.tracer
+                .session_rehydrate_failed(&reg.agent, &reg.schedule.name.node, message);
+            eprintln!(
+                "wake for '{}' schedule '{}' failed: {message}",
+                reg.agent, reg.schedule.name.node
             );
-            return 0;
+            return Err(message.to_string());
         };
 
         let handle = match lifecycle.rehydrate_or_spawn(&reg.agent).await {
             Ok(h) => h,
             Err(e) => {
-                self.tracer.session_rehydrate_failed(
-                    &reg.agent,
-                    &reg.schedule.name.node,
-                    &e.to_string(),
+                let message = e.to_string();
+                self.tracer
+                    .session_rehydrate_failed(&reg.agent, &reg.schedule.name.node, &message);
+                eprintln!(
+                    "wake for '{}' schedule '{}' failed: {message}",
+                    reg.agent, reg.schedule.name.node
                 );
-                return 0;
+                return Err(message);
             }
         };
 
@@ -560,9 +572,9 @@ impl WakeService {
         };
         let bus = self.event_bus.read().await;
         if lifecycle.is_terminated() {
-            return 0;
+            return Ok(0);
         }
-        bus.publish(&payload)
+        Ok(bus.publish(&payload))
     }
 
     /// Drive the service under a tokio runtime. Returns once the shutdown

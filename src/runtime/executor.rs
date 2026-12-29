@@ -1017,12 +1017,11 @@ impl TaskExecutor {
                                     "correlation",
                                     &e.to_string(),
                                 );
-                            } else {
-                                eprintln!(
-                                    "correlation rehydrate failed for '{}': {e}",
-                                    hit.target_alias
-                                );
                             }
+                            eprintln!(
+                                "correlation rehydrate failed for '{}': {e}",
+                                hit.target_alias
+                            );
                         }
                     }
                     Ok(None) => {

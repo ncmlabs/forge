@@ -1179,3 +1179,81 @@ async fn supervised_agent_is_refused_after_escalation() {
         );
     }
 }
+
+#[test]
+fn cli_run_reports_refused_supervised_wake_on_stderr_without_tracing() {
+    const SRC: &str = "\
+event CheckDue
+  n: Number
+
+event Hold
+  n: Number
+
+agent worker
+  schedule check
+    when: every 2s
+    mode: wake
+    emit: CheckDue
+    precision: high
+  on start
+    retire
+  on CheckDue(n: Number)
+    say \"woke\"
+
+agent keeper
+  timer wait: 3s
+  subscribe Hold
+  on start
+    start wait
+  on Hold(n: Number)
+    say \"hold\"
+  on wait.expired
+    retire
+
+warden supervisor
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on contradiction: escalate, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system guarded
+  use
+    w: worker
+    k: keeper
+";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("guarded.forge");
+    std::fs::write(&program, SRC).expect("write program");
+    let storage = dir.path().join("storage");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg("run")
+        .arg(&program)
+        .current_dir(dir.path())
+        .env("FORGE_MOCK", "1")
+        .env("FORGE_STORAGE_ROOT", &storage)
+        .env("HOME", dir.path())
+        .env_remove("FORGE_CONFIG")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_OUTPUT")
+        .output()
+        .expect("run forge binary");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "wake for 'w' schedule 'check' failed: agent 'worker' is supervised by a warden"
+        ),
+        "refused wake was not reported on stderr: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("woke"),
+        "a refused wake must not run its handler: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

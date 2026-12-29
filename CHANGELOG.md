@@ -390,7 +390,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   supervised declaration, whether called by binding alias or declaration name,
   while a live supervised instance is still reused; `mode: wake` schedules,
   correlation routing and webhooks report the refusal instead of spawning an
-  unsupervised attempt.
+  unsupervised attempt, with wake and correlation refusals also printed to
+  stderr and the refusal recorded as the schedule's error.
 - A `data.search` cancelled while waiting for the vector-index lock after the
   paid embedding provider returned is now accounted exactly once (#686): its
   `llm_response` is traced with confidence `0.0` and its tokens and cost are
