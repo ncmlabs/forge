@@ -570,7 +570,7 @@ impl WardedRuntime {
             match self.spawn_one(&name).await {
                 Ok(_) => started.push(name),
                 Err(err) => {
-                    let _ = self.stop_agents(&started).await;
+                    let err = self.stop_agents(&started).await.unwrap_or(err);
                     self.update_shared_snapshot().await;
                     return Err(err);
                 }
@@ -2430,38 +2430,43 @@ system partial
             r#"event Ping
   n: Number
 
-agent healthy
+agent alpha
   memory persistent
     note: Text
   subscribe Ping
   on Ping(n: Number)
     say "ping"
   on start
-    say "healthy-started"
+    say "alpha-started"
 
-agent damaged
+agent beta
   memory persistent
     note: Text
   subscribe Ping
   on Ping(n: Number)
     say "ping"
   on start
-    say "damaged-started"
+    say "beta-started"
 
 warden boss
-  manages [healthy, damaged]
+  manages [alpha, beta]
 "#,
         );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let order: Vec<String> = runtime.blueprints.keys().cloned().collect();
+        assert_eq!(order.len(), 2, "the warden must manage both agents");
+        let first = order[0].clone();
+        let second = order[1].clone();
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(
             crate::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
                 .expect("open storage"),
         );
+        let damaged_key = format!("agent:{second}:memory");
         storage
-            .store("agent:damaged:memory", "{ definitely not memory json")
+            .store(&damaged_key, "{ definitely not memory json")
             .unwrap();
-        let mut runtime =
-            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
         runtime.set_storage(storage.clone());
 
         let err = runtime
@@ -2469,20 +2474,18 @@ warden boss
             .await
             .expect_err("the damaged agent must fail spawn_all");
         assert!(
-            matches!(&err, RuntimeError::Storage { key, .. } if key == "agent:damaged:memory"),
+            matches!(&err, RuntimeError::Storage { key, .. } if key == &damaged_key),
             "expected storage error naming the key, got {err:?}"
         );
         assert_eq!(runtime.instance_registry().read().await.len(), 0);
         assert_eq!(runtime.event_bus().read().await.subscriber_count("Ping"), 0);
         assert!(runtime.snapshot().managed_agents.is_empty());
-        let healthy_claim =
-            crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), "healthy")
-                .expect("the healthy agent's live claim must be released");
-        let damaged_claim =
-            crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), "damaged")
-                .expect("the damaged agent's live claim must be released");
-        drop(healthy_claim);
-        drop(damaged_claim);
+        let first_claim = crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), &first)
+            .expect("the first agent's live claim must be released");
+        let second_claim = crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), &second)
+            .expect("the second agent's live claim must be released");
+        drop(first_claim);
+        drop(second_claim);
     }
 
     /// #615: the group stop shares one deadline and still reads a finished
@@ -2523,10 +2526,16 @@ warden boss
         insert_custom_agent(&mut runtime, "failed", failed);
         entered_rx.await.unwrap();
 
+        let start = Instant::now();
         let fatal = runtime
             .stop_agents(&["blocked".to_string(), "failed".to_string()])
             .await;
+        let elapsed = start.elapsed();
         let _ = release_tx.send(());
+        assert!(
+            elapsed >= STOP_JOIN_LIMIT,
+            "the stop limit must have expired, elapsed {elapsed:?}"
+        );
         assert!(
             matches!(fatal, Some(RuntimeError::Storage { ref key, .. }) if key == "agent:failed:memory"),
             "expected the finished member's storage error, got {fatal:?}"

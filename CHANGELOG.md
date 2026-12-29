@@ -724,10 +724,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value or a second live instance of a stateful declaration found there fails
   the run with an error naming the key. Storage errors on warden signal-race,
   startup and restart paths, and failures of detached children or of
-  wake-created agent tasks are traced as `storage_error` and fail the run; a
-  wake refused before the agent starts is reported to its caller (webhook 500,
-  schedule failed, correlated `emit` returns the error) (#615). Not restored:
-  instruction position, inbox contents, timers and schedule lease state.
+  wake-created agent tasks fail the run; failures of stored memory and
+  lifecycle state are also traced as `storage_error` (a failing `learn` fails
+  the run without that trace event). A pool call returns such an error instead
+  of using another worker's answer or the fallback. A wake refused before the
+  agent starts is reported to its caller (webhook 500, schedule failed,
+  correlated `emit` returns the error) (#615). Not restored: instruction
+  position, inbox contents, timers and schedule lease state.
 - The command gate (E150) now follows a command result to every use (#577):
   copying a result's output into a variable, passing it to a task or function,
   interpolating it into a template, putting it in a collection or constructor,

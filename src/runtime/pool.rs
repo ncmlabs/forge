@@ -12,7 +12,7 @@ use crate::llm::cost_tracker::{BudgetError, CostTracker};
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::agent::{jaccard_similarity, AgentProcess};
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::executor::{RuntimeError, TaskExecutor};
+use crate::runtime::executor::{is_fatal_state_error, RuntimeError, TaskExecutor};
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
@@ -21,10 +21,11 @@ use crate::tracer::Tracer;
 const ABORT_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Terminal errors end the pool call instead of being treated as a failed
-/// worker answer (#602 decision 14). In this change only budget exhaustion is
-/// terminal for pools.
+/// worker answer (#602 decision 14, #615): budget exhaustion and fatal state
+/// errors (`Storage`, `DuplicateAgentState`), such as an agent worker whose
+/// knowledge store is damaged.
 pub fn is_terminal(err: &RuntimeError) -> bool {
-    matches!(err, RuntimeError::BudgetExceeded { .. })
+    matches!(err, RuntimeError::BudgetExceeded { .. }) || is_fatal_state_error(err)
 }
 
 fn budget_runtime_error(tracker: &CostTracker) -> RuntimeError {
