@@ -366,6 +366,9 @@ struct SessionEntry {
     stop: Option<StopReason>,
     /// Whether a cancel task is currently running for this stop (#763).
     stop_task_active: bool,
+    /// Whether the stop escalated from graceful cancel to a kill attempt
+    /// (#763). Once set, a reported success is no longer within grace.
+    stop_escalated: bool,
 }
 
 enum SessionCostUpdate {
@@ -657,6 +660,7 @@ impl SessionManager {
                     budget_error: None,
                     stop: None,
                     stop_task_active: false,
+                    stop_escalated: false,
                 },
             );
             driver
@@ -734,9 +738,6 @@ impl SessionManager {
 
     async fn cancel_impl(&self, session_id: SessionId) {
         self.run_stop_task(&session_id).await;
-        if let Some(entry) = self.inner.lock().unwrap().sessions.get_mut(&session_id) {
-            entry.stop_task_active = false;
-        }
     }
 
     async fn run_stop_task(&self, session_id: &str) {
@@ -762,25 +763,53 @@ impl SessionManager {
             )
         };
 
-        if let Err(err) = controller.request_cancel().await {
-            self.mark_failed(session_id, format!("cancel request failed: {}", err))
-                .await;
+        let request_error = match controller.request_cancel().await {
+            Ok(()) => None,
+            Err(err) => Some(format!("cancel request failed: {}", err)),
+        };
+        if self.stop_task_should_return(session_id) {
             return;
         }
-
-        if cancel_timeout.is_zero() {
-            let _ = controller.force_kill().await;
-            self.mark_cancelled(session_id).await;
-            return;
-        }
-
-        tokio::select! {
-            _ = waiter => {}
-            _ = tokio::time::sleep(cancel_timeout) => {
-                let _ = controller.force_kill().await;
-                self.mark_cancelled(session_id).await;
+        if request_error.is_none() && !cancel_timeout.is_zero() {
+            tokio::select! {
+                _ = waiter => {}
+                _ = tokio::time::sleep(cancel_timeout) => {}
             }
         }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.state.status.is_terminal() || entry.live.is_none() {
+                return;
+            }
+            entry.stop_escalated = true;
+        }
+
+        match controller.force_kill().await {
+            Ok(()) => {
+                self.finish_cancelled(session_id, request_error).await;
+            }
+            Err(err) => {
+                let error = match request_error {
+                    Some(request_error) => {
+                        format!("{}; force kill failed: {}", request_error, err)
+                    }
+                    None => format!("force kill failed: {}", err),
+                };
+                self.record_kill_failure(session_id, error);
+            }
+        }
+    }
+
+    fn stop_task_should_return(&self, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .is_none_or(|entry| entry.state.status.is_terminal() || entry.live.is_none())
     }
 
     fn ensure_stop_task(&self, session_id: &str, run_owner: Option<RunOwner>) {
@@ -950,6 +979,7 @@ impl SessionManager {
                 budget_error: None,
                 stop: None,
                 stop_task_active: false,
+                stop_escalated: false,
             });
     }
 
@@ -1374,7 +1404,9 @@ impl SessionManager {
                 return;
             }
             match entry.stop {
-                Some(reason) if reason.is_forced() => Some(CompletionDecision::Cancelled),
+                Some(reason) if reason.is_forced() || entry.stop_escalated => {
+                    Some(CompletionDecision::Cancelled)
+                }
                 Some(_) => None,
                 None => {
                     if let Some(error) = charge_budget_error {
@@ -1443,7 +1475,10 @@ impl SessionManager {
             } else {
                 None
             };
-            if entry.stop.is_some_and(StopReason::is_forced) {
+            if entry
+                .stop
+                .is_some_and(|reason| reason.is_forced() || entry.stop_escalated)
+            {
                 (CompletionDecision::Cancelled, None)
             } else if let Some(error) = budget_error {
                 (CompletionDecision::Failed(error), None)
@@ -1583,6 +1618,23 @@ impl SessionManager {
     }
 
     async fn finish_stream_closed(&self, session_id: &str) {
+        let controller = {
+            let inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get(session_id) else {
+                return;
+            };
+            if entry.state.status.is_terminal() {
+                return;
+            }
+            let Some(live) = entry.live.as_ref() else {
+                return;
+            };
+            live.controller.clone()
+        };
+        if let Err(err) = controller.force_kill().await {
+            self.record_kill_failure(session_id, format!("force kill failed: {}", err));
+            return;
+        }
         let (stop, budget_error) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(session_id) else {
@@ -1613,6 +1665,49 @@ impl SessionManager {
         }
     }
 
+    fn record_kill_failure(&self, session_id: &str, error: String) {
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.state.status.is_terminal() {
+                return;
+            }
+            entry.state.error = Some(error.clone());
+            entry.state.updated_at = Utc::now();
+            entry.stop_task_active = false;
+            entry.state.clone()
+        };
+        let _ = self.persist_state(&snapshot);
+        self.trace_failed(session_id, &error);
+    }
+
+    fn stop_message(entry: &SessionEntry) -> Option<String> {
+        match entry.stop {
+            Some(StopReason::Timeout) => entry
+                .state
+                .config
+                .timeout_secs
+                .map(|secs| format!("session timed out after {}s", secs))
+                .or_else(|| entry.state.error.clone()),
+            Some(StopReason::Budget) => entry
+                .budget_error
+                .as_ref()
+                .map(|error| error.to_string())
+                .or_else(|| {
+                    entry.state.config.budget_usd.map(|budget| {
+                        format!(
+                            "session budget exceeded: spent ${:.4} of ${:.4}",
+                            entry.state.cost_usd, budget
+                        )
+                    })
+                })
+                .or_else(|| entry.state.error.clone()),
+            _ => None,
+        }
+    }
+
     async fn finish_cancelled(&self, session_id: &str, error: Option<String>) {
         let (snapshot, notify) = {
             let mut inner = self.inner.lock().unwrap();
@@ -1622,10 +1717,12 @@ impl SessionManager {
             if entry.state.status.is_terminal() {
                 return;
             }
-            if !entry.stop.is_some_and(StopReason::is_forced) {
-                if let Some(error) = error {
-                    entry.state.error = Some(error);
+            if entry.stop.is_some_and(StopReason::is_forced) {
+                if let Some(message) = Self::stop_message(entry) {
+                    entry.state.error = Some(message);
                 }
+            } else {
+                entry.state.error = error;
             }
             entry.state.status = SessionStatus::Cancelled;
             entry.state.updated_at = Utc::now();

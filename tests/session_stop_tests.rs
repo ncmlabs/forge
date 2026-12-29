@@ -29,6 +29,10 @@ fn new_manager(temp: &tempfile::TempDir) -> Arc<SessionManager> {
     Arc::new(SessionManager::new(default_session_dir(temp.path())))
 }
 
+fn new_manager_with_tracer(temp: &tempfile::TempDir, tracer: Tracer) -> Arc<SessionManager> {
+    Arc::new(SessionManager::new(default_session_dir(temp.path())).with_tracer(Some(tracer)))
+}
+
 fn capture_events(manager: &Arc<SessionManager>) -> mpsc::UnboundedReceiver<SessionEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
     let listener: SessionListener = Arc::new(move |event| {
@@ -683,4 +687,230 @@ fn main
     );
     assert!(executor.outputs().is_empty());
     assert!(hook_rx.try_recv().is_err(), "completion hook must not run");
+}
+
+// ── R3: terminal only after the process ended ───────────────────────────────
+
+#[tokio::test]
+async fn request_cancel_failure_escalates_to_force_kill() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    controller.cancel_fail.store(true, Ordering::SeqCst);
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub)));
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let id = manager.spawn(config).await.unwrap();
+
+    manager.cancel(&id).unwrap();
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert!(state
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("cancel request failed"));
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 1);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+fn assert_kill_failure_traced(tracer: &Tracer) {
+    let log = tracer.captured_log();
+    assert!(
+        log.iter().any(|(name, frame)| {
+            name == "session_failed"
+                && frame["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("force kill failed"))
+        }),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn kill_failure_keeps_session_live_and_later_cancel_retries() {
+    let temp = tempfile::tempdir().unwrap();
+    let tracer = Tracer::with_capture();
+    let manager = new_manager_with_tracer(&temp, tracer.clone());
+    let controller = FakeController::new();
+    controller.kill_failures.store(1, Ordering::SeqCst);
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub)));
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 0;
+    let id = manager.spawn(config).await.unwrap();
+
+    manager.cancel(&id).unwrap();
+    wait_until(|| {
+        controller.kill_count() == 1
+            && manager.session_state(&id).is_some_and(|state| {
+                state
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("force kill failed"))
+            })
+    })
+    .await;
+    let state = manager.session_state(&id).unwrap();
+    assert!(!state.status.is_terminal(), "{state:?}");
+    assert_kill_failure_traced(&tracer);
+    let events_before = drain_events(&mut events);
+    assert_eq!(
+        terminal_counts(&events_before),
+        (0, 0, 0),
+        "{events_before:?}"
+    );
+
+    manager.cancel(&id).unwrap();
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(state.error, None);
+    assert_eq!(controller.cancel_count(), 2);
+    assert_eq!(controller.kill_count(), 2);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn kill_failure_then_reported_success_ends_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    controller.kill_failures.store(1, Ordering::SeqCst);
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 0;
+    let id = manager.spawn(config).await.unwrap();
+
+    manager.cancel(&id).unwrap();
+    wait_until(|| {
+        controller.kill_count() == 1
+            && manager
+                .session_state(&id)
+                .is_some_and(|state| state.error.is_some())
+    })
+    .await;
+    hub.send(SessionDriverEvent::Completed {
+        result: text_value("too late"),
+    });
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert!(state.output.is_none());
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn stream_close_force_kills_then_fails_without_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let kill_gate = Gate::new();
+    *controller.kill_gate.lock().unwrap() = Some(kill_gate.clone());
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let id = manager.spawn(config).await.unwrap();
+
+    hub.close_events();
+    kill_gate.entered().await;
+    assert_eq!(controller.kill_count(), 1);
+    let state = manager.session_state(&id).unwrap();
+    assert!(
+        !state.status.is_terminal(),
+        "terminal state published before process ended: {state:?}"
+    );
+    kill_gate.release();
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(
+        state.error.as_deref(),
+        Some("session driver event stream closed")
+    );
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
+}
+
+#[tokio::test]
+async fn stream_close_after_cancel_force_kills_then_cancels() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let kill_gate = Gate::new();
+    *controller.kill_gate.lock().unwrap() = Some(kill_gate.clone());
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let id = manager.spawn(config).await.unwrap();
+
+    manager.cancel(&id).unwrap();
+    hub.close_events();
+    kill_gate.entered().await;
+    let state = manager.session_state(&id).unwrap();
+    assert!(
+        !state.status.is_terminal(),
+        "terminal state published before process ended: {state:?}"
+    );
+    kill_gate.release();
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(
+        state.error.as_deref(),
+        Some("session driver event stream closed")
+    );
+    assert_eq!(controller.kill_count(), 1);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn stream_close_kill_failure_keeps_session_live_until_cancel_retries() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    controller.kill_failures.store(1, Ordering::SeqCst);
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 0;
+    let id = manager.spawn(config).await.unwrap();
+
+    hub.close_events();
+    wait_until(|| {
+        controller.kill_count() == 1
+            && manager.session_state(&id).is_some_and(|state| {
+                state
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("force kill failed"))
+            })
+    })
+    .await;
+    let state = manager.session_state(&id).unwrap();
+    assert!(!state.status.is_terminal(), "{state:?}");
+    let events_before = drain_events(&mut events);
+    assert_eq!(
+        terminal_counts(&events_before),
+        (0, 0, 0),
+        "{events_before:?}"
+    );
+
+    manager.cancel(&id).unwrap();
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(controller.kill_count(), 2);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
 }
