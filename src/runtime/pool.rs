@@ -454,7 +454,8 @@ impl PoolExecutor {
         .with_command_manager(cmd_mgr.clone())
         .with_shared_output(self.output.clone())
         .with_stdout_echo(self.stdout_echo)
-        .with_cost_tracker_opt(self.cost_tracker.clone());
+        .with_cost_tracker_opt(self.cost_tracker.clone())
+        .with_inbox_capacity(self.inbox_capacity);
         if let Some(ref registry) = self.instance_registry {
             executor = executor.with_instance_registry(registry.clone());
         }

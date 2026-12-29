@@ -728,9 +728,11 @@ impl AgentProcess {
         self.startup_error.take()
     }
 
-    /// Set the capacity of this agent's single event inbox (#607).
+    /// Set the capacity of this agent's single event inbox (#607) and of the
+    /// executor it carries, so agents and pools it spawns inherit it.
     pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
         self.inbox_capacity = capacity;
+        self.executor = self.executor.clone().with_inbox_capacity(capacity);
         self
     }
 

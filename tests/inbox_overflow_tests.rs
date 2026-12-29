@@ -400,6 +400,104 @@ system one
     );
 }
 
+#[test]
+fn spawned_children_and_grandchildren_keep_configured_capacity() {
+    let dir = TempDir::new("spawn-capacity");
+    let config = dir.file("forge.config.toml", &config_with_capacity("1"));
+    let cases = [
+        (
+            "system-agent",
+            "root",
+            r#"event Item
+  n: Number
+
+agent root
+  subscribe Item
+  on start
+    emit Item(n: 1)
+    emit Item(n: 2)
+    retire
+
+system one
+  use
+    r: root
+"#,
+        ),
+        (
+            "child",
+            "child",
+            r#"event Item
+  n: Number
+
+agent child
+  subscribe Item
+  on start
+    emit Item(n: 1)
+    emit Item(n: 2)
+    retire
+
+agent root
+  on start
+    spawn child as "c"
+    retire
+
+system one
+  use
+    r: root
+"#,
+        ),
+        (
+            "grandchild",
+            "grandchild",
+            r#"event Item
+  n: Number
+
+agent grandchild
+  subscribe Item
+  on start
+    emit Item(n: 1)
+    emit Item(n: 2)
+    retire
+
+agent child
+  on start
+    spawn grandchild as "gc"
+    retire
+
+agent root
+  on start
+    spawn child as "c"
+    retire
+
+system one
+  use
+    r: root
+"#,
+        ),
+    ];
+    for (label, target, source) in cases {
+        let program = dir.file(&format!("{label}.forge"), source);
+        let output = forge(&config, &["run", program.to_str().unwrap()], false);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: exit code mismatch; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "could not be delivered to agent '{target}'"
+            )),
+            "{label}: wrong overflow target: {stderr}"
+        );
+        assert!(
+            stderr.contains("inbox capacity 1 exceeded"),
+            "{label}: configured capacity lost: {stderr}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
     use std::sync::Arc;

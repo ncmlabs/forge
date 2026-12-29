@@ -299,6 +299,9 @@ pub struct TaskExecutor {
     agent_name: Option<String>,
     memory_persistent: bool,
     config: Option<crate::config::ForgeConfig>,
+    /// Per-agent event inbox capacity (#607), inherited by spawned agents and
+    /// pools even when this executor has no config (children of an agent).
+    inbox_capacity: usize,
     /// Standalone knowledge store for endpoint/webhook context (no agent required).
     knowledge_store: Option<Arc<Mutex<crate::runtime::knowledge_store::KnowledgeStore>>>,
     /// Skill executor for LLM-mediated skill bridge (issue #40).
@@ -355,6 +358,7 @@ impl Clone for TaskExecutor {
             agent_name: self.agent_name.clone(),
             memory_persistent: self.memory_persistent,
             config: self.config.clone(),
+            inbox_capacity: self.inbox_capacity,
             knowledge_store: self.knowledge_store.clone(),
             skill_executor: self.skill_executor.clone(),
             embedding_provider: self.embedding_provider.clone(),
@@ -425,6 +429,7 @@ impl TaskExecutor {
             agent_name: None,
             memory_persistent: false,
             config: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             knowledge_store: None,
             skill_executor: None,
             embedding_provider: None,
@@ -629,7 +634,15 @@ impl TaskExecutor {
 
     /// Attach a ForgeConfig for system runtime configuration.
     pub fn with_config(mut self, config: crate::config::ForgeConfig) -> Self {
+        self.inbox_capacity = config.inbox_capacity();
         self.config = Some(config);
+        self
+    }
+
+    /// Set the per-agent event inbox capacity handed to spawned agents and
+    /// pools (#607).
+    pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
+        self.inbox_capacity = capacity;
         self
     }
 
@@ -851,10 +864,7 @@ impl TaskExecutor {
     }
 
     fn inbox_capacity(&self) -> usize {
-        self.config
-            .as_ref()
-            .map(|config| config.inbox_capacity())
-            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+        self.inbox_capacity
     }
 
     fn bus_overflow_error(
