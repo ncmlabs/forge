@@ -277,6 +277,27 @@ pure good
     give normalize(x)"#,
     },
     CodeInfo {
+        code: "E034",
+        title: "pure function performs a side effect",
+        explain: r#"A `pure` function may only bind, `give`, `say`, branch (`if`, `when`, `match`) and loop (`for`). Side-effecting statements such as `emit`, `forward`, memory updates, `transition`, timer statements and `retire` are not allowed in pure functions.
+
+Wrong:
+pure bad
+  needs x: Text
+  gives Text
+  do
+    emit Ping(n: 1)
+    give x
+
+Right:
+task good
+  needs x: Text
+  gives Text
+  do
+    emit Ping(n: 1)
+    give x"#,
+    },
+    CodeInfo {
         code: "E040",
         title: "unknown lifecycle",
         explain: r#"An agent names a `lifecycle:` that is not a declared `states` block.

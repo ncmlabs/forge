@@ -201,3 +201,228 @@ fn pure_rejects_skill_call() {
         matches!(&errors[0], CheckError::PureUsesLlm { name, op, .. } if name == "bad" && *op == "skill")
     );
 }
+
+// ── Side-effect statements (#593) ───────────────────────────
+
+struct RefusedStmt {
+    statement: &'static str,
+    name: &'static str,
+    code: &'static str,
+}
+
+const REFUSED_STMTS: &[RefusedStmt] = &[
+    RefusedStmt {
+        statement: "emit Ping(n: 1)",
+        name: "emit",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "forward x to \"target\"",
+        name: "forward",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "memory.count = 1",
+        name: "memory update",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "transition to active",
+        name: "transition",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "start timer_a",
+        name: "start timer",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "cancel timer_a",
+        name: "cancel timer",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "reset timer_a",
+        name: "reset timer",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "retire",
+        name: "retire",
+        code: "E034",
+    },
+    RefusedStmt {
+        statement: "learn \"fact\"",
+        name: "learn",
+        code: "E030",
+    },
+    RefusedStmt {
+        statement: "spawn Worker",
+        name: "spawn",
+        code: "E030",
+    },
+    RefusedStmt {
+        statement: "escalate to human",
+        name: "escalate",
+        code: "E032",
+    },
+];
+
+fn assert_refused(source: &str, case: &RefusedStmt) {
+    let program =
+        parse(source).unwrap_or_else(|e| panic!("parse failed for `{}`: {e}", case.statement));
+    let errors = check(&program);
+    assert_eq!(
+        errors.len(),
+        1,
+        "expected one error for `{}`, got {errors:?}",
+        case.statement
+    );
+    let diag = errors[0].to_diagnostic("<test>");
+    assert_eq!(
+        diag.code, case.code,
+        "wrong code for `{}`: {}",
+        case.statement, diag.message
+    );
+    assert!(
+        diag.message.contains(case.name),
+        "diagnostic `{}` does not name `{}`",
+        diag.message,
+        case.name
+    );
+}
+
+fn direct_source(statement: &str) -> String {
+    format!("pure bad\n  needs x: Text\n  gives Text\n  do\n    {statement}\n    give x\n")
+}
+
+fn if_source(statement: &str) -> String {
+    format!(
+        "pure bad\n  needs x: Text\n  gives Text\n  do\n    if x == \"go\"\n      {statement}\n    give x\n"
+    )
+}
+
+fn for_source(statement: &str) -> String {
+    format!(
+        "pure bad\n  needs x: Text\n  gives Text\n  do\n    for item in x\n      {statement}\n    give x\n"
+    )
+}
+
+fn when_source(statement: &str) -> String {
+    format!(
+        "pure bad\n  needs x: Text\n  gives Text\n  do\n    when x.sure -> {statement}\n    give x\n"
+    )
+}
+
+fn match_source(statement: &str) -> String {
+    format!(
+        "pure bad\n  needs x: Text\n  gives Text\n  do\n    match x\n      _ -> {statement}\n    give x\n"
+    )
+}
+
+#[test]
+fn pure_rejects_issue_593_emit() {
+    let source = "\
+event Ping
+  n: Number
+
+pure side_effect
+  needs n: Number
+  gives Text
+  do
+    emit Ping(n: n)
+    give \"done\"
+
+agent a
+  subscribe Ping
+  on start
+    x = side_effect(1)
+    say \"called={x}\"
+  on Ping(n: Number)
+    say \"ping_received={n}\"
+    retire
+
+system s
+  use
+    one: a
+";
+    let program = parse(source).unwrap();
+    let errors = check(&program);
+    assert_eq!(errors.len(), 1, "errors: {errors:?}");
+    let diag = errors[0].to_diagnostic("<test>");
+    assert_eq!(diag.code, "E034");
+    assert!(diag.message.contains("side_effect"));
+    assert!(diag.message.contains("emit"));
+    assert_eq!(
+        diag.span.start,
+        source.find("emit Ping").unwrap(),
+        "diagnostic should point at the emit statement"
+    );
+}
+
+#[test]
+fn pure_rejects_every_refused_statement() {
+    for case in REFUSED_STMTS {
+        assert_refused(&direct_source(case.statement), case);
+    }
+}
+
+#[test]
+fn pure_rejects_refused_statements_nested_in_if() {
+    for case in REFUSED_STMTS {
+        assert_refused(&if_source(case.statement), case);
+    }
+}
+
+#[test]
+fn pure_rejects_refused_statements_nested_in_for() {
+    for case in REFUSED_STMTS {
+        assert_refused(&for_source(case.statement), case);
+    }
+}
+
+#[test]
+fn pure_rejects_refused_statements_nested_in_when() {
+    for case in REFUSED_STMTS {
+        // `when` arms take inline statements; memory updates and spawn do not parse there.
+        if matches!(case.name, "memory update" | "spawn") {
+            continue;
+        }
+        assert_refused(&when_source(case.statement), case);
+    }
+}
+
+#[test]
+fn pure_rejects_refused_statements_nested_in_match() {
+    for case in REFUSED_STMTS {
+        // `match` arms take inline statements; memory updates and spawn do not parse there.
+        if matches!(case.name, "memory update" | "spawn") {
+            continue;
+        }
+        assert_refused(&match_source(case.statement), case);
+    }
+}
+
+#[test]
+fn pure_allows_bindings_say_branches_and_loop() {
+    let source = "\
+pure allowed
+  needs items: Text[], flag: Bool
+  gives Text
+  do
+    count = 0
+    for item in items
+      if flag and item == \"x\"
+        count = count + 1
+      else
+        say item
+    when flag.sure -> say \"sure\"
+    else -> say \"not sure\"
+    match count
+      _ -> say \"counted\"
+    give \"done\"
+";
+    let program = parse(source).unwrap();
+    let errors = check(&program);
+    assert!(errors.is_empty(), "errors: {errors:?}");
+}
