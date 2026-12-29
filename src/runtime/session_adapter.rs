@@ -782,6 +782,7 @@ impl ConfigDrivenDriver {
         let process_id = child.id();
         let controller = ProcessController::new(child);
         let reader_outcome = controller.outcome.clone();
+        let prompt_outcome = controller.outcome.clone();
         let controller = Arc::new(controller);
         let (tx, rx) = mpsc::unbounded_channel();
         spawn_reader(
@@ -792,12 +793,20 @@ impl ConfigDrivenDriver {
             reader_outcome,
         );
 
-        // Write prompt to stdin if needed, then close. The owner already owns
-        // the child, so dropping this future ends the process (#763).
+        // Write prompt to stdin in its own task so a large prompt to an agent
+        // that never reads cannot block the start (#763). The task ends with
+        // the process, so a descendant holding stdin open leaves none behind.
         if let (Some(payload), Some(mut stdin)) = (cmd.stdin_payload, stdin) {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-            // stdin is dropped here, closing the pipe
+            let mut outcome = prompt_outcome;
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = async {
+                        let _ = stdin.write_all(payload.as_bytes()).await;
+                        let _ = stdin.shutdown().await;
+                    } => {}
+                    _ = outcome.wait_for(|outcome| outcome.is_some()) => {}
+                }
+            });
         }
 
         Ok(SessionRuntimeHandle {
@@ -1188,6 +1197,32 @@ plan = "result"
 cost_usd = "total_cost_usd"
 "#;
         parse_adapter_toml_str(content, Path::new("json/ADAPTER.toml")).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn shell_adapter(name: &str, script: &str) -> AdapterConfig {
+        AdapterConfig {
+            name: name.to_string(),
+            description: String::new(),
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            prompt_delivery: PromptDelivery::Stdin,
+            output_format: OutputFormat::Text,
+            flags: HashMap::new(),
+            resume: None,
+            permissions: None,
+            result_mapping: crate::runtime::adapter_loader::ResultMappingConfig {
+                plan: None,
+                patch_summary: None,
+                files_changed: None,
+                cost_usd: None,
+                session_id: None,
+                confidence_default: 0.5,
+                metadata: HashMap::new(),
+            },
+            progress: None,
+            path: std::path::PathBuf::from("test/ADAPTER.toml"),
+        }
     }
 
     #[cfg(unix)]
@@ -1641,31 +1676,104 @@ exit 0
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_start_future_while_writing_large_prompt_ends_process() {
+    async fn large_prompt_does_not_block_start_and_force_kill_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let ready_path = dir.path().join("ready");
-        let script = format!(
-            "echo $$ > {}\ndd bs=1 count=1 of=/dev/null 2>/dev/null\ntouch {}\nexec sleep 600\n",
-            shell_path(&pid_path),
-            shell_path(&ready_path),
-        );
-        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path),);
+        let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
+            "test-agent",
+        )));
         let payload = "x".repeat(4 * 1024 * 1024);
-        let mut start = Box::pin(driver.spawn_process(shell_command(script, Some(payload))));
-
-        with_timeout("ready file", async {
-            tokio::select! {
-                result = &mut start => {
-                    panic!("spawn_process finished unexpectedly: {:?}", result.map(|_| ()))
-                }
-                _ = wait_for_path(&ready_path) => {}
+        let spawn_task = tokio::spawn({
+            let driver = driver.clone();
+            async move {
+                driver
+                    .spawn_process(shell_command(script, Some(payload)))
+                    .await
             }
-        })
-        .await;
-        drop(start);
+        });
 
-        let pid = read_pid(&pid_path);
+        let pid = wait_for_pid(&pid_path).await;
+        let _guard = KillOnDrop(pid);
+        let handle = with_timeout("spawn_process", async {
+            spawn_task.await.expect("spawn task panicked")
+        })
+        .await
+        .expect("spawn_process with a large prompt must return");
+
+        with_timeout("force_kill", handle.controller.force_kill())
+            .await
+            .expect("force_kill should succeed");
+        assert_pid_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_handle_while_writing_large_prompt_ends_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
+        let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
+            "test-agent",
+        )));
+        let payload = "x".repeat(4 * 1024 * 1024);
+        let spawn_task = tokio::spawn({
+            let driver = driver.clone();
+            async move {
+                driver
+                    .spawn_process(shell_command(script, Some(payload)))
+                    .await
+            }
+        });
+
+        let pid = wait_for_pid(&pid_path).await;
+        let _guard = KillOnDrop(pid);
+        let handle = with_timeout("spawn_process", async {
+            spawn_task.await.expect("spawn task panicked")
+        })
+        .await
+        .expect("spawn_process with a large prompt must return");
+
+        drop(handle);
         wait_pid_gone(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_with_large_prompt_and_timeout_ends_cancelled() {
+        use crate::runtime::session_manager::{
+            default_session_dir, SessionConfig, SessionManager, SessionStatus,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
+        let manager = SessionManager::new(default_session_dir(dir.path()));
+        manager.register_driver(
+            "slow",
+            Arc::new(ConfigDrivenDriver::new(shell_adapter("slow", &script))),
+        );
+        let mut config = SessionConfig::new("s", "slow");
+        config.prompt = Some("x".repeat(4 * 1024 * 1024));
+        config.timeout_secs = Some(1);
+        config.cancel_timeout_secs = 0;
+
+        let spawn_task = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.spawn(config).await }
+        });
+        let pid = wait_for_pid(&pid_path).await;
+        let _guard = KillOnDrop(pid);
+        let id = with_timeout("spawn", async {
+            spawn_task.await.expect("spawn task panicked")
+        })
+        .await
+        .expect("session spawn with a large prompt must return");
+        let state = with_timeout("session wait", manager.wait(&id))
+            .await
+            .expect("session wait failed");
+        assert_eq!(state.status, SessionStatus::Cancelled);
+        assert_eq!(state.error.as_deref(), Some("session timed out after 1s"));
+        assert_pid_gone(pid);
     }
 }
