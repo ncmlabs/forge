@@ -1460,8 +1460,7 @@ impl TaskExecutor {
 
         // Each request gets its own latch: concurrent endpoints must not see
         // one another's overflow (#607).
-        let mut exec = self.clone();
-        exec.emit_overflow = Arc::new(OnceLock::new());
+        let exec = self.with_fresh_overflow_latch();
         let result = match exec.exec_stmts(&endpoint.body, &mut env).await {
             Ok(val) => Ok(EndpointResult {
                 value: val,
@@ -1494,6 +1493,14 @@ impl TaskExecutor {
         overflow_rx
             .and_then(|rx| rx.borrow().clone())
             .or_else(|| self.emit_overflow.get().cloned())
+    }
+
+    /// A clone that starts a fresh latch (#607): each run and endpoint request
+    /// must not inherit an overflow from an earlier one.
+    fn with_fresh_overflow_latch(&self) -> Self {
+        let mut exec = self.clone();
+        exec.emit_overflow = Arc::new(OnceLock::new());
+        exec
     }
 
     /// Run the program starting from `fn main`, or from a `system` declaration
@@ -1674,7 +1681,7 @@ impl TaskExecutor {
                     .set_owner(owner.clone());
             }
             let exec = self
-                .clone()
+                .with_fresh_overflow_latch()
                 .with_instance_registry(registry.clone())
                 .with_run_owner(owner.clone());
             let mut body = exec.exec_stmts(&main_decl.body, &mut env);
@@ -1690,7 +1697,7 @@ impl TaskExecutor {
                     result = &mut body => break result,
                     _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
                 }
-                if let Some(e) = self.observed_overflow(overflow_rx.as_ref()) {
+                if let Some(e) = exec.observed_overflow(overflow_rx.as_ref()) {
                     drop(body);
                     self.stop_run(&owner, &registry).await;
                     return Err(e);
@@ -1725,14 +1732,22 @@ impl TaskExecutor {
                 Err(e) if !matches!(e, RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal)
             );
             if body_failed {
+                let error = match exec.observed_overflow(overflow_rx.as_ref()) {
+                    Some(e) => e,
+                    None => match body_result {
+                        Err(e) => e,
+                        Ok(_) => unreachable!("body_failed means a terminal error"),
+                    },
+                };
                 self.stop_run(&owner, &registry).await;
+                return Err(error);
             } else {
                 // Decision 3: wait for every detached descendant, with or
                 // without a budget. Children can spawn children, so re-check
                 // until nothing is running and nothing finished is unconsumed.
                 let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
-                    if let Some(e) = self.observed_overflow(overflow_rx.as_ref()) {
+                    if let Some(e) = exec.observed_overflow(overflow_rx.as_ref()) {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
@@ -1783,7 +1798,7 @@ impl TaskExecutor {
                 }
             }
 
-            if let Some(e) = self.observed_overflow(overflow_rx.as_ref()) {
+            if let Some(e) = exec.observed_overflow(overflow_rx.as_ref()) {
                 self.stop_run(&owner, &registry).await;
                 return Err(e);
             }
@@ -4429,11 +4444,18 @@ impl TaskExecutor {
                 // ── Composition ───────────────────────────────────────────────
                 Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
                     Ok(val) => Ok(val),
-                    Err(
-                        e @ (RuntimeError::BudgetExceeded { .. }
-                        | RuntimeError::InboxOverflow { .. }),
-                    ) => Err(e),
-                    Err(_) => self.eval_expr(fallback, env).await,
+                    Err(e) => match self.emit_overflow.get() {
+                        Some(overflow) => Err(overflow.clone()),
+                        None if matches!(
+                            e,
+                            RuntimeError::BudgetExceeded { .. }
+                                | RuntimeError::InboxOverflow { .. }
+                        ) =>
+                        {
+                            Err(e)
+                        }
+                        None => self.eval_expr(fallback, env).await,
+                    },
                 },
 
                 Expr::Compose(parts) => {
