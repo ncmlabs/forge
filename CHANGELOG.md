@@ -266,6 +266,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `503` naming the event and stating partial delivery, the server keeps running
   and nothing is recorded as terminal. A closed inbox (retired listener) is
   unchanged and is not an overflow.
+- Schedule cron parsing and next-fire evaluation now use croner 4; the pinned behaviour is unchanged, but croner 4 rejects non-standard shorthand steps such as `5/5` (`5-59/5` is accepted) (#672).
 - Servers (`forge serve` and generated server binaries) now open every declared
   knowledge store before listening or starting an agent, keep them alive for the
   server's lifetime, and refuse to start on a damaged store; endpoint `recall`
