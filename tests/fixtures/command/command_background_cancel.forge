@@ -1,10 +1,11 @@
 # command acceptance test: background mode — cancel a running process
+# The wait is longer than the 200 ms bound for draining the output (#661).
 task run_cancel
   gives Text
   do
     handle = command "sleep 60" background true timeout 30s
     command.cancel(handle)
-    wait = command "sleep 0.2"
+    wait = command "sleep 1"
     status = command.status(handle)
     when status.sure -> give "unexpected_sure"
     else -> give status.status
