@@ -1033,6 +1033,11 @@ impl TaskExecutor {
             // a stop that begins after a correlation rehydrate must not publish
             // into a run that is being torn down.
             let bus_guard = bus.read().await;
+            // A recorded overflow is reported before the lifecycle-stopped
+            // drop (#607): an endpoint after a failed system must not answer 200.
+            if let Some(err) = bus_guard.overflow_error() {
+                return Err(err);
+            }
             if self.run_owner().is_some_and(|owner| owner.is_stopped())
                 || self
                     .agent_lifecycle

@@ -1476,6 +1476,9 @@ async fn handle_wake_webhook(
 
     if let Some(ref bus) = state.event_bus {
         let guard = bus.read().await;
+        if let Some(err) = guard.overflow_error() {
+            return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
+        }
         if state
             .agent_lifecycle
             .as_ref()

@@ -306,8 +306,16 @@ impl EventBus {
     }
 
     /// Publish without recording a terminal overflow (#607): a full inbox is
-    /// reported to the caller instead of stopping the server's run.
+    /// reported to the caller instead of stopping the server's run. Once the
+    /// bus has recorded a terminal overflow, nothing is delivered and that
+    /// same error is returned.
     pub fn publish_unrecorded(&self, payload: &EventPayload) -> PublishOutcome {
+        if let Some(err) = self.overflow_error() {
+            return PublishOutcome {
+                overflow: Some(err),
+                ..PublishOutcome::default()
+            };
+        }
         self.publish_inner(payload, false)
     }
 

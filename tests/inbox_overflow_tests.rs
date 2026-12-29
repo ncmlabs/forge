@@ -664,6 +664,137 @@ endpoint wait() -> Text
     }
 }
 
+#[tokio::test]
+async fn http_requests_after_system_overflow_report_it_and_non_emitters_still_work() {
+    use std::sync::Arc;
+
+    use forge::ast::TopLevel;
+    use forge::config::SystemConfig;
+    use forge::llm::registry::ProviderRegistry;
+    use forge::runtime::correlation_driver::CorrelationDriver;
+    use forge::runtime::executor::TaskExecutor;
+    use forge::runtime::http_server::ForgeServer;
+    use forge::runtime::instance_registry::InstanceRegistry;
+    use forge::runtime::storage::ForgeStorage;
+    use forge::runtime::system::SystemRuntime;
+
+    let source = r#"#! boundary: server
+
+event Item
+  n: Number
+
+agent keeper
+  subscribe Item
+  on start
+    emit Item(n: 1)
+    emit Item(n: 2)
+    retire
+
+endpoint notify() -> Text
+  emit Item(n: 3)
+  give "sent"
+
+endpoint ping() -> Text
+  give "pong"
+
+system one
+  use
+    keeper: keeper
+"#;
+    let program = forge::parser::parse(source).expect("parse");
+    let system_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("system declaration");
+    let providers = Arc::new(
+        ProviderRegistry::from_config(forge::config::ForgeConfig::default_mock_config()).unwrap(),
+    );
+    let bus = EventBus::new_shared(None);
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let config = SystemConfig {
+        max_agents: None,
+        max_memory_mb: None,
+        inbox_capacity: Some(1),
+    };
+    let mut runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        providers.clone(),
+        None,
+        Some(&config),
+    )
+    .expect("runtime")
+    .with_shared_infrastructure(bus.clone(), registry.clone());
+    let lifecycle = runtime.ensure_lifecycle();
+    let started = runtime.start().await;
+    assert!(
+        matches!(
+            started,
+            Err(forge::runtime::executor::RuntimeError::InboxOverflow { .. })
+        ),
+        "system start returned {started:?}"
+    );
+    assert!(lifecycle.is_terminated());
+    assert!(
+        bus.read().await.overflow_error().is_some(),
+        "agent overflow must be recorded on the bus"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("corr.redb")).expect("storage"));
+    let driver = CorrelationDriver::new(storage, Vec::new());
+    let executor = TaskExecutor::new(program, providers, None)
+        .with_event_bus(bus.clone())
+        .with_correlation(driver, lifecycle);
+    let server = ForgeServer::new(executor, None).with_event_bus(bus.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, server.build_router()).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("server did not start");
+
+    let client = reqwest::Client::new();
+    let endpoint = client.get(format!("{base}/notify")).send().await.unwrap();
+    assert_eq!(endpoint.status().as_u16(), 503);
+    let body = endpoint.text().await.unwrap();
+    assert!(body.contains("InboxOverflow"), "{body}");
+
+    let approval = client
+        .post(format!("{base}/webhook/approval"))
+        .header("content-type", "application/json")
+        .body(r#"{"request_id":"req-after-failure","approved":true,"comment":"ok"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approval.status().as_u16(), 503);
+    let body = approval.text().await.unwrap();
+    assert!(body.contains("InboxOverflow"), "{body}");
+
+    let ping = client.get(format!("{base}/ping")).send().await.unwrap();
+    assert_eq!(ping.status().as_u16(), 200);
+    assert_eq!(ping.text().await.unwrap(), "pong");
+
+    server_handle.abort();
+}
+
 #[test]
 fn spawned_children_and_grandchildren_keep_configured_capacity() {
     let dir = TempDir::new("spawn-capacity");
