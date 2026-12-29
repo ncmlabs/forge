@@ -417,6 +417,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- E020 now keeps a copy of an uncertain name uncertain, counts a value as
+  checked only if it was checked on every path, and treats `match` on
+  `.success` / `.exit_code` of a `command` as a gate (#621).
 - A `pure` function now rejects non-pure built-in capabilities (#759): every
   capability registered in `CapabilityRegistry::builtin` except
   `text.to_number`, `text.replace`, `toml.parse` and `json.parse` fails
@@ -866,6 +869,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error.type: "config"` in the `--json` envelope.
 
 ### Security
+- RUSTSEC-2024-0449 (#524): replaced the deprecated `serde_yaml` with the
+  safe-Rust `serde-saphyr` (deserialize only) for `SKILL.md` frontmatter
+  parsing, removing the unmaintained `unsafe-libyaml` from the dependency
+  tree. Frontmatter parsing errors keep the `invalid SKILL.md frontmatter:`
+  prefix, and serde-saphyr's default budgets (max depth 64, 1,000,000
+  nodes/events) turn deeply nested or self-referencing input into errors
+  instead of unbounded recursion.
 - RUSTSEC-2026-0346, RUSTSEC-2026-0347, RUSTSEC-2026-0348, RUSTSEC-2026-0349,
   RUSTSEC-2026-0381, RUSTSEC-2026-0382, RUSTSEC-2026-0385, RUSTSEC-2026-0386,
   RUSTSEC-2026-0486, RUSTSEC-2026-0538, RUSTSEC-2026-0592, RUSTSEC-2026-0649,
@@ -874,8 +884,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (1.0.12), `ctutils` (0.4.9), `quinn-udp` (0.5.16), `serde_json` (1.0.157),
   `url` (2.5.9), `tokio` (1.54.2) and `rustix` (1.1.6), and replaced yanked
   `serde`, `serde_core` and `serde_derive` (1.0.230) and `pin-project-lite`
-  (0.2.19) (#559–#569, #571–#573). Unmaintained warnings for `chrono`
-  (RUSTSEC-2026-0543) and `unsafe-libyaml` (RUSTSEC-2024-0449) remain.
+  (0.2.19) (#559–#569, #571–#573). The unmaintained warning for `chrono`
+  (RUSTSEC-2026-0543) remains.
 - RUSTSEC-2026-0338, RUSTSEC-2026-0339, RUSTSEC-2026-0340, RUSTSEC-2026-0341
   and RUSTSEC-2026-0342: bumped `quinn-proto` to 0.11.19 in `Cargo.lock`.
 
