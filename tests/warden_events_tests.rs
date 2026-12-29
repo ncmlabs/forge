@@ -15,7 +15,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
-use forge::runtime::agent::AgentSignal;
+use forge::runtime::agent::{AgentSignal, TurnRecord};
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::executor::{RunRecord, RuntimeError};
@@ -1576,4 +1576,286 @@ async fn forge_source_handlers_read_every_field_of_both_events() {
     assert_eq!(escalated[2], "worker");
     assert_eq!(escalated[3], lin[1].0);
     assert_eq!(&escalated[4..], ["2", "crash", "2", "false"]);
+}
+
+// ── Issue #692: recovery completes before warden events ─────────────────────
+
+struct RecoveryGateProvider {
+    inner: MockProvider,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    open: tokio::sync::watch::Receiver<bool>,
+    fail: bool,
+}
+
+#[async_trait]
+impl LLMProvider for RecoveryGateProvider {
+    fn name(&self) -> &str {
+        "gated"
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let mut open = self.open.clone();
+        let _ = open.wait_for(|value| *value).await;
+        if self.fail {
+            Err(ProviderError::Unavailable {
+                provider: "gated".to_string(),
+                reason: "gated failure".to_string(),
+            })
+        } else {
+            self.inner.complete(request).await
+        }
+    }
+}
+
+fn recovery_gate(
+    fail: bool,
+) -> (
+    Arc<ProviderRegistry>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (open_tx, open_rx) = tokio::sync::watch::channel(false);
+    let provider = RecoveryGateProvider {
+        inner: MockProvider::new("gated").with_default("recovered"),
+        entered: Mutex::new(Some(entered_tx)),
+        open: open_rx,
+        fail,
+    };
+    let mut registry = ProviderRegistry::new("gated");
+    registry.register("gated", Arc::new(provider));
+    (Arc::new(registry), entered_rx, open_tx)
+}
+
+fn seed_recovery_stuck(
+    registry: &forge::runtime::instance_registry::SharedInstanceRegistry,
+    confidence: f32,
+) {
+    let mut found = None;
+    for _ in 0..100 {
+        if let Some(context) = registry
+            .try_read()
+            .ok()
+            .and_then(|registry| registry.find_by_name("worker").first().cloned())
+            .and_then(|instance| instance.context)
+        {
+            found = Some(context);
+            break;
+        }
+    }
+    let context = found.expect("worker context registered");
+    let mut ctx = context.lock().unwrap();
+    for _ in 0..6 {
+        ctx.stuck_detector.record_turn(TurnRecord {
+            response_text: "same".to_string(),
+            confidence,
+            memory_hash: 9,
+        });
+    }
+}
+
+const RECOVERY_EVENT_SOURCE: &str = r#"
+event Trigger
+  n: Number
+
+event Recovered
+  count: Number
+
+agent worker
+  memory
+    count: Number
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    result = reason "recover"
+    memory.count = memory.count + 1
+    emit Recovered(count: memory.count)
+    say result
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+  on crash: escalate, self
+"#;
+
+/// A successful supervised recovery body's event is delivered before the
+/// warden's `WardenRestarted` is published with cause stuck.
+#[tokio::test]
+async fn recovery_body_event_precedes_warden_restarted() {
+    let program = parse_program(RECOVERY_EVENT_SOURCE);
+    let tracer = Tracer::with_capture();
+    let (registry, entered_rx, open_tx) = recovery_gate(false);
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        registry,
+        Some(tracer),
+    );
+    let bus = runtime.event_bus().clone();
+    let mut recovered_rx = subscribe(&bus, "Recovered", "recovered").await;
+    let mut restarted_rx = subscribe(&bus, "WardenRestarted", "restarted").await;
+    runtime.spawn_all().await.expect("agent spawns");
+    seed_recovery_stuck(runtime.instance_registry(), 0.9);
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    publish_event(&bus, "Trigger", HashMap::new()).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("recovery body never reached the gate")
+        .unwrap();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        restarted_rx.try_recv().is_err(),
+        "WardenRestarted was published before the recovery body completed"
+    );
+    open_tx.send(true).unwrap();
+
+    let recovered = recv_event(&mut recovered_rx).await;
+    assert_eq!(recovered.event_name, "Recovered");
+    let restarted = recv_event(&mut restarted_rx).await;
+    assert_schema(&restarted, "WardenRestarted");
+    assert_eq!(text(&restarted, "warden_name"), "boss");
+    assert_eq!(text(&restarted, "agent_name"), "worker");
+    assert_eq!(text(&restarted, "cause"), "stuck");
+    assert_eq!(number(&restarted, "attempt"), 2.0);
+    assert_eq!(number(&restarted, "retry_count"), 1.0);
+
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), supervisor).await;
+}
+
+/// Retiring in the supervised recovery body publishes no warden event.
+#[tokio::test]
+async fn recovery_retire_publishes_no_warden_event() {
+    let program = parse_program(
+        r#"
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    retire
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+  on crash: escalate, self
+"#,
+    );
+    let tracer = Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer),
+    );
+    let bus = runtime.event_bus().clone();
+    let mut restarted_rx = subscribe(&bus, "WardenRestarted", "restarted").await;
+    let mut escalated_rx = subscribe(&bus, "WardenEscalated", "escalated").await;
+    runtime.spawn_all().await.expect("agent spawns");
+    seed_recovery_stuck(runtime.instance_registry(), 0.9);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger", HashMap::new()).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+        .await
+        .expect("retire did not end supervision")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "retire returned error: {result:?}");
+    assert!(
+        restarted_rx.try_recv().is_err(),
+        "retire published WardenRestarted"
+    );
+    assert!(
+        escalated_rx.try_recv().is_err(),
+        "retire published WardenEscalated"
+    );
+}
+
+/// A failed recovery with hallucination detected publishes one stuck-caused
+/// escalation and no hallucination or crash event.
+#[tokio::test]
+async fn failed_recovery_with_hallucination_publishes_one_stuck_escalation() {
+    let program = parse_program(
+        r#"
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    result = reason "recover"
+    say result
+
+warden boss
+  manages [worker]
+  on stuck: escalate, self
+  on crash: escalate, self
+  on hallucination: escalate, self
+"#,
+    );
+    let tracer = Tracer::with_capture();
+    let (registry, entered_rx, open_tx) = recovery_gate(true);
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        registry,
+        Some(tracer),
+    );
+    let bus = runtime.event_bus().clone();
+    let mut restarted_rx = subscribe(&bus, "WardenRestarted", "restarted").await;
+    let mut escalated_rx = subscribe(&bus, "WardenEscalated", "escalated").await;
+    runtime.spawn_all().await.expect("agent spawns");
+    seed_recovery_stuck(runtime.instance_registry(), 0.1);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger", HashMap::new()).await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), entered_rx).await;
+    assert!(
+        entered.is_ok() && entered.unwrap().is_ok(),
+        "the recovery body never reached the gate"
+    );
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        escalated_rx.try_recv().is_err(),
+        "the warden escalated before the recovery body failed"
+    );
+    open_tx.send(true).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+        .await
+        .expect("recovery escalation did not end supervision")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "escalation returned error: {result:?}");
+    assert!(
+        restarted_rx.try_recv().is_err(),
+        "failed recovery restarted"
+    );
+    let escalated = recv_event(&mut escalated_rx).await;
+    assert_schema(&escalated, "WardenEscalated");
+    assert_eq!(text(&escalated, "cause"), "stuck");
+    assert_eq!(number(&escalated, "retry_count"), 1.0);
+    assert!(!boolean(&escalated, "terminal"));
+    assert!(
+        drain_events(&mut escalated_rx).is_empty(),
+        "failed recovery published more than one warden event"
+    );
 }
