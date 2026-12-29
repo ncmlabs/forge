@@ -31,6 +31,7 @@ pub(crate) fn detached_terminal(err: &RuntimeError) -> bool {
 pub enum InstanceStatus {
     Running,
     Stopping,
+    Ended,
 }
 
 /// Lifecycle state of one agent process, shared with its registry entry
@@ -108,6 +109,7 @@ impl InstanceInfo {
             "status": match self.status {
                 InstanceStatus::Running => "running",
                 InstanceStatus::Stopping => "stopping",
+                InstanceStatus::Ended => "ended",
             },
         })
     }
@@ -471,8 +473,9 @@ impl InstanceRegistry {
 
     fn with_status(&self, mut info: InstanceInfo) -> InstanceInfo {
         info.status = match info.process_state.get() {
-            ProcessState::Running | ProcessState::Ended => InstanceStatus::Running,
+            ProcessState::Running => InstanceStatus::Running,
             ProcessState::Stopping => InstanceStatus::Stopping,
+            ProcessState::Ended => InstanceStatus::Ended,
         };
         info
     }
@@ -531,6 +534,15 @@ impl InstanceRegistry {
     /// Number of registered instances.
     pub fn len(&self) -> usize {
         self.by_id.len()
+    }
+
+    /// Number of registered instances that have not ended; a stopping
+    /// instance still counts toward `max_agents`.
+    pub fn active_count(&self) -> usize {
+        self.by_id
+            .values()
+            .filter(|info| info.process_state.get() != ProcessState::Ended)
+            .count()
     }
 
     /// Whether the registry is empty.

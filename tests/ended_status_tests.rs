@@ -11,7 +11,9 @@ use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent_lifecycle::AgentLifecycle;
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
-use forge::runtime::instance_registry::{InstanceRegistry, ProcessState, SharedInstanceRegistry};
+use forge::runtime::instance_registry::{
+    InstanceRegistry, InstanceStatus, ProcessState, SharedInstanceRegistry,
+};
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::warded::AgentBlueprint;
 
@@ -84,13 +86,9 @@ system single
 /// Spawn a real child inline from `fn main` into `registry`; it finishes before
 /// `run` returns, leaving its ended registry entry behind.
 async fn spawn_ended_child(registry: &SharedInstanceRegistry) {
-    let executor = TaskExecutor::new(
-        parse_program(ENDED_CHILD_SOURCE),
-        providers(),
-        None,
-    )
-    .with_stdout_echo(false)
-    .with_instance_registry(registry.clone());
+    let executor = TaskExecutor::new(parse_program(ENDED_CHILD_SOURCE), providers(), None)
+        .with_stdout_echo(false)
+        .with_instance_registry(registry.clone());
     executor.run().await.expect("child spawn run succeeds");
     let info = registry
         .read()
@@ -107,13 +105,9 @@ async fn spawn_ended_child(registry: &SharedInstanceRegistry) {
 #[tokio::test]
 async fn ended_child_reports_ended_status_in_find_and_inspect() {
     let registry = shared_registry();
-    let executor = TaskExecutor::new(
-        parse_program(ENDED_CHILD_SOURCE),
-        providers(),
-        None,
-    )
-    .with_stdout_echo(false)
-    .with_instance_registry(registry.clone());
+    let executor = TaskExecutor::new(parse_program(ENDED_CHILD_SOURCE), providers(), None)
+        .with_stdout_echo(false)
+        .with_instance_registry(registry.clone());
 
     executor.run().await.expect("run succeeds");
 
@@ -127,6 +121,7 @@ async fn ended_child_reports_ended_status_in_find_and_inspect() {
         .await
         .find_by_alias("c")
         .expect("ended child entry stays registered");
+    assert_eq!(info.status, InstanceStatus::Ended);
     assert_eq!(info.to_json_summary()["status"], "ended");
 }
 
@@ -184,10 +179,13 @@ async fn wake_ignores_ended_child_for_max_agents() {
         Some(1),
     );
 
-    let handle = tokio::time::timeout(Duration::from_secs(5), lifecycle.rehydrate_or_spawn("worker"))
-        .await
-        .expect("wake returned")
-        .expect("an ended child must not block a wake at max_agents");
+    let handle = tokio::time::timeout(
+        Duration::from_secs(5),
+        lifecycle.rehydrate_or_spawn("worker"),
+    )
+    .await
+    .expect("wake returned")
+    .expect("an ended child must not block a wake at max_agents");
     assert!(!handle.was_already_live);
 
     let handles = registry.write().await.abort_detached();
@@ -199,13 +197,9 @@ async fn wake_ignores_ended_child_for_max_agents() {
 #[tokio::test]
 async fn retire_by_alias_removes_ended_child_entry() {
     let registry = shared_registry();
-    let executor = TaskExecutor::new(
-        parse_program(RETIRE_CHILD_SOURCE),
-        providers(),
-        None,
-    )
-    .with_stdout_echo(false)
-    .with_instance_registry(registry.clone());
+    let executor = TaskExecutor::new(parse_program(RETIRE_CHILD_SOURCE), providers(), None)
+        .with_stdout_echo(false)
+        .with_instance_registry(registry.clone());
 
     executor.run().await.expect("retire run succeeds");
 
