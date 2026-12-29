@@ -1619,10 +1619,11 @@ impl SessionManager {
             } else if let Some(error) = session_budget_error(&entry.state) {
                 entry.state.budget_exceeded = true;
                 Some(entry.finish_ending(Ending::Failed(error)))
-            } else if let Some(error) = entry.budget_error.clone() {
-                Some(entry.finish_ending(Ending::Failed(error.to_string())))
             } else {
-                None
+                entry
+                    .budget_error
+                    .clone()
+                    .map(|error| entry.finish_ending(Ending::Failed(error.to_string())))
             }
         };
         if let Some((failed, snapshot, notify)) = early {
