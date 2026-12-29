@@ -1278,8 +1278,47 @@ returned with exit code `1`. Under `forge serve` the system stops while the
 HTTP server stays up. Non-terminal detached child errors are discarded, and
 storage errors of detached children stay traced-only (see #615).
 
-Sessions are limited by their own per-session budget and are not part of the
-shared limit; provider health checks are not counted. See #617.
+Sessions count against the shared run budget (#617, part 1). A session is
+admitted only while the run budget is not exhausted: `attach_tracer` then
+`check_exhausted()` runs before any worktree is created, before the session is
+stored and before the driver starts. A session's price is unknown, so a zero
+limit refuses every session; there is no price estimate or reservation. With a
+zero or used-up budget no session starts and no stored session resumes — a
+refused resume leaves its saved file byte for byte unchanged, never calls the
+driver, emits `ResumeFailed` with the budget error and does not mark it failed.
+
+The session's reported cost is charged once against the tracker of the run that
+started it (`CostTracker::record_usage(0, 0, raw)` before any clamping), and is
+traced through the caller's tracer scoped to the owning agent (else
+`outside_agent`) as a `session_cost` event with `session_id` and
+`cost_delta_usd`. That event adds cost only: no LLM call, token or confidence.
+Existing session trace events are unchanged, and a missing caller tracer never
+falls back to the manager's tracer. Increments raise the session cost and charge
+the same increase; a final total is compared as `f32` with the accumulated cost
+and only the excess is charged (no `f64` ghost remainder). Negative or
+non-finite reported costs fail closed under a limit and never change the session
+cost or enter `SessionState`; without a limit they are ignored. Trace order is
+`session_cost`, then `record_usage`, then the budget error. A failed session's
+reported cost is sent as `SessionDriverEvent::Cost` before `Failed` and charged
+too. A resumed session's saved cost is its starting point and is not charged
+again.
+
+When any call in the run uses up the budget, every live session of that run is
+cancelled once (through the run owner's cleanup when there is one) and its
+completion fails with the budget error: no output, no verification, no
+completion hook and no `Completed` event. `try ... or` does not catch the budget
+error. A driver killed by the cancel may report success without a cost
+(`parse_final` treats a missing exit code as success), and that success must not
+end as `Done`; a final cost that arrives later is still charged once. Terminal
+states are final — completion, failure, cancellation and status transitions do
+not change an already-terminal session.
+
+Three limits: a cost the external agent never reports is unknown; a session can
+overshoot because cost is often reported only at its end; and a resumed session
+that uses up the budget is stopped and further paid calls are refused, while a
+program that spends nothing more may still finish. Sessions without a tracker
+keep their per-session `budget` behavior. Provider health checks are not counted
+(part 2 of #617). No session manager is created for children or pools.
 
 Under `fn main`, `forge run` waits for every agent spawned from an agent
 handler, and for the agents those spawn, before it reports: with or without a
@@ -1536,6 +1575,7 @@ events are stamped with those fields:
 - `AgentStarted`, `HandlerStarted`, `HandlerCompleted`, `AgentShutdown`
 - `agent_state_restored`
 - `ward_action`
+- `session_cost`
 
 `agent_state_restored` is emitted once when the instance is admitted,
 immediately before `AgentStarted`; a refused spawn emits neither a restore
@@ -3785,7 +3825,7 @@ JSON mode prints no summary line: the same data is `data.summary`.
 |-------|---------|
 | `llm_calls` | LLM calls the run made, spawned children, pool workers and skill calls included; equals the fold of the `by_agent` rows plus `outside_agent` |
 | `tokens_in`, `tokens_out` | tokens those calls were billed for; `0` on paths with no LLM call; equal the fold of the rows plus `outside_agent` |
-| `cost_usd` | same USD as the envelope's `cost`; equals the fold of the rows plus `outside_agent` |
+| `cost_usd` | same USD as the envelope's `cost`; includes session cost reported through `session_cost`; equals the fold of the rows plus `outside_agent` |
 | `confidence` | `{p50, min}` pooled from every non-embedding/non-search confidence sample across all rows and `outside_agent` (Principle I — the spread is shown, not hidden), not composed from per-row percentiles; `null` when the run has no such sample |
 | `warden_events` | actual warden interventions (`ward_action`: nudge, restart, replace, escalate); equals the fold of the rows plus `outside_agent`; the warden's `supervision_tree` start-of-run snapshot is not an intervention and is not counted |
 | `by_agent` | one row per agent incarnation observed in the run, sorted by `(agent, attempt, instance_id)`; each row has `agent`, `instance_id`, `attempt`, `llm_calls`, `tokens_in`, `tokens_out`, `cost_usd`, `confidence` (`{p50, min}` or `null`) and `warden_events`. Zero-call agent rows keep zero metrics; `previous_instance_id` is trace-only and omitted here |

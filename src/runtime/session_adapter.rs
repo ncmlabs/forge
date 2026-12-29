@@ -527,25 +527,25 @@ impl ConfigDrivenDriver {
                 }
             };
 
-    // Parse final output
-    match parse_final(
-        &adapter_config,
-        &collected_stdout,
-        &collected_stderr,
-        exit_code,
-    ) {
-        Ok((result, _external_id)) => {
-            let _ = tx.send(SessionDriverEvent::Completed { result });
-        }
-        Err(error) => {
-            // A failed or unsuccessful result can still report its cost; do not
-            // drop it (#617).
-            if let Some(delta_usd) = reported_cost(&adapter_config, &collected_stdout) {
-                let _ = tx.send(SessionDriverEvent::Cost { delta_usd });
+            // Parse final output
+            match parse_final(
+                &adapter_config,
+                &collected_stdout,
+                &collected_stderr,
+                exit_code,
+            ) {
+                Ok((result, _external_id)) => {
+                    let _ = tx.send(SessionDriverEvent::Completed { result });
+                }
+                Err(error) => {
+                    // A failed or unsuccessful result can still report its cost; do not
+                    // drop it (#617).
+                    if let Some(delta_usd) = reported_cost(&adapter_config, &collected_stdout) {
+                        let _ = tx.send(SessionDriverEvent::Cost { delta_usd });
+                    }
+                    let _ = tx.send(SessionDriverEvent::Failed { error });
+                }
             }
-            let _ = tx.send(SessionDriverEvent::Failed { error });
-        }
-    }
         });
 
         Ok(SessionRuntimeHandle {
@@ -588,7 +588,9 @@ fn reported_cost(adapter: &AdapterConfig, stdout: &str) -> Option<f32> {
         OutputFormat::Text => None,
     }?;
     let path = adapter.result_mapping.cost_usd.as_ref()?;
-    extract_json_path(&result_json, path)?.as_f64().map(|n| n as f32)
+    extract_json_path(&result_json, path)?
+        .as_f64()
+        .map(|n| n as f32)
 }
 
 // ── Tests ────────────────────────────────────────────────────

@@ -683,7 +683,11 @@ async fn session_completed_after_its_owner_was_replaced_acts_on_nothing() {
     let config = SessionConfig::new("late-review", "fake");
     let state = fixture
         .sessions
-        .run_to_completion_owned(config, vec![], SessionRunContext::with_owner(Some(replaced)))
+        .run_to_completion_owned(
+            config,
+            vec![],
+            SessionRunContext::with_owner(Some(replaced)),
+        )
         .await
         .expect("session completes");
     assert_eq!(state.status.as_str(), "done");

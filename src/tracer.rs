@@ -97,9 +97,7 @@ impl RunStats {
     /// (its `confidence` feeds the spread), and a warden event is an actual
     /// intervention (`ward_action`).
     fn record(&self, event: &str, data: &serde_json::Value, identity: Option<&AgentIdentity>) {
-        if identity.is_none()
-            && !matches!(event, "llm_response" | "ward_action" | "session_cost")
-        {
+        if identity.is_none() && !matches!(event, "llm_response" | "ward_action" | "session_cost") {
             return;
         }
         let mut inner = self.inner.lock().unwrap();

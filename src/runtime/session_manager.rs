@@ -779,8 +779,8 @@ impl SessionManager {
             };
             let session_id = state.id.clone();
 
+            self.insert_persisted_state(state.clone(), context.clone());
             if state.status.is_terminal() {
-                self.insert_persisted_state(state.clone(), context.clone());
                 continue;
             }
 
@@ -794,7 +794,6 @@ impl SessionManager {
                 continue;
             }
 
-            self.insert_persisted_state(state.clone(), context.clone());
             self.trace_resume_attempted(&session_id);
             self.dispatch_event(SessionEvent::ResumeAttempted {
                 session_id: session_id.clone(),
@@ -855,13 +854,16 @@ impl SessionManager {
 
     fn insert_persisted_state(&self, state: SessionState, context: SessionRunContext) {
         let mut inner = self.inner.lock().unwrap();
-        inner.sessions.entry(state.id.clone()).or_insert(SessionEntry {
-            state,
-            local_listeners: Vec::new(),
-            live: None,
-            context,
-            budget_error: None,
-        });
+        inner
+            .sessions
+            .entry(state.id.clone())
+            .or_insert(SessionEntry {
+                state,
+                local_listeners: Vec::new(),
+                live: None,
+                context,
+                budget_error: None,
+            });
     }
 
     async fn attach_runtime(
@@ -950,9 +952,7 @@ impl SessionManager {
                     let error = manager
                         .remembered_budget_error_string(&session_id_for_events)
                         .unwrap_or_else(|| "session driver event stream closed".to_string());
-                    manager
-                        .mark_failed(&session_id_for_events, error)
-                        .await;
+                    manager.mark_failed(&session_id_for_events, error).await;
                 }
             }
         });
@@ -1058,6 +1058,9 @@ impl SessionManager {
             let _ = self.persist_state(&state);
         }
         self.spawn_cancel(session_id.to_string(), run_owner);
+        // Let the cancellation task request the driver cancel before more
+        // driver events are processed (#617).
+        tokio::task::yield_now().await;
     }
 
     fn spawn_cancel(&self, session_id: SessionId, run_owner: Option<RunOwner>) {
@@ -1289,10 +1292,7 @@ impl SessionManager {
             let Some(entry) = inner.sessions.get(session_id) else {
                 return;
             };
-            (
-                entry.state.status.is_terminal(),
-                entry.budget_error.clone(),
-            )
+            (entry.state.status.is_terminal(), entry.budget_error.clone())
         };
         if terminal {
             return;
@@ -1326,16 +1326,8 @@ impl SessionManager {
             }
         });
 
-        enum Finish {
-            Done {
-                snapshot: SessionState,
-                notify: Option<Arc<Notify>>,
-                owner: Option<AgentIdentity>,
-            },
-            Budget(BudgetError),
-        }
-
-        let finish = {
+        let mut budget_error = None;
+        let done = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -1345,33 +1337,25 @@ impl SessionManager {
                 return;
             }
             if let Some(error) = entry.budget_error.clone() {
-                Finish::Budget(error)
+                budget_error = Some(error);
+                None
             } else {
-            entry.state.status = SessionStatus::Done;
-            entry.state.output = Some(result.clone());
-            entry.state.contradiction_summary = contradiction_summary.clone();
-            entry.state.updated_at = Utc::now();
-            let notify = entry.live.as_ref().map(|live| live.notify.clone());
+                entry.state.status = SessionStatus::Done;
+                entry.state.output = Some(result.clone());
+                entry.state.contradiction_summary = contradiction_summary.clone();
+                entry.state.updated_at = Utc::now();
+                let notify = entry.live.as_ref().map(|live| live.notify.clone());
                 let owner = entry.context.owner.clone();
-            entry.live = None;
-                Finish::Done {
-                    snapshot: entry.state.clone(),
-                    notify,
-                    owner,
-                }
+                entry.live = None;
+                Some((entry.state.clone(), notify, owner))
             }
         };
 
-        let (snapshot, notify, owner) = match finish {
-            Finish::Budget(error) => {
+        let Some((snapshot, notify, owner)) = done else {
+            if let Some(error) = budget_error {
                 self.mark_failed(session_id, error.to_string()).await;
-                return;
             }
-            Finish::Done {
-                snapshot,
-                notify,
-                owner,
-            } => (snapshot, notify, owner),
+            return;
         };
 
         let _ = self.persist_state(&snapshot);
@@ -1521,14 +1505,17 @@ impl SessionManager {
                     })
                     .unwrap_or(0.0);
 
-                let Some((snapshot, budget_error)) =
-                    self.charge_session_cost(session_id, SessionCostUpdate::FinalTotal(adapter_cost))
+                let Some((snapshot, budget_error)) = self
+                    .charge_session_cost(session_id, SessionCostUpdate::FinalTotal(adapter_cost))
                 else {
-                    return (ConfidentValue {
-                        value: Value::Record(fields),
-                        confidence: result.confidence,
-                        source: result.source,
-                    }, None);
+                    return (
+                        ConfidentValue {
+                            value: Value::Record(fields),
+                            confidence: result.confidence,
+                            source: result.source,
+                        },
+                        None,
+                    );
                 };
 
                 let resolved_cost = snapshot.cost_usd as f64;
