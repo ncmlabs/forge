@@ -417,6 +417,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A session adapter's process is owned by one task: a forced stop reaches the
+  agent even after it closes stdout and stderr, and a signal-ended process fails
+  with its signal number instead of completing; stdout and stderr are read
+  concurrently with a bounded post-exit drain (#763).
 - E020 now keeps a copy of an uncertain name uncertain, counts a value as
   checked only if it was checked on every path, and treats `match` on
   `.success` / `.exit_code` of a `command` as a gate (#621).

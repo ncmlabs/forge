@@ -5,13 +5,15 @@
 // stdout parsing, and result extraction for any CLI agent.
 
 use std::collections::HashMap;
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::runtime::adapter_loader::{
     extract_json_path, AdapterConfig, OutputFormat, PromptDelivery,
@@ -390,52 +392,408 @@ fn extract_error_from_output(stdout: &str, stderr: &str) -> Option<String> {
 
 // ── Process controller ───────────────────────────────────────
 
+/// Upper bound on how long the output readers may take to drain after exit,
+/// matching `command_manager::READER_DRAIN_TIMEOUT` (#763).
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+enum ControlRequest {
+    Cancel {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Kill {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+enum OwnerEvent {
+    Exit(Result<ExitStatus, String>),
+    Request(Option<ControlRequest>),
+}
+
+type ProcessOutcome = Result<ExitStatus, String>;
+
 /// Controls a running CLI process (cancel via SIGINT, kill via SIGKILL).
 pub struct ProcessController {
-    child: Arc<Mutex<Option<Child>>>,
+    requests: mpsc::UnboundedSender<ControlRequest>,
+    outcome: watch::Receiver<Option<ProcessOutcome>>,
 }
 
 impl ProcessController {
     pub fn new(child: Child) -> Self {
-        Self {
-            child: Arc::new(Mutex::new(Some(child))),
-        }
+        let (controller, _pid) = Self::spawn_owned(child);
+        controller
+    }
+
+    fn spawn_owned(child: Child) -> (Self, oneshot::Receiver<Option<u32>>) {
+        let (requests, requests_rx) = mpsc::unbounded_channel();
+        let (outcome_tx, outcome_rx) = watch::channel(None);
+        let (pid_tx, pid_rx) = oneshot::channel();
+        tokio::spawn(run_process_owner(child, requests_rx, outcome_tx, pid_tx));
+        (
+            Self {
+                requests,
+                outcome: outcome_rx,
+            },
+            pid_rx,
+        )
+    }
+
+    fn send_request(&self, request: ControlRequest) -> Result<(), String> {
+        self.requests
+            .send(request)
+            .map_err(|_| "process owner is gone".to_string())
     }
 }
 
 #[async_trait]
 impl SessionController for ProcessController {
     async fn request_cancel(&self) -> Result<(), String> {
-        let pid = {
-            let guard = self.child.lock().map_err(|e| e.to_string())?;
-            guard.as_ref().and_then(|c| c.id())
-        };
-        if let Some(pid) = pid {
-            #[cfg(unix)]
-            {
-                // SAFETY: sending SIGINT to a process we own
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGINT);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                // On non-Unix, fall through to force_kill
-                let _ = pid;
-            }
+        if self.outcome.borrow().is_some() {
+            return Ok(());
         }
-        Ok(())
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .send_request(ControlRequest::Cancel { reply: reply_tx })
+            .is_err()
+        {
+            return if self.outcome.borrow().is_some() {
+                Ok(())
+            } else {
+                Err("process owner is gone".to_string())
+            };
+        }
+        reply_rx
+            .await
+            .map_err(|_| "process owner is gone".to_string())?
     }
 
     async fn force_kill(&self) -> Result<(), String> {
-        let maybe_child = {
-            let mut guard = self.child.lock().map_err(|e| e.to_string())?;
-            guard.take()
-        };
-        if let Some(mut child) = maybe_child {
-            child.kill().await.map_err(|e| e.to_string())?;
+        if let Some(outcome) = self.outcome.borrow().clone() {
+            return outcome.map(|_| ());
         }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .send_request(ControlRequest::Kill { reply: reply_tx })
+            .is_err()
+        {
+            return match self.outcome.borrow().clone() {
+                Some(outcome) => outcome.map(|_| ()),
+                None => Err("process owner is gone".to_string()),
+            };
+        }
+        match reply_rx.await {
+            Ok(result) => result,
+            Err(_) => match self.outcome.borrow().clone() {
+                Some(outcome) => outcome.map(|_| ()),
+                None => Err("process owner is gone".to_string()),
+            },
+        }
+    }
+}
+
+/// Owns the `Child` until it exits. All signalling, killing and reaping happen
+/// here, and the exit outcome is published once through the watch channel.
+async fn run_process_owner(
+    mut child: Child,
+    mut requests: mpsc::UnboundedReceiver<ControlRequest>,
+    outcome_tx: watch::Sender<Option<ProcessOutcome>>,
+    pid_tx: oneshot::Sender<Option<u32>>,
+) {
+    let _ = pid_tx.send(child.id());
+    let mut outcome: Option<ProcessOutcome> = None;
+
+    while outcome.is_none() {
+        let event = tokio::select! {
+            status = child.wait() => OwnerEvent::Exit(status.map_err(|e| e.to_string())),
+            request = requests.recv() => OwnerEvent::Request(request),
+        };
+        match event {
+            OwnerEvent::Exit(status) => {
+                outcome = Some(status.clone());
+                let _ = outcome_tx.send(Some(status));
+            }
+            OwnerEvent::Request(Some(ControlRequest::Cancel { reply })) => {
+                let _ = reply.send(send_sigint(&child));
+            }
+            OwnerEvent::Request(Some(ControlRequest::Kill { reply })) => match child.start_kill() {
+                Ok(()) => {
+                    let status = child.wait().await.map_err(|e| e.to_string());
+                    let reply_result = status.clone().map(|_| ());
+                    outcome = Some(status.clone());
+                    let _ = outcome_tx.send(Some(status));
+                    let _ = reply.send(reply_result);
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error.to_string()));
+                }
+            },
+            OwnerEvent::Request(None) => {
+                // The controller is gone: end the process and reap it.
+                let _ = child.start_kill();
+                let status = child.wait().await.map_err(|e| e.to_string());
+                let _ = outcome_tx.send(Some(status));
+                break;
+            }
+        }
+    }
+
+    // The exit has been published; keep answering control requests until the
+    // controller is dropped, so late or concurrent callers see the same exit.
+    while let Some(request) = requests.recv().await {
+        match request {
+            ControlRequest::Cancel { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+            ControlRequest::Kill { reply } => {
+                let result = match outcome.as_ref() {
+                    Some(status) => status.clone().map(|_| ()),
+                    None => Err("process owner is gone".to_string()),
+                };
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_sigint(child: &Child) -> Result<(), String> {
+    let Some(pid) = child.id() else {
+        return Ok(());
+    };
+    // SAFETY: sending SIGINT to a process we own; `child.id()` is checked
+    // synchronously with the signal so a reaped pid is never signalled.
+    let result = unsafe { libc::kill(pid as i32, libc::SIGINT) };
+    if result == 0 {
         Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+#[cfg(not(unix))]
+fn send_sigint(_child: &Child) -> Result<(), String> {
+    Ok(())
+}
+
+fn emit_stdout_line(
+    line: &str,
+    adapter: &AdapterConfig,
+    tx: &mpsc::UnboundedSender<SessionDriverEvent>,
+    collected: &mut String,
+) {
+    collected.push_str(line);
+    collected.push('\n');
+    if let Some(event) = parse_line(adapter, line) {
+        let _ = tx.send(event);
+    }
+}
+
+fn emit_stdout_bytes(
+    bytes: &[u8],
+    adapter: &AdapterConfig,
+    tx: &mpsc::UnboundedSender<SessionDriverEvent>,
+    collected: &mut String,
+) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let mut rest = text;
+    while let Some(pos) = rest.find('\n') {
+        let line = &rest[..pos];
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        emit_stdout_line(line, adapter, tx, collected);
+        rest = &rest[pos + 1..];
+    }
+    if !rest.is_empty() {
+        emit_stdout_line(rest, adapter, tx, collected);
+    }
+}
+
+async fn read_stdout(
+    stream: ChildStdout,
+    adapter: AdapterConfig,
+    tx: mpsc::UnboundedSender<SessionDriverEvent>,
+    mut stop: watch::Receiver<bool>,
+) -> String {
+    let mut reader = BufReader::new(stream);
+    let mut collected = String::new();
+    let mut buf = Vec::new();
+    loop {
+        let result = tokio::select! {
+            _ = stop.changed() => None,
+            res = reader.read_until(b'\n', &mut buf) => Some(res),
+        };
+        match result {
+            None => {
+                buf.extend_from_slice(reader.buffer());
+                emit_stdout_bytes(&buf, &adapter, &tx, &mut collected);
+                break;
+            }
+            Some(Ok(0)) => {
+                emit_stdout_bytes(&buf, &adapter, &tx, &mut collected);
+                break;
+            }
+            Some(Ok(_)) => {
+                let mut end = buf.len();
+                if end > 0 && buf[end - 1] == b'\n' {
+                    end -= 1;
+                    if end > 0 && buf[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                }
+                let Ok(line) = std::str::from_utf8(&buf[..end]) else {
+                    break;
+                };
+                emit_stdout_line(line, &adapter, &tx, &mut collected);
+                buf.clear();
+            }
+            Some(Err(_)) => {
+                emit_stdout_bytes(&buf, &adapter, &tx, &mut collected);
+                break;
+            }
+        }
+    }
+    collected
+}
+
+async fn read_stderr(stream: ChildStderr, mut stop: watch::Receiver<bool>) -> String {
+    let mut reader = BufReader::new(stream);
+    let mut bytes = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        let result = tokio::select! {
+            _ = stop.changed() => None,
+            res = reader.read_until(b'\n', &mut buf) => Some(res),
+        };
+        match result {
+            None => {
+                bytes.extend_from_slice(&buf);
+                bytes.extend_from_slice(reader.buffer());
+                break;
+            }
+            Some(Ok(0)) => {
+                bytes.extend_from_slice(&buf);
+                break;
+            }
+            Some(Ok(_)) => {
+                bytes.extend_from_slice(&buf);
+                buf.clear();
+            }
+            Some(Err(_)) => {
+                bytes.extend_from_slice(&buf);
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn drain_output_readers(
+    mut stdout_task: JoinHandle<String>,
+    mut stderr_task: JoinHandle<String>,
+    stop: watch::Sender<bool>,
+) -> (String, String) {
+    let deadline = tokio::time::Instant::now() + READER_DRAIN_TIMEOUT;
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    while !(stdout_done && stderr_done) {
+        tokio::select! {
+            res = &mut stdout_task, if !stdout_done => {
+                stdout_done = true;
+                stdout = res.unwrap_or_default();
+            }
+            res = &mut stderr_task, if !stderr_done => {
+                stderr_done = true;
+                stderr = res.unwrap_or_default();
+            }
+            _ = tokio::time::sleep_until(deadline) => break,
+        }
+    }
+    if !(stdout_done && stderr_done) {
+        let _ = stop.send(true);
+        if !stdout_done {
+            stdout = stdout_task.await.unwrap_or_default();
+        }
+        if !stderr_done {
+            stderr = stderr_task.await.unwrap_or_default();
+        }
+    }
+    (stdout, stderr)
+}
+
+fn spawn_reader(
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    adapter: AdapterConfig,
+    tx: mpsc::UnboundedSender<SessionDriverEvent>,
+    mut outcome_rx: watch::Receiver<Option<ProcessOutcome>>,
+) {
+    tokio::spawn(async move {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let stdout_task = tokio::spawn(read_stdout(
+            stdout,
+            adapter.clone(),
+            tx.clone(),
+            stop_rx.clone(),
+        ));
+        let stderr_task = tokio::spawn(read_stderr(stderr, stop_rx));
+
+        while outcome_rx.borrow().is_none() {
+            if outcome_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        let outcome = outcome_rx.borrow().clone();
+        let (collected_stdout, collected_stderr) =
+            drain_output_readers(stdout_task, stderr_task, stop_tx).await;
+
+        match parse_outcome(&adapter, &collected_stdout, &collected_stderr, outcome) {
+            Ok((result, _external_id)) => {
+                let _ = tx.send(SessionDriverEvent::Completed { result });
+            }
+            Err(error) => {
+                // A failed or unsuccessful process can still report its cost; do not
+                // drop it (#617).
+                if let Some(total_usd) = reported_cost(&adapter, &collected_stdout) {
+                    let _ = tx.send(SessionDriverEvent::TotalCost { total_usd });
+                }
+                let _ = tx.send(SessionDriverEvent::Failed { error });
+            }
+        }
+    });
+}
+
+fn parse_outcome(
+    adapter: &AdapterConfig,
+    stdout: &str,
+    stderr: &str,
+    outcome: Option<ProcessOutcome>,
+) -> Result<(ConfidentValue, Option<String>), String> {
+    match outcome {
+        None => Err(format!("adapter '{}': process owner lost", adapter.name)),
+        Some(Err(error)) => Err(format!("adapter '{}' wait failed: {}", adapter.name, error)),
+        Some(Ok(status)) if status.success() => parse_final(adapter, stdout, stderr, Some(0)),
+        Some(Ok(status)) => {
+            if let Some(code) = status.code() {
+                parse_final(adapter, stdout, stderr, Some(code))
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    let signal = status.signal().unwrap_or(0);
+                    Err(format!(
+                        "adapter '{}' ended by signal {}",
+                        adapter.name, signal
+                    ))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(format!("adapter '{}' ended abnormally", adapter.name))
+                }
+            }
+        }
     }
 }
 
@@ -456,6 +814,7 @@ impl ConfigDrivenDriver {
         let mut command = Command::new(&cmd.program);
         command
             .args(&cmd.args)
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if cmd.stdin_payload.is_some() {
@@ -472,81 +831,33 @@ impl ConfigDrivenDriver {
         let mut child = command
             .spawn()
             .map_err(|e| format!("failed to spawn '{}': {}", cmd.program, e))?;
-
-        let process_id = child.id();
-
-        // Write prompt to stdin if needed, then close
-        if let Some(payload) = cmd.stdin_payload {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(payload.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-                // stdin is dropped here, closing the pipe
-            }
-        }
-
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("failed to capture stdout")?;
         let stderr = child.stderr.take().ok_or("failed to capture stderr")?;
 
-        let controller = Arc::new(ProcessController::new(child));
+        let (controller, pid_rx) = ProcessController::spawn_owned(child);
+        let reader_outcome = controller.outcome.clone();
+        let controller = Arc::new(controller);
         let (tx, rx) = mpsc::unbounded_channel();
+        spawn_reader(
+            stdout,
+            stderr,
+            self.config.clone(),
+            tx.clone(),
+            reader_outcome,
+        );
 
-        // Background task: read stdout, parse lines, collect output
-        let adapter_config = self.config.clone();
-        let bg_controller = controller.clone();
-        tokio::spawn(async move {
-            let mut stdout_reader = BufReader::new(stdout).lines();
-            let mut stderr_reader = BufReader::new(stderr);
-            let mut collected_stdout = String::new();
-            let mut collected_stderr = String::new();
+        let process_id = pid_rx
+            .await
+            .map_err(|_| "process owner stopped before reporting its pid".to_string())?;
 
-            // Read stdout line by line
-            while let Ok(Some(line)) = stdout_reader.next_line().await {
-                collected_stdout.push_str(&line);
-                collected_stdout.push('\n');
-
-                // Try to parse as progress event
-                if let Some(event) = parse_line(&adapter_config, &line) {
-                    let _ = tx.send(event);
-                }
-            }
-
-            // Read remaining stderr
-            let mut stderr_buf = String::new();
-            use tokio::io::AsyncReadExt;
-            let _ = stderr_reader.read_to_string(&mut stderr_buf).await;
-            collected_stderr.push_str(&stderr_buf);
-
-            // Wait for child exit — take the child out to avoid holding
-            // the MutexGuard across an await point.
-            let exit_code = {
-                let maybe_child = bg_controller.child.lock().unwrap().take();
-                if let Some(mut child) = maybe_child {
-                    child.wait().await.ok().and_then(|s| s.code())
-                } else {
-                    None
-                }
-            };
-
-            // Parse final output
-            match parse_final(
-                &adapter_config,
-                &collected_stdout,
-                &collected_stderr,
-                exit_code,
-            ) {
-                Ok((result, _external_id)) => {
-                    let _ = tx.send(SessionDriverEvent::Completed { result });
-                }
-                Err(error) => {
-                    // A failed or unsuccessful result can still report its cost; do not
-                    // drop it (#617).
-                    if let Some(total_usd) = reported_cost(&adapter_config, &collected_stdout) {
-                        let _ = tx.send(SessionDriverEvent::TotalCost { total_usd });
-                    }
-                    let _ = tx.send(SessionDriverEvent::Failed { error });
-                }
-            }
-        });
+        // Write prompt to stdin if needed, then close. The owner already owns
+        // the child, so dropping this future ends the process (#761).
+        if let (Some(payload), Some(mut stdin)) = (cmd.stdin_payload, stdin) {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+            // stdin is dropped here, closing the pipe
+        }
 
         Ok(SessionRuntimeHandle {
             external_session_id: None, // Set after first progress event with session_id
@@ -598,6 +909,8 @@ mod tests {
     use super::*;
     use crate::runtime::adapter_loader::{generic_fallback_adapter, parse_adapter_toml_str};
     use std::path::Path;
+    #[cfg(unix)]
+    use std::time::Duration;
 
     fn claude_config() -> AdapterConfig {
         let content = include_str!("../../adapters/claude/ADAPTER.toml");
@@ -904,5 +1217,347 @@ mod tests {
         let adapter = generic_fallback_adapter("test");
         let err = parse_final(&adapter, "", "", Some(1)).unwrap_err();
         assert!(err.contains("exited with code 1"));
+    }
+
+    // ── Process control tests (#763) ─────────────────────────
+
+    #[cfg(unix)]
+    const PROCESS_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[cfg(unix)]
+    fn shell_command(script: impl Into<String>, stdin_payload: Option<String>) -> CliCommand {
+        CliCommand {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), script.into()],
+            stdin_payload,
+            working_dir: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn json_test_adapter() -> AdapterConfig {
+        let content = r#"
+[adapter]
+name = "json-agent"
+command = "sh"
+output_format = "json"
+
+[adapter.result_mapping]
+plan = "result"
+cost_usd = "total_cost_usd"
+"#;
+        parse_adapter_toml_str(content, Path::new("json/ADAPTER.toml")).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn shell_path(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_path(path: &Path) {
+        tokio::time::timeout(PROCESS_TEST_TIMEOUT, async {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
+    }
+
+    #[cfg(unix)]
+    fn read_pid(path: &Path) -> i32 {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_gone(pid: i32) {
+        let result = unsafe { libc::kill(pid, 0) };
+        assert_eq!(result, -1, "process {pid} still exists");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "process {pid} was not reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn wait_pid_gone(pid: i32) {
+        tokio::time::timeout(PROCESS_TEST_TIMEOUT, async {
+            loop {
+                let result = unsafe { libc::kill(pid, 0) };
+                if result == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for process {pid} to end"));
+    }
+
+    #[cfg(unix)]
+    struct KillOnDrop(i32);
+
+    #[cfg(unix)]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    #[cfg(unix)]
+    async fn with_timeout<F: std::future::Future>(label: &str, future: F) -> F::Output {
+        tokio::time::timeout(PROCESS_TEST_TIMEOUT, future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {label}"))
+    }
+
+    #[cfg(unix)]
+    async fn next_event(
+        rx: &mut mpsc::UnboundedReceiver<SessionDriverEvent>,
+    ) -> Option<SessionDriverEvent> {
+        with_timeout("driver event", rx.recv()).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_kill_ends_agent_that_closed_output_and_ignores_sigint() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let ready_path = dir.path().join("ready");
+        let script = format!(
+            "trap '' INT\necho $$ > {pid}\nexec 1>&-\nexec 2>&-\ntouch {ready}\nexec sleep 600\n",
+            pid = shell_path(&pid_path),
+            ready = shell_path(&ready_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        wait_for_path(&ready_path).await;
+        let pid = read_pid(&pid_path);
+        let _guard = KillOnDrop(pid);
+
+        with_timeout("force_kill", handle.controller.force_kill())
+            .await
+            .expect("force_kill should succeed");
+        assert_pid_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_is_seen_while_descendant_holds_stdout_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let descendant_pid_path = dir.path().join("descendant.pid");
+        let script = format!(
+            "sleep 600 &\necho $! > {}\necho done\nexit 0\n",
+            shell_path(&descendant_pid_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let mut handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        match next_event(&mut handle.events).await {
+            Some(SessionDriverEvent::Completed { result }) => {
+                if let Value::Record(fields) = result.value {
+                    match fields.get("plan") {
+                        Some(cv) => {
+                            assert!(matches!(&cv.value, Value::Text(s) if s.as_str() == "done"))
+                        }
+                        None => panic!("missing plan field"),
+                    }
+                } else {
+                    panic!("expected record result");
+                }
+            }
+            _ => panic!("expected Completed event while descendant holds stdout"),
+        }
+
+        let descendant_pid = read_pid(&descendant_pid_path);
+        let _guard = KillOnDrop(descendant_pid);
+        assert_eq!(
+            unsafe { libc::kill(descendant_pid, 0) },
+            0,
+            "descendant should still be alive and holding stdout open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn killed_process_reports_cost_then_signal_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready_path = dir.path().join("ready");
+        let script = format!(
+            r#"printf '%s\n' '{{"result":"ok","total_cost_usd":0.42}}'
+touch {}
+exec sleep 600
+"#,
+            shell_path(&ready_path),
+        );
+        let driver = ConfigDrivenDriver::new(json_test_adapter());
+        let mut handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        wait_for_path(&ready_path).await;
+        with_timeout("force_kill", handle.controller.force_kill())
+            .await
+            .expect("force_kill should succeed");
+
+        match next_event(&mut handle.events).await {
+            Some(SessionDriverEvent::TotalCost { total_usd }) => {
+                assert!((total_usd - 0.42).abs() < 1e-6);
+            }
+            _ => panic!("expected TotalCost first"),
+        }
+        match next_event(&mut handle.events).await {
+            Some(SessionDriverEvent::Failed { error }) => {
+                assert!(
+                    error.contains("json-agent"),
+                    "error should name the adapter: {error}"
+                );
+                assert!(
+                    error.contains(&libc::SIGKILL.to_string()),
+                    "error should name the signal number: {error}"
+                );
+            }
+            _ => panic!("expected Failed second"),
+        }
+        assert!(
+            next_event(&mut handle.events).await.is_none(),
+            "killed process must not complete"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_and_kill_after_end_return_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let script = format!("echo $$ > {}\nexit 0\n", shell_path(&pid_path));
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let mut handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            next_event(&mut handle.events).await,
+            Some(SessionDriverEvent::Completed { .. })
+        ));
+        let pid = read_pid(&pid_path);
+        assert_pid_gone(pid);
+
+        with_timeout(
+            "request_cancel after end",
+            handle.controller.request_cancel(),
+        )
+        .await
+        .expect("cancel after end should return Ok");
+        with_timeout("force_kill after end", handle.controller.force_kill())
+            .await
+            .expect("kill after end should return Ok");
+        assert_pid_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_force_kill_calls_share_the_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let ready_path = dir.path().join("ready");
+        let script = format!(
+            "trap '' INT\necho $$ > {}\nexec 1>&-\nexec 2>&-\ntouch {}\nexec sleep 600\n",
+            shell_path(&pid_path),
+            shell_path(&ready_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        wait_for_path(&ready_path).await;
+        let pid = read_pid(&pid_path);
+        let _guard = KillOnDrop(pid);
+
+        let (first, second) = with_timeout("concurrent force_kill", async {
+            tokio::join!(
+                handle.controller.force_kill(),
+                handle.controller.force_kill()
+            )
+        })
+        .await;
+        assert!(first.is_ok(), "first force_kill failed: {first:?}");
+        assert!(second.is_ok(), "second force_kill failed: {second:?}");
+        assert_pid_gone(pid);
+
+        with_timeout("repeated force_kill", handle.controller.force_kill())
+            .await
+            .expect("repeated force_kill after exit should return Ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_stderr_before_stdout_does_not_deadlock() {
+        let script = "yes x | head -c 262144 >&2\necho done\n";
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let mut handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        match next_event(&mut handle.events).await {
+            Some(SessionDriverEvent::Completed { result }) => {
+                if let Value::Record(fields) = result.value {
+                    assert!(fields.contains_key("plan"));
+                } else {
+                    panic!("expected record result");
+                }
+            }
+            _ => panic!("expected Completed after large stderr"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_start_future_while_writing_large_prompt_ends_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let ready_path = dir.path().join("ready");
+        let script = format!(
+            "echo $$ > {}\ndd bs=1 count=1 of=/dev/null 2>/dev/null\ntouch {}\nexec sleep 600\n",
+            shell_path(&pid_path),
+            shell_path(&ready_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let payload = "x".repeat(4 * 1024 * 1024);
+        let mut start = Box::pin(driver.spawn_process(shell_command(script, Some(payload))));
+
+        with_timeout("ready file", async {
+            tokio::select! {
+                result = &mut start => {
+                    panic!("spawn_process finished unexpectedly: {:?}", result.map(|_| ()))
+                }
+                _ = wait_for_path(&ready_path) => {}
+            }
+        })
+        .await;
+        drop(start);
+
+        let pid = read_pid(&pid_path);
+        wait_pid_gone(pid).await;
     }
 }
