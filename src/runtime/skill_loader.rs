@@ -209,9 +209,8 @@ fn split_frontmatter(content: &str) -> Result<(SkillFrontmatter, String), String
 
 fn parse_frontmatter(yaml: &str) -> Result<SkillFrontmatter, String> {
     let options = serde_saphyr::options! { null_as_string: true };
-    let frontmatter: Option<SkillFrontmatter> =
-        serde_saphyr::from_str_with_options(yaml, options)
-            .map_err(|e| format!("invalid SKILL.md frontmatter: {e}"))?;
+    let frontmatter: Option<SkillFrontmatter> = serde_saphyr::from_str_with_options(yaml, options)
+        .map_err(|e| format!("invalid SKILL.md frontmatter: {e}"))?;
     let Some(frontmatter) = frontmatter else {
         return Err("SKILL.md frontmatter must have a 'name' field".to_string());
     };

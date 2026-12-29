@@ -304,11 +304,12 @@ pure <name>
 ### Allowed Operations
 
 Pure functions may use:
+- Local bindings and pure expressions
 - Arithmetic and logical operations
 - String manipulation
 - `give` — return a value
 - `say` — print to stdout
-- Control flow: `if/else`, `match`, `for`
+- Control flow: `if/else`, `when`, `match`, `for`
 
 ### Forbidden Operations
 
@@ -318,6 +319,8 @@ The following cause **compiler errors** in pure function bodies:
 - `search`
 - `escalate`
 - `try ... or` (error recovery implies non-determinism)
+- Side-effecting statements: `emit`, `forward`, memory updates (`memory.field = ...`), `transition to`, timers (`start`, `cancel`, `reset`) and `retire` (`E034`)
+- `learn` and `spawn` (`E030`)
 
 ### Confidence
 
@@ -417,6 +420,8 @@ The FORGE compiler enforces strict separation between tasks and pure functions:
 | `search` | ✓ | ✗ | Compiler error in pure function |
 | `escalate` | ✓ | ✗ | Compiler error in pure function |
 | `try ... or` | ✓ | ✗ | Compiler error in pure function |
+| `learn`, `spawn` | ✓ | ✗ | Compiler error in pure function (`E030`) |
+| `emit`, `forward`, memory updates, `transition`, timers, `retire` | ✓ | ✗ | Compiler error in pure function (`E034`) |
 | Call functions | ✓ | ✓ | Allowed (pure can call other pure functions) |
 | Arithmetic | ✓ | ✓ | Allowed |
 | `give` | ✓ | ✓ | Allowed |
