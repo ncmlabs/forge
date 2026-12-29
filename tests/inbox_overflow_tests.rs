@@ -195,27 +195,29 @@ fn huge_inbox_capacity_is_refused_before_channel_allocation() {
 fn forge_run_full_and_healthy_agent_reports_partial_delivery() {
     let dir = TempDir::new("full-and-healthy");
     let config = dir.file("forge.config.toml", &config_with_capacity("1"));
-    let source = r#"event Clog
+    let source = r#"event Item
   n: Number
 
-event Item
-  n: Number
+agent filler
+  on start
+    emit Item(n: 1)
+    retire
 
 agent full
-  subscribe Clog
   subscribe Item
   on start
     exec "sleep 1"
 
 agent healthy
   subscribe Item
-  on start
-    emit Clog(n: 1)
-    emit Item(n: 1)
-    say "healthy"
+  on Item(n: Number)
+    if n == 1
+      say "healthy"
+      emit Item(n: 2)
 
 system one
   use
+    f: filler
     full: full
     h: healthy
 "#;
