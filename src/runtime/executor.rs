@@ -299,8 +299,8 @@ pub struct TaskExecutor {
     agent_name: Option<String>,
     memory_persistent: bool,
     config: Option<crate::config::ForgeConfig>,
-    /// Per-agent event inbox capacity (#607), inherited by spawned agents and
-    /// pools even when this executor has no config (children of an agent).
+    /// Per-agent event inbox capacity (#607), inherited by spawned agents even
+    /// when this executor has no config (children of an agent).
     inbox_capacity: usize,
     /// First `InboxOverflow` this executor tree returned from emit (#607).
     /// Shared by clones so a flow or stage that drops the error still reports
@@ -690,8 +690,7 @@ impl TaskExecutor {
         self
     }
 
-    /// Set the per-agent event inbox capacity handed to spawned agents and
-    /// pools (#607).
+    /// Set the per-agent event inbox capacity handed to spawned agents (#607).
     pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
         self.inbox_capacity = capacity;
         self
@@ -912,28 +911,6 @@ impl TaskExecutor {
     /// Get the event bus reference (for webhook wiring).
     pub fn event_bus(&self) -> Option<&crate::runtime::event_bus::SharedEventBus> {
         self.event_bus.as_ref()
-    }
-
-    fn pool_executor(
-        &self,
-        pool_decl: PoolDecl,
-    ) -> Result<crate::runtime::pool::PoolExecutor, RuntimeError> {
-        Ok(crate::runtime::pool::PoolExecutor::new(
-            pool_decl,
-            &self.program,
-            self.providers.clone(),
-            self.tracer.clone(),
-        )?
-        .with_shared_output(self.output.clone())
-        .with_stdout_echo(self.stdout_echo)
-        .with_cost_tracker_opt(self.cost_tracker.clone())
-        .with_instance_registry_opt(self.instance_registry.clone())
-        .with_run_owner_opt(self.run_owner().cloned())
-        .with_inbox_capacity(self.inbox_capacity()))
-    }
-
-    fn inbox_capacity(&self) -> usize {
-        self.inbox_capacity
     }
 
     /// Attach a standalone knowledge store for endpoint/webhook context.
@@ -2504,7 +2481,7 @@ impl TaskExecutor {
                         self.instance_registry.clone(),
                         None,
                     )
-                    .with_inbox_capacity(self.inbox_capacity());
+                    .with_inbox_capacity(self.inbox_capacity);
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
                     // removes it on drop (#639).
@@ -3597,7 +3574,17 @@ impl TaskExecutor {
                                 let payload: Vec<ConfidentValue> =
                                     arg_vals.into_iter().skip(1).collect();
 
-                                let pool = self.pool_executor(pool_decl)?;
+                                let pool = crate::runtime::pool::PoolExecutor::new(
+                                    pool_decl,
+                                    &self.program,
+                                    self.providers.clone(),
+                                    self.tracer.clone(),
+                                )?
+                                .with_shared_output(self.output.clone())
+                                .with_stdout_echo(self.stdout_echo)
+                                .with_cost_tracker_opt(self.cost_tracker.clone())
+                                .with_instance_registry_opt(self.instance_registry.clone())
+                                .with_run_owner_opt(self.run_owner().cloned());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -3822,7 +3809,17 @@ impl TaskExecutor {
                     } else if let Some(flow_decl) = self.flow_map.get(name).cloned() {
                         self.call_flow(&flow_decl, arg_vals).await
                     } else if let Some(pool_decl) = self.pool_map.get(name).cloned() {
-                        let pool = self.pool_executor(pool_decl)?;
+                        let pool = crate::runtime::pool::PoolExecutor::new(
+                            pool_decl,
+                            &self.program,
+                            self.providers.clone(),
+                            self.tracer.clone(),
+                        )?
+                        .with_shared_output(self.output.clone())
+                        .with_stdout_echo(self.stdout_echo)
+                        .with_cost_tracker_opt(self.cost_tracker.clone())
+                        .with_instance_registry_opt(self.instance_registry.clone())
+                        .with_run_owner_opt(self.run_owner().cloned());
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))
@@ -5087,36 +5084,6 @@ mod tests {
         let result = executor.run().await;
         let outputs = executor.outputs();
         (result, outputs)
-    }
-
-    #[tokio::test]
-    async fn both_pool_call_forms_inherit_the_executor_inbox_capacity() {
-        let program = parser::parse(
-            r#"agent Worker
-  on run
-    give "ok"
-
-pool workers
-  workers: Worker * 1
-  strategy: fastest
-
-fn main
-  say workers.send("run")
-"#,
-        )
-        .expect("parse failed");
-        let mut providers = ProviderRegistry::new("mock");
-        providers.register("mock", Arc::new(MockProvider::new("mock")));
-        let executor = TaskExecutor::new(program, Arc::new(providers), None).with_inbox_capacity(7);
-        let pool_decl = executor
-            .pool_map
-            .get("workers")
-            .cloned()
-            .expect("pool declaration");
-        // Both `workers(...)` and `workers.send(...)` construct their pool
-        // through `pool_executor`.
-        let pool = executor.pool_executor(pool_decl).expect("pool executor");
-        assert_eq!(pool.inbox_capacity_for_test(), 7);
     }
 
     #[tokio::test]
