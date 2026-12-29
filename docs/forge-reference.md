@@ -2110,8 +2110,12 @@ What the warden observes for each supervised recovery outcome:
 | Ordinary error or limit reached | No signal is sent; the failure is classified as `Stuck`, never `Crash` |
 | `Storage`, `DuplicateAgentState`, `BudgetExceeded`, `InboxOverflow`, `RetryLimitExceeded`, `Exit`, or any error after the run owner stopped | The error keeps its own type instead of becoming a stuck-recovery failure |
 
+A contradiction reported by a session that the body runs is a failure of its
+own; it is handled immediately and is not deferred until the body finishes.
+
 An agent with no open subscriptions (`subscribe`, `schedule`, `correlate`)
-exits right after its signal; that is a normal exit, not a crash.
+exits right after its signal; its signal is handled before its exit, and the
+exit is a normal exit, not a crash.
 
 ### Warden Override
 
@@ -2470,11 +2474,11 @@ managing the agent but leaves it running: its failure signals and exits are
 ignored (a wrapped signal is traced as dropped like a stale one), `snapshot()`
 and the supervision tree omit the released name, and scopes (`downstream`,
 `all`) skip its running sibling.
-Budget exhaustion is exempt: a released agent that hits the budget still stops
-the run. Shutdown and terminal stops still stop a released agent that is
-running. `adopt` takes a running agent back into supervision as the same
-instance; its signals act again. A released name that is spawned later starts a
-fresh lineage.
+Storage failures, inbox overflow, and budget exhaustion are exempt: a released
+agent that hits any of them still stops the run. Shutdown and terminal stops
+still stop a released agent that is running. `adopt` takes a running agent
+back into supervision as the same instance; its signals act again. A released
+name that is spawned later starts a fresh lineage.
 
 Budget exhaustion is always terminal: regardless of the declared `on budget`
 response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the

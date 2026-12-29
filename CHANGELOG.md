@@ -422,6 +422,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stderr and the refusal recorded as the schedule's error.
 - A failed or timed-out supervised recovery is classified as `Stuck`, not
   `Crash`, and sends no signal (#692).
+- A supervised recovery's `Stuck` signal is handled before its agent's exit,
+  even when the agent without subscriptions finishes right after recovering
+  (#692).
 - The warden no longer acts on a released name: wrapped signals are dropped as
   stale, exits and scopes ignore it, snapshot and supervision-tree lists name
   only managed agents, and adopting a released name supervises it again; budget
