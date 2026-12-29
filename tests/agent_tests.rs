@@ -1136,7 +1136,7 @@ agent implementer
     clean_code = stripped_code.trim()
     if clean_code == ""
       give "apply_failed: empty generated shell after fence normalization"
-    apply_result = command ["sh", "-c", clean_code] in "{memory.workdir}" timeout 5s
+    apply_result = command ["sh", "-c", clean_code] in "{memory.workdir}" timeout 60s
     when apply_result.sure -> say "applied"
     else -> give "apply_failed: {apply_result}"
     emit ImplementationReady(issue_id: "414")
@@ -1225,7 +1225,7 @@ agent implementer
     clean_fix_code = stripped_fix_code.trim()
     if clean_fix_code == ""
       give "fix_apply_failed: empty generated shell after fence normalization"
-    apply_result = command ["sh", "-c", clean_fix_code] in "{memory.workdir}" timeout 5s
+    apply_result = command ["sh", "-c", clean_fix_code] in "{memory.workdir}" timeout 60s
     when apply_result.sure -> say "fix applied"
     else -> give "fix_apply_failed: {apply_result}"
     emit ImplementationReady(issue_id: "414")
@@ -1292,10 +1292,10 @@ agent implementer
   on ImplementationApproved(workdir: Text)
     memory.workdir = workdir
     code = reason "Generate failing shell" for implement
-    apply_result = command "cd {memory.workdir} && sh -c '{code}'" timeout 5s
+    apply_result = command "cd {memory.workdir} && sh -c '{code}'" timeout 60s
     when apply_result.sure -> say "applied"
     else -> give "apply_failed: {apply_result}"
-    commit_result = command "echo SHOULD_NOT_COMMIT" timeout 5s
+    commit_result = command "echo SHOULD_NOT_COMMIT" timeout 60s
     when commit_result.sure -> say "committed"
     else -> give "commit_failed: {commit_result}"
     emit ImplementationReady(issue_id: "405")
@@ -1355,10 +1355,10 @@ agent implementer
   on ImplementationApproved(workdir: Text)
     memory.workdir = workdir
     code = reason "Generate no-op shell" for implement
-    apply_result = command "cd {memory.workdir} && sh -c '{code}'" timeout 5s
+    apply_result = command "cd {memory.workdir} && sh -c '{code}'" timeout 60s
     when apply_result.sure -> say "applied"
     else -> give "apply_failed: {apply_result}"
-    commit_result = command "cd {memory.workdir} && git add -A && if git diff --cached --quiet; then echo 'no staged changes to commit'; exit 42; fi && git commit -m 'test commit' && git push origin issue-405 2>&1" timeout 5s
+    commit_result = command "cd {memory.workdir} && git add -A && if git diff --cached --quiet; then echo 'no staged changes to commit'; exit 42; fi && git commit -m 'test commit' && git push origin issue-405 2>&1" timeout 60s
     when commit_result.sure -> say "committed"
     else -> give "commit_push_failed: {commit_result}"
     emit ImplementationReady(issue_id: "405")
@@ -1435,10 +1435,10 @@ agent implementer
   on TestsFailed(workdir: Text)
     memory.workdir = workdir
     fix_code = reason "Generate dependency-only fix shell" for implement
-    apply_result = command ["sh", "-c", fix_code] in "{memory.workdir}" timeout 5s
+    apply_result = command ["sh", "-c", fix_code] in "{memory.workdir}" timeout 60s
     when apply_result.sure -> say "fix applied"
     else -> give "fix_apply_failed: {apply_result}"
-    commit_result = command "cd {memory.workdir} && git add -A && if git diff --cached --quiet; then echo 'no staged source diff after fix; skipping commit'; else git commit -m 'test commit' && git push origin issue-415; fi 2>&1" timeout 5s
+    commit_result = command "cd {memory.workdir} && git add -A && if git diff --cached --quiet; then echo 'no staged source diff after fix; skipping commit'; else git commit -m 'test commit' && git push origin issue-415; fi 2>&1" timeout 60s
     when commit_result.sure -> say "commit skipped or pushed"
     else -> give "fix_commit_push_failed: {commit_result}"
     emit ImplementationReady(issue_id: "415")
@@ -1551,7 +1551,7 @@ agent implementer
     clean_fix_code = stripped_fix_code.trim()
     if clean_fix_code == ""
       give "fix_apply_failed: empty generated shell after fence normalization"
-    apply_result = command ["sh", "-c", clean_fix_code] in "{memory.workdir}" timeout 5s
+    apply_result = command ["sh", "-c", clean_fix_code] in "{memory.workdir}" timeout 60s
     when apply_result.sure -> say "fix applied"
     else -> give "fix_apply_failed: {apply_result}"
     emit ImplementationReady(issue_id: "424")
