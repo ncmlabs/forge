@@ -3,6 +3,7 @@
 // for deadlines, no network and no sleeps.
 
 use std::collections::HashMap;
+use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -223,6 +224,7 @@ impl SessionController for FakeController {
 struct DriverHub {
     controller: Arc<FakeController>,
     start_txs: Mutex<Vec<mpsc::UnboundedSender<SessionDriverEvent>>>,
+    resume_txs: Mutex<Vec<mpsc::UnboundedSender<SessionDriverEvent>>>,
 }
 
 impl DriverHub {
@@ -230,6 +232,7 @@ impl DriverHub {
         Arc::new(Self {
             controller,
             start_txs: Mutex::new(Vec::new()),
+            resume_txs: Mutex::new(Vec::new()),
         })
     }
 
@@ -245,9 +248,22 @@ impl DriverHub {
     }
 }
 
+enum ResumeOutcome {
+    Handle,
+    Missing,
+    Error(String),
+}
+
 struct ScriptedDriver {
     hub: Arc<DriverHub>,
     start_events: Vec<SessionDriverEvent>,
+    start_gate: Option<Arc<Gate>>,
+    start_error: Option<String>,
+    resume_outcome: ResumeOutcome,
+    resume_gate: Option<Arc<Gate>>,
+    resume_events: Vec<SessionDriverEvent>,
+    on_start: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_resume: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ScriptedDriver {
@@ -255,11 +271,43 @@ impl ScriptedDriver {
         Self {
             hub,
             start_events: Vec::new(),
+            start_gate: None,
+            start_error: None,
+            resume_outcome: ResumeOutcome::Missing,
+            resume_gate: None,
+            resume_events: Vec::new(),
+            on_start: None,
+            on_resume: None,
         }
     }
 
     fn with_start_events(mut self, events: Vec<SessionDriverEvent>) -> Self {
         self.start_events = events;
+        self
+    }
+
+    fn with_start_gate(mut self, gate: Arc<Gate>) -> Self {
+        self.start_gate = Some(gate);
+        self
+    }
+
+    fn with_start_error(mut self, error: &str) -> Self {
+        self.start_error = Some(error.to_string());
+        self
+    }
+
+    fn with_resume_handle(mut self) -> Self {
+        self.resume_outcome = ResumeOutcome::Handle;
+        self
+    }
+
+    fn with_resume_gate(mut self, gate: Arc<Gate>) -> Self {
+        self.resume_gate = Some(gate);
+        self
+    }
+
+    fn with_resume_error(mut self, error: &str) -> Self {
+        self.resume_outcome = ResumeOutcome::Error(error.to_string());
         self
     }
 }
@@ -271,6 +319,15 @@ impl SessionDriver for ScriptedDriver {
         _session_id: &str,
         _config: &SessionConfig,
     ) -> Result<SessionRuntimeHandle, String> {
+        if let Some(gate) = self.start_gate.clone() {
+            gate.enter().await;
+        }
+        if let Some(ref hook) = self.on_start {
+            hook();
+        }
+        if let Some(ref error) = self.start_error {
+            return Err(error.clone());
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         for event in &self.start_events {
             let _ = tx.send(event.clone());
@@ -285,8 +342,57 @@ impl SessionDriver for ScriptedDriver {
     }
 
     async fn resume(&self, _state: &SessionState) -> Result<Option<SessionRuntimeHandle>, String> {
-        Ok(None)
+        if let Some(gate) = self.resume_gate.clone() {
+            gate.enter().await;
+        }
+        if let Some(ref hook) = self.on_resume {
+            hook();
+        }
+        match &self.resume_outcome {
+            ResumeOutcome::Missing => Ok(None),
+            ResumeOutcome::Error(error) => Err(error.clone()),
+            ResumeOutcome::Handle => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                for event in &self.resume_events {
+                    let _ = tx.send(event.clone());
+                }
+                self.hub.resume_txs.lock().unwrap().push(tx);
+                Ok(Some(SessionRuntimeHandle {
+                    external_session_id: Some("external-resume".to_string()),
+                    process_id: Some(43),
+                    events: rx,
+                    controller: self.hub.controller.clone(),
+                }))
+            }
+        }
     }
+}
+
+fn saved_state(id: &str, agent: &str) -> SessionState {
+    let now = chrono::Utc::now();
+    SessionState {
+        id: id.to_string(),
+        config: SessionConfig::new(id, agent),
+        status: SessionStatus::Running,
+        external_session_id: Some("external-old".to_string()),
+        process_id: Some(7),
+        started_at: now,
+        updated_at: now,
+        cost_usd: 0.0,
+        budget_exceeded: false,
+        latest_progress: None,
+        progress_events: Vec::new(),
+        output: None,
+        error: None,
+        contradiction_summary: None,
+    }
+}
+
+fn write_saved_state(temp: &tempfile::TempDir, state: &SessionState) {
+    let dir = default_session_dir(temp.path());
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.json", state.id));
+    fs::write(path, serde_json::to_string_pretty(state).unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -911,6 +1017,534 @@ async fn stream_close_kill_failure_keeps_session_live_until_cancel_retries() {
     let state = wait_terminal(&manager, &id).await;
     assert_eq!(state.status, SessionStatus::Cancelled);
     assert_eq!(controller.kill_count(), 2);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+// ── R4: stop during start or resume ─────────────────────────────────────────
+
+async fn wait_spawned(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> String {
+    match wait_event(events, |event| {
+        matches!(event, SessionEvent::Spawned { .. })
+    })
+    .await
+    {
+        SessionEvent::Spawned { session_id } => session_id,
+        _ => unreachable!(),
+    }
+}
+
+async fn wait_resume_attempted(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> String {
+    match wait_event(events, |event| {
+        matches!(event, SessionEvent::ResumeAttempted { .. })
+    })
+    .await
+    {
+        SessionEvent::ResumeAttempted { session_id } => session_id,
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_start_waits_for_handle_and_then_cancels() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let start_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_gate(start_gate.clone())),
+    );
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 0;
+    let manager_spawn = manager.clone();
+    let spawn_task = tokio::spawn(async move { manager_spawn.spawn(config).await });
+    let id = wait_spawned(&mut events).await;
+    start_gate.entered().await;
+
+    manager.cancel(&id).unwrap();
+    tokio::task::yield_now().await;
+    let state = manager.session_state(&id).unwrap();
+    assert_eq!(state.status, SessionStatus::Starting);
+    assert!(!state.status.is_terminal());
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+    let manager_wait = manager.clone();
+    let id_wait = id.clone();
+    let waiter = tokio::spawn(async move { manager_wait.wait(&id_wait).await });
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished(), "wait must keep waiting during start");
+    let events_before = drain_events(&mut events);
+    assert_eq!(
+        terminal_counts(&events_before),
+        (0, 0, 0),
+        "{events_before:?}"
+    );
+
+    start_gate.release();
+    let spawned = tokio::time::timeout(Duration::from_secs(3), spawn_task)
+        .await
+        .expect("spawn timed out")
+        .unwrap()
+        .expect("spawn succeeds");
+    assert_eq!(spawned, id);
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 1);
+    let waited = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .expect("wait timed out")
+        .unwrap()
+        .unwrap();
+    assert_eq!(waited.status, SessionStatus::Cancelled);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_during_start_cancels_once_handle_arrives() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let start_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_gate(start_gate.clone())),
+    );
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.timeout_secs = Some(1);
+    config.cancel_timeout_secs = 0;
+    let manager_spawn = manager.clone();
+    let spawn_task = tokio::spawn(async move { manager_spawn.spawn(config).await });
+    let id = wait_spawned(&mut events).await;
+    start_gate.entered().await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    wait_until(|| {
+        manager
+            .session_state(&id)
+            .and_then(|state| state.error)
+            .as_deref()
+            == Some("session timed out after 1s")
+    })
+    .await;
+    let state = manager.session_state(&id).unwrap();
+    assert_eq!(state.status, SessionStatus::Starting);
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+
+    start_gate.release();
+    let spawned = tokio::time::timeout(Duration::from_secs(3), spawn_task)
+        .await
+        .expect("spawn timed out")
+        .unwrap()
+        .expect("spawn succeeds");
+    assert_eq!(spawned, id);
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(state.error.as_deref(), Some("session timed out after 1s"));
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 1);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn run_budget_exhausted_during_start_stops_after_handle_arrives() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let start_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_gate(start_gate.clone())),
+    );
+    let mut events = capture_events(&manager);
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 0;
+    let manager_run = manager.clone();
+    let tracker_run = tracker.clone();
+    let run_task = tokio::spawn(async move {
+        manager_run
+            .run_to_completion_owned(
+                config,
+                Vec::new(),
+                SessionRunContext::new(None, Some(tracker_run), None, None),
+            )
+            .await
+    });
+    let id = wait_spawned(&mut events).await;
+    start_gate.entered().await;
+
+    tracker.record_usage(0, 0, 1.0).unwrap_err();
+    wait_until(|| {
+        manager.session_state(&id).is_some_and(|state| {
+            state.budget_exceeded
+                && state
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("budget exceeded"))
+        })
+    })
+    .await;
+    let state = manager.session_state(&id).unwrap();
+    assert_eq!(state.status, SessionStatus::Starting);
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+
+    start_gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(3), run_task)
+        .await
+        .expect("run timed out")
+        .unwrap();
+    assert!(
+        matches!(result, Err(SessionRunError::Budget(_))),
+        "{result:?}"
+    );
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert!(state.budget_exceeded);
+    assert!(state.output.is_none());
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 1);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn start_failure_with_accepted_stop_ends_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let start_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_start_gate(start_gate.clone())
+                .with_start_error("start broke"),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let manager_spawn = manager.clone();
+    let spawn_task = tokio::spawn(async move { manager_spawn.spawn(config).await });
+    let id = wait_spawned(&mut events).await;
+    start_gate.entered().await;
+
+    manager.cancel(&id).unwrap();
+    tokio::task::yield_now().await;
+    assert!(!manager.session_state(&id).unwrap().status.is_terminal());
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+    start_gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(3), spawn_task)
+        .await
+        .expect("spawn timed out")
+        .unwrap();
+    match result {
+        Err(error) => assert!(error.contains("start broke"), "{error}"),
+        other => panic!("expected start error, got {other:?}"),
+    }
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(state.error.as_deref(), Some("start broke"));
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn start_failure_without_stop_still_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::new(FakeController::new());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_error("start broke")),
+    );
+    let mut events = capture_events(&manager);
+    let result = manager.spawn(SessionConfig::new("s", "fake")).await;
+    match result {
+        Err(error) => assert!(error.contains("start broke"), "{error}"),
+        other => panic!("expected start error, got {other:?}"),
+    }
+    let id = wait_spawned(&mut events).await;
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some("start broke"));
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
+}
+
+#[tokio::test]
+async fn start_failure_after_budget_exhaustion_cancels_with_budget_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let start_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_start_gate(start_gate.clone())
+                .with_start_error("start broke"),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let manager_run = manager.clone();
+    let tracker_run = tracker.clone();
+    let run_task = tokio::spawn(async move {
+        manager_run
+            .run_to_completion_owned(
+                config,
+                Vec::new(),
+                SessionRunContext::new(None, Some(tracker_run), None, None),
+            )
+            .await
+    });
+    let id = wait_spawned(&mut events).await;
+    start_gate.entered().await;
+
+    tracker.record_usage(0, 0, 1.0).unwrap_err();
+    wait_until(|| {
+        manager
+            .session_state(&id)
+            .is_some_and(|state| state.budget_exceeded)
+    })
+    .await;
+    start_gate.release();
+    let result = tokio::time::timeout(Duration::from_secs(3), run_task)
+        .await
+        .expect("run timed out")
+        .unwrap();
+    assert!(
+        matches!(result, Err(SessionRunError::Budget(_))),
+        "{result:?}"
+    );
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert!(state.budget_exceeded);
+    assert!(state
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("budget exceeded"));
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn cancel_during_resume_waits_for_handle_and_then_cancels() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-me", "fake");
+    saved.config.cancel_timeout_secs = 0;
+    write_saved_state(&temp, &saved);
+    let controller = FakeController::new();
+    let resume_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_resume_handle()
+                .with_resume_gate(resume_gate.clone()),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let manager_resume = manager.clone();
+    let resume_task = tokio::spawn(async move { manager_resume.resume_all().await });
+    let id = wait_resume_attempted(&mut events).await;
+    assert_eq!(id, "resume-me");
+    resume_gate.entered().await;
+
+    manager.cancel(&id).unwrap();
+    tokio::task::yield_now().await;
+    let state = manager.session_state(&id).unwrap();
+    assert_eq!(state.status, SessionStatus::Running);
+    assert!(!state.status.is_terminal());
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+    resume_gate.release();
+    let resumed = tokio::time::timeout(Duration::from_secs(3), resume_task)
+        .await
+        .expect("resume timed out")
+        .unwrap();
+    assert_eq!(resumed, vec![id.clone()]);
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 1);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn resume_failure_with_accepted_stop_ends_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let saved = saved_state("resume-me", "fake");
+    write_saved_state(&temp, &saved);
+    let controller = FakeController::new();
+    let resume_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_resume_gate(resume_gate.clone())
+                .with_resume_error("resume broke"),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let manager_resume = manager.clone();
+    let resume_task = tokio::spawn(async move { manager_resume.resume_all().await });
+    let id = wait_resume_attempted(&mut events).await;
+    resume_gate.entered().await;
+
+    manager.cancel(&id).unwrap();
+    tokio::task::yield_now().await;
+    assert!(!manager.session_state(&id).unwrap().status.is_terminal());
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+    resume_gate.release();
+    let resumed = tokio::time::timeout(Duration::from_secs(3), resume_task)
+        .await
+        .expect("resume timed out")
+        .unwrap();
+    assert!(resumed.is_empty());
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(state.error.as_deref(), Some("resume broke"));
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_during_resume_cancels_once_handle_arrives() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-me", "fake");
+    saved.config.timeout_secs = Some(1);
+    saved.config.cancel_timeout_secs = 0;
+    write_saved_state(&temp, &saved);
+    let controller = FakeController::new();
+    let resume_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_resume_handle()
+                .with_resume_gate(resume_gate.clone()),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let manager_resume = manager.clone();
+    let resume_task = tokio::spawn(async move { manager_resume.resume_all().await });
+    let id = wait_resume_attempted(&mut events).await;
+    resume_gate.entered().await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    wait_until(|| {
+        manager
+            .session_state(&id)
+            .and_then(|state| state.error)
+            .as_deref()
+            == Some("session timed out after 1s")
+    })
+    .await;
+    assert!(!manager.session_state(&id).unwrap().status.is_terminal());
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+
+    resume_gate.release();
+    let resumed = tokio::time::timeout(Duration::from_secs(3), resume_task)
+        .await
+        .expect("resume timed out")
+        .unwrap();
+    assert_eq!(resumed, vec![id.clone()]);
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(state.error.as_deref(), Some("session timed out after 1s"));
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 1);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn run_budget_exhausted_during_resume_stops_after_handle_arrives() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-me", "fake");
+    saved.config.cancel_timeout_secs = 0;
+    write_saved_state(&temp, &saved);
+    let controller = FakeController::new();
+    let resume_gate = Gate::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_resume_handle()
+                .with_resume_gate(resume_gate.clone()),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let manager_resume = manager.clone();
+    let tracker_resume = tracker.clone();
+    let resume_task = tokio::spawn(async move {
+        manager_resume
+            .resume_all_with_context(SessionRunContext::new(
+                None,
+                Some(tracker_resume),
+                None,
+                None,
+            ))
+            .await
+    });
+    let id = wait_resume_attempted(&mut events).await;
+    resume_gate.entered().await;
+
+    tracker.record_usage(0, 0, 1.0).unwrap_err();
+    wait_until(|| {
+        manager
+            .session_state(&id)
+            .is_some_and(|state| state.budget_exceeded)
+    })
+    .await;
+    assert!(!manager.session_state(&id).unwrap().status.is_terminal());
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+
+    resume_gate.release();
+    let resumed = tokio::time::timeout(Duration::from_secs(3), resume_task)
+        .await
+        .expect("resume timed out")
+        .unwrap();
+    assert_eq!(resumed, vec![id.clone()]);
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert!(state.budget_exceeded);
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 1);
     let events = drain_events(&mut events);
     assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
 }

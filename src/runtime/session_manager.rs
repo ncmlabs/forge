@@ -632,6 +632,7 @@ impl SessionManager {
         Self::admit(&context)?;
         let session_id = Uuid::new_v4().to_string();
         let state = SessionState::new(session_id.clone(), config.clone());
+        let budget_tracker = context.tracker.clone();
         let driver = {
             let mut inner = self.inner.lock().unwrap();
             let driver = match inner.drivers.get(&config.agent).cloned() {
@@ -675,17 +676,95 @@ impl SessionManager {
             session_id: session_id.clone(),
             status: SessionStatus::Starting,
         });
+        let preattach_budget = self.spawn_preattach_budget_watch(&session_id, budget_tracker);
+        self.spawn_timeout_task(&session_id, config.timeout_secs);
 
         match driver.start(&session_id, &config).await {
             Ok(handle) => {
-                self.attach_runtime(session_id.clone(), handle, false)
-                    .await?;
+                let attached = self.attach_runtime(session_id.clone(), handle, false).await;
+                if let Some(abort) = preattach_budget {
+                    abort.abort();
+                }
+                attached?;
                 Ok(session_id)
             }
             Err(err) => {
-                self.mark_failed(&session_id, err.clone()).await;
-                Err(SessionRunError::Other(err))
+                let outcome = self.finish_start_failure(&session_id, err).await;
+                if let Some(abort) = preattach_budget {
+                    abort.abort();
+                }
+                Err(outcome)
             }
+        }
+    }
+
+    fn spawn_preattach_budget_watch(
+        &self,
+        session_id: &str,
+        tracker: Option<CostTracker>,
+    ) -> Option<tokio::task::AbortHandle> {
+        let tracker = tracker?;
+        let mut watch = tracker.exhausted_watch();
+        let manager = self.clone();
+        let session_id = session_id.to_string();
+        let handle = tokio::spawn(async move {
+            if watch.wait_for(|exhausted| *exhausted).await.is_ok() {
+                manager.apply_run_budget_exceeded(&session_id, tracker.budget_error());
+            }
+        });
+        Some(handle.abort_handle())
+    }
+
+    fn spawn_timeout_task(&self, session_id: &str, timeout_secs: Option<u64>) {
+        let Some(timeout_secs) = timeout_secs else {
+            return;
+        };
+        let manager = self.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+            manager
+                .mark_timeout_if_still_running(&session_id, timeout_secs)
+                .await;
+        });
+    }
+
+    async fn finish_start_failure(&self, session_id: &str, error: String) -> SessionRunError {
+        let tracker = self
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .and_then(|entry| entry.context.tracker.clone());
+        if let Some(tracker) = tracker {
+            if tracker.is_latched_exhausted() {
+                self.apply_run_budget_exceeded(session_id, tracker.budget_error());
+            }
+        }
+        let stopped = self
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .is_some_and(|entry| entry.stop.is_some());
+        if !stopped {
+            self.mark_failed(session_id, error.clone()).await;
+            return SessionRunError::Other(error);
+        }
+        self.finish_cancelled(session_id, Some(error.clone())).await;
+        let (budget_error, final_error) = {
+            let inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get(session_id) else {
+                return SessionRunError::Other(error);
+            };
+            (entry.budget_error.clone(), entry.state.error.clone())
+        };
+        match (budget_error, final_error) {
+            (Some(budget), _) => SessionRunError::Budget(budget),
+            (None, Some(message)) => SessionRunError::Other(message),
+            (None, None) => SessionRunError::Other(error),
         }
     }
 
@@ -911,6 +990,9 @@ impl SessionManager {
             self.dispatch_event(SessionEvent::ResumeAttempted {
                 session_id: session_id.clone(),
             });
+            let preattach_budget =
+                self.spawn_preattach_budget_watch(&session_id, context.tracker.clone());
+            self.spawn_timeout_task(&session_id, state.config.timeout_secs);
 
             let driver = {
                 self.inner
@@ -928,17 +1010,20 @@ impl SessionManager {
                     session_id: session_id.clone(),
                     error: err.clone(),
                 });
-                self.mark_failed(&session_id, err).await;
+                let _ = self.finish_start_failure(&session_id, err).await;
+                if let Some(abort) = preattach_budget {
+                    abort.abort();
+                }
                 continue;
             };
 
             match driver.resume(&state).await {
                 Ok(Some(handle)) => {
-                    if self
-                        .attach_runtime(session_id.clone(), handle, true)
-                        .await
-                        .is_ok()
-                    {
+                    let attached = self.attach_runtime(session_id.clone(), handle, true).await;
+                    if let Some(abort) = preattach_budget {
+                        abort.abort();
+                    }
+                    if attached.is_ok() {
                         resumed.push(session_id);
                     }
                 }
@@ -949,7 +1034,10 @@ impl SessionManager {
                         session_id: session_id.clone(),
                         error: err.clone(),
                     });
-                    self.mark_failed(&session_id, err).await;
+                    let _ = self.finish_start_failure(&session_id, err).await;
+                    if let Some(abort) = preattach_budget {
+                        abort.abort();
+                    }
                 }
                 Err(err) => {
                     self.trace_resume_failed(&session_id, &err);
@@ -957,7 +1045,10 @@ impl SessionManager {
                         session_id: session_id.clone(),
                         error: err.clone(),
                     });
-                    self.mark_failed(&session_id, err).await;
+                    let _ = self.finish_start_failure(&session_id, err).await;
+                    if let Some(abort) = preattach_budget {
+                        abort.abort();
+                    }
                 }
             }
         }
@@ -1022,6 +1113,7 @@ impl SessionManager {
             status: SessionStatus::Running,
         });
 
+        let stop_owner = run_owner.clone();
         let mut guard_abort = None;
         if let (Some(tracker), Some(run_owner)) = (tracker.clone(), run_owner) {
             let guard = BudgetCancelGuard {
@@ -1036,6 +1128,12 @@ impl SessionManager {
                 guard_abort = Some(handle.abort_handle());
             }
         }
+        if let Some(ref tracker) = tracker {
+            if tracker.is_latched_exhausted() {
+                self.apply_run_budget_exceeded(&session_id, tracker.budget_error());
+            }
+        }
+        self.ensure_stop_task(&session_id, stop_owner);
 
         let manager = self.clone();
         let session_id_for_events = session_id.clone();
@@ -1082,17 +1180,6 @@ impl SessionManager {
 
             manager.finish_stream_closed(&session_id_for_events).await;
         });
-
-        if let Some(timeout_secs) = snapshot.config.timeout_secs {
-            let manager = self.clone();
-            let session_id_for_timeout = session_id.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
-                manager
-                    .mark_timeout_if_still_running(&session_id_for_timeout, timeout_secs)
-                    .await;
-            });
-        }
 
         Ok(())
     }
