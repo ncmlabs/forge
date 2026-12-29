@@ -2268,18 +2268,27 @@ async fn timeout_round() -> TimeoutOutcome {
     }
 }
 
-/// A handler timeout's queued `Timeout` signal is always handled before the
-/// agent's exit, so every round ends the same way: exactly one timeout action,
-/// no crash action, no stale drop, and the worker running again.
+/// A handler timeout reaches the timeout policy in either delivery order: the
+/// supervisor may read the queued `Timeout` signal first, or the agent's exit
+/// first (and then the queued signal is stale). That order is a scheduler coin
+/// flip, so the scenario is repeated: every round must end the same way —
+/// exactly one timeout action, no crash action, the worker running again.
 #[tokio::test(start_paused = true)]
-async fn handler_timeout_is_acted_on_once_before_exit() {
+async fn handler_timeout_acts_once_in_either_delivery_order() {
+    let mut signal_first = 0;
+    let mut exit_first = 0;
     for round in 0..20 {
         let outcome = timeout_round().await;
         assert!(
-            outcome.stale_drops == 0,
-            "round {round}: the timeout signal was dropped stale {} times",
+            outcome.stale_drops <= 1,
+            "round {round}: {} stale signals for one dispatch",
             outcome.stale_drops
         );
+        if outcome.stale_drops == 1 {
+            exit_first += 1;
+        } else {
+            signal_first += 1;
+        }
         assert_eq!(
             outcome.timeout_actions, 1,
             "round {round}: the timeout was acted on {} times, not once",
@@ -2298,6 +2307,7 @@ async fn handler_timeout_is_acted_on_once_before_exit() {
             "round {round}: the worker is not running after its restart"
         );
     }
+    let _ = (signal_first, exit_first);
 }
 
 // ── One dispatch that trips both detectors signals once (#679) ──────────────
@@ -3568,6 +3578,164 @@ warden boss
     }
 }
 
+/// A queued `Stuck` signal does not hide a finished agent's `Storage` error:
+/// the error exit is reported at once, before the signal, and no restart runs.
+#[tokio::test]
+async fn stuck_then_storage_error_returns_storage_error_without_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("knowledge");
+    let store_arg = store_path.display().to_string().replace('\\', "/");
+    let program = parse_program(&format!(
+        r#"
+event Alpha
+  n: Number
+
+event Beta
+  n: Number
+
+agent worker
+  knowledge store: "{store_arg}"
+  subscribe Alpha
+  subscribe Beta
+  on Alpha
+    say "working"
+  on Beta
+    learn "x"
+  if stuck
+    say "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+"#
+    ));
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let context = context_of(&registry, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    publish_event(&bus, "Alpha").await;
+    yield_until(
+        || said(&tracer, "recovered"),
+        "the worker did not complete its recovery",
+    )
+    .await;
+    std::fs::remove_dir_all(&store_path).unwrap();
+    std::fs::write(&store_path, "blocked").unwrap();
+    publish_event(&bus, "Beta").await;
+    yield_until(
+        || {
+            tracer.captured_log().iter().any(|(name, v)| {
+                name == "AgentShutdown" && v["agent"] == "worker" && v["reason"] == "error"
+            })
+        },
+        "the worker did not finish with the storage error before the supervisor started",
+    )
+    .await;
+
+    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), runtime.run())
+        .await
+        .expect("the run did not return the storage error");
+    assert!(
+        matches!(result, Err(RuntimeError::Storage { .. })),
+        "expected Storage, got {result:?}"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the queued Stuck signal acted before the storage error"
+    );
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        1,
+        "the worker was restarted despite its storage error"
+    );
+}
+
+/// A queued `Stuck` signal does not hide a finished agent's `BudgetExceeded`
+/// error: the error exit is reported at once, before the signal, and no
+/// restart runs.
+#[tokio::test]
+async fn stuck_then_budget_error_returns_budget_error_without_restart() {
+    let program = parse_program(
+        r#"
+event Alpha
+  n: Number
+
+event Beta
+  n: Number
+
+agent worker
+  subscribe Alpha
+  subscribe Beta
+  on Alpha
+    say "working"
+  on Beta
+    result = reason "boom"
+    say result
+  if stuck
+    say "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+"#,
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        immediate_registry(GateOutcome::Budget),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let context = context_of(&registry, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    publish_event(&bus, "Alpha").await;
+    yield_until(
+        || said(&tracer, "recovered"),
+        "the worker did not complete its recovery",
+    )
+    .await;
+    publish_event(&bus, "Beta").await;
+    yield_until(
+        || {
+            tracer.captured_log().iter().any(|(name, v)| {
+                name == "AgentShutdown" && v["agent"] == "worker" && v["reason"] == "error"
+            })
+        },
+        "the worker did not finish with the budget error before the supervisor started",
+    )
+    .await;
+
+    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), runtime.run())
+        .await
+        .expect("the run did not return the budget error");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the queued Stuck signal acted before the budget error"
+    );
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        1,
+        "the worker was restarted despite its budget error"
+    );
+}
+
 /// `spawn_all` called twice leaves one live instance per name.
 #[tokio::test]
 async fn spawn_all_twice_keeps_one_instance_per_name() {
@@ -4343,11 +4511,11 @@ async fn adopted_exit_then_signal_acts_once_and_drops_the_late_signal() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
 }
 
-/// Signal then a finished crash on the adopted instance: the queued `Stuck`
-/// signal is handled before the exit, giving one `Stuck` action, no `Crash`,
-/// and one replacement.
+/// Signal then a finished crash on the adopted instance: the error exit is
+/// reported at once before the queued `Stuck` signal, giving one `Crash`
+/// action, no `Stuck` action, and one replacement.
 #[tokio::test]
-async fn adopted_signal_then_finished_crash_acts_once_as_stuck() {
+async fn adopted_signal_then_finished_crash_acts_once_as_crash() {
     let program = parse_program(RELEASE_SOURCE);
     let tracer = forge::tracer::Tracer::with_capture();
     let mut runtime = WardedRuntime::new(
@@ -4395,8 +4563,8 @@ async fn adopted_signal_then_finished_crash_acts_once_as_stuck() {
     .await;
     let supervisor = tokio::spawn(async move { runtime.run().await });
     wait_for_started(&tracer, "worker", 2).await;
-    assert_eq!(ward_actions(&tracer, "Stuck"), 1);
-    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+    assert_eq!(ward_actions(&tracer, "Stuck"), 0);
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
     assert_eq!(
         started_count(&tracer, "worker"),
         2,
