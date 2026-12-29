@@ -149,6 +149,96 @@ task process
 }
 
 #[test]
+fn client_referencing_server_symbol_named_knowledge_is_error() {
+    let server = "\
+#! boundary: server
+
+task knowledge
+  needs data: Text
+  gives Text
+  do
+    give data
+";
+    let client = "\
+#! boundary: client
+
+task show_ui
+  needs input: Text
+  gives Text
+  do
+    result = knowledge(input)
+    give result
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert_eq!(errs[0].code, "E058");
+    assert!(errs[0].message.contains("knowledge"));
+    assert!(errs[0].message.contains("server"));
+    assert_eq!(errs[0].file, "client.forge");
+}
+
+#[test]
+fn server_referencing_client_symbol_named_knowledge_is_error() {
+    let client = "\
+#! boundary: client
+
+pure knowledge
+  needs data: Text
+  gives Text
+  do
+    give data
+";
+    let server = "\
+#! boundary: server
+
+task process
+  needs input: Text
+  gives Text
+  do
+    result = knowledge(input)
+    give result
+";
+    let diags = check_boundary(&[(client, "client.forge"), (server, "server.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert_eq!(errs[0].code, "E059");
+    assert!(errs[0].message.contains("knowledge"));
+    assert!(errs[0].message.contains("client"));
+    assert_eq!(errs[0].file, "server.forge");
+}
+
+#[test]
+fn shared_referencing_server_symbol_named_knowledge_is_error() {
+    let server = "\
+#! boundary: server
+
+task knowledge
+  needs data: Text
+  gives Text
+  do
+    give data
+";
+    let shared = "\
+#! boundary: shared
+
+task use_secret
+  needs input: Text
+  gives Text
+  do
+    result = knowledge(input)
+    give result
+";
+    let diags = check_boundary(&[(server, "server.forge"), (shared, "shared.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert_eq!(errs[0].code, "E060");
+    assert!(errs[0].message.contains("knowledge"));
+    assert!(errs[0].message.contains("server"));
+    assert_eq!(errs[0].file, "shared.forge");
+}
+
+#[test]
 fn shared_type_accessible_from_server_and_client() {
     let shared = "\
 #! boundary: shared
@@ -561,4 +651,86 @@ fn main
 ";
     let diags = check_boundary(&[(source, "server.forge")]);
     assert!(diags.is_empty());
+}
+
+#[test]
+fn recall_query_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    x = recall \"{secret(1)}\"
+    give x
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert!(errs[0].message.contains("secret"));
+    assert!(errs[0].message.contains("server"));
+}
+
+#[test]
+fn knowledge_query_argument_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    x = knowledge.query(query: \"{secret(1)}\", max_tokens: 10)
+    give x
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert!(errs[0].message.contains("secret"));
+    assert!(errs[0].message.contains("server"));
+}
+
+#[test]
+fn knowledge_identifier_still_works_as_variable_parameter_and_field() {
+    let source = "\
+type Note
+  knowledge: Text
+
+task echo
+  needs knowledge: Text
+  gives Text
+  do
+    note = Note(knowledge: knowledge)
+    give note.knowledge
+
+fn main
+  knowledge = \"fact\"
+  say echo(knowledge)
+";
+    let program = parse(source).unwrap();
+    let mut diags = forge::checker::check_all(&program, "knowledge_ident.forge");
+    diags.extend(check_boundary(&[(source, "knowledge_ident.forge")]));
+    let errs = errors(&diags);
+    assert!(
+        errs.is_empty(),
+        "`knowledge` as a variable/parameter/field must keep working: {:?}",
+        errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
 }

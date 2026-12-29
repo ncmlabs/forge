@@ -670,7 +670,12 @@ fn check_refs_in_expr(
                     );
                 }
             }
-            check_refs_in_expr(inner, boundary, registry, file, diagnostics);
+            // The `knowledge` receiver of `knowledge.query(...)` is a
+            // capability namespace, not a symbol reference; its arguments are
+            // still walked below.
+            if expr.node.knowledge_query_args().is_none() {
+                check_refs_in_expr(inner, boundary, registry, file, diagnostics);
+            }
             for arg in args {
                 check_refs_in_expr(&arg.node.value, boundary, registry, file, diagnostics);
             }

@@ -21,6 +21,11 @@ use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{LLMResponseInfo, Tracer};
+
+/// Default token estimate for `recall "query"`; `knowledge.query` takes the
+/// caller's `max_tokens` instead. Both share `KnowledgeStore::recall`.
+const DEFAULT_RECALL_TOKEN_BUDGET: usize = 2000;
+
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -526,6 +531,69 @@ impl TaskExecutor {
         })
     }
 
+    /// `knowledge.query(query:, max_tokens:)` — validate named arguments,
+    /// evaluate both, and retrieve through the same path as `recall`. Kept
+    /// out of line and heap-pinned from `eval_expr` for the same Windows
+    /// stack-size reason as `dispatch_structured_intrinsic`.
+    #[inline(never)]
+    async fn dispatch_knowledge_query(
+        &self,
+        args: &[Spanned<CallArg>],
+        call_span: Span,
+        env: &mut Env,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        parse_knowledge_query_args(args, call_span).map_err(|errors| {
+            RuntimeError::FlowError(
+                errors
+                    .into_iter()
+                    .next()
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "knowledge.query: invalid arguments".to_string()),
+            )
+        })?;
+
+        // Evaluate both arguments in source order, like every other call.
+        let mut query_val = None;
+        let mut max_tokens_val = None;
+        for arg in args {
+            let value = self.eval_expr(&arg.node.value, env).await?;
+            match arg.node.label.as_ref().map(|label| label.node.as_str()) {
+                Some("query") => query_val = Some(value),
+                Some("max_tokens") => max_tokens_val = Some(value),
+                _ => {}
+            }
+        }
+        let query_val = query_val.expect("validated query argument");
+        let max_tokens_val = max_tokens_val.expect("validated max_tokens argument");
+
+        let query_text = match query_val.value {
+            Value::Text(s) => s,
+            other => {
+                return Err(RuntimeError::FlowError(format!(
+                    "knowledge.query: argument `query` must be Text, got {}",
+                    executor_value_kind(&other)
+                )))
+            }
+        };
+
+        let max_tokens = match max_tokens_val.value {
+            Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => n as usize,
+            Value::Number(n) => {
+                return Err(RuntimeError::FlowError(format!(
+                    "knowledge.query: argument `max_tokens` must be a non-negative integer, got {n}"
+                )))
+            }
+            other => {
+                return Err(RuntimeError::FlowError(format!(
+                    "knowledge.query: argument `max_tokens` must be a Number, got {}",
+                    executor_value_kind(&other)
+                )))
+            }
+        };
+
+        self.knowledge_recall(&query_text, max_tokens)
+    }
+
     /// Wire the correlation driver + lifecycle helper for inbound event
     /// routing. When both are present, `emit_precomputed` will consult the
     /// driver before publishing and rehydrate the target session on a hit
@@ -794,6 +862,38 @@ impl TaskExecutor {
         &self,
     ) -> Option<crate::runtime::knowledge_store::SharedKnowledgeStore> {
         self.knowledge_store.clone()
+    }
+
+    /// Shared retrieval path for `recall` and `knowledge.query`: agent store
+    /// first, then a standalone endpoint/webhook store, else empty with
+    /// confidence 0 (or an error when an agent exists without a store).
+    fn knowledge_recall(
+        &self,
+        query: &str,
+        token_budget: usize,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ref ctx_arc) = self.agent_context {
+            let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
+            if let Some(ref ks_arc) = ks_arc {
+                let mut ks = ks_arc.lock().unwrap();
+                Ok(ks.recall(query, token_budget))
+            } else {
+                Err(RuntimeError::Unsupported(
+                    "recall and knowledge.query require an agent with a knowledge store".into(),
+                ))
+            }
+        } else if let Some(ref ks_arc) = self.knowledge_store {
+            // Standalone knowledge store (endpoint/webhook context)
+            let mut ks = ks_arc.lock().unwrap();
+            Ok(ks.recall(query, token_budget))
+        } else {
+            // No knowledge store — return empty with low confidence
+            Ok(ConfidentValue {
+                value: Value::Text(String::new()),
+                confidence: 0.0,
+                source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
+            })
+        }
     }
 
     async fn emit_named_args(
@@ -2736,6 +2836,15 @@ impl TaskExecutor {
                 }
 
                 Expr::MethodCall(obj_expr, method, args) => {
+                    // knowledge.query(query:, max_tokens:) — capability call
+                    // parsed as a method call on the contextual namespace.
+                    if let Expr::Ident(ref ns) = obj_expr.node {
+                        if ns == "knowledge" && method.node == "query" {
+                            return Box::pin(self.dispatch_knowledge_query(args, expr.span, env))
+                                .await;
+                        }
+                    }
+
                     // env.get(name, default) — read an environment variable with fallback.
                     // See issue #251 (part of epic #249).
                     if let Expr::Ident(ref ns) = obj_expr.node {
@@ -4139,32 +4248,7 @@ impl TaskExecutor {
                 Expr::Recall(query_expr) => {
                     let query_val = self.eval_expr(query_expr, env).await?;
                     let query_text = format!("{}", query_val.value);
-
-                    if let Some(ref ctx_arc) = self.agent_context {
-                        let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
-                        if let Some(ref ks_arc) = ks_arc {
-                            // Default token budget for recall: 2000 tokens
-                            let mut ks = ks_arc.lock().unwrap();
-                            let result = ks.recall(&query_text, 2000);
-                            Ok(result)
-                        } else {
-                            Err(RuntimeError::Unsupported(
-                                "recall requires agent with knowledge store".into(),
-                            ))
-                        }
-                    } else if let Some(ref ks_arc) = self.knowledge_store {
-                        // Standalone knowledge store (endpoint/webhook context)
-                        let mut ks = ks_arc.lock().unwrap();
-                        let result = ks.recall(&query_text, 2000);
-                        Ok(result)
-                    } else {
-                        // No knowledge store — return empty with low confidence
-                        Ok(ConfidentValue {
-                            value: Value::Text(String::new()),
-                            confidence: 0.0,
-                            source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
-                        })
-                    }
+                    self.knowledge_recall(&query_text, DEFAULT_RECALL_TOKEN_BUDGET)
                 }
 
                 // ── Find (instance discovery, issue #84) ─────────────────────
@@ -4686,6 +4770,18 @@ fn instance_info_to_record(info: &InstanceInfo) -> ConfidentValue {
         },
     );
     ConfidentValue::deterministic(Value::Record(fields))
+}
+
+fn executor_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Text(_) => "Text",
+        Value::Number(_) => "Number",
+        Value::Bool(_) => "Bool",
+        Value::Unit => "Unit",
+        Value::List(_) => "List",
+        Value::Record(_) => "Record",
+        Value::Array(_) => "Array",
+    }
 }
 
 fn truthy(cv: &ConfidentValue) -> bool {
