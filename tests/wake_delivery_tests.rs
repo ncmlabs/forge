@@ -1563,6 +1563,8 @@ agent worker
     retire
   on Wake(n: Number)
     say "handled:{memory.note}"
+  if stuck for 3 turns
+    say "stuck"
 
 agent parent
   subscribe Kick
@@ -1677,6 +1679,8 @@ agent worker
     say result
   on Wake(n: Number)
     say "handled:{memory.note}"
+  if stuck for 3 turns
+    say "stuck"
 
 agent other
   subscribe Never
