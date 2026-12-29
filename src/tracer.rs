@@ -97,7 +97,9 @@ impl RunStats {
     /// (its `confidence` feeds the spread), and a warden event is an actual
     /// intervention (`ward_action`).
     fn record(&self, event: &str, data: &serde_json::Value, identity: Option<&AgentIdentity>) {
-        if identity.is_none() && !matches!(event, "llm_response" | "ward_action") {
+        if identity.is_none()
+            && !matches!(event, "llm_response" | "ward_action" | "session_cost")
+        {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
@@ -136,6 +138,13 @@ impl RunStats {
             // warded run report `1 warden event` (#479 review).
             "ward_action" => {
                 bucket.warden_events += 1;
+            }
+            "session_cost" => {
+                if let Some(cost) = data.get("cost_delta_usd").and_then(|v| v.as_f64()) {
+                    if cost.is_finite() && cost > 0.0 {
+                        bucket.cost_usd += cost;
+                    }
+                }
             }
             _ => {}
         }
@@ -349,6 +358,7 @@ impl Tracer {
                     | "AgentShutdown"
                     | "agent_state_restored"
                     | "ward_action"
+                    | "session_cost"
             )
         });
         if let serde_json::Value::Object(ref mut root) = obj {
@@ -973,6 +983,19 @@ impl Tracer {
             serde_json::json!({
                 "session_id": session_id,
                 "error": error,
+            }),
+        );
+    }
+
+    /// A positive, finite increase in the session's reported cost (#617).
+    /// Counted in the run summary under the owning agent (or `outside_agent`)
+    /// as cost only: no LLM call, tokens, or confidence.
+    pub fn session_cost(&self, session_id: &str, cost_delta_usd: f32) {
+        self.emit(
+            "session_cost",
+            serde_json::json!({
+                "session_id": session_id,
+                "cost_delta_usd": cost_delta_usd,
             }),
         );
     }
