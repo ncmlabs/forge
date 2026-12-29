@@ -137,6 +137,27 @@ agent a
     give reason "count is {count}""#,
     },
     CodeInfo {
+        code: "E014",
+        title: "invalid knowledge.query argument",
+        explain: r#"`knowledge.query` requires the named arguments `query: Text` and `max_tokens: Number` (a non-negative whole number). Both are required exactly once.
+
+Wrong:
+task bad
+  gives Text
+  do
+    r = knowledge.query(query: "x")
+    when r.sure -> give r
+    else -> give ""
+
+Right:
+task ok
+  gives Text
+  do
+    r = knowledge.query(query: "x", max_tokens: 512)
+    when r.sure -> give r
+    else -> give """#,
+    },
+    CodeInfo {
         code: "E020",
         title: "unhandled uncertain value",
         explain: r#"A value produced by an oracle (`recall`, `reason`, `classify`, ...) may be uncertain and must be dispatched with `when` or `match` before it is used.

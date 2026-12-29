@@ -1,0 +1,22 @@
+# Caller-chosen knowledge retrieval (#604): `knowledge.query` shares the
+# retrieval path with `recall`; plain `recall` keeps the 2000-token default.
+task retrieve
+  needs question: Text, max_tokens: Number
+  gives Text
+  do
+    prior = knowledge.query(query: question, max_tokens: max_tokens)
+    when prior.sure -> give prior
+    when prior.unsure -> give "partial memory: {prior}"
+    else -> give "no matching memory"
+
+agent librarian
+  knowledge store: ".forge-knowledge/example-query"
+  on start
+    learn "Tasks can call oracle primitives" category: "TASKS"
+    bounded = knowledge.query(query: "oracle primitives", max_tokens: 512)
+    when bounded.sure -> say bounded
+    else -> say retrieve("oracle primitives", 512)
+    retire
+
+fn main
+  spawn librarian as "librarian"

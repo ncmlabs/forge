@@ -262,6 +262,14 @@ fn check_pure_expr(
                 span_end: expr.span.end,
             });
         }
+        Expr::MethodCall(_, _, _) if expr.node.knowledge_query_args().is_some() => {
+            errors.push(CheckError::PureUsesLlm {
+                name: fn_name.to_string(),
+                op: "knowledge.query",
+                span_start: expr.span.start,
+                span_end: expr.span.end,
+            });
+        }
         Expr::TryOr(a, b) => {
             errors.push(CheckError::PureUsesTryOr {
                 name: fn_name.to_string(),

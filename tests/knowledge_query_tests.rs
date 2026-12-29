@@ -1,0 +1,434 @@
+// Real `forge run` / `forge check` tests for `knowledge.query(query:, max_tokens:)`
+// (#604). These exercise the same retrieval path as `recall`, the caller-chosen
+// bound, scoping, and argument errors through the CLI binary.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use forge::runtime::knowledge_store::KnowledgeStore;
+use tempfile::TempDir;
+
+fn shell_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn seed_store(path: &Path, project_id: Option<&str>, contents: &[&str]) {
+    let mut store =
+        KnowledgeStore::new_scoped(&shell_path(path), project_id, Some(100), None).unwrap();
+    for content in contents {
+        store.learn_direct(content).unwrap();
+    }
+}
+
+fn write_program(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    path
+}
+
+fn clean_env(cmd: &mut Command, dir: &Path) {
+    cmd.current_dir(dir)
+        .env("HOME", dir)
+        .env("FORGE_MOCK", "1")
+        .env_remove("FORGE_CONFIG")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_BUDGET");
+}
+
+fn run_program(dir: &Path, name: &str, source: &str) -> Output {
+    let program = write_program(dir, name, source);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.arg("run").arg("--json").arg(&program);
+    clean_env(&mut cmd, dir);
+    cmd.output().expect("run forge binary")
+}
+
+fn check_program(dir: &Path, name: &str, source: &str) -> Output {
+    let program = write_program(dir, name, source);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.arg("check").arg("--json").arg(&program);
+    clean_env(&mut cmd, dir);
+    cmd.output().expect("check forge binary")
+}
+
+fn parse_json(output: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON envelope ({e}): {stdout}"))
+}
+
+fn say_lines(doc: &serde_json::Value) -> Vec<String> {
+    doc["data"]["output"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no output array in {doc}"))
+        .iter()
+        .filter_map(|line| line.as_str().map(str::to_string))
+        .collect()
+}
+
+fn run_ok(dir: &Path, name: &str, source: &str) -> Vec<String> {
+    let output = run_program(dir, name, source);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "forge run failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = parse_json(&output);
+    assert_eq!(doc["status"], "success", "unexpected envelope: {doc}");
+    say_lines(&doc)
+}
+
+fn line_starting<'a>(lines: &'a [String], prefix: &str) -> &'a str {
+    lines
+        .iter()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no line starting with {prefix:?} in {lines:?}"))
+}
+
+fn agent_source(store: &str, scope: Option<&str>, handler: &str) -> String {
+    let scope_line = scope
+        .map(|s| format!("    project_id: \"{s}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "agent keeper\n  knowledge store: \"{store}\"\n{scope_line}  on start\n{handler}    retire\n\nfn main\n  spawn keeper as \"k\"\n"
+    )
+}
+
+// ── Bound behavior ──────────────────────────────────────────────────────────
+
+#[test]
+fn oversized_first_hit_is_skipped_and_the_exact_bound_is_respected() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    let oversized = format!("sample {}ENDMARK", "abcdefgh ".repeat(1000));
+    // 9,014 UTF-8 bytes = ceil(9014 / 4) = 2,254 estimated tokens.
+    assert_eq!(oversized.len().div_ceil(4), 2254);
+    seed_store(Path::new(&store), None, &[&oversized]);
+
+    let handler_over = "    r = knowledge.query(query: \"sample\", max_tokens: 2000)\n    when r.sure -> say \"SURE:{r}\"\n    else -> say \"EMPTY:{r}\"\n";
+    let lines = run_ok(
+        dir.path(),
+        "over.forge",
+        &agent_source(&store, None, handler_over),
+    );
+    assert_eq!(line_starting(&lines, "EMPTY:"), "EMPTY:");
+    assert!(
+        lines.iter().all(|line| !line.contains("ENDMARK")),
+        "oversized first hit must not be clipped or returned: {lines:?}"
+    );
+
+    // One token over the exact estimate still skips; the exact estimate
+    // returns the whole entry.
+    for (budget, expect_content) in [(2253, false), (2254, true)] {
+        let handler = format!(
+            "    r = knowledge.query(query: \"sample\", max_tokens: {budget})\n    when r.sure -> say \"SURE:{{r}}\"\n    else -> say \"EMPTY:{{r}}\"\n"
+        );
+        let lines = run_ok(
+            dir.path(),
+            &format!("exact-{budget}.forge"),
+            &agent_source(&store, None, &handler),
+        );
+        if expect_content {
+            assert_eq!(
+                line_starting(&lines, "SURE:"),
+                format!("SURE:{oversized}"),
+                "whole entry must be returned at exact bound"
+            );
+        } else {
+            assert_eq!(line_starting(&lines, "EMPTY:"), "EMPTY:");
+        }
+    }
+}
+
+#[test]
+fn second_hit_crossing_the_bound_is_skipped_and_a_smaller_later_hit_fits() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    // Scores tie on tf("alpha") == 1, so insertion order is returned order:
+    // A = 3 tokens, B = 32 tokens, C = 3 tokens; separator = 2 tokens.
+    // Budget 8 = 3 + 2 + 3, so A and C fit, B would cross.
+    let big = format!("alpha {}", "zebra ".repeat(20));
+    seed_store(
+        Path::new(&store),
+        None,
+        &["alpha beta", &big, "alpha gamma"],
+    );
+
+    let handler = "    r = knowledge.query(query: \"alpha\", max_tokens: 8)\n    when r.sure -> say \"OUT:{r}\"\n    else -> say \"EMPTY:{r}\"\n";
+    let lines = run_ok(
+        dir.path(),
+        "second.forge",
+        &agent_source(&store, None, handler),
+    );
+    let out = line_starting(&lines, "OUT:");
+    assert_eq!(out, "OUT:alpha beta\n---\nalpha gamma", "lines: {lines:?}");
+    assert!(!out.contains("zebra"), "crossing hit leaked: {out}");
+}
+
+#[test]
+fn max_tokens_zero_returns_empty_text_with_zero_confidence() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    seed_store(Path::new(&store), None, &["alpha beta"]);
+
+    let handler = "    r = knowledge.query(query: \"alpha\", max_tokens: 0)\n    when r.unreliable -> say \"ZERO:{r}\"\n    else -> say \"OTHER:{r}\"\n";
+    let lines = run_ok(
+        dir.path(),
+        "zero.forge",
+        &agent_source(&store, None, handler),
+    );
+    assert_eq!(line_starting(&lines, "ZERO:"), "ZERO:");
+    assert!(
+        lines.iter().all(|line| !line.contains("alpha")),
+        "max_tokens 0 must not return an entry: {lines:?}"
+    );
+}
+
+// ── Shared retrieval path and scope filter ─────────────────────────────────
+
+#[test]
+fn recall_and_knowledge_query_at_2000_return_the_same_text() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    seed_store(
+        Path::new(&store),
+        None,
+        &["contract retry budget fact", "contract release gate fact"],
+    );
+
+    let handler = "    a = recall \"contract\"\n    b = knowledge.query(query: \"contract\", max_tokens: 2000)\n    say \"RECALL:{a}\"\n    say \"QUERY:{b}\"\n";
+    let lines = run_ok(
+        dir.path(),
+        "same.forge",
+        &agent_source(&store, None, handler),
+    );
+    let recall = line_starting(&lines, "RECALL:");
+    let query = line_starting(&lines, "QUERY:");
+    assert_eq!(
+        recall.strip_prefix("RECALL:"),
+        query.strip_prefix("QUERY:"),
+        "both spellings must use one retrieval path"
+    );
+    assert!(
+        recall.contains("contract retry budget fact"),
+        "expected a non-empty recall: {recall:?}"
+    );
+}
+
+#[test]
+fn scoped_stores_filter_foreign_scope_markers_for_both_spellings() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    let root = Path::new(&store);
+    seed_store(root, Some("pkg-a"), &["ZX-A-604 scoped marker fact"]);
+    seed_store(root, Some("pkg-b"), &["ZX-B-604 foreign marker fact"]);
+
+    let handler = "    a = recall \"marker\"\n    b = knowledge.query(query: \"marker\", max_tokens: 2000)\n    say \"RECALL:{a}\"\n    say \"QUERY:{b}\"\n";
+
+    let lines_a = run_ok(
+        dir.path(),
+        "scope-a.forge",
+        &agent_source(&store, Some("pkg-a"), handler),
+    );
+    for prefix in ["RECALL:", "QUERY:"] {
+        let line = line_starting(&lines_a, prefix);
+        assert!(
+            line.contains("ZX-A-604"),
+            "pkg-a must see its entry: {line}"
+        );
+        assert!(
+            !line.contains("ZX-B-604"),
+            "pkg-a must never see pkg-b's entry: {line}"
+        );
+    }
+
+    let lines_b = run_ok(
+        dir.path(),
+        "scope-b.forge",
+        &agent_source(&store, Some("pkg-b"), handler),
+    );
+    for prefix in ["RECALL:", "QUERY:"] {
+        let line = line_starting(&lines_b, prefix);
+        assert!(
+            line.contains("ZX-B-604"),
+            "pkg-b must see its entry: {line}"
+        );
+        assert!(
+            !line.contains("ZX-A-604"),
+            "pkg-b must never see pkg-a's entry: {line}"
+        );
+    }
+}
+
+#[test]
+fn no_store_in_main_returns_empty_for_both_spellings() {
+    let dir = TempDir::new().unwrap();
+    let source = "\
+fn main
+  a = recall \"contract\"
+  b = knowledge.query(query: \"contract\", max_tokens: 10)
+  say \"RECALL:{a}\"
+  say \"QUERY:{b}\"
+";
+    let lines = run_ok(dir.path(), "no-store.forge", source);
+    assert_eq!(line_starting(&lines, "RECALL:"), "RECALL:");
+    assert_eq!(line_starting(&lines, "QUERY:"), "QUERY:");
+}
+
+// ── Identifier compatibility ────────────────────────────────────────────────
+
+#[test]
+fn knowledge_named_variable_parameter_and_field_keeps_working() {
+    let dir = TempDir::new().unwrap();
+    let source = "\
+type Note
+  knowledge: Text
+
+task echo
+  needs knowledge: Text
+  gives Text
+  do
+    note = Note(knowledge: knowledge)
+    give note.knowledge
+
+fn main
+  knowledge = \"fact\"
+  say echo(knowledge)
+";
+    let lines = run_ok(dir.path(), "knowledge-ident.forge", source);
+    assert_eq!(lines, vec!["fact".to_string()]);
+}
+
+// ── Argument validation ─────────────────────────────────────────────────────
+
+#[test]
+fn check_reports_knowledge_query_argument_errors_naming_the_argument() {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "missing max_tokens",
+            "fn main\n  r = knowledge.query(query: \"q\")\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "missing query",
+            "fn main\n  r = knowledge.query(max_tokens: 10)\n  give r\n",
+            "query",
+        ),
+        (
+            "unknown argument",
+            "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 10, foo: 1)\n  give r\n",
+            "foo",
+        ),
+        (
+            "duplicate query",
+            "fn main\n  r = knowledge.query(query: \"q\", query: \"p\", max_tokens: 10)\n  give r\n",
+            "query",
+        ),
+        (
+            "non-Text query",
+            "fn main\n  r = knowledge.query(query: 1, max_tokens: 10)\n  give r\n",
+            "query",
+        ),
+        (
+            "negative max_tokens",
+            "fn main\n  r = knowledge.query(query: \"q\", max_tokens: -1)\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "fractional max_tokens",
+            "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 1.5)\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "non-number max_tokens",
+            "fn main\n  r = knowledge.query(query: \"q\", max_tokens: \"10\")\n  give r\n",
+            "max_tokens",
+        ),
+    ];
+
+    for (name, source, needle) in cases {
+        let output = check_program(
+            dir.path(),
+            &format!("check-{}.forge", name.replace(' ', "-")),
+            source,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: expected forge check failure; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc = parse_json(&output);
+        assert_eq!(doc["status"], "error", "{name}: {doc}");
+        let diags = doc["data"]["diagnostics"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: no diagnostics: {doc}"));
+        let messages = diags
+            .iter()
+            .filter_map(|d| d["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            messages.contains(needle),
+            "{name}: diagnostics must name `{needle}`: {messages}"
+        );
+        assert!(
+            diags.iter().any(|d| d["code"] == "E014"),
+            "{name}: expected E014: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn runtime_reports_dynamic_knowledge_query_argument_errors_naming_the_argument() {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "non-Text query",
+            "fn main\n  q = 42\n  r = knowledge.query(query: q, max_tokens: 10)\n  say r\n",
+            "query",
+        ),
+        (
+            "negative max_tokens",
+            "fn main\n  n = -1\n  r = knowledge.query(query: \"q\", max_tokens: n)\n  say r\n",
+            "max_tokens",
+        ),
+        (
+            "fractional max_tokens",
+            "fn main\n  n = 1.5\n  r = knowledge.query(query: \"q\", max_tokens: n)\n  say r\n",
+            "max_tokens",
+        ),
+        (
+            "non-number max_tokens",
+            "fn main\n  n = \"ten\"\n  r = knowledge.query(query: \"q\", max_tokens: n)\n  say r\n",
+            "max_tokens",
+        ),
+    ];
+
+    for (name, source, needle) in cases {
+        let output = run_program(
+            dir.path(),
+            &format!("runtime-{}.forge", name.replace(' ', "-")),
+            source,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: expected runtime failure; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc = parse_json(&output);
+        assert_eq!(doc["status"], "error", "{name}: {doc}");
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(needle),
+            "{name}: runtime error must name `{needle}`: {message}"
+        );
+    }
+}

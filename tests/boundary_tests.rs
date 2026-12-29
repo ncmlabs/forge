@@ -562,3 +562,85 @@ fn main
     let diags = check_boundary(&[(source, "server.forge")]);
     assert!(diags.is_empty());
 }
+
+#[test]
+fn recall_query_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    x = recall \"{secret(1)}\"
+    give x
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert!(errs[0].message.contains("secret"));
+    assert!(errs[0].message.contains("server"));
+}
+
+#[test]
+fn knowledge_query_argument_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    x = knowledge.query(query: \"{secret(1)}\", max_tokens: 10)
+    give x
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert!(errs[0].message.contains("secret"));
+    assert!(errs[0].message.contains("server"));
+}
+
+#[test]
+fn knowledge_identifier_still_works_as_variable_parameter_and_field() {
+    let source = "\
+type Note
+  knowledge: Text
+
+task echo
+  needs knowledge: Text
+  gives Text
+  do
+    note = Note(knowledge: knowledge)
+    give note.knowledge
+
+fn main
+  knowledge = \"fact\"
+  say echo(knowledge)
+";
+    let program = parse(source).unwrap();
+    let mut diags = forge::checker::check_all(&program, "knowledge_ident.forge");
+    diags.extend(check_boundary(&[(source, "knowledge_ident.forge")]));
+    let errs = errors(&diags);
+    assert!(
+        errs.is_empty(),
+        "`knowledge` as a variable/parameter/field must keep working: {:?}",
+        errs.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
+}

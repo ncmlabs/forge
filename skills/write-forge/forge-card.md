@@ -20,7 +20,7 @@ New project: `forge init <dir> --template pipeline|agent|webhook-bot`. Introspec
 
 ## 3. The determinism boundary
 
-`task` may call oracles and perform effects; `pure` may not — it is deterministic and always returns confidence 1.0. Forbidden in `pure`: `reason`, `classify`, `search`, `recall`, `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`, and any call to a `task`.
+`task` may call oracles and perform effects; `pure` may not — it is deterministic and always returns confidence 1.0. Forbidden in `pure`: `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`, and any call to a `task`.
 
 Wrong — `reason` in a pure function; the fix is to move the oracle call into a `task` (§5 shows both):
 ```forge-error
@@ -33,7 +33,7 @@ pure summarize
 
 ## 4. Uncertainty: bind, then dispatch
 
-`reason`, `classify`, `search`, `recall`, `exec`, `command`, `session`, `file.read`, `toml.parse`, `json.parse`, and every `skill.*` call return an uncertain value; taint survives assignment and field access. Bind the result to a name, then dispatch it with `when <name>.sure -> ...` / `.unsure` / `else`, or with `match`. Never `give` the raw result, and never inline an oracle in `give`: `give reason "..."` fails with "unhandled uncertain: oracle result given without confidence dispatch". Levels: `sure` (≥ 0.8), `unsure` (0.5–0.8), `unreliable` (< 0.5), `conflicted`; `when x.sure(above: 0.9)` overrides the threshold.
+`reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, `file.read`, `toml.parse`, `json.parse`, and every `skill.*` call return an uncertain value; taint survives assignment and field access. Bind the result to a name, then dispatch it with `when <name>.sure -> ...` / `.unsure` / `else`, or with `match`. Never `give` the raw result, and never inline an oracle in `give`: `give reason "..."` fails with "unhandled uncertain: oracle result given without confidence dispatch". Levels: `sure` (≥ 0.8), `unsure` (0.5–0.8), `unreliable` (< 0.5), `conflicted`; `when x.sure(above: 0.9)` overrides the threshold.
 
 Wrong — `give` of a raw oracle result:
 ```forge-error
@@ -216,7 +216,7 @@ task review_patch
     when result.sure -> give result
     else -> give AgentResult(plan: "failed", confidence: 0.0)
 ```
-**`knowledge` / `learn` / `recall`**
+**`knowledge` / `learn` / `recall` / `knowledge.query(query:, max_tokens:)`**
 ```forge
 agent librarian
   knowledge store: ".forge-knowledge/librarian"

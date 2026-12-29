@@ -805,6 +805,16 @@ impl<'a> Checker<'a> {
                     direct: None,
                 }
             }
+            // `knowledge.query` shares `recall`'s information-flow rule: its
+            // query and bound are not sinks, so a command result interpolated
+            // into the query text is allowed.
+            Expr::MethodCall(recv, _, args) if expr.node.knowledge_query_args().is_some() => {
+                let _ = self.eval_expr(recv.as_ref(), state);
+                for arg in args {
+                    let _ = self.eval_expr(&arg.node.value, state);
+                }
+                AbstractValue::default()
+            }
             Expr::MethodCall(recv, _method, args) => {
                 let receiver = self.eval_expr(recv.as_ref(), state);
                 self.eval_args(args, state, Some(expr.span));
@@ -3755,5 +3765,33 @@ task t
         assert!(st.bindings["a"].pending.contains(&historical));
         assert!(st.bindings["a"].pending.contains(&unrelated));
         assert_eq!(st.bindings["a"].direct, Some(current));
+    }
+
+    #[test]
+    fn recall_query_is_not_a_sink() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    r = recall "{x.stdout}"
+    give r
+"#,
+        );
+    }
+
+    #[test]
+    fn knowledge_query_args_are_not_sinks() {
+        assert_clean(
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    r = knowledge.query(query: "{x.stdout}", max_tokens: 10)
+    give r
+"#,
+        );
     }
 }
