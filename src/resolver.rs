@@ -141,6 +141,16 @@ impl ResolveError {
 
 // ── Capability registry ──────────────────────────────────────
 
+/// Built-in capabilities whose result is computed solely from their arguments.
+/// `pure` functions may call only these; every other registered capability is
+/// refused with `E034`.
+pub const PURE_BUILTINS: &[&str] = &["text.to_number", "text.replace", "toml.parse", "json.parse"];
+
+/// Whether `name` is an allow-listed pure built-in capability.
+pub fn is_pure_builtin(name: &str) -> bool {
+    PURE_BUILTINS.contains(&name)
+}
+
 pub struct CapabilityRegistry {
     capabilities: HashMap<String, CapabilitySignature>,
 }
@@ -373,6 +383,11 @@ impl CapabilityRegistry {
 
     pub fn resolve(&self, name: &str) -> Option<&CapabilitySignature> {
         self.capabilities.get(name)
+    }
+
+    /// All registered capability names, for iterating over the registry.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.capabilities.keys().map(String::as_str)
     }
 
     /// Check if `name` is a namespace prefix for one or more capabilities.

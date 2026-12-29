@@ -419,11 +419,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A session adapter's process is owned by one task: a forced stop reaches the
   agent even after it closes stdout and stderr, and a signal-ended process fails
-  with its signal number instead of completing; stdout and stderr are read
-  concurrently with a bounded post-exit drain (#763).
+  with its signal number; stdout and stderr are read concurrently with a bounded
+  post-exit drain. When `forge` ends normally, a running session's process is
+  stopped and its saved state stays `running` for the next start (#763).
+- Concurrent wakes of a dormant stateful declaration take the live-state claim
+  before restoring state, then register one instance and return its handle to
+  every caller; a held claim fails with `DuplicateAgentState`. A correlated emit
+  whose rehydrate hits storage or duplicate state returns the error unpublished (#615).
 - E020 now keeps a copy of an uncertain name uncertain, counts a value as
   checked only if it was checked on every path, and treats `match` on
   `.success` / `.exit_code` of a `command` as a gate (#621).
+- A `pure` function now rejects non-pure built-in capabilities (#759): every
+  capability registered in `CapabilityRegistry::builtin` except
+  `text.to_number`, `text.replace`, `toml.parse` and `json.parse` fails
+  `forge check` with `E034` naming it. Calls to flows and pools (`p(x)`,
+  `p.send(...)`) are refused with `E033` like tasks, including nested positions.
 - A `pure` function now rejects every side-effecting statement, not just LLM
   operations (#593): `emit`, `forward`, memory updates, `transition to`,
   `start`/`cancel`/`reset` timer and `retire` fail `forge check` with the new

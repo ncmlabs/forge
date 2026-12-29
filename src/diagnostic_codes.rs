@@ -259,8 +259,8 @@ task good
     },
     CodeInfo {
         code: "E033",
-        title: "pure function calls a task",
-        explain: r#"A `pure` function may only call other `pure` functions; a `task` may be stochastic or side-effecting.
+        title: "pure function calls a non-pure declaration",
+        explain: r#"A `pure` function may only call other `pure` functions. A `task`, `flow` or `pool` may be stochastic, side-effecting, or able to reach an LLM or an agent, so calling one from `pure` is refused. The diagnostic names the declaration kind.
 
 Wrong:
 pure bad
@@ -278,24 +278,22 @@ pure good
     },
     CodeInfo {
         code: "E034",
-        title: "pure function performs a side effect",
-        explain: r#"A `pure` function may only bind, `give`, `say`, branch (`if`, `when`, `match`) and loop (`for`). Side-effecting statements such as `emit`, `forward`, memory updates, `transition`, timer statements and `retire` are not allowed in pure functions.
+        title: "pure function uses an impure statement or capability",
+        explain: r#"A `pure` function may only bind, `give`, `say`, branch (`if`, `when`, `match`) and loop (`for`), and may only call pure functions and built-in capabilities that compute their result from their arguments. Side-effecting statements such as `emit`, `forward`, memory updates, `transition`, timer statements and `retire` are not allowed. Every registered built-in capability except `text.to_number`, `text.replace`, `toml.parse` and `json.parse` is not pure and is refused with the capability name.
 
 Wrong:
 pure bad
   needs x: Text
   gives Text
   do
-    emit Ping(n: 1)
-    give x
+    give web.fetch(x)
 
 Right:
-task good
+pure good
   needs x: Text
   gives Text
   do
-    emit Ping(n: 1)
-    give x"#,
+    give text.replace(x, "a", "b")"#,
     },
     CodeInfo {
         code: "E040",
