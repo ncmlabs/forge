@@ -1324,8 +1324,8 @@ budget, a run ends only when they have all ended, and a budget, retry-limit,
 inbox-overflow, or fatal state error from any of them fails the run with exit
 code `1` (#623). An agent re-created by a wake is tracked the same way by its
 system: the system waits for it, and its budget, retry-limit, inbox-overflow,
-or fatal state error stops the system (#624), and agents spawned by pool
-workers are tracked too (#631). A terminal error — budget
+or fatal state error stops the system (#624), and agents
+spawned by pool workers are tracked too (#631). A terminal error — budget
 exhaustion, a retry-limit error, or any error raised by the run body itself
 (a storage error, a refused spawn, a failed stage), or by a supervised or
 unsupervised system agent, and not an ordinary error of a detached child or a
