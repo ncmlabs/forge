@@ -24,14 +24,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value as JsonValue;
+use tokio::sync::{watch, OwnedRwLockReadGuard};
 use uuid::Uuid;
 
 use crate::runtime::agent::{declaration_has_shared_state, AgentProcess, LiveStateClaim};
-use crate::runtime::event_bus::SharedEventBus;
+use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::RuntimeError;
-use crate::runtime::instance_registry::{detached_terminal, SharedInstanceRegistry};
+use crate::runtime::instance_registry::{
+    detached_terminal, InstanceInfo, InstanceRegistry, ProcessState, SharedInstanceRegistry,
+};
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::task_owner::RunOwner;
 use crate::runtime::warded::AgentBlueprint;
@@ -70,6 +74,58 @@ pub enum AgentLifecycleError {
     Supervised(String),
     #[error("{0}")]
     Storage(RuntimeError),
+    #[error("agent '{0}' did not stop within the wake bound")]
+    EndingTimeout(String),
+}
+
+/// How long a wake waits for an ending instance to leave the registry before
+/// failing instead of reporting a delivery that never happened (#768).
+pub const WAKE_ENDING_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a waiter re-checks an ending instance: going to `Ended` changes
+/// no registry membership, so the watch channel alone would never wake it
+/// (#768).
+const WAKE_ENDING_POLL: Duration = Duration::from_millis(50);
+
+enum InstanceScan {
+    Live(InstanceInfo),
+    Ending,
+    Stale(Vec<Uuid>),
+    Absent,
+}
+
+enum LiveLookup {
+    Live(AgentHandle, OwnedRwLockReadGuard<EventBus>),
+    Ending(watch::Receiver<u64>),
+    Stale(Vec<Uuid>),
+    Absent,
+}
+
+/// Classify the instances registered under `agent_name` while the caller holds
+/// the registry and bus guards: `Stopping` and closed subscriptions are not
+/// live; an instance with no subscriptions at all is live (#768).
+fn scan_instances(registry: &InstanceRegistry, bus: &EventBus, agent_name: &str) -> InstanceScan {
+    let mut stale = Vec::new();
+    let mut ending = false;
+    for info in registry.find_by_name(agent_name) {
+        match info.process_state() {
+            ProcessState::Ended => stale.push(info.instance_id),
+            ProcessState::Stopping => ending = true,
+            ProcessState::Running => {
+                if bus.instance_accepts_events(info.instance_id) {
+                    return InstanceScan::Live(info);
+                }
+                stale.push(info.instance_id);
+            }
+        }
+    }
+    if !stale.is_empty() {
+        InstanceScan::Stale(stale)
+    } else if ending {
+        InstanceScan::Ending
+    } else {
+        InstanceScan::Absent
+    }
 }
 
 /// Reusable spawner for in-process FORGE agents. Cloneable (shares state via `Arc`).
@@ -243,6 +299,19 @@ impl AgentLifecycle {
         &self,
         alias: &str,
     ) -> Result<AgentHandle, AgentLifecycleError> {
+        let (handle, bus_guard) = self.rehydrate_or_spawn_for_publish(alias).await?;
+        drop(bus_guard);
+        Ok(handle)
+    }
+
+    /// Rehydrate or spawn the agent and return the bus read guard under which
+    /// the caller publishes its wake (#768). The returned instance is known to
+    /// accept events; an ending instance is waited for (bounded by
+    /// [`WAKE_ENDING_WAIT`]) until it leaves the registry, then replaced.
+    pub async fn rehydrate_or_spawn_for_publish(
+        &self,
+        alias: &str,
+    ) -> Result<(AgentHandle, OwnedRwLockReadGuard<EventBus>), AgentLifecycleError> {
         if self.is_terminated() {
             return Err(AgentLifecycleError::Terminated(alias.to_string()));
         }
@@ -260,30 +329,56 @@ impl AgentLifecycle {
                 .ok_or_else(|| AgentLifecycleError::NotDeclared(alias.to_string()))?,
         };
         let agent_name = blueprint.decl.name.node.clone();
+        // The bound covers the wait for an ending instance to leave the
+        // registry; no admission lock is held while waiting (#768).
+        let deadline = tokio::time::Instant::now() + WAKE_ENDING_WAIT;
 
+        loop {
+            if let Some(result) = self
+                .rehydrate_or_spawn_attempt(alias, blueprint, &agent_name, deadline)
+                .await?
+            {
+                return Ok(result);
+            }
+        }
+    }
+
+    async fn rehydrate_or_spawn_attempt(
+        &self,
+        alias: &str,
+        blueprint: &AgentBlueprint,
+        agent_name: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<(AgentHandle, OwnedRwLockReadGuard<EventBus>)>, AgentLifecycleError> {
         // Admission covers the live check through registration (#615): process
         // construction must not read stored state before a concurrent live
         // instance writes and ends. A second wake waits here and then reuses
         // the registered instance without building a process.
         let admission = self.admission.lock().await;
-
-        // Already live?
-        let existing = {
-            let reg = self.instance_registry.read().await;
-            reg.find_by_name(&agent_name).into_iter().next()
-        };
-        if let Some(info) = existing {
-            return Ok(AgentHandle {
-                alias: alias.to_string(),
-                agent_name,
-                instance_id: info.instance_id,
-                memory_keys_restored: Vec::new(),
-                was_already_live: true,
-            });
+        match self.inspect_live(alias, agent_name).await {
+            LiveLookup::Live(handle, bus_guard) => {
+                drop(admission);
+                return Ok(Some((handle, bus_guard)));
+            }
+            LiveLookup::Ending(mut changes) => {
+                drop(admission);
+                self.wait_for_ending(alias, &mut changes, deadline).await?;
+                return Ok(None);
+            }
+            LiveLookup::Stale(ids) => {
+                let mut registry = self.instance_registry.write().await;
+                for id in ids {
+                    registry.unregister(&id);
+                }
+                drop(registry);
+                drop(admission);
+                return Ok(None);
+            }
+            LiveLookup::Absent => {}
         }
 
-        if self.supervised_declarations.contains(&agent_name) {
-            return Err(AgentLifecycleError::Supervised(agent_name));
+        if self.supervised_declarations.contains(agent_name) {
+            return Err(AgentLifecycleError::Supervised(agent_name.to_string()));
         }
 
         // Enforce max_agents (mirrors SystemRuntime::spawn_unsupervised).
@@ -303,27 +398,21 @@ impl AgentLifecycle {
                 let has_shared_state = declaration_has_shared_state(storage, &blueprint.decl)
                     .map_err(AgentLifecycleError::Storage)?;
                 if has_shared_state {
-                    match LiveStateClaim::acquire(storage.clone(), &agent_name) {
+                    match LiveStateClaim::acquire(storage.clone(), agent_name) {
                         Some(claim) => Some(claim),
                         None => {
-                            let existing = {
-                                let reg = self.instance_registry.read().await;
-                                reg.find_by_name(&agent_name).into_iter().next()
-                            };
-                            if let Some(info) = existing {
-                                return Ok(AgentHandle {
-                                    alias: alias.to_string(),
-                                    agent_name,
-                                    instance_id: info.instance_id,
-                                    memory_keys_restored: Vec::new(),
-                                    was_already_live: true,
-                                });
+                            if matches!(
+                                self.inspect_live(alias, agent_name).await,
+                                LiveLookup::Absent
+                            ) {
+                                return Err(AgentLifecycleError::Storage(
+                                    RuntimeError::DuplicateAgentState {
+                                        agent: agent_name.to_string(),
+                                    },
+                                ));
                             }
-                            return Err(AgentLifecycleError::Storage(
-                                RuntimeError::DuplicateAgentState {
-                                    agent: agent_name.clone(),
-                                },
-                            ));
+                            drop(admission);
+                            return Ok(None);
                         }
                     }
                 } else {
@@ -335,7 +424,7 @@ impl AgentLifecycle {
 
         // Peek at persisted memory so we can report which keys were actually
         // restored (intersection of stored JSON keys with declared fields).
-        let memory_keys_restored = self.peek_restored_keys(&agent_name, &blueprint.decl.memory);
+        let memory_keys_restored = self.peek_restored_keys(agent_name, &blueprint.decl.memory);
 
         // Build AgentProcess (restores memory + state machine internally).
         let mut process = AgentProcess::new(
@@ -363,6 +452,7 @@ impl AgentLifecycle {
         }
 
         let instance_id = process.identity().instance_id;
+        let process_state = process.process_state();
         process = process.with_identity_token();
         if let Some(owner) = self.run_owner.clone() {
             process = process.with_run_owner(owner);
@@ -379,13 +469,13 @@ impl AgentLifecycle {
         // blocking, so concurrent admissions cannot livelock re-trying.
         // The admission mutex serialises this loop (#650).
         let (mut registry, mut bus_guard) = loop {
-            let registry = self.instance_registry.write().await;
-            if let Ok(bus_guard) = self.event_bus.try_write() {
+            let registry = self.instance_registry.clone().write_owned().await;
+            if let Ok(bus_guard) = self.event_bus.clone().try_write_owned() {
                 break (registry, bus_guard);
             }
             drop(registry);
-            let bus_guard = self.event_bus.write().await;
-            if let Ok(registry) = self.instance_registry.try_write() {
+            let bus_guard = self.event_bus.clone().write_owned().await;
+            if let Ok(registry) = self.instance_registry.clone().try_write_owned() {
                 break (registry, bus_guard);
             }
             drop(bus_guard);
@@ -395,19 +485,26 @@ impl AgentLifecycle {
         }
         // Another path (a warded spawn or a stateless declaration without a
         // claim) can still register between the claim and this guard; reuse
-        // that live instance without subscribing or registering this process.
-        if let Some(info) = registry.find_by_name(&agent_name).into_iter().next() {
-            return Ok(AgentHandle {
-                alias: alias.to_string(),
-                agent_name,
-                instance_id: info.instance_id,
-                memory_keys_restored: Vec::new(),
-                was_already_live: true,
-            });
+        // a live instance, or let the next loop iteration wait for an ending
+        // one or drop stale entries.
+        match scan_instances(&registry, &bus_guard, agent_name) {
+            InstanceScan::Absent => {}
+            InstanceScan::Live(_) | InstanceScan::Ending | InstanceScan::Stale(_) => {
+                drop(bus_guard);
+                drop(registry);
+                drop(admission);
+                return Ok(None);
+            }
         }
 
         process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
-        registry.register_with_id_with_context(instance_id, &agent_name, Some(alias), context_ref);
+        registry.register_with_id_with_context_and_state(
+            instance_id,
+            agent_name,
+            Some(alias),
+            context_ref,
+            process_state,
+        );
         drop(admission);
 
         if let Some(owner) = self.run_owner.clone() {
@@ -450,15 +547,18 @@ impl AgentLifecycle {
                 }
             };
             registry.track_detached(handle);
-            drop(bus_guard);
+            let bus_guard = bus_guard.downgrade();
             drop(registry);
-            return Ok(AgentHandle {
-                alias: alias.to_string(),
-                agent_name,
-                instance_id,
-                memory_keys_restored,
-                was_already_live: false,
-            });
+            return Ok(Some((
+                AgentHandle {
+                    alias: alias.to_string(),
+                    agent_name: agent_name.to_string(),
+                    instance_id,
+                    memory_keys_restored,
+                    was_already_live: false,
+                },
+                bus_guard,
+            )));
         }
 
         // Spawn-to-registry handoff (#624 decisions 5, 6, 7, 8): hold the
@@ -483,15 +583,92 @@ impl AgentLifecycle {
             result
         });
         registry.track_detached(handle);
+        let bus_guard = bus_guard.downgrade();
         drop(registry);
+        Ok(Some((
+            AgentHandle {
+                alias: alias.to_string(),
+                agent_name: agent_name.to_string(),
+                instance_id,
+                memory_keys_restored,
+                was_already_live: false,
+            },
+            bus_guard,
+        )))
+    }
 
-        Ok(AgentHandle {
-            alias: alias.to_string(),
-            agent_name,
-            instance_id,
-            memory_keys_restored,
-            was_already_live: false,
-        })
+    async fn acquire_read_pair(
+        &self,
+    ) -> (
+        OwnedRwLockReadGuard<InstanceRegistry>,
+        OwnedRwLockReadGuard<EventBus>,
+    ) {
+        loop {
+            let registry = self.instance_registry.clone().read_owned().await;
+            if let Ok(bus_guard) = self.event_bus.clone().try_read_owned() {
+                return (registry, bus_guard);
+            }
+            drop(registry);
+            let bus_guard = self.event_bus.clone().read_owned().await;
+            if let Ok(registry) = self.instance_registry.clone().try_read_owned() {
+                return (registry, bus_guard);
+            }
+            drop(bus_guard);
+        }
+    }
+
+    async fn inspect_live(&self, alias: &str, agent_name: &str) -> LiveLookup {
+        let (registry, bus_guard) = self.acquire_read_pair().await;
+        let changes = registry.subscribe_changes();
+        match scan_instances(&registry, &bus_guard, agent_name) {
+            InstanceScan::Live(info) => LiveLookup::Live(
+                AgentHandle {
+                    alias: alias.to_string(),
+                    agent_name: agent_name.to_string(),
+                    instance_id: info.instance_id,
+                    memory_keys_restored: Vec::new(),
+                    was_already_live: true,
+                },
+                bus_guard,
+            ),
+            InstanceScan::Ending => {
+                drop(bus_guard);
+                LiveLookup::Ending(changes)
+            }
+            InstanceScan::Stale(ids) => {
+                drop(bus_guard);
+                LiveLookup::Stale(ids)
+            }
+            InstanceScan::Absent => {
+                drop(bus_guard);
+                LiveLookup::Absent
+            }
+        }
+    }
+
+    async fn wait_for_ending(
+        &self,
+        alias: &str,
+        changes: &mut watch::Receiver<u64>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), AgentLifecycleError> {
+        let now = tokio::time::Instant::now();
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(WAKE_ENDING_POLL);
+        if matches!(
+            tokio::time::timeout(wait, changes.changed()).await,
+            Ok(Err(_))
+        ) {
+            // A closed watch returns at once; wait out the poll interval
+            // instead of spinning until the deadline.
+            tokio::time::sleep(wait).await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            Err(AgentLifecycleError::EndingTimeout(alias.to_string()))
+        } else {
+            Ok(())
+        }
     }
 
     /// Intersect the JSON keys stored at `agent:{name}:memory` with the

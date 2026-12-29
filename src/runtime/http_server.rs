@@ -1284,7 +1284,7 @@ fn api_endpoint_name(endpoint_name: &str) -> String {
 /// 3. Look up the registered HMAC secret → `404` if absent.
 /// 4. Verify `X-Hub-Signature-256` against the raw body → `401` on mismatch.
 /// 5. Resolve the declared webhook block in the driver → `404` if absent.
-/// 6. For `mode: wake`, await `AgentLifecycle::rehydrate_or_spawn(agent)`
+/// 6. For `mode: wake`, await `AgentLifecycle::rehydrate_or_spawn_for_publish(agent)`
 ///    *before* publishing so the rehydrated specialist is subscribed.
 /// 7. Publish the declared event on the bus with body-derived fields.
 /// 8. Return `202 Accepted`.
@@ -1409,14 +1409,29 @@ async fn handle_wake_webhook(
     // 6. If `mode: wake`, rehydrate the target agent before publishing so the
     // rehydrated specialist is subscribed when the event fans out.
     let mut rehydrated = false;
+    let mut wake_guard = None;
     if matches!(registration.mode, crate::ast::ScheduleMode::Wake) {
         if let Some(ref lc) = state.agent_lifecycle {
-            match lc.rehydrate_or_spawn(&registration.agent).await {
-                Ok(handle) => {
+            match lc.rehydrate_or_spawn_for_publish(&registration.agent).await {
+                Ok((handle, guard)) => {
                     rehydrated = !handle.was_already_live;
+                    wake_guard = Some(guard);
                 }
                 Err(crate::runtime::agent_lifecycle::AgentLifecycleError::Terminated(_)) => {
                     return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
+                }
+                Err(e @ crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(_)) => {
+                    let message = e.to_string();
+                    emit_wake_event(
+                        &state,
+                        "webhook_rehydrate_failed",
+                        serde_json::json!({
+                            "agent": agent_name,
+                            "trigger": trigger_name,
+                            "reason": format!("{e:?}"),
+                        }),
+                    );
+                    return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
                 }
                 Err(e) => {
                     emit_wake_event(
@@ -1474,8 +1489,12 @@ async fn handle_wake_webhook(
         fields,
     };
 
+    let mut delivered = 0usize;
     if let Some(ref bus) = state.event_bus {
-        let guard = bus.read().await;
+        let guard = match wake_guard {
+            Some(guard) => guard,
+            None => bus.clone().read_owned().await,
+        };
         if let Some(err) = guard.overflow_error() {
             return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
         }
@@ -1491,12 +1510,30 @@ async fn handle_wake_webhook(
         if let Some(err) = outcome.overflow {
             return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
         }
+        delivered = outcome.delivered;
     } else if state
         .agent_lifecycle
         .as_ref()
         .is_some_and(|lc| lc.is_terminated())
     {
         return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
+    }
+
+    if matches!(registration.mode, crate::ast::ScheduleMode::Wake) && delivered == 0 {
+        let message = format!(
+            "wake for '{agent_name}' delivered no events: event '{}' reached no subscriber",
+            registration.emit_event
+        );
+        emit_wake_event(
+            &state,
+            "webhook_rehydrate_failed",
+            serde_json::json!({
+                "agent": agent_name,
+                "trigger": trigger_name,
+                "reason": message,
+            }),
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
     }
 
     // 8. Trace the successful receipt.
