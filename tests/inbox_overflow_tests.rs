@@ -329,7 +329,7 @@ agent worker
   on start
     exec "sleep 1"
   on Kick(n: Number)
-    say undefined_after_restart
+    say 1 / 0
   on Burst(n: Number)
     say "burst {n}"
     if n == 2
