@@ -421,6 +421,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Session stops are ordered against completion, during start or resume (#763): first
+  stop wins; own timeout or own budget fails its `session` expression with that error
+  and no `on complete` (before: empty result and `on complete`); a final cost at the
+  run budget or over the own budget ends `failed` with the budget error; `try ... or`
+  catches own timeout/own budget, not the run budget; a valid result delivered and
+  verified during grace ends `done`; kill failures stay live; failed attaches fail.
 - Fatal state errors (`Storage`, `DuplicateAgentState`) now end the run in the
   remaining #615 paths: a warden signal race joins with the error and takes the
   terminal stop, warden startup and restart reject damaged state before
