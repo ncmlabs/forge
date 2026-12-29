@@ -58,7 +58,7 @@ struct State {
 fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
     let mut state = State::default();
     for stmt in stmts {
-        check_stmt(stmt, &mut state, file, diagnostics);
+        let _ = check_stmt(stmt, &mut state, file, diagnostics);
     }
 }
 
@@ -67,7 +67,7 @@ fn check_stmt(
     state: &mut State,
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+) -> bool {
     match &stmt.node {
         Stmt::Bind(name, expr) => {
             if expr_is_oracle(expr) {
@@ -96,6 +96,7 @@ fn check_stmt(
                 state.tainted.remove(&name.node);
                 state.command_bound.remove(&name.node);
             }
+            false
         }
         Stmt::Give(expr, _metas) => {
             // Inline oracle in give: always an error
@@ -104,10 +105,12 @@ fn check_stmt(
             } else if let Some(name) = expr_tainted_name(expr, &state.tainted) {
                 emit_unhandled_error(&name, expr, file, diagnostics);
             }
+            true
         }
         Stmt::Say(_) | Stmt::ExprStmt(_) => {
             // say/expr of tainted value is fine — it's give that
             // promotes uncertain<T> to T.
+            false
         }
         Stmt::When(when) => {
             // When dispatches on a confidence predicate — clear taint
@@ -121,21 +124,23 @@ fn check_stmt(
             let mut continuations = Vec::new();
             for clause in &when.clauses {
                 let mut branch = base.clone();
-                check_stmt(&clause.node.body, &mut branch, file, diagnostics);
-                if !always_leaves_stmt(&clause.node.body) {
+                if !check_stmt(&clause.node.body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             }
             if let Some(else_clause) = &when.else_body {
                 let mut branch = base.clone();
-                check_stmt(&else_clause.node.body, &mut branch, file, diagnostics);
-                if !always_leaves_stmt(&else_clause.node.body) {
+                if !check_stmt(&else_clause.node.body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             } else {
                 continuations.push(base);
             }
+            if continuations.is_empty() {
+                return true;
+            }
             *state = join_states(&continuations);
+            false
         }
         Stmt::Match(m) => {
             // Match on a tainted subject dispatches the uncertainty, and
@@ -159,15 +164,18 @@ fn check_stmt(
                     covered = true;
                 }
                 let mut branch = base.clone();
-                check_stmt(&arm.node.body, &mut branch, file, diagnostics);
-                if !always_leaves_stmt(&arm.node.body) {
+                if !check_stmt(&arm.node.body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             }
             if !covered {
                 continuations.push(base);
             }
+            if continuations.is_empty() {
+                return true;
+            }
             *state = join_states(&continuations);
+            false
         }
         Stmt::IfElse(ie) => {
             // #484: `if x.success` / `if x.exit_code != 0` on a command result
@@ -192,39 +200,41 @@ fn check_stmt(
             }
             let mut continuations = Vec::new();
             let mut branch = base.clone();
-            check_body(&ie.then_body, &mut branch, file, diagnostics);
-            if !always_leaves_stmts(&ie.then_body) {
+            if !check_body(&ie.then_body, &mut branch, file, diagnostics) {
                 continuations.push(branch);
             }
             for (_cond, body) in &ie.else_ifs {
                 let mut branch = base.clone();
-                check_body(body, &mut branch, file, diagnostics);
-                if !always_leaves_stmts(body) {
+                if !check_body(body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             }
             if let Some(body) = &ie.else_body {
                 let mut branch = base.clone();
-                check_body(body, &mut branch, file, diagnostics);
-                if !always_leaves_stmts(body) {
+                if !check_body(body, &mut branch, file, diagnostics) {
                     continuations.push(branch);
                 }
             } else {
                 continuations.push(base);
             }
+            if continuations.is_empty() {
+                return true;
+            }
             *state = join_states(&continuations);
+            false
         }
         Stmt::For(f) => {
             let mut body = state.clone();
-            check_body(&f.body, &mut body, file, diagnostics);
+            let leaves = check_body(&f.body, &mut body, file, diagnostics);
             let mut continuations = vec![state.clone()];
-            if !always_leaves_stmts(&f.body) {
+            if !leaves {
                 continuations.push(body);
             }
             *state = join_states(&continuations);
+            false
         }
         // Other statements don't interact with taint tracking
-        _ => {}
+        _ => false,
     }
 }
 
@@ -251,28 +261,22 @@ fn check_body(
     state: &mut State,
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+) -> bool {
+    let mut leaves = false;
     for stmt in stmts {
-        check_stmt(stmt, state, file, diagnostics);
+        if check_stmt(stmt, state, file, diagnostics) {
+            leaves = true;
+        }
     }
-}
-
-fn always_leaves_stmts(stmts: &[Spanned<Stmt>]) -> bool {
-    stmts
-        .last()
-        .is_some_and(|stmt| matches!(&stmt.node, Stmt::Give(..)))
-}
-
-fn always_leaves_stmt(stmt: &Spanned<Stmt>) -> bool {
-    matches!(&stmt.node, Stmt::Give(..))
+    leaves
 }
 
 /// Join branch continuations: a name is tainted if tainted in any state
 /// (keeping any one origin), and command-bound only if bound in every state.
 fn join_states(states: &[State]) -> State {
-    let Some(first) = states.first() else {
-        return State::default();
-    };
+    let (first, rest) = states
+        .split_first()
+        .expect("join_states requires at least one state");
     let mut tainted = HashMap::new();
     for state in states {
         for (name, origin) in &state.tainted {
@@ -280,7 +284,7 @@ fn join_states(states: &[State]) -> State {
         }
     }
     let mut command_bound = first.command_bound.clone();
-    for state in &states[1..] {
+    for state in rest {
         command_bound.retain(|name| state.command_bound.contains(name));
     }
     State {
@@ -1000,5 +1004,107 @@ task t
 "#,
         );
         assert_eq!(msgs.len(), 1, "alias must not carry command gate: {msgs:?}");
+    }
+
+    #[test]
+    fn nested_if_that_always_gives_preserves_command_bound() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  needs a: Bool, b: Bool
+  gives Text
+  do
+    r = command ["true"]
+    if a
+      if b
+        give "one"
+      else
+        give "two"
+    if r.success
+      give r.stdout
+    else
+      give "failed"
+
+fn main
+  say t(false, false)
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "nested all-give if must not drop command_bound: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn nested_when_and_match_that_always_give_preserve_command_bound() {
+        let when_msgs = uncertain_errors(
+            r#"
+task t
+  needs a: Bool
+  gives Text
+  do
+    r = command ["true"]
+    w = reason "x"
+    if a
+      when w.sure -> give "one"
+      else -> give "two"
+    if r.success
+      give r.stdout
+    else
+      give "failed"
+"#,
+        );
+        assert!(
+            when_msgs.is_empty(),
+            "nested all-give when must not drop command_bound: {when_msgs:?}"
+        );
+
+        let match_msgs = uncertain_errors(
+            r#"
+task t
+  needs a: Bool
+  gives Text
+  do
+    r = command ["true"]
+    if a
+      match r.exit_code
+        _ -> give "one"
+    if r.success
+      give r.stdout
+    else
+      give "failed"
+"#,
+        );
+        assert!(
+            match_msgs.is_empty(),
+            "nested all-give match must not drop command_bound: {match_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn inner_if_without_else_still_continues_after_a_give_body() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  needs a: Bool, b: Bool
+  gives Text
+  do
+    src = reason "x"
+    if a
+      if b
+        give "early"
+      out = src
+    give out
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "outer body must still taint out after inner non-leaving if: {msgs:?}"
+        );
+        assert!(
+            msgs[0].contains("`out`"),
+            "expected E020 on out, got: {msgs:?}"
+        );
     }
 }
