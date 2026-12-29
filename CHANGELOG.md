@@ -417,6 +417,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Session stops are ordered against completion, including stops accepted during
+  start or resume (#763): the first stop wins; timeout or budget ends `Cancelled`
+  with its error and no output, a grace-period result under cancel ends `Done`,
+  kill failures stay live for retry, and attach save failures kill and fail.
 - A session adapter's process is owned by one task: a forced stop reaches the
   agent even after it closes stdout and stderr, and a signal-ended process fails
   with its signal number; stdout and stderr are read concurrently with a bounded
