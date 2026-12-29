@@ -464,6 +464,7 @@ impl AgentLifecycle {
             }
 
             let instance_id = process.identity().instance_id;
+            let stopping_flag = process.stopping_flag();
             process = process.with_identity_token();
             if let Some(owner) = self.run_owner.clone() {
                 process = process.with_run_owner(owner);
@@ -510,11 +511,12 @@ impl AgentLifecycle {
             }
 
             process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
-            registry.register_with_id_with_context(
+            registry.register_with_id_with_context_and_stopping(
                 instance_id,
                 &agent_name,
                 Some(alias),
                 context_ref,
+                stopping_flag,
             );
             drop(admission);
 

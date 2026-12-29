@@ -3,6 +3,7 @@
 // state machines, timers, events, and requires guards.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -452,9 +453,9 @@ pub struct AgentProcess {
     context: Arc<Mutex<AgentContext>>,
     executor: TaskExecutor,
     event_bus: Option<SharedEventBus>,
-    /// Registry holding this process's instance entry, used to mark it
-    /// `Stopping` before the inbox closes on shutdown (#768).
-    instance_registry: Option<crate::runtime::instance_registry::SharedInstanceRegistry>,
+    /// Shared with this process's registry entry: set before the inbox closes
+    /// on shutdown so the registry reports `Stopping` (#768).
+    stopping: Arc<AtomicBool>,
     /// Identity this process owns from construction (#677).
     identity: AgentIdentity,
     /// Subscribe on the bus under the identity's instance id, so stopping one
@@ -704,7 +705,6 @@ impl AgentProcess {
         let cmd_mgr = Arc::new(Mutex::new(
             crate::runtime::command_manager::CommandManager::new(),
         ));
-        let process_registry = instance_registry.clone();
         let mut executor = TaskExecutor::new(program, registry, tracer)
             .with_identity(identity.clone())
             .with_agent_context(context.clone())
@@ -733,7 +733,7 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
-            instance_registry: process_registry,
+            stopping: Arc::new(AtomicBool::new(false)),
             identity,
             bus_token: false,
             event_inbox: None,
@@ -774,6 +774,12 @@ impl AgentProcess {
     /// The identity this process owns from construction (#677).
     pub fn identity(&self) -> &AgentIdentity {
         &self.identity
+    }
+
+    /// The flag its registry entry shares; it is set before `shutdown` closes
+    /// the inbox (#768).
+    pub fn stopping_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopping)
     }
 
     /// Tag a signal this process sends about itself with its own instance, so
@@ -1657,16 +1663,8 @@ impl AgentProcess {
     /// to publish pending emits and unsubscribe.
     async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
         // Mark the instance stopping first so wake admission never hands it a
-        // wake and waits for its registry entry to leave instead (#768). Mark
-        // without waiting: a contender holding the registry read guard must
-        // not stall this shutdown.
-        if let Some(registry) = self.instance_registry.clone() {
-            if let Ok(registry_guard) = registry.try_read() {
-                registry_guard.mark_stopping(&self.identity.instance_id);
-            } else if let Ok(registry_guard) = registry.try_write() {
-                registry_guard.mark_stopping(&self.identity.instance_id);
-            }
-        }
+        // wake and waits for its registry entry to leave instead (#768).
+        self.stopping.store(true, Ordering::SeqCst);
         self.drain_event_sink().await?;
         // Close the inbox while holding the bus write guard, then prune: no
         // publish can slip between the close and the prune (#768).

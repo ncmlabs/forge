@@ -2567,6 +2567,7 @@ impl TaskExecutor {
                     // is admitted under the id the run owner and the bus both
                     // know (#639).
                     let instance_id = child_process.identity().instance_id;
+                    let stopping_flag = child_process.stopping_flag();
                     child_process = child_process.with_identity_token();
                     if let Some(ref owner) = owner {
                         child_process = child_process.with_run_owner(owner.clone());
@@ -2673,11 +2674,12 @@ impl TaskExecutor {
                         }
                         // e. Register and claim the child for the run.
                         if let Some(ref mut reg) = reg {
-                            reg.register_with_id_with_worktree(
+                            reg.register_with_id_with_worktree_and_stopping(
                                 instance_id,
                                 template_name,
                                 alias,
                                 isolate_branch.clone(),
+                                stopping_flag.clone(),
                             );
                         }
                         if !owner.own_instance(instance_id) {
@@ -2754,11 +2756,12 @@ impl TaskExecutor {
                                 None => None,
                             };
                             let registered_id = registry.as_mut().map(|registry| {
-                                registry.register_with_id_with_worktree(
+                                registry.register_with_id_with_worktree_and_stopping(
                                     instance_id,
                                     template_name,
                                     alias,
                                     isolate_branch.clone(),
+                                    stopping_flag.clone(),
                                 )
                             });
                             let handle = tokio::spawn(async move {
@@ -2771,12 +2774,16 @@ impl TaskExecutor {
                             registered_id
                         } else {
                             let registered_id = if let Some(ref ir) = self.instance_registry {
-                                let id = ir.write().await.register_with_id_with_worktree(
-                                    instance_id,
-                                    template_name,
-                                    alias,
-                                    isolate_branch.clone(),
-                                );
+                                let id = ir
+                                    .write()
+                                    .await
+                                    .register_with_id_with_worktree_and_stopping(
+                                        instance_id,
+                                        template_name,
+                                        alias,
+                                        isolate_branch.clone(),
+                                        stopping_flag.clone(),
+                                    );
                                 Some(id)
                             } else {
                                 None

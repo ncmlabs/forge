@@ -2,6 +2,7 @@
 // Ordering uses held guards, gated handlers and paused time; no sleeps.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -99,6 +100,7 @@ struct GatedMock {
     inner: MockProvider,
     gate: Arc<Notify>,
     entered: mpsc::UnboundedSender<String>,
+    fail_after_gate: bool,
 }
 
 #[async_trait]
@@ -116,12 +118,20 @@ impl LLMProvider for GatedMock {
         let _ = self.entered.send(prompt.clone());
         if prompt.contains("gate") {
             self.gate.notified().await;
+            if self.fail_after_gate {
+                return Err(ProviderError::Unavailable {
+                    provider: "mock".to_string(),
+                    reason: "gated failure".to_string(),
+                });
+            }
         }
         self.inner.complete(req).await
     }
 }
 
-fn gated_providers() -> (
+fn gated_providers_with_failure(
+    fail_after_gate: bool,
+) -> (
     Arc<ProviderRegistry>,
     mpsc::UnboundedReceiver<String>,
     Arc<Notify>,
@@ -135,9 +145,18 @@ fn gated_providers() -> (
             inner: MockProvider::new("mock"),
             gate: gate.clone(),
             entered: entered_tx,
+            fail_after_gate,
         }),
     );
     (Arc::new(registry), entered_rx, gate)
+}
+
+fn gated_providers() -> (
+    Arc<ProviderRegistry>,
+    mpsc::UnboundedReceiver<String>,
+    Arc<Notify>,
+) {
+    gated_providers_with_failure(false)
 }
 
 struct PanicProvider;
@@ -277,18 +296,47 @@ agent worker
     say "handled:{memory.note}"
 "#;
 
+#[allow(clippy::too_many_arguments)]
 async fn begin_gated_teardown(
-    lifecycle: &Arc<AgentLifecycle>,
+    program: &Program,
+    providers: Arc<ProviderRegistry>,
+    tracer: &Tracer,
     bus: &SharedEventBus,
     registry: &SharedInstanceRegistry,
+    storage: Option<SharedStorage>,
     entered: &mut mpsc::UnboundedReceiver<String>,
-    _gate: Arc<Notify>,
 ) -> Uuid {
-    let old = lifecycle
-        .rehydrate_or_spawn("worker")
+    let mut process = AgentProcess::new(
+        agent_decl(program, "worker"),
+        None,
+        providers,
+        Some(tracer.clone()),
+        program.clone(),
+        storage,
+        Some(registry.clone()),
+        None,
+    )
+    .with_identity_token();
+    let old_id = process.identity().instance_id;
+    let context = process.context().clone();
+    let stopping = process.stopping_flag();
+    process = process.with_event_bus(bus.clone()).await;
+    registry
+        .write()
         .await
-        .expect("old instance");
-    assert!(!old.was_already_live);
+        .register_with_id_with_context_and_stopping(
+            old_id,
+            "worker",
+            Some("worker"),
+            context,
+            stopping.clone(),
+        );
+    let cleanup_registry = registry.clone();
+    tokio::spawn(async move {
+        let result = process.run().await;
+        cleanup_registry.write().await.unregister(&old_id);
+        result
+    });
     assert_eq!(bus.read().await.publish(&payload("Stop")), 1);
     let prompt = tokio::time::timeout(StdDuration::from_secs(5), entered.recv())
         .await
@@ -296,10 +344,10 @@ async fn begin_gated_teardown(
         .expect("provider channel closed");
     assert!(prompt.contains("gate"), "unexpected prompt: {prompt}");
     // The handler has written the new state and is gated before `retire`.
-    // Mark the instance stopping as shutdown admission would, while keeping
-    // it in the registry until the handler resumes and retires.
-    registry.write().await.mark_stopping(&old.instance_id);
-    old.instance_id
+    // Mark the instance stopping through its shared flag as shutdown admission
+    // would, while keeping it in the registry until the handler retires.
+    stopping.store(true, Ordering::SeqCst);
+    old_id
 }
 
 fn teardown_lifecycle(
@@ -421,7 +469,14 @@ async fn scheduled_wake_during_teardown_uses_new_instance_with_last_state() {
     let registry: SharedInstanceRegistry =
         Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let (providers, mut entered, gate) = gated_providers();
-    let lifecycle = teardown_lifecycle(&program, providers, &tracer, &bus, &registry, &storage);
+    let lifecycle = teardown_lifecycle(
+        &program,
+        providers.clone(),
+        &tracer,
+        &bus,
+        &registry,
+        &storage,
+    );
 
     let schedule = schedule_every("check", "Wake");
     let regs = vec![ScheduleRegistration {
@@ -444,8 +499,16 @@ async fn scheduled_wake_during_teardown_uses_new_instance_with_last_state() {
     service.reconcile().unwrap();
     clock.set(30_000);
 
-    let old_id =
-        begin_gated_teardown(&lifecycle, &bus, &registry, &mut entered, gate.clone()).await;
+    let old_id = begin_gated_teardown(
+        &program,
+        providers,
+        &tracer,
+        &bus,
+        &registry,
+        Some(storage.clone()),
+        &mut entered,
+    )
+    .await;
 
     let fire = tokio::spawn({
         let service = service.clone();
@@ -495,11 +558,26 @@ async fn webhook_wake_during_teardown_uses_new_instance_with_last_state() {
     let registry: SharedInstanceRegistry =
         Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let (providers, mut entered, gate) = gated_providers();
-    let (lifecycle, addr, mut webhook_entered) =
-        webhook_server(&program, providers, &tracer, &bus, &registry, &storage).await;
+    let (_lifecycle, addr, mut webhook_entered) = webhook_server(
+        &program,
+        providers.clone(),
+        &tracer,
+        &bus,
+        &registry,
+        &storage,
+    )
+    .await;
 
-    let old_id =
-        begin_gated_teardown(&lifecycle, &bus, &registry, &mut entered, gate.clone()).await;
+    let old_id = begin_gated_teardown(
+        &program,
+        providers,
+        &tracer,
+        &bus,
+        &registry,
+        Some(storage.clone()),
+        &mut entered,
+    )
+    .await;
 
     let request = tokio::spawn(async move { post_webhook(addr).await });
     tokio::time::timeout(StdDuration::from_secs(5), webhook_entered.recv())
@@ -589,14 +667,22 @@ async fn correlated_emit_during_teardown_uses_new_instance_with_last_state() {
             emit: None,
         }],
     );
-    let executor = TaskExecutor::new(program.clone(), providers, Some(tracer.clone()))
+    let executor = TaskExecutor::new(program.clone(), providers.clone(), Some(tracer.clone()))
         .with_stdout_echo(false)
         .with_event_bus(bus.clone())
         .with_storage(storage.clone())
         .with_correlation(driver, lifecycle.clone());
 
-    let old_id =
-        begin_gated_teardown(&lifecycle, &bus, &registry, &mut entered, gate.clone()).await;
+    let old_id = begin_gated_teardown(
+        &program,
+        providers,
+        &tracer,
+        &bus,
+        &registry,
+        Some(storage.clone()),
+        &mut entered,
+    )
+    .await;
 
     let run = tokio::spawn(async move { executor.run().await });
     yield_until("correlation_hit traced", || async {
@@ -625,6 +711,105 @@ async fn correlated_emit_during_teardown_uses_new_instance_with_last_state() {
     let live = registry.read().await.find_by_name("worker");
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].instance_id, old_id);
+    abort_detached(&registry).await;
+}
+
+// ── Wake after shutdown under registry contention ───────────────────────────
+
+const CONTENTION_SRC: &str = r#"use
+  llm.reason
+
+event Stop
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  subscribe Stop
+  subscribe Wake
+  on Stop(n: Number)
+    memory.note = "new"
+    result = reason "gate"
+    say result
+  on Wake(n: Number)
+    say "handled:{memory.note}"
+"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn wake_after_stopping_shutdown_under_registry_contention_uses_new_instance() {
+    let program = parse_program(CONTENTION_SRC);
+    let (_dir, storage) = temp_storage();
+    seed_valid_note_memory(&storage, "worker", "old");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let (providers, mut entered, gate) = gated_providers_with_failure(true);
+    let lifecycle = teardown_lifecycle(&program, providers, &tracer, &bus, &registry, &storage);
+
+    let old = lifecycle
+        .rehydrate_or_spawn("worker")
+        .await
+        .expect("old instance");
+    assert!(!old.was_already_live);
+    let foreign = registry.write().await.register("foreign", None);
+    assert_eq!(bus.read().await.publish(&payload("Stop")), 1);
+    let prompt = tokio::time::timeout(StdDuration::from_secs(5), entered.recv())
+        .await
+        .expect("provider entry timed out")
+        .expect("provider channel closed");
+    assert!(prompt.contains("gate"));
+
+    let hold = registry.read().await;
+    let writer = tokio::spawn({
+        let registry = registry.clone();
+        async move {
+            let mut reg = registry.write().await;
+            reg.unregister(&foreign);
+        }
+    });
+    tokio::task::yield_now().await;
+
+    let wake = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move {
+            let (handle, guard) = lifecycle.rehydrate_or_spawn_for_publish("worker").await?;
+            let delivered = guard.publish(&payload("Wake"));
+            drop(guard);
+            Ok::<_, AgentLifecycleError>((handle, delivered))
+        }
+    });
+    tokio::task::yield_now().await;
+
+    gate.notify_one();
+    yield_until("old agent shutdown traced", || async {
+        tracer
+            .captured_log()
+            .iter()
+            .any(|(name, value)| name == "AgentShutdown" && value["agent"] == "worker")
+    })
+    .await;
+
+    drop(hold);
+    let (handle, delivered) = tokio::time::timeout(StdDuration::from_secs(5), wake)
+        .await
+        .expect("wake finishes after the registry is released")
+        .expect("wake join")
+        .expect("wake succeeds");
+    assert_ne!(
+        handle.instance_id, old.instance_id,
+        "wake must use a new instance after the old one stopped"
+    );
+    assert_eq!(delivered, 1);
+    yield_until("new instance handles wake", || async {
+        say_texts(&tracer).iter().any(|t| t == "handled:new")
+    })
+    .await;
+    assert_eq!(say_texts(&tracer), vec!["handled:new".to_string()]);
+    writer.await.expect("writer join");
     abort_detached(&registry).await;
 }
 
@@ -746,9 +931,13 @@ fn main
 
 fn stopped_dummy(registry: &SharedInstanceRegistry) -> Uuid {
     let mut guard = registry.try_write().expect("registry free");
-    let id = guard.register("worker", Some("worker"));
-    guard.mark_stopping(&id);
-    id
+    guard.register_with_id_with_worktree_and_stopping(
+        Uuid::new_v4(),
+        "worker",
+        Some("worker"),
+        None,
+        Arc::new(AtomicBool::new(true)),
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -994,7 +1183,7 @@ async fn two_wakes_during_teardown_keep_one_new_instance_and_handle_each_event_o
     let lifecycle = Arc::new(AgentLifecycle::new(
         Arc::new(HashMap::from([(
             "worker".to_string(),
-            blueprint_from(&program, "worker", providers, &tracer),
+            blueprint_from(&program, "worker", providers.clone(), &tracer),
         )])),
         registry.clone(),
         bus.clone(),
@@ -1002,8 +1191,16 @@ async fn two_wakes_during_teardown_keep_one_new_instance_and_handle_each_event_o
         None,
     ));
 
-    let old_id =
-        begin_gated_teardown(&lifecycle, &bus, &registry, &mut entered, gate.clone()).await;
+    let old_id = begin_gated_teardown(
+        &program,
+        providers,
+        &tracer,
+        &bus,
+        &registry,
+        None,
+        &mut entered,
+    )
+    .await;
 
     let wake_a = tokio::spawn({
         let lifecycle = lifecycle.clone();
@@ -1177,11 +1374,18 @@ async fn wake_after_panicked_agent_task_replaces_stale_instance_without_waiting_
     .with_identity_token();
     let old_id = process.identity().instance_id;
     let context = process.context().clone();
+    let stopping_flag = process.stopping_flag();
     process = process.with_event_bus(bus.clone()).await;
     registry
         .write()
         .await
-        .register_with_id_with_context(old_id, "worker", Some("worker"), context);
+        .register_with_id_with_context_and_stopping(
+            old_id,
+            "worker",
+            Some("worker"),
+            context,
+            stopping_flag,
+        );
 
     let task = tokio::spawn(async move { process.run().await });
     assert_eq!(bus.read().await.publish(&payload("Panic")), 1);

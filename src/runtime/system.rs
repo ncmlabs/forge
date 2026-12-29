@@ -596,6 +596,7 @@ impl SystemRuntime {
         // the registry write guard, then the bus write guard, then subscribe,
         // register, own and spawn with no suspension point after the guards.
         let instance_id = process.identity().instance_id;
+        let stopping_flag = process.stopping_flag();
         let owner = self.run_owner.clone();
         process = process.with_identity_token().with_run_owner(owner.clone());
         let context_ref = process.context().clone();
@@ -609,11 +610,12 @@ impl SystemRuntime {
             return Err(spawn_refused());
         }
         process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
-        registry.register_with_id_with_context(
+        registry.register_with_id_with_context_and_stopping(
             instance_id,
             &blueprint.decl.name.node,
             Some(alias),
             context_ref,
+            stopping_flag,
         );
         if !owner.own_instance(instance_id) {
             registry.unregister(&instance_id);

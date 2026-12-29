@@ -3,11 +3,10 @@
 // Principle VI (Self-Reference): agents need to discover and compose with other agents.
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-use std::sync::Mutex;
 
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -46,6 +45,9 @@ pub struct InstanceInfo {
     pub lifecycle_state: Option<String>,
     pub spawned_at: Instant,
     pub status: InstanceStatus,
+    /// Shared with the process that owns this entry; true once it begins
+    /// shutdown (#768).
+    pub(crate) stopping: Arc<AtomicBool>,
     /// Optional handle to the agent's runtime context (for deep introspection).
     pub context: Option<Arc<Mutex<AgentContext>>>,
     /// Worktree branch name for sandbox cleanup on unregister (issue #194).
@@ -123,9 +125,6 @@ pub struct InstanceRegistry {
     by_id: HashMap<Uuid, InstanceInfo>,
     by_name: HashMap<String, Vec<Uuid>>,
     by_alias: HashMap<String, Uuid>,
-    /// Instances that entered shutdown. Stored outside `by_id` so an ending
-    /// agent can mark itself without waiting for a registry write guard (#768).
-    stopping: Mutex<HashSet<Uuid>>,
     /// Version counter bumped on registry membership/status changes, so a
     /// waiter can observe an ending instance leaving without polling.
     changes: watch::Sender<u64>,
@@ -160,7 +159,6 @@ impl InstanceRegistry {
             by_id: HashMap::new(),
             by_name: HashMap::new(),
             by_alias: HashMap::new(),
-            stopping: Mutex::new(HashSet::new()),
             changes,
             detached: Vec::new(),
             detached_finished: Vec::new(),
@@ -310,7 +308,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         worktree_branch: Option<String>,
     ) -> Uuid {
-        self.register_full(None, agent_name, alias, None, worktree_branch)
+        self.register_full(None, agent_name, alias, None, worktree_branch, None)
     }
 
     /// Register an agent instance under a caller-supplied ID with a worktree branch.
@@ -321,7 +319,47 @@ impl InstanceRegistry {
         alias: Option<&str>,
         worktree_branch: Option<String>,
     ) -> Uuid {
-        self.register_full(Some(id), agent_name, alias, None, worktree_branch)
+        self.register_full(Some(id), agent_name, alias, None, worktree_branch, None)
+    }
+
+    /// Register an agent instance under a caller-supplied ID with a shared
+    /// context and the process-owned stopping flag (#768).
+    pub fn register_with_id_with_context_and_stopping(
+        &mut self,
+        id: Uuid,
+        agent_name: &str,
+        alias: Option<&str>,
+        context: Arc<Mutex<AgentContext>>,
+        stopping: Arc<AtomicBool>,
+    ) -> Uuid {
+        self.register_full(
+            Some(id),
+            agent_name,
+            alias,
+            Some(context),
+            None,
+            Some(stopping),
+        )
+    }
+
+    /// Register an agent instance under a caller-supplied ID with a worktree
+    /// branch and the process-owned stopping flag (#768).
+    pub fn register_with_id_with_worktree_and_stopping(
+        &mut self,
+        id: Uuid,
+        agent_name: &str,
+        alias: Option<&str>,
+        worktree_branch: Option<String>,
+        stopping: Arc<AtomicBool>,
+    ) -> Uuid {
+        self.register_full(
+            Some(id),
+            agent_name,
+            alias,
+            None,
+            worktree_branch,
+            Some(stopping),
+        )
     }
 
     fn register_inner(
@@ -331,7 +369,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
     ) -> Uuid {
-        self.register_full(id, agent_name, alias, context, None)
+        self.register_full(id, agent_name, alias, context, None, None)
     }
 
     fn register_full(
@@ -341,6 +379,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
         worktree_branch: Option<String>,
+        stopping: Option<Arc<AtomicBool>>,
     ) -> Uuid {
         let id = id.unwrap_or_else(Uuid::new_v4);
         if self.by_id.contains_key(&id) {
@@ -353,14 +392,11 @@ impl InstanceRegistry {
             lifecycle_state: None,
             spawned_at: Instant::now(),
             status: InstanceStatus::Running,
+            stopping: stopping.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             context,
             worktree_branch,
         };
         self.by_id.insert(id, info);
-        self.stopping
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
         self.by_name
             .entry(agent_name.to_string())
             .or_default()
@@ -386,36 +422,12 @@ impl InstanceRegistry {
                     self.by_alias.remove(alias);
                 }
             }
-            self.stopping
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(instance_id);
-            self.note_change();
-        }
-    }
-
-    /// Mark an instance as ending before it closes its inbox (#768).
-    pub fn mark_stopping(&self, instance_id: &Uuid) {
-        if !self.by_id.contains_key(instance_id) {
-            return;
-        }
-        if self
-            .stopping
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(*instance_id)
-        {
             self.note_change();
         }
     }
 
     fn with_status(&self, mut info: InstanceInfo) -> InstanceInfo {
-        if self
-            .stopping
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&info.instance_id)
-        {
+        if info.stopping.load(Ordering::SeqCst) {
             info.status = InstanceStatus::Stopping;
         }
         info
