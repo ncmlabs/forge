@@ -786,15 +786,6 @@ impl WardedRuntime {
         }
     }
 
-    /// The main monitoring loop.
-    /// Watches for agent crashes (JoinHandle completion) and stuck signals.
-    /// Returns when all agents have exited normally or escalation is triggered.
-    fn overflow_error(
-        rx: &tokio::sync::watch::Receiver<Option<crate::runtime::event_bus::OverflowRecord>>,
-    ) -> Option<RuntimeError> {
-        rx.borrow().clone().map(|record| record.to_runtime_error())
-    }
-
     async fn stop_for_overflow(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.agents.keys().cloned().collect();
         self.stop_agents_terminal(&names, "inbox-overflow").await;
@@ -802,10 +793,14 @@ impl WardedRuntime {
         Err(error)
     }
 
+    /// The main monitoring loop.
+    /// Watches for agent crashes (JoinHandle completion) and stuck signals.
+    /// Returns when all agents have exited normally or escalation is triggered.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
         let mut overflow_rx = self.event_bus.read().await.overflow_watch();
         loop {
-            if let Some(err) = Self::overflow_error(&overflow_rx) {
+            let overflow = overflow_rx.borrow().clone();
+            if let Some(err) = overflow {
                 return self.stop_for_overflow(err).await;
             }
             // If no agents left, we're done
@@ -816,7 +811,8 @@ impl WardedRuntime {
             tokio::select! {
                 // An overflow wakes a warden even when every agent is idle.
                 _ = overflow_rx.changed() => {
-                    if let Some(err) = Self::overflow_error(&overflow_rx) {
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
                         return self.stop_for_overflow(err).await;
                     }
                 }
@@ -833,7 +829,8 @@ impl WardedRuntime {
                         return Ok(());
                     }
                     let Some(signal) = signal else { break };
-                    if let Some(err) = Self::overflow_error(&overflow_rx) {
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
                         return self.stop_for_overflow(err).await;
                     }
                     // Origin gate (#679): a signal an instance sent about
@@ -905,7 +902,8 @@ impl WardedRuntime {
                 // Poll for completed agent tasks
                 result = poll_agents(&mut self.agents) => {
                     let (name, instance_id, result) = result;
-                    if let Some(err) = Self::overflow_error(&overflow_rx) {
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
                         return self.stop_for_overflow(err).await;
                     }
                     match result {
@@ -1012,7 +1010,8 @@ impl WardedRuntime {
             self.update_shared_snapshot().await;
         }
 
-        if let Some(err) = Self::overflow_error(&overflow_rx) {
+        let overflow = overflow_rx.borrow().clone();
+        if let Some(err) = overflow {
             return Err(err);
         }
         Ok(())

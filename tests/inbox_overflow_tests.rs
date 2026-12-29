@@ -1027,6 +1027,8 @@ system one
 
 #[tokio::test]
 async fn publish_with_full_and_healthy_subscribers_reports_partial_delivery() {
+    use forge::runtime::executor::RuntimeError;
+
     let mut bus = EventBus::new(None);
     let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
     let (healthy_tx, mut healthy_rx) = tokio::sync::mpsc::channel(4);
@@ -1042,19 +1044,28 @@ async fn publish_with_full_and_healthy_subscribers_reports_partial_delivery() {
 
     assert_eq!(bus.publish(&payload), 2);
     assert_eq!(healthy_rx.recv().await.unwrap().event_name, "Item");
-    assert!(
-        bus.overflow_record().is_none(),
-        "capacity 1 is not full yet"
-    );
+    assert!(bus.overflow_error().is_none(), "capacity 1 is not full yet");
 
     assert_eq!(bus.publish(&payload), 1);
-    let record = bus.overflow_record().expect("full subscriber overflowed");
-    assert_eq!(record.event, "Item");
-    assert_eq!(record.target, "full");
-    assert_eq!(record.capacity, 1);
-    assert_eq!(record.delivered, 1);
-    assert_eq!(record.not_delivered, 1);
-    let message = bus.overflow_error().unwrap().to_string();
+    let err = bus.overflow_error().expect("full subscriber overflowed");
+    match &err {
+        RuntimeError::InboxOverflow {
+            event,
+            target,
+            capacity,
+            delivered,
+            not_delivered,
+            ..
+        } => {
+            assert_eq!(event, "Item");
+            assert_eq!(target, "full");
+            assert_eq!(*capacity, 1);
+            assert_eq!(*delivered, 1);
+            assert_eq!(*not_delivered, 1);
+        }
+        other => panic!("unexpected overflow error: {other:?}"),
+    }
+    let message = err.to_string();
     assert!(message.contains("InboxOverflow"), "{message}");
     assert!(message.contains("1 received the event"), "{message}");
     assert!(message.contains("1 did not receive the event"), "{message}");
@@ -1131,7 +1142,7 @@ system one
         fields: std::collections::HashMap::new(),
     };
     assert_eq!(bus.publish(&payload), 0);
-    assert!(bus.overflow_record().is_none());
+    assert!(bus.overflow_error().is_none());
 }
 
 #[test]
@@ -1368,7 +1379,7 @@ system one
     assert!(body.contains("InboxOverflow"), "{body}");
     assert!(body.contains("partial delivery"), "{body}");
     assert!(
-        bus.read().await.overflow_record().is_none(),
+        bus.read().await.overflow_error().is_none(),
         "endpoint emit must not record a terminal overflow"
     );
 
@@ -1440,7 +1451,7 @@ fn main
         "fn main returned {result:?}"
     );
     assert!(
-        bus.read().await.overflow_record().is_none(),
+        bus.read().await.overflow_error().is_none(),
         "fn main emit must not record a terminal overflow"
     );
 }
@@ -1496,7 +1507,7 @@ async fn task_history_listener_never_records_an_overflow_with_capacity_one() {
         outcome.overflow
     );
     assert!(
-        bus.read().await.overflow_record().is_none(),
+        bus.read().await.overflow_error().is_none(),
         "internal listener must never record a terminal overflow"
     );
 
@@ -1558,7 +1569,7 @@ endpoint ping() -> Text
     assert!(body.contains("ApprovalResponse"), "{body}");
     assert!(body.contains("partial delivery"), "{body}");
     assert!(
-        bus.read().await.overflow_record().is_none(),
+        bus.read().await.overflow_error().is_none(),
         "HTTP ingress must not record a terminal overflow"
     );
 

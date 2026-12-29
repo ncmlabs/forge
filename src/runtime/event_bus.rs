@@ -48,31 +48,6 @@ pub struct Subscriber {
     pub internal: bool,
 }
 
-/// The first event that did not fit a full inbox (#607). Kept in the bus until
-/// the run ends, so a warden restart cannot clear it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverflowRecord {
-    pub event: String,
-    pub target: String,
-    pub instance: Option<Uuid>,
-    pub capacity: usize,
-    pub delivered: usize,
-    pub not_delivered: usize,
-}
-
-impl OverflowRecord {
-    pub fn to_runtime_error(&self) -> RuntimeError {
-        RuntimeError::InboxOverflow {
-            event: self.event.clone(),
-            target: self.target.clone(),
-            instance: self.instance,
-            capacity: self.capacity,
-            delivered: self.delivered,
-            not_delivered: self.not_delivered,
-        }
-    }
-}
-
 /// Result of one unrecorded publish (#607): the fan-out counts and the first
 /// full inbox, if any, as the same `InboxOverflow` error the run reports.
 #[derive(Debug, Clone, Default)]
@@ -104,8 +79,8 @@ pub struct EventBus {
     routes: HashMap<String, Vec<String>>,
     tracer: Option<Tracer>,
     channel_capacity: usize,
-    overflow_tx: watch::Sender<Option<OverflowRecord>>,
-    overflow_rx: watch::Receiver<Option<OverflowRecord>>,
+    overflow_tx: watch::Sender<Option<RuntimeError>>,
+    overflow_rx: watch::Receiver<Option<RuntimeError>>,
 }
 
 pub type SharedEventBus = Arc<RwLock<EventBus>>;
@@ -236,10 +211,10 @@ impl EventBus {
             });
     }
 
-    fn record_overflow(&self, record: OverflowRecord) {
+    fn record_overflow(&self, error: RuntimeError) {
         self.overflow_tx.send_if_modified(|current| {
             if current.is_none() {
-                *current = Some(record);
+                *current = Some(error);
                 true
             } else {
                 false
@@ -250,19 +225,13 @@ impl EventBus {
     /// A receiver for the first overflow recorded on this bus (#607). Taken
     /// while holding the bus read guard, then read without the bus lock so a
     /// locked bus cannot hide an overflow from a finishing run.
-    pub fn overflow_watch(&self) -> watch::Receiver<Option<OverflowRecord>> {
+    pub fn overflow_watch(&self) -> watch::Receiver<Option<RuntimeError>> {
         self.overflow_rx.clone()
-    }
-
-    /// The first overflow recorded on this bus, if any (#607).
-    pub fn overflow_record(&self) -> Option<OverflowRecord> {
-        self.overflow_rx.borrow().clone()
     }
 
     /// The terminal error for the first overflow recorded on this bus.
     pub fn overflow_error(&self) -> Option<RuntimeError> {
-        self.overflow_record()
-            .map(|record| record.to_runtime_error())
+        self.overflow_rx.borrow().clone()
     }
 
     /// Remove every subscription belonging to one agent instance (#576).
@@ -383,7 +352,7 @@ impl EventBus {
             }
         }
 
-        let overflow = first_full.map(|full| OverflowRecord {
+        let overflow = first_full.map(|full| RuntimeError::InboxOverflow {
             event: payload.event_name.clone(),
             target: full.target,
             instance: full.instance,
@@ -392,8 +361,8 @@ impl EventBus {
             not_delivered,
         });
         if record_terminal {
-            if let Some(record) = overflow.as_ref() {
-                self.record_overflow(record.clone());
+            if let Some(err) = overflow.as_ref() {
+                self.record_overflow(err.clone());
             }
         }
 
@@ -403,7 +372,7 @@ impl EventBus {
         PublishOutcome {
             delivered,
             not_delivered,
-            overflow: overflow.map(|record| record.to_runtime_error()),
+            overflow,
         }
     }
 
@@ -412,7 +381,7 @@ impl EventBus {
     pub fn forward(&self, payload: &EventPayload, target_agent: &str) -> bool {
         let result = self.forward_inner(payload, target_agent);
         if let Some(full) = result.full.clone() {
-            self.record_overflow(OverflowRecord {
+            self.record_overflow(RuntimeError::InboxOverflow {
                 event: payload.event_name.clone(),
                 target: full.target,
                 instance: full.instance,

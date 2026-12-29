@@ -867,15 +867,6 @@ impl TaskExecutor {
         self.inbox_capacity
     }
 
-    fn bus_overflow_error(
-        rx: Option<
-            &tokio::sync::watch::Receiver<Option<crate::runtime::event_bus::OverflowRecord>>,
-        >,
-    ) -> Option<RuntimeError> {
-        rx.and_then(|rx| rx.borrow().clone())
-            .map(|record| record.to_runtime_error())
-    }
-
     /// Attach a standalone knowledge store for endpoint/webhook context.
     /// Allows `recall` and `learn` to work outside agent handlers.
     pub fn with_knowledge_store(
@@ -1602,7 +1593,7 @@ impl TaskExecutor {
                     result = &mut body => break result,
                     _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
                 }
-                if let Some(e) = Self::bus_overflow_error(overflow_rx.as_ref()) {
+                if let Some(e) = overflow_rx.as_ref().and_then(|rx| rx.borrow().clone()) {
                     drop(body);
                     self.stop_run(&owner, &registry).await;
                     return Err(e);
@@ -1644,7 +1635,7 @@ impl TaskExecutor {
                 // until nothing is running and nothing finished is unconsumed.
                 let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
-                    if let Some(e) = Self::bus_overflow_error(overflow_rx.as_ref()) {
+                    if let Some(e) = overflow_rx.as_ref().and_then(|rx| rx.borrow().clone()) {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
@@ -1695,7 +1686,7 @@ impl TaskExecutor {
                 }
             }
 
-            if let Some(e) = Self::bus_overflow_error(overflow_rx.as_ref()) {
+            if let Some(e) = overflow_rx.as_ref().and_then(|rx| rx.borrow().clone()) {
                 self.stop_run(&owner, &registry).await;
                 return Err(e);
             }

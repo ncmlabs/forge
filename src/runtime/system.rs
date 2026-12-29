@@ -725,7 +725,7 @@ impl SystemRuntime {
         // Monitor until all agents have exited
         let mut cleanup_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let overflow = overflow_rx.borrow().clone().map(|r| r.to_runtime_error());
+            let overflow = overflow_rx.borrow().clone();
             if let Some(e) = overflow {
                 lifecycle.terminate();
                 self.stop_system_work(&mut warded_handles, &mut wake_handle)
@@ -875,7 +875,7 @@ impl SystemRuntime {
         }
 
         self.drain_wake_service(&mut wake_handle).await;
-        let overflow = overflow_rx.borrow().clone().map(|r| r.to_runtime_error());
+        let overflow = overflow_rx.borrow().clone();
         if let Some(e) = overflow {
             lifecycle.terminate();
             self.stop_system_work(&mut warded_handles, &mut wake_handle)
