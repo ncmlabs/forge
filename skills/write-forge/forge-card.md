@@ -20,7 +20,7 @@ New project: `forge init <dir> --template pipeline|agent|webhook-bot`. Introspec
 
 ## 3. The determinism boundary
 
-`task` may call oracles and perform effects; `pure` may not — it is deterministic and always returns confidence 1.0. Forbidden in `pure`: `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`, and any call to a `task`.
+`task` may call oracles and perform effects; `pure` may not — it is deterministic and always returns confidence 1.0. Forbidden in `pure`: `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`, calls to a `task`, `flow` or `pool`, and every built-in capability except `text.to_number`, `text.replace`, `toml.parse` and `json.parse`.
 
 Wrong — `reason` in a pure function; the fix is to move the oracle call into a `task` (§5 shows both):
 ```forge-error
@@ -282,7 +282,7 @@ task load_host
 - `expected eoi, top level` — a blank line inside `do`, a handler, or `fn main`; delete the blank line.
 - ``unhandled uncertain: ...`` — an oracle result reached `give` raw or inline; bind it, then dispatch with `when x.sure` / `.unsure` / `else`.
 - ``command result `x` used before checking `x.success` `` — an unchecked `command`/`exec` result reached `give`, `emit`, or a `reason`/`classify` prompt; branch on `x.success` (or `x.exit_code`) first.
-- ``pure function `<f>` cannot use `<op>` `` / ``cannot call task `<t>` `` — an oracle, effect, or `task` call inside `pure`; move that line into a `task` (`pure` may only call `pure`).
+- ``pure function `<f>` cannot use `<op>` `` / ``cannot call `<kind>` `<d>` `` — an oracle, effect, call to a `task`/`flow`/`pool`, or built-in capability other than `text.to_number`, `text.replace`, `toml.parse` and `json.parse` inside `pure`; move that line into a `task` (`pure` may only call `pure`).
 - ``illegal transition from `<a>` to `<b>` `` — add that edge to the `states` block, or fix the state name.
 - ``unguarded transition to `<s>` in handler `<h>` `` — add `requires lifecycle == <from>` as the handler's first line.
 - ``unknown capability `<name>` `` — the `use` list names something that is not built in and not in the project manifest; fix the name.
