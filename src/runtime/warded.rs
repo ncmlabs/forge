@@ -3,6 +3,8 @@
 // monitors for crashes/stuck, and executes warden response decisions.
 
 use std::collections::{HashMap, HashSet};
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -352,8 +354,18 @@ impl WardedRuntime {
             .collect();
         WardenSnapshot {
             name: self.warden.decl.name.node.clone(),
-            managed_agents: self.agents.keys().cloned().collect(),
-            degraded_agents: self.degraded_agents.iter().cloned().collect(),
+            managed_agents: self
+                .agents
+                .keys()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .cloned()
+                .collect(),
+            degraded_agents: self
+                .degraded_agents
+                .iter()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .cloned()
+                .collect(),
             retry_counts,
             circuit_breaker_tripped: self.terminal_circuit_breaker
                 || self.warden.circuit_breaker_tripped(now_ms),
@@ -549,6 +561,9 @@ impl WardedRuntime {
     pub async fn spawn_all(&mut self) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.blueprints.keys().cloned().collect();
         for name in names {
+            if self.agents.contains_key(&name) {
+                continue;
+            }
             self.spawn_one(&name).await?;
         }
         // Trace supervision tree after startup
@@ -560,8 +575,18 @@ impl WardedRuntime {
     /// Emit a supervision tree trace event showing active and degraded agents.
     fn trace_supervision_tree(&self) {
         if let Some(tracer) = self.warden.tracer() {
-            let active: Vec<&str> = self.agents.keys().map(|s| s.as_str()).collect();
-            let degraded: Vec<&str> = self.degraded_agents.iter().map(|s| s.as_str()).collect();
+            let active: Vec<&str> = self
+                .agents
+                .keys()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .map(|s| s.as_str())
+                .collect();
+            let degraded: Vec<&str> = self
+                .degraded_agents
+                .iter()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .map(|s| s.as_str())
+                .collect();
             tracer.supervision_tree(&self.warden.decl.name.node, &active, &degraded);
         }
     }
@@ -729,30 +754,38 @@ impl WardedRuntime {
         }
     }
 
-    /// Remove agents from supervision: unregister, unsubscribe and forget them
-    /// from the owner, then abort their tasks. Returns the aborted handles so
-    /// the caller chooses whether to wait for them.
+    /// Remove agents from supervision, unregister, unsubscribe and forget them
+    /// from the owner, and abort their tasks. Without a system owner every
+    /// task is aborted before the cleanup locks are taken (#692). Returns the
+    /// aborted handles so the caller chooses whether to wait for them.
     async fn remove_agents(
         &mut self,
         names: &[String],
     ) -> Vec<(String, JoinHandle<Result<(), RuntimeError>>)> {
-        let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
-        for name in names {
-            if let Some(agent) = self.agents.remove(name) {
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&agent.instance_id);
-                self.event_bus
-                    .write()
-                    .await
-                    .unsubscribe_instance(&agent.instance_id);
-                if let Some(owner) = &self.run_owner {
-                    owner.forget_instance(&agent.instance_id);
-                }
+        let removed: Vec<(String, ManagedAgent)> = names
+            .iter()
+            .filter_map(|name| self.agents.remove(name).map(|agent| (name.clone(), agent)))
+            .collect();
+        if self.run_owner.is_none() {
+            for (_, agent) in &removed {
                 agent.handle.abort();
-                stopped.push((name.clone(), agent.handle));
             }
+        }
+        let mut stopped = Vec::with_capacity(removed.len());
+        for (name, agent) in removed {
+            self.instance_registry
+                .write()
+                .await
+                .unregister(&agent.instance_id);
+            self.event_bus
+                .write()
+                .await
+                .unsubscribe_instance(&agent.instance_id);
+            if let Some(owner) = &self.run_owner {
+                owner.forget_instance(&agent.instance_id);
+            }
+            agent.handle.abort();
+            stopped.push((name, agent.handle));
         }
         stopped
     }
@@ -824,11 +857,111 @@ impl WardedRuntime {
             }
 
             tokio::select! {
+                biased;
                 // An overflow wakes a warden even when every agent is idle.
                 _ = overflow_rx.changed() => {
                     let overflow = overflow_rx.borrow().clone();
                     if let Some(err) = overflow {
                         return self.stop_for_overflow(err).await;
+                    }
+                }
+                // Poll for completed agent tasks
+                result = poll_agents(&mut self.agents, &self.signal_tx) => {
+                    let (name, instance_id, result) = result;
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
+                        return self.stop_for_overflow(err).await;
+                    }
+                    match result {
+                        Ok(Ok(())) => {
+                            // Normal exit — agent finished cleanly
+                            self.forget_finished_instance(&instance_id).await;
+                        }
+                        Ok(Err(runtime_err)) => {
+                            self.forget_finished_instance(&instance_id).await;
+                            if matches!(&runtime_err, RuntimeError::InboxOverflow { .. }) {
+                                let names: Vec<String> = self.agents.keys().cloned().collect();
+                                self.stop_agents_terminal(&names, "inbox-overflow").await;
+                                self.update_shared_snapshot().await;
+                                return Err(runtime_err);
+                            }
+                            if matches!(
+                                &runtime_err,
+                                RuntimeError::Storage { .. }
+                                    | RuntimeError::DuplicateAgentState { .. }
+                            ) {
+                                let names: Vec<String> = self.agents.keys().cloned().collect();
+                                self.stop_agents_terminal(&names, "storage").await;
+                                self.update_shared_snapshot().await;
+                                return Err(runtime_err);
+                            }
+                            // Budget exhaustion is classified once as Budget,
+                            // never also as Crash; it terminates the group and
+                            // returns the typed budget error (#602).
+                            if matches!(&runtime_err, RuntimeError::BudgetExceeded { .. }) {
+                                let fs = FailureSignal {
+                                    agent_name: name,
+                                    failure_type: FailureType::Budget,
+                                    detail: runtime_err.to_string(),
+                                };
+                                let _ = self.handle_signal(fs).await;
+                                return Err(runtime_err);
+                            }
+                            // A refused spawn under a stopped owner is the stop,
+                            // not a crash: no failure signal, no `ward_action`
+                            // trace and no restart, and supervision ends here
+                            // (#650, #655).
+                            if self
+                                .run_owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.is_stopped())
+                            {
+                                return Ok(());
+                            }
+                            // A handler that exceeded its timeout is a Timeout
+                            // failure whether the supervisor reads it here or
+                            // from the queued signal (#679): the completion
+                            // path and the signal path trace the same action,
+                            // so either delivery order produces exactly one.
+                            let (failure_type, detail) = match &runtime_err {
+                                RuntimeError::HandlerTimeout { .. } => (
+                                    FailureType::Timeout,
+                                    "handler execution timed out".to_string(),
+                                ),
+                                RuntimeError::StuckRecoveryFailed { .. } => (
+                                    FailureType::Stuck,
+                                    runtime_err.to_string(),
+                                ),
+                                _ => (FailureType::Crash, format!("{:?}", runtime_err)),
+                            };
+                            let fs = FailureSignal {
+                                agent_name: name,
+                                failure_type,
+                                detail,
+                            };
+                            self.handle_signal(fs).await?;
+                        }
+                        Err(join_err) => {
+                            self.forget_finished_instance(&instance_id).await;
+                            // A cancelled join while the owner is stopped is the
+                            // stop, not a crash: no failure signal, no
+                            // `ward_action` trace and no restart, and supervision
+                            // ends here (#640 decision 16, #655).
+                            if join_err.is_cancelled()
+                                && self
+                                    .run_owner
+                                    .as_ref()
+                                    .is_some_and(|owner| owner.is_stopped())
+                            {
+                                return Ok(());
+                            }
+                            let fs = FailureSignal {
+                                agent_name: name,
+                                failure_type: FailureType::Crash,
+                                detail: format!("panic: {}", join_err),
+                            };
+                            self.handle_signal(fs).await?;
+                        }
                     }
                 }
                 // Check for agent signals (stuck, timeout, hallucination, budget)
@@ -914,101 +1047,6 @@ impl WardedRuntime {
                         AgentSignal::From { .. } => {}
                     }
                 }
-                // Poll for completed agent tasks
-                result = poll_agents(&mut self.agents) => {
-                    let (name, instance_id, result) = result;
-                    let overflow = overflow_rx.borrow().clone();
-                    if let Some(err) = overflow {
-                        return self.stop_for_overflow(err).await;
-                    }
-                    match result {
-                        Ok(Ok(())) => {
-                            // Normal exit — agent finished cleanly
-                            self.forget_finished_instance(&instance_id).await;
-                        }
-                        Ok(Err(runtime_err)) => {
-                            self.forget_finished_instance(&instance_id).await;
-                            if matches!(&runtime_err, RuntimeError::InboxOverflow { .. }) {
-                                let names: Vec<String> = self.agents.keys().cloned().collect();
-                                self.stop_agents_terminal(&names, "inbox-overflow").await;
-                                self.update_shared_snapshot().await;
-                                return Err(runtime_err);
-                            }
-                            if matches!(
-                                &runtime_err,
-                                RuntimeError::Storage { .. }
-                                    | RuntimeError::DuplicateAgentState { .. }
-                            ) {
-                                let names: Vec<String> = self.agents.keys().cloned().collect();
-                                self.stop_agents_terminal(&names, "storage").await;
-                                self.update_shared_snapshot().await;
-                                return Err(runtime_err);
-                            }
-                            // Budget exhaustion is classified once as Budget,
-                            // never also as Crash; it terminates the group and
-                            // returns the typed budget error (#602).
-                            if matches!(&runtime_err, RuntimeError::BudgetExceeded { .. }) {
-                                let fs = FailureSignal {
-                                    agent_name: name,
-                                    failure_type: FailureType::Budget,
-                                    detail: runtime_err.to_string(),
-                                };
-                                let _ = self.handle_signal(fs).await;
-                                return Err(runtime_err);
-                            }
-                            // A refused spawn under a stopped owner is the stop,
-                            // not a crash: no failure signal, no `ward_action`
-                            // trace and no restart, and supervision ends here
-                            // (#650, #655).
-                            if self
-                                .run_owner
-                                .as_ref()
-                                .is_some_and(|owner| owner.is_stopped())
-                            {
-                                return Ok(());
-                            }
-                            // A handler that exceeded its timeout is a Timeout
-                            // failure whether the supervisor reads it here or
-                            // from the queued signal (#679): the completion
-                            // path and the signal path trace the same action,
-                            // so either delivery order produces exactly one.
-                            let (failure_type, detail) = match &runtime_err {
-                                RuntimeError::HandlerTimeout { .. } => (
-                                    FailureType::Timeout,
-                                    "handler execution timed out".to_string(),
-                                ),
-                                _ => (FailureType::Crash, format!("{:?}", runtime_err)),
-                            };
-                            let fs = FailureSignal {
-                                agent_name: name,
-                                failure_type,
-                                detail,
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        Err(join_err) => {
-                            self.forget_finished_instance(&instance_id).await;
-                            // A cancelled join while the owner is stopped is the
-                            // stop, not a crash: no failure signal, no
-                            // `ward_action` trace and no restart, and supervision
-                            // ends here (#640 decision 16, #655).
-                            if join_err.is_cancelled()
-                                && self
-                                    .run_owner
-                                    .as_ref()
-                                    .is_some_and(|owner| owner.is_stopped())
-                            {
-                                return Ok(());
-                            }
-                            let fs = FailureSignal {
-                                agent_name: name,
-                                failure_type: FailureType::Crash,
-                                detail: format!("panic: {}", join_err),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                    }
-                }
             }
 
             // A stop sealed by another warden (or the system) is not a
@@ -1051,7 +1089,13 @@ impl WardedRuntime {
             return Some(signal);
         };
         let agent_name = signal.agent_name();
-        let current = agent_name.and_then(|name| self.agents.get(name));
+        let managed = agent_name.is_some_and(|name| self.blueprints.contains_key(name));
+        let budget = matches!(*signal, AgentSignal::BudgetExceeded { .. });
+        let current = if managed || budget {
+            agent_name.and_then(|name| self.agents.get(name))
+        } else {
+            None
+        };
         if current.is_some_and(|instance| instance.instance_id == origin) {
             return Some(*signal);
         }
@@ -1070,6 +1114,10 @@ impl WardedRuntime {
     /// Handle a failure signal: resolve policy, execute response, apply scope.
     async fn handle_signal(&mut self, signal: FailureSignal) -> Result<(), RuntimeError> {
         let agent_name = signal.agent_name.clone();
+        if signal.failure_type != FailureType::Budget && !self.blueprints.contains_key(&agent_name)
+        {
+            return Ok(());
+        }
 
         // Look up agent overrides
         let overrides = self
@@ -1272,7 +1320,7 @@ impl WardedRuntime {
                 let mut other_names: Vec<String> = self
                     .agents
                     .keys()
-                    .filter(|n| n.as_str() != failing_agent)
+                    .filter(|n| n.as_str() != failing_agent && self.blueprints.contains_key(*n))
                     .cloned()
                     .collect();
                 other_names.sort();
@@ -1299,23 +1347,34 @@ impl WardedRuntime {
 /// This is a helper for use in `tokio::select!`.
 async fn poll_agents(
     agents: &mut HashMap<String, ManagedAgent>,
+    signal_tx: &mpsc::Sender<AgentSignal>,
 ) -> (
     String,
     Uuid,
     Result<Result<(), RuntimeError>, tokio::task::JoinError>,
 ) {
-    // We need to poll all JoinHandles. Use a simple approach:
-    // find the first completed one.
+    // A clean exit waits while the signal channel holds messages, so a
+    // successful recovery's `Stuck` is still handled; an error exit is reported
+    // at once, before queued signals, which then become stale. The result is
+    // read without consuming the handle; a waiting clean exit gets a fresh
+    // handle carrying the same result. Staying in the map while it waits keeps
+    // `origin_checked` seeing the instance.
     loop {
-        for (name, agent) in agents.iter_mut() {
-            // Check if the task is finished without blocking
-            if agent.handle.is_finished() {
-                let name = name.clone();
+        let finished = agents
+            .iter()
+            .find(|(_, agent)| agent.handle.is_finished())
+            .map(|(name, _)| name.clone());
+        if let Some(name) = finished {
+            let result = {
+                let agent = agents.get_mut(&name).unwrap();
+                poll_fn(|cx| Pin::new(&mut agent.handle).poll(cx)).await
+            };
+            if matches!(&result, Ok(Ok(()))) && signal_tx.capacity() < signal_tx.max_capacity() {
+                agents.get_mut(&name).unwrap().handle =
+                    tokio::spawn(async { Ok::<(), RuntimeError>(()) });
+            } else {
                 let agent = agents.remove(&name).unwrap();
-                let instance_id = agent.instance_id;
-                let result = agent.handle.await;
-                // Re-insert a dummy to avoid borrow issues — actually we removed it
-                return (name, instance_id, result);
+                return (name, agent.instance_id, result);
             }
         }
         // None finished yet, yield and try again

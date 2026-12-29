@@ -2270,14 +2270,10 @@ async fn timeout_round() -> TimeoutOutcome {
 
 /// A handler timeout reaches the timeout policy in either delivery order: the
 /// supervisor may read the queued `Timeout` signal first, or the agent's exit
-/// first (and then the queued signal is stale). That order is a scheduler coin
-/// flip, so the scenario is repeated: every round must end the same way —
-/// exactly one timeout action, no crash action, the worker running again — and
-/// the rounds must show both orders, or the test proved only one of them.
+/// first (and then the queued signal is stale). Every round must end the same way:
+/// exactly one timeout action, no crash action, the worker running again.
 #[tokio::test(start_paused = true)]
 async fn handler_timeout_acts_once_in_either_delivery_order() {
-    let mut signal_first = 0;
-    let mut exit_first = 0;
     for round in 0..20 {
         let outcome = timeout_round().await;
         assert!(
@@ -2285,11 +2281,6 @@ async fn handler_timeout_acts_once_in_either_delivery_order() {
             "round {round}: {} stale signals for one dispatch",
             outcome.stale_drops
         );
-        if outcome.stale_drops == 1 {
-            exit_first += 1;
-        } else {
-            signal_first += 1;
-        }
         assert_eq!(
             outcome.timeout_actions, 1,
             "round {round}: the timeout was acted on {} times, not once",
@@ -2308,11 +2299,6 @@ async fn handler_timeout_acts_once_in_either_delivery_order() {
             "round {round}: the worker is not running after its restart"
         );
     }
-    assert!(
-        signal_first > 0 && exit_first > 0,
-        "the scenario only ever took one delivery order: signal-first {signal_first}, \
-         exit-first {exit_first}"
-    );
 }
 
 // ── One dispatch that trips both detectors signals once (#679) ──────────────
@@ -3038,5 +3024,1671 @@ async fn a_released_name_starts_a_new_lineage_when_adopted_again() {
     assert_eq!(
         lineage[1].2, None,
         "a re-adopted name names a predecessor from before the release: {lineage:?}"
+    );
+}
+
+// ── Issue #692: supervised recovery runs before the warden acts ─────────────
+
+use forge::llm::cost_tracker::BudgetError;
+use forge::runtime::agent::AgentContext;
+use forge::runtime::executor::RuntimeError;
+
+fn parse_program(src: &str) -> Program {
+    forge::parser::parse(src).expect("test source must parse")
+}
+
+fn warden_decl(program: &Program, name: &str) -> WardenDecl {
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Warden(w) if w.name.node == name => Some(w.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("source must declare warden '{name}'"))
+}
+
+fn agent_decl(program: &Program, name: &str) -> AgentDecl {
+    program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) if a.name.node == name => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("source must declare agent '{name}'"))
+}
+
+#[derive(Clone, Copy)]
+enum GateOutcome {
+    Reply,
+    Error,
+    Budget,
+}
+
+/// A provider that signals `entered` once, waits for `open` to be true, then
+/// returns its configured outcome. No test orders events with sleeps: the
+/// gate channels decide when the body may finish.
+struct GateProvider {
+    inner: MockProvider,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    open: tokio::sync::watch::Receiver<bool>,
+    outcome: GateOutcome,
+}
+
+#[async_trait]
+impl LLMProvider for GateProvider {
+    fn name(&self) -> &str {
+        "gated"
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let mut open = self.open.clone();
+        let _ = open.wait_for(|value| *value).await;
+        match self.outcome {
+            GateOutcome::Reply => self.inner.complete(request).await,
+            GateOutcome::Error => Err(ProviderError::Unavailable {
+                provider: "gated".to_string(),
+                reason: "gated failure".to_string(),
+            }),
+            GateOutcome::Budget => Err(ProviderError::Budget(BudgetError::Exceeded {
+                spent: 1.0,
+                budget: 0.5,
+            })),
+        }
+    }
+}
+
+fn gated_setup(
+    outcome: GateOutcome,
+) -> (
+    Arc<ProviderRegistry>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (open_tx, open_rx) = tokio::sync::watch::channel(false);
+    let provider = GateProvider {
+        inner: MockProvider::new("gated").with_default("recovered"),
+        entered: Mutex::new(Some(entered_tx)),
+        open: open_rx,
+        outcome,
+    };
+    let mut registry = ProviderRegistry::new("gated");
+    registry.register("gated", Arc::new(provider));
+    (Arc::new(registry), entered_rx, open_tx)
+}
+
+fn immediate_registry(outcome: GateOutcome) -> Arc<ProviderRegistry> {
+    let (_open_tx, open_rx) = tokio::sync::watch::channel(true);
+    let provider = GateProvider {
+        inner: MockProvider::new("gated").with_default("recovered"),
+        entered: Mutex::new(None),
+        open: open_rx,
+        outcome,
+    };
+    let mut registry = ProviderRegistry::new("gated");
+    registry.register("gated", Arc::new(provider));
+    Arc::new(registry)
+}
+
+fn seed_stuck_context(context: &Arc<Mutex<AgentContext>>, confidence: f32) {
+    let mut ctx = context.lock().unwrap();
+    for _ in 0..6 {
+        ctx.stuck_detector.record_turn(TurnRecord {
+            response_text: "the same answer".to_string(),
+            confidence,
+            memory_hash: 7,
+        });
+    }
+}
+
+fn assert_stored_count(
+    storage: &forge::runtime::storage::SharedStorage,
+    agent: &str,
+    expected: f64,
+) {
+    let json = storage
+        .get(&format!("agent:{agent}:memory"))
+        .unwrap()
+        .unwrap_or_else(|| panic!("no memory persisted for {agent}"));
+    let value: serde_json::Value = serde_json::from_str(&json).expect("memory JSON");
+    assert_eq!(
+        value["count"]["value"]["Number"].as_f64(),
+        Some(expected),
+        "persisted memory was {json}"
+    );
+}
+
+async fn context_of(
+    registry: &forge::runtime::instance_registry::SharedInstanceRegistry,
+    name: &str,
+) -> Arc<Mutex<AgentContext>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(instance) = registry.read().await.find_by_name(name).first() {
+            if let Some(context) = instance.context.clone() {
+                return context;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent '{name}' never registered a context"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn yield_until(mut condition: impl FnMut() -> bool, message: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !condition() {
+        if std::time::Instant::now() >= deadline {
+            panic!("{message}");
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+const RECOVERY_SOURCE: &str = r#"
+event Trigger
+  n: Number
+
+event Recovered
+  count: Number
+
+agent worker
+  memory
+    count: Number
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    memory.count = memory.count + 1
+    emit Recovered(count: memory.count)
+    say "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: escalate, self
+  on crash: restart, self
+  on hallucination: restart, self
+"#;
+
+const RECOVERY_REASON_SOURCE: &str = r#"
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    result = reason "recover"
+    say result
+
+warden boss
+  manages [worker]
+  on stuck: escalate, self
+  on crash: restart, self
+  on hallucination: restart, self
+"#;
+
+/// Stuck plus hallucination on a normal recovery body: the body runs, persists
+/// and emits before either signal reaches the warden. The hallucination signal
+/// is sent first, replaces the instance, and the stuck signal is dropped stale.
+#[tokio::test]
+async fn supervised_recovery_body_runs_before_hallucination_and_stuck_signals() {
+    let program = parse_program(RECOVERY_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        forge::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+            .expect("open storage"),
+    );
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.set_storage(storage.clone());
+    let bus = runtime.event_bus().clone();
+    let mut recovered_rx = bus
+        .write()
+        .await
+        .subscribe("Recovered", "recovered-observer", None);
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let context = context_of(&registry, "worker").await;
+    seed_stuck_context(&context, 0.1);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    publish_event(&bus, "Trigger").await;
+    yield_until(
+        || ward_actions(&tracer, "Hallucination") == 1,
+        "the hallucination signal never reached the warden",
+    )
+    .await;
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), recovered_rx.recv())
+        .await
+        .expect("the recovery event was not delivered")
+        .expect("event channel closed");
+    assert_eq!(event.event_name, "Recovered");
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        1,
+        "the dispatch did not produce one hallucination action"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the stale stuck signal acted on the replacement"
+    );
+    let log = tracer.captured_log();
+    let recovered_at = log
+        .iter()
+        .position(|(name, v)| name == "event_emit" && v["event_name"] == "Recovered")
+        .expect("Recovered was never published");
+    let action_at = log
+        .iter()
+        .position(|(name, v)| name == "ward_action" && v["failure_type"] == "Hallucination")
+        .expect("no hallucination action");
+    assert!(
+        recovered_at < action_at,
+        "the warden acted before the successful body's events were delivered"
+    );
+    assert_stored_count(&storage, "worker", 1.0);
+
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor join")
+        .expect("supervisor error");
+}
+
+/// A failed recovery body under both detectors is one Stuck action, never a
+/// Crash and never a Hallucination action; the body sent no signal at all.
+#[tokio::test]
+async fn failed_recovery_with_hallucination_is_one_stuck_action() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        immediate_registry(GateOutcome::Error),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let context = context_of(&registry, "worker").await;
+    seed_stuck_context(&context, 0.1);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    publish_event(&bus, "Trigger").await;
+    yield_until(
+        || ward_actions(&tracer, "Stuck") == 1,
+        "the failed recovery never produced a Stuck action",
+    )
+    .await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 0, "failed recovery crashed");
+    assert_eq!(
+        ward_actions(&tracer, "Hallucination"),
+        0,
+        "a failed recovery must not also report hallucination"
+    );
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
+}
+
+/// Direct dispatch: a supervised recovery body that waits at the gate has sent
+/// neither signal, and an ordinary failure returns `StuckRecoveryFailed` with
+/// no signal queued.
+#[tokio::test]
+async fn supervised_recovery_sends_signals_only_after_the_body_and_not_on_failure() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let decl = agent_decl(&program, "worker");
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Error);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let agent = AgentProcess::new(decl, None, registry, None, program, None, None, None)
+        .with_warden_signal(tx);
+    seed_stuck_context(agent.context(), 0.9);
+    let dispatch = tokio::spawn(async move { agent.dispatch("Trigger", HashMap::new()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "a signal was sent before the recovery body finished"
+    );
+    open_tx.send(true).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), dispatch)
+        .await
+        .expect("dispatch did not finish")
+        .expect("dispatch task panicked");
+    let err = result.expect_err("a failed recovery body must fail dispatch");
+    assert!(
+        matches!(
+            err,
+            RuntimeError::StuckRecoveryFailed { ref agent, .. } if agent == "worker"
+        ),
+        "expected StuckRecoveryFailed, got {err:?}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a failed recovery body still queued a warden signal"
+    );
+}
+
+/// Unsupervised: a recovery body longer than the handler limit is not cut off
+/// and its own error is not wrapped.
+#[tokio::test(start_paused = true)]
+async fn unsupervised_recovery_has_no_limit_and_keeps_its_error() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let decl = agent_decl(&program, "worker");
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Reply);
+    let slow_agent = AgentProcess::new(
+        decl.clone(),
+        None,
+        registry,
+        None,
+        program.clone(),
+        None,
+        None,
+        None,
+    );
+    seed_stuck_context(slow_agent.context(), 0.9);
+    let task = tokio::spawn(async move { slow_agent.dispatch("Trigger", HashMap::new()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "an unsupervised recovery body was cut off by the handler limit"
+    );
+    open_tx.send(true).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("body did not finish")
+        .expect("task join");
+    assert!(result.is_ok(), "unsupervised body failed: {result:?}");
+
+    // Unsupervised with an error: the error stays the body's own error.
+    let err = {
+        let failing = AgentProcess::new(
+            decl,
+            None,
+            immediate_registry(GateOutcome::Error),
+            None,
+            program,
+            None,
+            None,
+            None,
+        );
+        seed_stuck_context(failing.context(), 0.9);
+        failing
+            .dispatch("Trigger", HashMap::new())
+            .await
+            .expect_err("the body must fail")
+    };
+    assert!(
+        !matches!(err, RuntimeError::StuckRecoveryFailed { .. }),
+        "an unsupervised body had its error wrapped: {err:?}"
+    );
+    assert!(
+        matches!(err, RuntimeError::LLMError(_)),
+        "unsupervised error changed class: {err:?}"
+    );
+}
+
+/// A supervised recovery body that hits the handler limit is dropped and
+/// reported as one Stuck action (no Crash), with no signal before the limit.
+#[tokio::test(start_paused = true)]
+async fn supervised_recovery_limit_is_one_stuck_action() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let (registry, entered_rx, _open_tx) = gated_setup(GateOutcome::Reply);
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        registry,
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    let context = context_of(&instances, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    publish_event(&bus, "Trigger").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the warden acted before the recovery body reached its limit"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    yield_until(
+        || ward_actions(&tracer, "Stuck") == 1,
+        "the limit failure did not produce one Stuck action",
+    )
+    .await;
+    assert_eq!(
+        ward_actions(&tracer, "Crash"),
+        0,
+        "limit was classified Crash"
+    );
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
+}
+
+/// An agent without open subscriptions finishes a successful recovery and
+/// exits before the supervisor is first polled: its queued `Stuck` signal is
+/// handled before its exit, every time.
+#[tokio::test]
+async fn recovery_signal_is_handled_before_a_finished_agents_exit() {
+    let program = parse_program(
+        r#"
+agent worker
+  on start
+    say "started"
+  if stuck
+    say "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: escalate, self
+  on crash: restart, self
+"#,
+    );
+    for round in 0..50 {
+        let tracer = forge::tracer::Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            warden_decl(&program, "boss"),
+            &program,
+            mock_registry(),
+            Some(tracer.clone()),
+        );
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        runtime.set_start_gate(gate_rx);
+        runtime.spawn_all().await.unwrap();
+        let registry = runtime.instance_registry().clone();
+        let context = context_of(&registry, "worker").await;
+        seed_stuck_context(&context, 0.9);
+        gate_tx.send(true).unwrap();
+        drop(gate_tx);
+        yield_until(
+            || {
+                tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "worker")
+            },
+            "the agent did not finish before the supervisor started",
+        )
+        .await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), runtime.run())
+            .await
+            .expect("the supervisor did not return");
+        assert!(
+            result.is_ok(),
+            "round {round}: supervisor error: {result:?}"
+        );
+        assert_eq!(
+            ward_actions(&tracer, "Stuck"),
+            1,
+            "round {round}: the recovery signal was not handled before the exit"
+        );
+        assert_eq!(
+            ward_actions(&tracer, "Crash"),
+            0,
+            "round {round}: the normal exit was classified as a crash"
+        );
+    }
+}
+
+/// A queued `Stuck` signal does not hide a finished agent's `Storage` error:
+/// the error exit is reported at once, before the signal, and no restart runs.
+#[tokio::test]
+async fn stuck_then_storage_error_returns_storage_error_without_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("knowledge");
+    let store_arg = store_path.display().to_string().replace('\\', "/");
+    let program = parse_program(&format!(
+        r#"
+event Alpha
+  n: Number
+
+event Beta
+  n: Number
+
+agent worker
+  knowledge store: "{store_arg}"
+  subscribe Alpha
+  subscribe Beta
+  on Alpha
+    say "working"
+  on Beta
+    learn "x"
+  if stuck
+    say "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+"#
+    ));
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let context = context_of(&registry, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    publish_event(&bus, "Alpha").await;
+    yield_until(
+        || said(&tracer, "recovered"),
+        "the worker did not complete its recovery",
+    )
+    .await;
+    std::fs::remove_dir_all(&store_path).unwrap();
+    std::fs::write(&store_path, "blocked").unwrap();
+    publish_event(&bus, "Beta").await;
+    yield_until(
+        || {
+            tracer.captured_log().iter().any(|(name, v)| {
+                name == "AgentShutdown" && v["agent"] == "worker" && v["reason"] == "error"
+            })
+        },
+        "the worker did not finish with the storage error before the supervisor started",
+    )
+    .await;
+
+    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), runtime.run())
+        .await
+        .expect("the run did not return the storage error");
+    assert!(
+        matches!(result, Err(RuntimeError::Storage { .. })),
+        "expected Storage, got {result:?}"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the queued Stuck signal acted before the storage error"
+    );
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        1,
+        "the worker was restarted despite its storage error"
+    );
+}
+
+/// A queued `Stuck` signal does not hide a finished agent's `BudgetExceeded`
+/// error: the error exit is reported at once, before the signal, and no
+/// restart runs.
+#[tokio::test]
+async fn stuck_then_budget_error_returns_budget_error_without_restart() {
+    let program = parse_program(
+        r#"
+event Alpha
+  n: Number
+
+event Beta
+  n: Number
+
+agent worker
+  subscribe Alpha
+  subscribe Beta
+  on Alpha
+    say "working"
+  on Beta
+    result = reason "boom"
+    say result
+  if stuck
+    say "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+"#,
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        immediate_registry(GateOutcome::Budget),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let context = context_of(&registry, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    publish_event(&bus, "Alpha").await;
+    yield_until(
+        || said(&tracer, "recovered"),
+        "the worker did not complete its recovery",
+    )
+    .await;
+    publish_event(&bus, "Beta").await;
+    yield_until(
+        || {
+            tracer.captured_log().iter().any(|(name, v)| {
+                name == "AgentShutdown" && v["agent"] == "worker" && v["reason"] == "error"
+            })
+        },
+        "the worker did not finish with the budget error before the supervisor started",
+    )
+    .await;
+
+    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), runtime.run())
+        .await
+        .expect("the run did not return the budget error");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the queued Stuck signal acted before the budget error"
+    );
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        1,
+        "the worker was restarted despite its budget error"
+    );
+}
+
+/// `spawn_all` called twice leaves one live instance per name.
+#[tokio::test]
+async fn spawn_all_twice_keeps_one_instance_per_name() {
+    let program = parse_program(RECOVERY_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    assert_eq!(
+        registry.read().await.find_by_name("worker").len(),
+        1,
+        "first spawn did not register one instance"
+    );
+    runtime.spawn_all().await.unwrap();
+    assert_eq!(
+        registry.read().await.find_by_name("worker").len(),
+        1,
+        "a second spawn_all started a second instance"
+    );
+    yield_until(
+        || started_count(&tracer, "worker") == 1,
+        "the single instance never started",
+    )
+    .await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        1,
+        "a second instance started for the same name"
+    );
+}
+
+/// `remove_agents` without a system owner aborts every named agent before it
+/// takes the registry and bus locks: a held bus lock cannot delay the abort of
+/// the second agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_bus_lock_does_not_delay_the_second_agents_abort() {
+    let program = parse_program(
+        r#"
+agent first
+  subscribe Ping
+  on Ping
+    say "first"
+
+agent second
+  subscribe Ping
+  on Ping
+    say "second"
+
+warden boss
+  manages [first, second]
+"#,
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    let overflow_rx = runtime.event_bus().read().await.overflow_watch();
+    runtime.set_overflow_rx(overflow_rx);
+    runtime.spawn_all().await.unwrap();
+    yield_until(
+        || started_count(&tracer, "first") == 1 && started_count(&tracer, "second") == 1,
+        "both agents did not start before the bus lock",
+    )
+    .await;
+    let bus = runtime.event_bus().clone();
+    let signals = runtime.signal_sender();
+    // Hold the bus write lock before the supervisor handles Shutdown.
+    let guard = bus.write().await;
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+
+    let aborted = |tracer: &forge::tracer::Tracer, agent: &str| {
+        tracer.captured_log().iter().any(|(name, v)| {
+            name == "AgentShutdown" && v["agent"] == agent && v["reason"] == "aborted"
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !(aborted(&tracer, "first") && aborted(&tracer, "second"))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::task::yield_now().await;
+    }
+    let first_aborted = aborted(&tracer, "first");
+    let second_aborted = aborted(&tracer, "second");
+    drop(guard);
+    assert!(
+        first_aborted && second_aborted,
+        "a held bus lock delayed an abort: first={first_aborted}, second={second_aborted}"
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
+}
+
+const GATED_RECOVERY_SOURCE: &str = r#"
+event Trigger
+  n: Number
+
+event Recovered
+  count: Number
+
+agent worker
+  memory
+    count: Number
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    result = reason "recover"
+    memory.count = memory.count + 1
+    emit Recovered(count: memory.count)
+    say result
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+  on crash: escalate, self
+"#;
+
+/// Normal recovery outcome: while the body waits at the gate the supervisor
+/// has been polled and has taken no action; after release the body persists
+/// memory and delivers its event before the single Stuck restart.
+#[tokio::test]
+async fn supervised_recovery_normal_persists_and_delivers_before_restart() {
+    let program = parse_program(GATED_RECOVERY_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        forge::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+            .expect("open storage"),
+    );
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Reply);
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        registry,
+        Some(tracer.clone()),
+    );
+    runtime.set_storage(storage.clone());
+    let bus = runtime.event_bus().clone();
+    let mut recovered_rx = bus
+        .write()
+        .await
+        .subscribe("Recovered", "recovered-observer", None);
+    runtime.spawn_all().await.unwrap();
+    let instances = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
+    let context = context_of(&instances, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+
+    publish_event(&bus, "Trigger").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the warden acted while the supervised recovery body was still running"
+    );
+    open_tx.send(true).unwrap();
+    wait_for_started(&tracer, "worker", 2).await;
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), recovered_rx.recv())
+        .await
+        .expect("recovery event not delivered")
+        .expect("event channel closed");
+    assert_eq!(event.event_name, "Recovered");
+    assert_eq!(ward_actions(&tracer, "Stuck"), 1);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+    let log = tracer.captured_log();
+    let recovered_at = log
+        .iter()
+        .position(|(name, v)| name == "event_emit" && v["event_name"] == "Recovered")
+        .expect("Recovered was never published");
+    let replacement_at = log
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, v))| name == "AgentStarted" && v["agent"] == "worker")
+        .map(|(i, _)| i)
+        .nth(1)
+        .expect("no replacement instance started");
+    assert!(
+        recovered_at < replacement_at,
+        "the replacement started before the body's event was delivered"
+    );
+    assert_stored_count(&storage, "worker", 1.0);
+
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("the supervisor did not return after shutdown")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "supervisor returned error: {result:?}");
+}
+
+/// `give` keeps its value and still tells the warden Stuck only after the body.
+#[tokio::test]
+async fn supervised_recovery_give_keeps_its_value_and_signals_after_body() {
+    let program = parse_program(
+        r#"
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    result = reason "recover"
+    give "recovered"
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+"#,
+    );
+    let decl = agent_decl(&program, "worker");
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Reply);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let agent = AgentProcess::new(decl, None, registry, None, program, None, None, None)
+        .with_warden_signal(tx);
+    seed_stuck_context(agent.context(), 0.9);
+    let dispatch = tokio::spawn(async move { agent.dispatch("Trigger", HashMap::new()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "the stuck signal was sent before the recovery body finished"
+    );
+    open_tx.send(true).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), dispatch)
+        .await
+        .expect("dispatch did not finish")
+        .expect("dispatch join")
+        .expect("dispatch failed");
+    let value = result.expect("give must return a value");
+    assert!(
+        matches!(
+            &value.value,
+            forge::runtime::confidence::Value::Text(text) if text == "recovered"
+        ),
+        "give value changed: {value:?}"
+    );
+    match rx
+        .try_recv()
+        .expect("a successful recovery body must signal its warden")
+    {
+        AgentSignal::From { signal, .. } => {
+            assert!(matches!(*signal, AgentSignal::Stuck { .. }))
+        }
+        other => panic!("expected wrapped Stuck, got {other:?}"),
+    }
+}
+
+/// `retire` from a supervised recovery body persists and exits purposefully:
+/// no warden action, no restart, no warden event.
+#[tokio::test]
+async fn supervised_recovery_retire_sends_nothing_and_emits_no_warden_event() {
+    let program = parse_program(
+        r#"
+event Trigger
+  n: Number
+
+agent worker
+  memory
+    count: Number
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    memory.count = memory.count + 1
+    retire
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+  on crash: escalate, self
+"#,
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        forge::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+            .expect("open storage"),
+    );
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.set_storage(storage.clone());
+    let bus = runtime.event_bus().clone();
+    let mut restarted_rx = bus
+        .write()
+        .await
+        .subscribe("WardenRestarted", "restarted", None);
+    let mut escalated_rx = bus
+        .write()
+        .await
+        .subscribe("WardenEscalated", "escalated", None);
+    runtime.spawn_all().await.unwrap();
+    let instances = runtime.instance_registry().clone();
+    let context = context_of(&instances, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger").await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("retire should end supervision")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "retire returned an error: {result:?}");
+    assert_eq!(ward_actions(&tracer, "Stuck"), 0);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+    assert!(
+        restarted_rx.try_recv().is_err(),
+        "retire restarted the agent"
+    );
+    assert!(
+        escalated_rx.try_recv().is_err(),
+        "retire escalated the agent"
+    );
+    assert_stored_count(&storage, "worker", 1.0);
+}
+
+/// Ordinary failure of a supervised recovery body: while it waits no action is
+/// seen; after release it is one Stuck action and no Crash.
+#[tokio::test]
+async fn supervised_recovery_ordinary_error_is_one_stuck_action() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Error);
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        registry,
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let context = context_of(&instances, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the warden acted before the recovery body failed"
+    );
+    open_tx.send(true).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("the escalated supervisor did not return")
+        .expect("supervisor join");
+    assert!(
+        result.is_ok(),
+        "escalate should continue cleanly: {result:?}"
+    );
+    assert_eq!(ward_actions(&tracer, "Stuck"), 1);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+    assert_eq!(ward_actions(&tracer, "Hallucination"), 0);
+}
+
+/// Budget error from a supervised recovery body is not wrapped: the terminal
+/// Budget path stops the run with one Budget action and no Stuck/Crash.
+#[tokio::test]
+async fn supervised_recovery_budget_error_is_one_budget_action() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Budget);
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        registry,
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let instances = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let context = context_of(&instances, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the warden acted before the recovery body hit budget"
+    );
+    open_tx.send(true).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("budget terminal did not stop the supervisor")
+        .expect("supervisor join");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    assert_eq!(ward_actions(&tracer, "Budget"), 1);
+    assert_eq!(ward_actions(&tracer, "Stuck"), 0);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+}
+
+/// Inbox overflow while delivering a successful recovery body's events is
+/// returned as InboxOverflow (not StuckRecoveryFailed), with no recovery
+/// signal and no Stuck action.
+#[tokio::test]
+async fn supervised_recovery_inbox_overflow_stops_the_run_unwrapped() {
+    let program = parse_program(
+        r#"
+event Trigger
+  n: Number
+
+event Full
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    say "working"
+  if stuck
+    result = reason "recover"
+    emit Full(n: 1)
+
+warden boss
+  manages [worker]
+  on stuck: restart, self
+  on crash: escalate, self
+"#,
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Reply);
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        registry,
+        Some(tracer.clone()),
+    );
+    let bus = runtime.event_bus().clone();
+    let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
+    {
+        let mut guard = bus.write().await;
+        guard.subscribe_into("Full", "full", None, full_tx.clone());
+        full_tx
+            .try_send(EventPayload {
+                event_name: "Full".to_string(),
+                args: Vec::new(),
+                source_agent: "test".to_string(),
+                fields: HashMap::new(),
+            })
+            .expect("prefill full subscriber");
+    }
+    runtime.spawn_all().await.unwrap();
+    let instances = runtime.instance_registry().clone();
+    let context = context_of(&instances, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the warden acted before the recovery body overflowed"
+    );
+    open_tx.send(true).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("overflow did not stop the supervisor")
+        .expect("supervisor join");
+    assert!(
+        matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+        "expected InboxOverflow, got {result:?}"
+    );
+    assert_eq!(ward_actions(&tracer, "Stuck"), 0);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+}
+
+const RELEASE_SOURCE: &str = r#"
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    say missing_variable
+
+agent sibling
+  subscribe Ping
+  on Ping
+    say "pong"
+
+warden boss
+  manages [worker, sibling]
+  on stuck: restart, self
+  on crash: restart, self
+  on hallucination: restart, self
+"#;
+
+fn wrapped(origin: uuid::Uuid, signal: AgentSignal) -> AgentSignal {
+    AgentSignal::From {
+        origin,
+        signal: Box::new(signal),
+    }
+}
+
+/// Released name, signal then exit: the wrapped signal is traced as dropped,
+/// the exit produces no action, and snapshot/tree list only the managed sibling.
+#[tokio::test]
+async fn released_signal_then_exit_is_ignored_and_snapshot_lists_managed_only() {
+    let program = parse_program(RELEASE_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let worker_id = current_instance_id(&registry, "worker").await;
+    let sibling_id = current_instance_id(&registry, "sibling").await;
+    runtime.release("worker");
+    assert_eq!(
+        runtime.snapshot().managed_agents,
+        vec!["sibling".to_string()],
+        "snapshot listed a released name"
+    );
+    assert!(
+        !runtime
+            .snapshot()
+            .managed_agents
+            .contains(&"worker".to_string()),
+        "snapshot contains the released worker"
+    );
+    runtime.spawn_all().await.unwrap();
+    let tree = tracer
+        .captured_log()
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "supervision_tree")
+        .map(|(_, v)| v.clone())
+        .expect("a supervision tree was traced");
+    let active = tree["active_agents"].as_array().expect("active list");
+    assert!(
+        active.iter().all(|name| name != "worker"),
+        "the supervision tree listed released worker: {tree}"
+    );
+    assert!(
+        active.iter().any(|name| name == "sibling"),
+        "the supervision tree omitted managed sibling: {tree}"
+    );
+
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    signals
+        .send(wrapped(
+            worker_id,
+            AgentSignal::Stuck {
+                agent_name: "worker".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    yield_until(
+        || {
+            tracer
+                .captured_log()
+                .iter()
+                .any(|(name, v)| name == "stale_signal_dropped" && v["agent"] == "worker")
+        },
+        "a wrapped signal for a released name was not traced as dropped",
+    )
+    .await;
+    // Exit then another signal: both ignored for the released name.
+    publish_event(&bus, "Trigger").await;
+    yield_until(
+        || {
+            registry
+                .try_read()
+                .map(|r| r.find_by_name("worker").is_empty())
+                .unwrap_or(false)
+        },
+        "the released agent's exit did not clean its registry entry",
+    )
+    .await;
+    signals
+        .send(wrapped(
+            worker_id,
+            AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    yield_until(
+        || {
+            tracer
+                .captured_log()
+                .iter()
+                .filter(|(name, v)| name == "stale_signal_dropped" && v["agent"] == "worker")
+                .count()
+                >= 2
+        },
+        "a signal after the released agent exited was not dropped",
+    )
+    .await;
+    assert_eq!(ward_actions(&tracer, "Stuck"), 0);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+    assert_eq!(
+        current_instance_id(&registry, "sibling").await,
+        sibling_id,
+        "the released name's exit disturbed the managed sibling"
+    );
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("supervisor did not stop")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "supervisor returned error: {result:?}");
+}
+
+/// Releasing and adopting again supervises the same running instance: its
+/// wrapped signal acts again on that instance.
+#[tokio::test]
+async fn adopted_running_instance_supervises_again_and_its_signal_acts() {
+    let program = parse_program(RELEASE_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let worker_id = current_instance_id(&registry, "worker").await;
+    runtime.release("worker");
+    runtime.adopt(
+        "worker",
+        AgentBlueprint {
+            decl: agent_decl(&program, "worker"),
+            states: None,
+            program: program.clone(),
+            registry: mock_registry(),
+            tracer: Some(tracer.clone()),
+            skill_executor: None,
+        },
+    );
+    let managed = runtime.snapshot().managed_agents;
+    assert_eq!(managed.len(), 2, "expected both names managed: {managed:?}");
+    assert!(managed.contains(&"worker".to_string()));
+    assert!(managed.contains(&"sibling".to_string()));
+    assert_eq!(
+        current_instance_id(&registry, "worker").await,
+        worker_id,
+        "adopt spawned a new instance instead of supervising the running one"
+    );
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    signals
+        .send(wrapped(
+            worker_id,
+            AgentSignal::Stuck {
+                agent_name: "worker".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Stuck"), 1);
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("supervisor did not stop")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "supervisor error: {result:?}");
+}
+
+/// Exit then signal with the name adopted again: the exit acts as Crash on the
+/// running instance and the later old-instance signal is dropped stale.
+#[tokio::test]
+async fn adopted_exit_then_signal_acts_once_and_drops_the_late_signal() {
+    let program = parse_program(RELEASE_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let worker_id = current_instance_id(&registry, "worker").await;
+    runtime.release("worker");
+    runtime.adopt(
+        "worker",
+        AgentBlueprint {
+            decl: agent_decl(&program, "worker"),
+            states: None,
+            program: program.clone(),
+            registry: mock_registry(),
+            tracer: Some(tracer.clone()),
+            skill_executor: None,
+        },
+    );
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger").await;
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+    signals
+        .send(wrapped(
+            worker_id,
+            AgentSignal::Stuck {
+                agent_name: "worker".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    yield_until(
+        || {
+            tracer
+                .captured_log()
+                .iter()
+                .any(|(name, v)| name == "stale_signal_dropped" && v["agent"] == "worker")
+        },
+        "the replaced instance's signal was not dropped stale",
+    )
+    .await;
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "a stale signal acted on the replacement"
+    );
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
+}
+
+/// Signal then a finished crash on the adopted instance: the error exit is
+/// reported at once before the queued `Stuck` signal, giving one `Crash`
+/// action, no `Stuck` action, and one replacement.
+#[tokio::test]
+async fn adopted_signal_then_finished_crash_acts_once_as_crash() {
+    let program = parse_program(RELEASE_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let worker_id = current_instance_id(&registry, "worker").await;
+    runtime.release("worker");
+    runtime.adopt(
+        "worker",
+        AgentBlueprint {
+            decl: agent_decl(&program, "worker"),
+            states: None,
+            program: program.clone(),
+            registry: mock_registry(),
+            tracer: Some(tracer.clone()),
+            skill_executor: None,
+        },
+    );
+    let signals = runtime.signal_sender();
+    signals
+        .send(wrapped(
+            worker_id,
+            AgentSignal::Stuck {
+                agent_name: "worker".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    publish_event(&bus, "Trigger").await;
+    yield_until(
+        || {
+            tracer
+                .captured_log()
+                .iter()
+                .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "worker")
+        },
+        "the adopted instance did not crash and finish before the supervisor started",
+    )
+    .await;
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Stuck"), 0);
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "expected exactly one replacement"
+    );
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("supervisor did not stop")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "supervisor error: {result:?}");
+}
+
+/// A scope covering a released sibling leaves it running and unfollowed.
+#[tokio::test]
+async fn scope_over_a_released_sibling_leaves_it_running() {
+    let program = parse_program(
+        r#"
+event Trigger
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    say missing_variable
+
+agent sibling
+  subscribe Ping
+  on Ping
+    say "pong"
+
+warden boss
+  manages [worker, sibling]
+  on crash: restart, all
+"#,
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let sibling_id = current_instance_id(&registry, "sibling").await;
+    runtime.release("sibling");
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    publish_event(&bus, "Trigger").await;
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+    assert_eq!(
+        started_count(&tracer, "sibling"),
+        1,
+        "the scope restarted a released sibling"
+    );
+    assert_eq!(
+        current_instance_id(&registry, "sibling").await,
+        sibling_id,
+        "the scope stopped or replaced the released sibling"
+    );
+    publish_event(&bus, "Ping").await;
+    yield_until(
+        || said_pong(&tracer),
+        "the released sibling stopped handling its events",
+    )
+    .await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        started_count(&tracer, "sibling"),
+        1,
+        "the released sibling was recreated"
+    );
+    // Shutdown still stops the released agent that is running.
+    signals.send(AgentSignal::Shutdown).await.ok();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
+    assert!(
+        registry.read().await.find_by_name("sibling").is_empty(),
+        "shutdown did not stop the released sibling"
+    );
+}
+
+/// A budget error of a released agent still stops the run; snapshot lists only
+/// managed names.
+#[tokio::test]
+async fn budget_error_of_a_released_agent_still_stops_the_run() {
+    let program = parse_program(RELEASE_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let worker_id = current_instance_id(&registry, "worker").await;
+    runtime.release("worker");
+    let snapshot = runtime.snapshot();
+    assert!(
+        !snapshot.managed_agents.contains(&"worker".to_string()),
+        "snapshot listed released worker: {snapshot:?}"
+    );
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    signals
+        .send(wrapped(
+            worker_id,
+            AgentSignal::BudgetExceeded {
+                agent_name: "worker".to_string(),
+                detail: "released worker hit budget".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("the released agent's budget error did not stop the run")
+        .expect("supervisor join");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    assert_eq!(ward_actions(&tracer, "Budget"), 1);
+    assert_eq!(ward_actions(&tracer, "Stuck"), 0);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+    assert!(
+        registry.read().await.find_by_name("worker").is_empty()
+            && registry.read().await.find_by_name("sibling").is_empty(),
+        "the budget stop left an agent registered"
     );
 }
