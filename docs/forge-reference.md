@@ -1278,13 +1278,34 @@ returned with exit code `1`. Under `forge serve` the system stops while the
 HTTP server stays up. Non-terminal detached child errors are discarded, and
 storage errors of detached children stay traced-only (see #615).
 
-Sessions are limited by their own per-session budget and are not part of the
-shared limit. Provider health checks ask for the model list instead of sending
-a completion, so they spend nothing. A model list proves that the provider
+**Sessions** count against the run budget too, besides their own `budget`
+(#617):
+
+- With a zero or used-up run budget no session starts or resumes. The price of
+  a session is unknown in advance, so a zero limit refuses every session. A
+  saved session that is refused stays unchanged and can resume in a later run.
+- A reported cost is charged once, when it is reported, also if the session
+  fails or was cancelled. It is part of the run summary under the agent that
+  started the session, else under `outside_agent`. A resumed session charges
+  only what it spends from then on, under `outside_agent`.
+- When any call uses up the budget, all running sessions of that run are
+  cancelled. Their `session` expressions fail with the budget error, which
+  `try ... or` does not catch. A session whose final cost reaches the limit
+  fails the same way: no result, no `on complete`.
+- A negative or non-finite cost counts as a used-up budget when a limit is set
+  and is ignored without one.
+
+Limits: a cost that the external agent never reports is unknown. A session can
+exceed the budget, because many agents report their cost only at the end. A
+resumed session that uses up the budget is stopped and further paid calls are
+refused, but a program that spends nothing more can still finish successfully.
+
+**Provider health checks** ask for the model list instead of sending a
+completion, so they spend nothing. A model list proves that the provider
 answers, and that it accepts the key if it asks for one. A `404` or `405` also
 counts as healthy and proves only that a server answered. Neither proves that
 the configured model exists or that a completion succeeds. Mock and replay
-providers are healthy without a request. See #617.
+providers are healthy without a request.
 
 Under `fn main`, `forge run` waits for every agent spawned from an agent
 handler, and for the agents those spawn, before it reports: with or without a
@@ -1541,6 +1562,7 @@ events are stamped with those fields:
 - `AgentStarted`, `HandlerStarted`, `HandlerCompleted`, `AgentShutdown`
 - `agent_state_restored`
 - `ward_action`
+- `session_cost`
 
 `agent_state_restored` is emitted once when the instance is admitted,
 immediately before `AgentStarted`; a refused spawn emits neither a restore
@@ -3831,7 +3853,7 @@ JSON mode prints no summary line: the same data is `data.summary`.
 |-------|---------|
 | `llm_calls` | LLM calls the run made, spawned children, pool workers and skill calls included; equals the fold of the `by_agent` rows plus `outside_agent` |
 | `tokens_in`, `tokens_out` | tokens those calls were billed for; `0` on paths with no LLM call; equal the fold of the rows plus `outside_agent` |
-| `cost_usd` | same USD as the envelope's `cost`; equals the fold of the rows plus `outside_agent` |
+| `cost_usd` | same USD as the envelope's `cost`; includes session cost reported through `session_cost`; equals the fold of the rows plus `outside_agent` |
 | `confidence` | `{p50, min}` pooled from every non-embedding/non-search confidence sample across all rows and `outside_agent` (Principle I — the spread is shown, not hidden), not composed from per-row percentiles; `null` when the run has no such sample |
 | `warden_events` | actual warden interventions (`ward_action`: nudge, restart, replace, escalate); equals the fold of the rows plus `outside_agent`; the warden's `supervision_tree` start-of-run snapshot is not an intervention and is not counted |
 | `by_agent` | one row per agent incarnation observed in the run, sorted by `(agent, attempt, instance_id)`; each row has `agent`, `instance_id`, `attempt`, `llm_calls`, `tokens_in`, `tokens_out`, `cost_usd`, `confidence` (`{p50, min}` or `null`) and `warden_events`. Zero-call agent rows keep zero metrics; `previous_instance_id` is trace-only and omitted here |
