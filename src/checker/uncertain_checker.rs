@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Expr, Program, Spanned, Stmt, TaskBody, TopLevel};
+use crate::ast::{Expr, Pattern, Program, Spanned, Stmt, TaskBody, TopLevel};
 use crate::diagnostic::Diagnostic;
 
 // ── Public API ──────────────────────────────────────────────────
@@ -43,75 +43,65 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
 
 // ── Taint tracking ──────────────────────────────────────────────
 
-fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
-    // Name -> origin id of the oracle value it holds. Aliases share the
-    // source's origin, so clearing one name clears all of them.
-    let mut tainted: HashMap<String, usize> = HashMap::new();
-    let mut next_origin = 0usize;
-    // #484: names last bound from a `command`/`exec` result. Their
-    // `.success` / `.exit_code` field is a deterministic verdict, so branching
-    // on it satisfies the confidence gate too (see the IfElse arm).
-    let mut command_bound: HashSet<String> = HashSet::new();
+#[derive(Clone, Default)]
+struct State {
+    // Name -> origin (the oracle expression's `span.start`) of the oracle
+    // value it holds. Aliases share the source's origin, so clearing one
+    // name clears all of them.
+    tainted: HashMap<String, usize>,
+    // #484: names last bound directly from a foreground `command` result.
+    // Their `.success` / `.exit_code` field is a deterministic verdict, so
+    // branching on it satisfies the confidence gate too (see IfElse/Match).
+    command_bound: HashSet<String>,
+}
 
+fn check_stmts(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    let mut state = State::default();
     for stmt in stmts {
-        check_stmt(
-            stmt,
-            &mut tainted,
-            &mut command_bound,
-            &mut next_origin,
-            file,
-            diagnostics,
-        );
+        check_stmt(stmt, &mut state, file, diagnostics);
     }
 }
 
 fn check_stmt(
     stmt: &Spanned<Stmt>,
-    tainted: &mut HashMap<String, usize>,
-    command_bound: &mut HashSet<String>,
-    next_origin: &mut usize,
+    state: &mut State,
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match &stmt.node {
         Stmt::Bind(name, expr) => {
             if expr_is_oracle(expr) {
-                *next_origin += 1;
-                tainted.insert(name.node.clone(), *next_origin);
+                state.tainted.insert(name.node.clone(), expr.span.start);
                 // Only a foreground `command` record exposes `.success` /
                 // `.exit_code`, so only it can be dispatched by reading them.
                 if super::command_gate_checker::is_command_record(expr) {
-                    command_bound.insert(name.node.clone());
+                    state.command_bound.insert(name.node.clone());
                 } else {
-                    command_bound.remove(&name.node);
+                    state.command_bound.remove(&name.node);
                 }
             } else if let Some(source) = plain_name(expr) {
                 // Plain alias (also parenthesised): the new name holds the
                 // same value, so it shares the source's origin. Rebinding
-                // either name later changes only that name.
-                if let Some(&origin) = tainted.get(source) {
-                    let was_command_bound = command_bound.contains(source);
-                    tainted.insert(name.node.clone(), origin);
-                    if was_command_bound {
-                        command_bound.insert(name.node.clone());
-                    } else {
-                        command_bound.remove(&name.node);
-                    }
+                // either name later changes only that name. Aliases are not
+                // `command_bound`: `.success` / `.exit_code` gates only work
+                // through the original direct binding.
+                if let Some(&origin) = state.tainted.get(source) {
+                    state.tainted.insert(name.node.clone(), origin);
                 } else {
-                    tainted.remove(&name.node);
-                    command_bound.remove(&name.node);
+                    state.tainted.remove(&name.node);
                 }
+                state.command_bound.remove(&name.node);
             } else {
                 // Reassignment to non-oracle clears taint
-                tainted.remove(&name.node);
-                command_bound.remove(&name.node);
+                state.tainted.remove(&name.node);
+                state.command_bound.remove(&name.node);
             }
         }
         Stmt::Give(expr, _metas) => {
             // Inline oracle in give: always an error
             if expr_is_oracle(expr) {
                 emit_inline_oracle_error(expr, file, diagnostics);
-            } else if let Some(name) = expr_tainted_name(expr, tainted) {
+            } else if let Some(name) = expr_tainted_name(expr, &state.tainted) {
                 emit_unhandled_error(&name, expr, file, diagnostics);
             }
         }
@@ -122,89 +112,116 @@ fn check_stmt(
         Stmt::When(when) => {
             // When dispatches on a confidence predicate — clear taint
             // for the subject variable and every alias of the same value.
+            let mut base = state.clone();
             for clause in &when.clauses {
                 let subject = &clause.node.predicate.node.subject.node;
-                clear_origin(tainted, command_bound, subject);
+                clear_origin(&mut base, subject);
             }
-            // Recurse into when/else bodies (they inherit the cleared taint)
+            // Each body starts from the cleared state and joins afterwards.
+            let mut continuations = Vec::new();
             for clause in &when.clauses {
-                check_stmt(
-                    &clause.node.body,
-                    tainted,
-                    command_bound,
-                    next_origin,
-                    file,
-                    diagnostics,
-                );
+                let mut branch = base.clone();
+                check_stmt(&clause.node.body, &mut branch, file, diagnostics);
+                if !always_leaves_stmt(&clause.node.body) {
+                    continuations.push(branch);
+                }
             }
             if let Some(else_clause) = &when.else_body {
-                check_stmt(
-                    &else_clause.node.body,
-                    tainted,
-                    command_bound,
-                    next_origin,
-                    file,
-                    diagnostics,
-                );
+                let mut branch = base.clone();
+                check_stmt(&else_clause.node.body, &mut branch, file, diagnostics);
+                if !always_leaves_stmt(&else_clause.node.body) {
+                    continuations.push(branch);
+                }
+            } else {
+                continuations.push(base);
             }
+            *state = join_states(&continuations);
         }
         Stmt::Match(m) => {
             // Match on a tainted subject dispatches the uncertainty, and
             // `match r.exit_code` / `match r.success` on a direct foreground
             // `command` is the same deterministic gate as the IfElse arm.
-            let mut reads = HashSet::new();
-            super::command_gate_checker::collect_gate_reads(&m.subject, command_bound, &mut reads);
-            if let Expr::Ident(name) = &m.subject.node {
-                clear_origin(tainted, command_bound, name);
+            // Only the field itself counts, not a nested read.
+            let mut base = state.clone();
+            if let Some(name) = plain_name(&m.subject) {
+                clear_origin(&mut base, name);
             }
-            for name in reads {
-                clear_origin(tainted, command_bound, &name);
+            if let Some(name) = match_gate_name(&m.subject, &base) {
+                clear_origin(&mut base, name);
             }
+            let mut continuations = Vec::new();
+            let mut covered = false;
             for arm in &m.arms {
-                check_stmt(
-                    &arm.node.body,
-                    tainted,
-                    command_bound,
-                    next_origin,
-                    file,
-                    diagnostics,
-                );
+                if matches!(
+                    &arm.node.pattern.node,
+                    Pattern::Wildcard | Pattern::Binding(_)
+                ) {
+                    covered = true;
+                }
+                let mut branch = base.clone();
+                check_stmt(&arm.node.body, &mut branch, file, diagnostics);
+                if !always_leaves_stmt(&arm.node.body) {
+                    continuations.push(branch);
+                }
             }
+            if !covered {
+                continuations.push(base);
+            }
+            *state = join_states(&continuations);
         }
         Stmt::IfElse(ie) => {
             // #484: `if x.success` / `if x.exit_code != 0` on a command result
             // is the deterministic verdict, so it also dispatches the
             // confidence uncertainty — no extra `when x.sure` gate is needed.
+            let mut base = state.clone();
             let mut reads = HashSet::new();
             super::command_gate_checker::collect_gate_reads(
                 &ie.condition,
-                command_bound,
+                &base.command_bound,
                 &mut reads,
             );
             for (cond, _) in &ie.else_ifs {
-                super::command_gate_checker::collect_gate_reads(cond, command_bound, &mut reads);
+                super::command_gate_checker::collect_gate_reads(
+                    cond,
+                    &base.command_bound,
+                    &mut reads,
+                );
             }
             for name in reads {
-                clear_origin(tainted, command_bound, &name);
+                clear_origin(&mut base, &name);
             }
-            for s in &ie.then_body {
-                check_stmt(s, tainted, command_bound, next_origin, file, diagnostics);
+            let mut continuations = Vec::new();
+            let mut branch = base.clone();
+            check_body(&ie.then_body, &mut branch, file, diagnostics);
+            if !always_leaves_stmts(&ie.then_body) {
+                continuations.push(branch);
             }
             for (_cond, body) in &ie.else_ifs {
-                for s in body {
-                    check_stmt(s, tainted, command_bound, next_origin, file, diagnostics);
+                let mut branch = base.clone();
+                check_body(body, &mut branch, file, diagnostics);
+                if !always_leaves_stmts(body) {
+                    continuations.push(branch);
                 }
             }
             if let Some(body) = &ie.else_body {
-                for s in body {
-                    check_stmt(s, tainted, command_bound, next_origin, file, diagnostics);
+                let mut branch = base.clone();
+                check_body(body, &mut branch, file, diagnostics);
+                if !always_leaves_stmts(body) {
+                    continuations.push(branch);
                 }
+            } else {
+                continuations.push(base);
             }
+            *state = join_states(&continuations);
         }
         Stmt::For(f) => {
-            for s in &f.body {
-                check_stmt(s, tainted, command_bound, next_origin, file, diagnostics);
+            let mut body = state.clone();
+            check_body(&f.body, &mut body, file, diagnostics);
+            let mut continuations = vec![state.clone()];
+            if !always_leaves_stmts(&f.body) {
+                continuations.push(body);
             }
+            *state = join_states(&continuations);
         }
         // Other statements don't interact with taint tracking
         _ => {}
@@ -213,34 +230,93 @@ fn check_stmt(
 
 /// Clear the taint of `name` and every other name bound to the same
 /// origin value.
-fn clear_origin(
-    tainted: &mut HashMap<String, usize>,
-    command_bound: &mut HashSet<String>,
-    name: &str,
-) {
-    let Some(&origin) = tainted.get(name) else {
+fn clear_origin(state: &mut State, name: &str) {
+    let Some(&origin) = state.tainted.get(name) else {
         return;
     };
-    let names: Vec<String> = tainted
+    let names: Vec<String> = state
+        .tainted
         .iter()
         .filter(|(_, o)| **o == origin)
         .map(|(n, _)| n.clone())
         .collect();
     for n in &names {
-        command_bound.remove(n);
+        state.command_bound.remove(n);
     }
-    tainted.retain(|_, o| *o != origin);
+    state.tainted.retain(|_, o| *o != origin);
+}
+
+fn check_body(
+    stmts: &[Spanned<Stmt>],
+    state: &mut State,
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for stmt in stmts {
+        check_stmt(stmt, state, file, diagnostics);
+    }
+}
+
+fn always_leaves_stmts(stmts: &[Spanned<Stmt>]) -> bool {
+    stmts
+        .last()
+        .is_some_and(|stmt| matches!(&stmt.node, Stmt::Give(..)))
+}
+
+fn always_leaves_stmt(stmt: &Spanned<Stmt>) -> bool {
+    matches!(&stmt.node, Stmt::Give(..))
+}
+
+/// Join branch continuations: a name is tainted if tainted in any state
+/// (keeping any one origin), and command-bound only if bound in every state.
+fn join_states(states: &[State]) -> State {
+    let Some(first) = states.first() else {
+        return State::default();
+    };
+    let mut tainted = HashMap::new();
+    for state in states {
+        for (name, origin) in &state.tainted {
+            tainted.entry(name.clone()).or_insert(*origin);
+        }
+    }
+    let mut command_bound = first.command_bound.clone();
+    for state in &states[1..] {
+        command_bound.retain(|name| state.command_bound.contains(name));
+    }
+    State {
+        tainted,
+        command_bound,
+    }
+}
+
+fn strip_parens(mut expr: &Spanned<Expr>) -> &Spanned<Expr> {
+    while let Expr::Paren(inner) = &expr.node {
+        expr = inner;
+    }
+    expr
 }
 
 /// The name bound by a plain (possibly parenthesised) identifier, if any.
-fn plain_name(mut expr: &Spanned<Expr>) -> Option<&str> {
-    loop {
-        match &expr.node {
-            Expr::Paren(inner) => expr = inner,
-            Expr::Ident(name) => return Some(name),
-            _ => return None,
-        }
+fn plain_name(expr: &Spanned<Expr>) -> Option<&str> {
+    match &strip_parens(expr).node {
+        Expr::Ident(name) => Some(name),
+        _ => None,
     }
+}
+
+/// The command-bound name gated by `match r.success` / `match r.exit_code`
+/// (also parenthesised). A read nested inside another expression is not a gate.
+fn match_gate_name<'a>(expr: &'a Spanned<Expr>, state: &State) -> Option<&'a str> {
+    let Expr::FieldAccess(base, field) = &strip_parens(expr).node else {
+        return None;
+    };
+    if field.node != "success" && field.node != "exit_code" {
+        return None;
+    }
+    let Expr::Ident(name) = &strip_parens(base).node else {
+        return None;
+    };
+    state.command_bound.contains(name).then_some(name.as_str())
 }
 
 // ── Oracle detection ────────────────────────────────────────────
@@ -734,5 +810,195 @@ task t
             call.is_empty(),
             "call binding must stay untainted: {call:?}"
         );
+    }
+
+    #[test]
+    fn alias_in_then_does_not_leak_into_else() {
+        let clean_else = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    if true
+      b = a
+    else
+      b = "clean"
+      give b
+    give "done"
+"#,
+        );
+        assert!(
+            clean_else.is_empty(),
+            "then alias leaked into else: {clean_else:?}"
+        );
+
+        let swapped = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    if true
+      b = "clean"
+      give b
+    else
+      b = a
+    give "done"
+"#,
+        );
+        assert!(
+            swapped.is_empty(),
+            "swapped bodies must be clean: {swapped:?}"
+        );
+
+        let existing_clean = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = "clean"
+    if true
+      b = a
+    else
+      give b
+    give "done"
+"#,
+        );
+        assert!(
+            existing_clean.is_empty(),
+            "then alias must not taint sibling's existing clean value: {existing_clean:?}"
+        );
+    }
+
+    #[test]
+    fn dispatch_of_alias_inside_if_does_not_clear_sibling_path() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = a
+    if true
+      when b.sure -> say "sure"
+    give a
+"#,
+        );
+        assert_eq!(msgs.len(), 1, "give a must still be tainted: {msgs:?}");
+    }
+
+    #[test]
+    fn both_branches_rebinding_clear_taint_but_one_does_not() {
+        let clean = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    if true
+      a = "text"
+    else
+      a = "text"
+    give a
+"#,
+        );
+        assert!(clean.is_empty(), "unexpected E020: {clean:?}");
+
+        let tainted = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    if true
+      a = "text"
+    else
+      say "keep"
+    give a
+"#,
+        );
+        assert_eq!(
+            tainted.len(),
+            1,
+            "one tainted branch must keep a tainted: {tainted:?}"
+        );
+    }
+
+    #[test]
+    fn if_body_ending_in_give_does_not_taint_what_follows() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = "clean"
+    if true
+      a = reason "x"
+      give "early"
+    give a
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "leaving branch must not contribute to the join: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn for_body_rebinding_joins_with_before_state() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    for item in [1]
+      a = "text"
+    give a
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "zero-iteration path keeps a tainted: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn match_on_template_containing_success_is_not_a_gate() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = command ["true"]
+    match reason "check {r.success}"
+      _ -> give r.stdout
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "nested success read must not gate match: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn if_success_on_alias_is_not_a_gate() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = command ["true"]
+    b = r
+    if b.success
+      say "ok"
+    give r.stdout
+"#,
+        );
+        assert_eq!(msgs.len(), 1, "alias must not carry command gate: {msgs:?}");
     }
 }
