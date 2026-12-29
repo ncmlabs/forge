@@ -369,8 +369,6 @@ pub struct TaskExecutor {
     /// Shared by clones so a flow or stage that drops the error still reports
     /// it at `run` or `exec_endpoint`; endpoints start from a fresh latch.
     emit_overflow: Arc<OnceLock<RuntimeError>>,
-    /// Publish gates of the flow waves enclosing this executor (#741).
-    publish_gates: Vec<Arc<PublishGate>>,
     /// Standalone knowledge store for endpoint/webhook context (no agent required).
     knowledge_store: Option<Arc<Mutex<crate::runtime::knowledge_store::KnowledgeStore>>>,
     /// Skill executor for LLM-mediated skill bridge (issue #40).
@@ -433,7 +431,6 @@ impl Clone for TaskExecutor {
             config: self.config.clone(),
             inbox_capacity: self.inbox_capacity,
             emit_overflow: self.emit_overflow.clone(),
-            publish_gates: self.publish_gates.clone(),
             knowledge_store: self.knowledge_store.clone(),
             skill_executor: self.skill_executor.clone(),
             embedding_provider: self.embedding_provider.clone(),
@@ -553,7 +550,6 @@ impl TaskExecutor {
             config: None,
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             emit_overflow: Arc::new(OnceLock::new()),
-            publish_gates: Vec::new(),
             knowledge_store: None,
             skill_executor: None,
             embedding_provider: None,
@@ -1590,13 +1586,6 @@ impl TaskExecutor {
         exec
     }
 
-    /// A clone that carries one more wave's publish gate (#741).
-    fn with_publish_gate(&self, gate: Arc<PublishGate>) -> Self {
-        let mut exec = self.clone();
-        exec.publish_gates.push(gate);
-        exec
-    }
-
     /// Run a synchronous publish step with every enclosing gate open (#741):
     /// the gates stay locked until the closure returns, so closing a gate
     /// waits for a publish that has begun and refuses one that comes after.
@@ -1604,20 +1593,14 @@ impl TaskExecutor {
         &self,
         publish: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
-        let mut gates = self.publish_gates.clone();
-        if let Ok(active) = ACTIVE_PUBLISH_GATES.try_with(|gates| gates.clone()) {
-            for gate in active {
-                if !gates.iter().any(|seen| Arc::ptr_eq(seen, &gate)) {
-                    gates.push(gate);
-                }
-            }
-        }
+        let gates = ACTIVE_PUBLISH_GATES
+            .try_with(|gates| gates.clone())
+            .unwrap_or_default();
         if gates.is_empty() {
             return publish();
         }
-        // Lock in one global order: a close takes one gate only, and emits
-        // carrying nested waves share the same order.
-        gates.sort_by_key(|gate| Arc::as_ptr(gate) as usize);
+        // Outer gates come before inner gates in the list, so every task that
+        // holds two gates takes them in the same order.
         let mut guards = Vec::with_capacity(gates.len());
         for gate in &gates {
             guards.push(gate.lock_open()?);
@@ -4757,6 +4740,10 @@ impl TaskExecutor {
                 let mut set: tokio::task::JoinSet<StageResult> = tokio::task::JoinSet::new();
                 let gate = PublishGate::new();
                 let _close_gate = PublishGateGuard(gate.clone());
+                let mut stage_gates = ACTIVE_PUBLISH_GATES
+                    .try_with(|gates| gates.clone())
+                    .unwrap_or_default();
+                stage_gates.push(gate.clone());
                 // A stage's declared index travels in its result, and a panic
                 // ends the task before it can return one: the id of the task
                 // each stage was spawned as is recorded here at spawn time, so
@@ -4766,8 +4753,8 @@ impl TaskExecutor {
                     let stage_decl = stage_map[stage_name].clone();
                     let flow_args_clone = flow_args.clone();
                     let stage_outputs_clone = stage_outputs.clone();
-                    let executor_clone = self.with_publish_gate(gate.clone());
-                    let stage_gates = executor_clone.publish_gates.clone();
+                    let executor_clone = self.clone();
+                    let stage_gates = stage_gates.clone();
                     let name = stage_name.clone();
 
                     let stage = async move {
@@ -5853,13 +5840,16 @@ fn main
         providers.register("mock", Arc::new(MockProvider::new("mock")));
         let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
         let gate = PublishGate::new();
-        let mut executor = TaskExecutor::new(program, Arc::new(providers), Some(tracer.clone()))
-            .with_event_bus(bus.clone());
-        executor.publish_gates.push(gate.clone());
         gate.close();
+        let executor = TaskExecutor::new(program, Arc::new(providers), Some(tracer.clone()))
+            .with_event_bus(bus.clone());
 
-        let err = executor
-            .emit_precomputed("Item", Vec::new(), HashMap::new())
+        let err = ACTIVE_PUBLISH_GATES
+            .scope(vec![gate], async {
+                executor
+                    .emit_precomputed("Item", Vec::new(), HashMap::new())
+                    .await
+            })
             .await
             .expect_err("a closed gate must refuse the emit");
         assert!(matches!(err, RuntimeError::FlowError(_)), "{err:?}");
