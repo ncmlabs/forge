@@ -411,8 +411,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- A pool worker (agent or task) that ends with `retire` now ends normally with
-  `Unit` instead of ending the caller silently (#751).
+- A pool worker (agent or task) that ends with `retire` now gives no answer:
+  `all` records `Unit` and continues, while `fastest`, `first`, `majority` and
+  `quorum` leave it out and run their fallback or fail with the pool error
+  instead of ending the caller silently (#751).
 - Provider health checks no longer send a paid completion (#617). A generated
   server now asks OpenAI-compatible and Anthropic providers for their model
   list. A server without that route (`404`, `405`) counts as reachable; other
