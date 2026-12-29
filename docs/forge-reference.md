@@ -1508,9 +1508,11 @@ timers, and schedule lease state.
 With storage enabled, `forge run` validates stored state when the system
 starts and at each handler checkpoint; a corrupt value or a second live
 instance of a stateful declaration found there fails the run with an error
-naming the key. Storage errors on wake, correlation-routing, warden
-signal-race, startup and restart paths, and in detached children are traced as
-`storage_error` and fail the run (#615).
+naming the key. Storage errors on warden signal-race, startup and restart
+paths, and failures of detached children or of wake-created agent tasks are
+traced as `storage_error` and fail the run. A wake refused before the agent
+starts is reported to its caller instead: a webhook returns 500, a schedule is
+marked failed, and a correlated `emit` returns the error (#615).
 
 State is keyed by declaration name. With storage enabled, starting a second
 live instance of the same declaration while the first is live is rejected

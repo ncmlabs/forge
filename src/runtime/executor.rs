@@ -131,6 +131,16 @@ pub enum RuntimeError {
     Exit(i32),
 }
 
+/// A fatal state error ends supervision, detached children and pool calls:
+/// shared state could not be read or written, or two live instances claimed
+/// the same declaration (#601, #615).
+pub fn is_fatal_state_error(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Storage { .. } | RuntimeError::DuplicateAgentState { .. }
+    )
+}
+
 /// Result from executing an endpoint, including optional response metadata.
 #[derive(Debug, Clone)]
 pub struct EndpointResult {
@@ -3639,7 +3649,8 @@ impl TaskExecutor {
                                 .with_stdout_echo(self.stdout_echo)
                                 .with_cost_tracker_opt(self.cost_tracker.clone())
                                 .with_instance_registry_opt(self.instance_registry.clone())
-                                .with_run_owner_opt(self.run_owner().cloned());
+                                .with_run_owner_opt(self.run_owner().cloned())
+                                .with_storage_opt(self.storage.clone());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -3874,7 +3885,8 @@ impl TaskExecutor {
                         .with_stdout_echo(self.stdout_echo)
                         .with_cost_tracker_opt(self.cost_tracker.clone())
                         .with_instance_registry_opt(self.instance_registry.clone())
-                        .with_run_owner_opt(self.run_owner().cloned());
+                        .with_run_owner_opt(self.run_owner().cloned())
+                        .with_storage_opt(self.storage.clone());
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))

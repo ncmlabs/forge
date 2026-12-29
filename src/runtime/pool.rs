@@ -12,7 +12,7 @@ use crate::llm::cost_tracker::{BudgetError, CostTracker};
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::agent::{jaccard_similarity, AgentProcess};
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::executor::{RuntimeError, TaskExecutor};
+use crate::runtime::executor::{is_fatal_state_error, RuntimeError, TaskExecutor};
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
@@ -21,10 +21,10 @@ use crate::tracer::Tracer;
 const ABORT_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Terminal errors end the pool call instead of being treated as a failed
-/// worker answer (#602 decision 14). In this change only budget exhaustion is
-/// terminal for pools.
+/// worker answer (#602 decision 14, #615): budget exhaustion and fatal state
+/// errors (`Storage`, `DuplicateAgentState`).
 pub fn is_terminal(err: &RuntimeError) -> bool {
-    matches!(err, RuntimeError::BudgetExceeded { .. })
+    matches!(err, RuntimeError::BudgetExceeded { .. }) || is_fatal_state_error(err)
 }
 
 fn budget_runtime_error(tracker: &CostTracker) -> RuntimeError {
@@ -62,6 +62,9 @@ pub struct PoolExecutor {
     /// fire-and-forget wiring for a directly built pool.
     instance_registry: Option<SharedInstanceRegistry>,
     run_owner: Option<RunOwner>,
+    /// The run's storage, inherited by task workers so a task's `spawn` reaches
+    /// the same startup and live-state checks as a top-level spawn (#615).
+    storage: Option<crate::runtime::storage::SharedStorage>,
 }
 
 impl PoolExecutor {
@@ -107,6 +110,7 @@ impl PoolExecutor {
             cost_tracker: None,
             instance_registry: None,
             run_owner: None,
+            storage: None,
         })
     }
 
@@ -152,6 +156,17 @@ impl PoolExecutor {
     pub fn with_run_owner_opt(mut self, owner: Option<RunOwner>) -> Self {
         if let Some(owner) = owner {
             self.run_owner = Some(owner);
+        }
+        self
+    }
+
+    /// Let task workers use the run's storage (#615).
+    pub fn with_storage_opt(
+        mut self,
+        storage: Option<crate::runtime::storage::SharedStorage>,
+    ) -> Self {
+        if let Some(storage) = storage {
+            self.storage = Some(storage);
         }
         self
     }
@@ -452,6 +467,9 @@ impl PoolExecutor {
                 .unwrap_or_else(|e| e.into_inner())
                 .set_owner(owner.clone());
             executor = executor.with_run_owner(owner.clone());
+        }
+        if let Some(ref storage) = self.storage {
+            executor = executor.with_storage(storage.clone());
         }
         executor
     }

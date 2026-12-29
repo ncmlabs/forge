@@ -722,11 +722,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent prints one warning per run. With storage enabled, `forge run` validates
   stored state when the system starts and at each handler checkpoint; a corrupt
   value or a second live instance of a stateful declaration found there fails
-  the run with an error naming the key. Storage errors on wake,
-  correlation-routing, warden signal-race, startup and restart paths, and in
-  detached children are traced as `storage_error` and fail the run (#615). Not
-  restored: instruction position, inbox contents, timers and schedule lease
-  state.
+  the run with an error naming the key. Storage errors on warden signal-race,
+  startup and restart paths, and failures of detached children or of
+  wake-created agent tasks are traced as `storage_error` and fail the run; a
+  wake refused before the agent starts is reported to its caller (webhook 500,
+  schedule failed, correlated `emit` returns the error) (#615). Not restored:
+  instruction position, inbox contents, timers and schedule lease state.
 - The command gate (E150) now follows a command result to every use (#577):
   copying a result's output into a variable, passing it to a task or function,
   interpolating it into a template, putting it in a collection or constructor,

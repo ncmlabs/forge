@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 use crate::runtime::agent::AgentContext;
-use crate::runtime::executor::RuntimeError;
+use crate::runtime::executor::{is_fatal_state_error, RuntimeError};
 
 /// A detached child's terminal error ends the run (#602 decision 18, #615):
 /// budget, retry limit, inbox overflow, and fatal state errors.
@@ -22,9 +22,7 @@ pub(crate) fn detached_terminal(err: &RuntimeError) -> bool {
         RuntimeError::BudgetExceeded { .. }
             | RuntimeError::RetryLimitExceeded { .. }
             | RuntimeError::InboxOverflow { .. }
-            | RuntimeError::Storage { .. }
-            | RuntimeError::DuplicateAgentState { .. }
-    )
+    ) || is_fatal_state_error(err)
 }
 
 // ── Instance Status ─────────────────────────────────────────────────────────

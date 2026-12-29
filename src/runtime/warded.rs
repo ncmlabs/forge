@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
@@ -23,7 +23,7 @@ use crate::runtime::agent::{
 };
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{RunRecord, RuntimeError};
+use crate::runtime::executor::{is_fatal_state_error, RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
@@ -562,11 +562,19 @@ impl WardedRuntime {
     /// Spawn all managed agents as tokio tasks.
     pub async fn spawn_all(&mut self) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.blueprints.keys().cloned().collect();
+        let mut started = Vec::new();
         for name in names {
             if self.agents.contains_key(&name) {
                 continue;
             }
-            self.spawn_one(&name).await?;
+            match self.spawn_one(&name).await {
+                Ok(_) => started.push(name),
+                Err(err) => {
+                    let _ = self.stop_agents(&started).await;
+                    self.update_shared_snapshot().await;
+                    return Err(err);
+                }
+            }
         }
         // Trace supervision tree after startup
         self.trace_supervision_tree();
@@ -761,47 +769,22 @@ impl WardedRuntime {
             return None;
         }
         let names: Vec<String> = stopped.iter().map(|(name, _)| name.clone()).collect();
+        let deadline = tokio::time::Instant::now() + STOP_JOIN_LIMIT;
         let mut fatal = None;
-        let all_stopped = if stopped.len() == 1 {
-            let (_, handle) = stopped.into_iter().next().unwrap();
-            match join_stopped_result(handle, STOP_JOIN_LIMIT).await {
-                Some(Ok(Err(err))) => {
-                    if is_fatal_state_error(&err) {
+        let mut all_stopped = true;
+        for (_, handle) in stopped {
+            match tokio::time::timeout_at(deadline, handle).await {
+                Ok(Ok(Err(err))) => {
+                    if is_fatal_state_error(&err) && fatal.is_none() {
                         fatal = Some(err);
                     }
-                    true
                 }
-                Some(_) => true,
-                None => false,
-            }
-        } else {
-            let mut set = JoinSet::new();
-            for (_, handle) in stopped {
-                set.spawn(handle);
-            }
-            let wait = async {
-                while let Some(result) = set.join_next().await {
-                    if let Ok(Ok(Err(err))) = result {
-                        if is_fatal_state_error(&err) && fatal.is_none() {
-                            fatal = Some(err);
-                        }
-                    }
-                }
-            };
-            let finished = tokio::time::timeout(STOP_JOIN_LIMIT, wait).await.is_ok();
-            if !finished {
-                // Look at every handle that finished in time, even when another
-                // one did not.
-                while let Some(result) = set.try_join_next() {
-                    if let Ok(Ok(Err(err))) = result {
-                        if is_fatal_state_error(&err) && fatal.is_none() {
-                            fatal = Some(err);
-                        }
-                    }
+                Ok(_) => {}
+                Err(_) => {
+                    all_stopped = false;
                 }
             }
-            finished
-        };
+        }
         if !all_stopped {
             eprintln!(
                 "[warden] {}: agents {:?} did not all stop within {:?}; continuing \
@@ -952,11 +935,7 @@ impl WardedRuntime {
                                 self.update_shared_snapshot().await;
                                 return Err(runtime_err);
                             }
-                            if matches!(
-                                &runtime_err,
-                                RuntimeError::Storage { .. }
-                                    | RuntimeError::DuplicateAgentState { .. }
-                            ) {
+                            if is_fatal_state_error(&runtime_err) {
                                 return self.terminal_storage_error(runtime_err).await;
                             }
                             // Budget exhaustion is classified once as Budget,
@@ -1484,26 +1463,11 @@ const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
 /// never depend on it.
 const TERMINAL_EVENT_BUS_LIMIT: Duration = Duration::from_millis(100);
 
-fn is_fatal_state_error(err: &RuntimeError) -> bool {
-    matches!(
-        err,
-        RuntimeError::Storage { .. } | RuntimeError::DuplicateAgentState { .. }
-    )
-}
-
-/// Wait up to `limit` for an aborted task to finish, keeping its result.
-async fn join_stopped_result(
-    handle: JoinHandle<Result<(), RuntimeError>>,
-    limit: Duration,
-) -> Option<Result<Result<(), RuntimeError>, tokio::task::JoinError>> {
-    tokio::time::timeout(limit, handle).await.ok()
-}
-
 /// Wait up to `limit` for an aborted task to finish. `true` when it ended in
 /// time, `false` when it did not — the caller carries on either way.
 #[cfg(test)]
 async fn join_stopped(handle: JoinHandle<Result<(), RuntimeError>>, limit: Duration) -> bool {
-    join_stopped_result(handle, limit).await.is_some()
+    tokio::time::timeout(limit, handle).await.is_ok()
 }
 
 fn duration_label(d: &crate::ast::Duration) -> String {
@@ -2456,5 +2420,116 @@ system partial
         );
         assert_eq!(registry.read().await.len(), 0);
         assert_eq!(bus.read().await.subscriber_count("Kick"), 0);
+    }
+
+    /// #615: when `spawn_all` fails on a later agent, every agent this call
+    /// started is stopped and cleaned up, regardless of `HashMap` order.
+    #[tokio::test]
+    async fn spawn_all_error_stops_started_agents_and_releases_their_claims() {
+        let program = test_program(
+            r#"event Ping
+  n: Number
+
+agent healthy
+  memory persistent
+    note: Text
+  subscribe Ping
+  on Ping(n: Number)
+    say "ping"
+  on start
+    say "healthy-started"
+
+agent damaged
+  memory persistent
+    note: Text
+  subscribe Ping
+  on Ping(n: Number)
+    say "ping"
+  on start
+    say "damaged-started"
+
+warden boss
+  manages [healthy, damaged]
+"#,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            crate::runtime::storage::ForgeStorage::open(&temp.path().join("store.redb"))
+                .expect("open storage"),
+        );
+        storage
+            .store("agent:damaged:memory", "{ definitely not memory json")
+            .unwrap();
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        runtime.set_storage(storage.clone());
+
+        let err = runtime
+            .spawn_all()
+            .await
+            .expect_err("the damaged agent must fail spawn_all");
+        assert!(
+            matches!(&err, RuntimeError::Storage { key, .. } if key == "agent:damaged:memory"),
+            "expected storage error naming the key, got {err:?}"
+        );
+        assert_eq!(runtime.instance_registry().read().await.len(), 0);
+        assert_eq!(runtime.event_bus().read().await.subscriber_count("Ping"), 0);
+        assert!(runtime.snapshot().managed_agents.is_empty());
+        let healthy_claim =
+            crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), "healthy")
+                .expect("the healthy agent's live claim must be released");
+        let damaged_claim =
+            crate::runtime::agent::LiveStateClaim::acquire(storage.clone(), "damaged")
+                .expect("the damaged agent's live claim must be released");
+        drop(healthy_claim);
+        drop(damaged_claim);
+    }
+
+    /// #615: the group stop shares one deadline and still reads a finished
+    /// handle's result after an earlier handle held the stop past the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_agents_reads_finished_storage_error_after_another_times_out() {
+        let program = test_program(
+            r#"agent blocked
+  on start
+    say "blocked"
+agent failed
+  on start
+    say "failed"
+
+warden boss
+  manages [blocked, failed]
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked = tokio::spawn(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok::<(), RuntimeError>(())
+        });
+        insert_custom_agent(&mut runtime, "blocked", blocked);
+        let failed = tokio::spawn(async {
+            Err::<(), RuntimeError>(RuntimeError::Storage {
+                key: "agent:failed:memory".to_string(),
+                message: "disk unavailable".to_string(),
+            })
+        });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        insert_custom_agent(&mut runtime, "failed", failed);
+        entered_rx.await.unwrap();
+
+        let fatal = runtime
+            .stop_agents(&["blocked".to_string(), "failed".to_string()])
+            .await;
+        let _ = release_tx.send(());
+        assert!(
+            matches!(fatal, Some(RuntimeError::Storage { ref key, .. }) if key == "agent:failed:memory"),
+            "expected the finished member's storage error, got {fatal:?}"
+        );
     }
 }
