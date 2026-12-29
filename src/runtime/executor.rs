@@ -1238,14 +1238,12 @@ impl TaskExecutor {
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
-        let mut worktree_guard = WorktreeGuard::new(self.run_owner.as_ref());
         let mut worktree_branch: Option<String> = None;
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
             let dir = crate::runtime::sandbox::create_worktree(&branch)
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
-            worktree_guard.arm(branch.clone());
             config.working_dir = Some(dir.to_string_lossy().to_string());
             worktree_branch = Some(branch);
         }
@@ -1264,7 +1262,10 @@ impl TaskExecutor {
         let result = loop {
             tokio::select! {
                 state = &mut run_fut => {
-                    let state = state.map_err(Self::session_run_error_to_runtime)?;
+                    let state = match state {
+                        Ok(state) => state,
+                        Err(error) => break Err(Self::session_run_error_to_runtime(error)),
+                    };
                     let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
                     while let Ok(event) = rx.try_recv() {
                         if let SessionEvent::Progress { payload, .. } = event {
@@ -1276,11 +1277,11 @@ impl TaskExecutor {
                     if let Some(ref hook) = session.on_complete {
                         self.emit_session_hook(&hook.node, output.clone(), env).await?;
                     }
-                    break if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
+                    break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
                         self.coerce_session_result_to_agent_result(output, state.cost_usd)
                     } else {
                         self.coerce_session_result_to_text(output)
-                    };
+                    });
                 }
                 event = rx.recv() => {
                     let Some(event) = event else {
@@ -1295,13 +1296,14 @@ impl TaskExecutor {
             }
         };
 
-        // Cleanup worktree after session completes (issue #194)
+        // Cleanup worktree once the session is over: completed, or
+        // `run_to_completion_owned` returned an error. A dropped future or a
+        // failing hook while the session still runs leaves it alone (issue #194).
         if let Some(branch) = worktree_branch {
             let _ = crate::runtime::sandbox::remove_worktree(&branch);
-            worktree_guard.disarm();
         }
 
-        Ok(result)
+        result
     }
 
     /// Check if a session result passes the verification gate for the given risk level.

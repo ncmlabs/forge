@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -127,6 +128,63 @@ fn assert_close(actual: f32, expected: f32) {
         (actual - expected).abs() < 1e-6,
         "expected {expected}, got {actual}"
     );
+}
+
+static WORKTREE_CWD_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_WORKTREE_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+struct TempRepo {
+    path: PathBuf,
+    old_cwd: PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+impl TempRepo {
+    fn new() -> Self {
+        let lock = WORKTREE_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_cwd = std::env::current_dir().expect("current directory");
+        let id = NEXT_WORKTREE_TEMP.fetch_add(1, Ordering::SeqCst);
+        let raw =
+            std::env::temp_dir().join(format!("forge-617-worktree-{}-{}", std::process::id(), id));
+        std::fs::create_dir_all(&raw).expect("create temp repo dir");
+        let path = std::fs::canonicalize(&raw).expect("canonicalize temp repo dir");
+        std::env::set_current_dir(&path).expect("enter temp repo dir");
+        let repo = Self {
+            path,
+            old_cwd,
+            _lock: lock,
+        };
+        run_git(&repo.path, &["init", "-q"]);
+        run_git(
+            &repo.path,
+            &["config", "user.email", "forge-test@example.invalid"],
+        );
+        run_git(&repo.path, &["config", "user.name", "forge test"]);
+        std::fs::write(repo.path.join("seed.txt"), "seed\n").expect("write seed file");
+        run_git(&repo.path, &["add", "seed.txt"]);
+        run_git(&repo.path, &["commit", "-q", "-m", "seed"]);
+        repo
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.old_cwd);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 struct TestController {
@@ -508,6 +566,94 @@ async fn used_up_limit_starts_nothing_and_refuses_resume_byte_for_byte() {
         }
         _ => unreachable!(),
     }
+}
+
+// ── Session worktree lifetime ───────────────────────────────────────────────
+
+#[tokio::test(start_paused = true)]
+async fn dropped_session_expression_leaves_worktree_while_session_runs() {
+    let repo = TempRepo::new();
+    let branch = "feature/617-dropped-session";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}"
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_session_manager(manager)
+        .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_millis(1), executor.run()).await;
+
+    assert!(
+        outcome.is_err(),
+        "the session wait must be dropped by timeout"
+    );
+    while owner.cleanup_running() > 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(hub.start_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        worktree.exists(),
+        "a dropped expression deleted the live session's worktree: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
+async fn session_budget_error_removes_worktree() {
+    let repo = TempRepo::new();
+    let branch = "feature/617-budget-worktree";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}"
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start(vec![SessionDriverEvent::Completed {
+                result: agent_result_with_cost(1.0),
+            }]),
+        ),
+    );
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_session_manager(manager)
+        .with_cost_tracker(tracker);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a session ending in the budget error must fail the expression");
+
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert!(
+        !worktree.exists(),
+        "a session that ended with the budget error left its worktree behind: {}",
+        worktree.display()
+    );
 }
 
 // ── Cost accounting ─────────────────────────────────────────────────────────
