@@ -653,9 +653,10 @@ impl SessionManager {
     ///
     /// From here on new sessions are refused, entries are gone so driver
     /// events change neither state nor file, and a handle arriving for a
-    /// session still in `start`/`resume` is killed. Stored state stays as it
-    /// was except that a session with an accepted stop records `cancelled`
-    /// unless its process could not be killed; worktrees stay.
+    /// session still in `start`/`resume` is killed. Terminal entries are
+    /// persisted, and a session with an accepted stop records `cancelled`
+    /// unless its process could not be killed; other stored state stays as it
+    /// was and worktrees stay.
     pub async fn stop_for_exit(&self) {
         let mut entries = {
             let mut inner = self.inner.lock().unwrap();
@@ -702,11 +703,14 @@ impl SessionManager {
 
         let _inner = self.inner.lock().unwrap();
         for (session_id, mut entry) in entries {
-            if entry.stop.is_some()
-                && !entry.state.status.is_terminal()
-                && !failed_kills.contains(&session_id)
+            if entry.state.status.is_terminal()
+                || (entry.stop.is_some() && !failed_kills.contains(&session_id))
             {
-                let (_, snapshot, _) = entry.finish_ending(Ending::Cancelled(None));
+                let snapshot = if entry.state.status.is_terminal() {
+                    entry.state
+                } else {
+                    entry.finish_ending(Ending::Cancelled(None)).1
+                };
                 let _ = self.write_state(&snapshot);
             }
         }
@@ -2924,5 +2928,50 @@ mod tests {
         let after: SessionState =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(after.status, SessionStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn stop_for_exit_persists_terminal_entry_written_after_take() {
+        let (_dir, manager) = temp_manager();
+        let controller = Arc::new(TestController::default());
+        let driver_controller = controller.clone();
+        manager.register_driver(
+            "fake",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(move || runtime_keepalive(driver_controller.clone())),
+                resume_factory: None,
+            }),
+        );
+        let id = manager
+            .spawn(SessionConfig::new("review", "fake"))
+            .await
+            .unwrap();
+        let output = text("finished");
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(&id).unwrap();
+            entry.state.status = SessionStatus::Done;
+            entry.state.output = Some(output.clone());
+            entry.live = None;
+        }
+        let path = manager.state_path(&id);
+        let before: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(before.status, SessionStatus::Running);
+        assert!(before.output.is_none());
+
+        manager.stop_for_exit().await;
+
+        let after: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after.status, SessionStatus::Done);
+        assert_eq!(
+            after
+                .output
+                .expect("done state keeps its output")
+                .value
+                .to_string(),
+            output.value.to_string()
+        );
     }
 }
