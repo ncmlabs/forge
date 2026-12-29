@@ -5,6 +5,7 @@
 // E162: a tag pattern whose case differs from the known tag.
 // E163: `{!expr}` raw interpolation, removed in v0.3 (#485).
 // E164: the `Html` type, removed in v0.3 (#485).
+// E168: a plain name that is read before any path can bind it.
 //
 // Scrutinees with unknown value sets are never flagged: the checker only
 // reasons about values it can prove statically (classify labels, all-literal
@@ -18,6 +19,23 @@ use crate::diagnostic::Diagnostic;
 /// Bare `Call` targets the runtime dispatches itself — see `Expr::Call` in
 /// `src/runtime/executor.rs`.
 pub const BUILTIN_CALLS: &[&str] = &["winning_lines"];
+
+/// Capability / skill namespace receivers the runtime resolves before looking
+/// them up in `Env` (see `Expr::MethodCall` in `src/runtime/executor.rs`).
+const RUNTIME_NAMESPACES: &[&str] = &[
+    "command",
+    "data",
+    "env",
+    "file",
+    "json",
+    "knowledge",
+    "llm",
+    "proc",
+    "skill",
+    "text",
+    "toml",
+    "web",
+];
 
 /// Built-in type names (grammar `builtin_type`) a pattern may legitimately name.
 pub const BUILTIN_TYPES: &[&str] = &[
@@ -69,6 +87,18 @@ struct Index {
     /// carries a boundary directive), so an unresolved name may be declared in
     /// a sibling source the checker cannot see.
     composed: bool,
+    /// `states` declaration name -> every state name in its transitions.
+    states: HashMap<String, HashSet<String>>,
+    /// Event name -> fields declared on the event or supplied by an `emit`.
+    event_fields: HashMap<String, HashSet<String>>,
+    /// Event name -> positional `emit` argument count (bound as `arg0..argN`).
+    event_arg_counts: HashMap<String, usize>,
+    /// Events whose payload fields are arbitrary (webhook bodies).
+    dynamic_events: HashSet<String>,
+    /// Declared pool names — valid as the receiver of `.send(...)`.
+    pools: HashSet<String>,
+    /// Every name mentioned in the program, for "did you mean" suggestions.
+    candidates: HashSet<String>,
 }
 
 impl Index {
@@ -82,33 +112,117 @@ impl Index {
                     .items
                     .iter()
                     .any(|i| matches!(i.node, TopLevel::Import(_))),
+            states: HashMap::new(),
+            event_fields: HashMap::new(),
+            event_arg_counts: HashMap::new(),
+            dynamic_events: HashSet::new(),
+            pools: HashSet::new(),
+            candidates: RUNTIME_NAMESPACES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         };
         for item in &program.items {
             match &item.node {
                 TopLevel::Task(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index.candidates.insert(d.name.node.clone());
                     if let Some(vals) = task_literal_gives(d) {
                         index.literal_gives.insert(d.name.node.clone(), vals);
                     }
                 }
                 TopLevel::Pure(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index.candidates.insert(d.name.node.clone());
                     if let Some(vals) = literal_gives_in(&d.body) {
                         index.literal_gives.insert(d.name.node.clone(), vals);
                     }
                 }
                 TopLevel::Flow(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index.candidates.insert(d.name.node.clone());
+                    for stage in &d.stages {
+                        index.candidates.insert(stage.node.name.node.clone());
+                    }
                 }
                 TopLevel::Pool(d) => {
                     index.callable.insert(d.name.node.clone());
+                    index.pools.insert(d.name.node.clone());
+                    index.candidates.insert(d.name.node.clone());
                 }
                 TopLevel::TypeDef(d) => {
                     index.types.insert(d.name.node.clone());
+                    index.candidates.insert(d.name.node.clone());
                 }
-                _ => {}
+                TopLevel::Agent(d) => {
+                    index.candidates.insert(d.name.node.clone());
+                    for schedule in &d.schedules {
+                        index.candidates.insert(schedule.node.name.node.clone());
+                        if schedule
+                            .node
+                            .mode
+                            .as_ref()
+                            .is_none_or(|m| m.node == ScheduleMode::Spawn)
+                        {
+                            index
+                                .event_fields
+                                .entry(schedule.node.name.node.clone())
+                                .or_default()
+                                .insert("prompt".to_string());
+                        }
+                    }
+                    for webhook in &d.webhooks {
+                        if let Some(emit) = &webhook.node.emit {
+                            index.dynamic_events.insert(emit.node.clone());
+                        }
+                    }
+                    for handler in &d.handlers {
+                        for param in &handler.node.params {
+                            index.candidates.insert(param.node.name.clone());
+                        }
+                    }
+                }
+                TopLevel::Event(d) => {
+                    index.candidates.insert(d.name.node.clone());
+                    let fields = index.event_fields.entry(d.name.node.clone()).or_default();
+                    for field in &d.fields {
+                        fields.insert(field.node.name.clone());
+                        index.candidates.insert(field.node.name.clone());
+                    }
+                }
+                TopLevel::States(d) => {
+                    index.candidates.insert(d.name.node.clone());
+                    let states = index.states.entry(d.name.node.clone()).or_default();
+                    for transition in &d.transitions {
+                        states.insert(transition.node.from.node.clone());
+                        states.insert(transition.node.to.node.clone());
+                        index.candidates.insert(transition.node.from.node.clone());
+                        index.candidates.insert(transition.node.to.node.clone());
+                    }
+                }
+                TopLevel::Endpoint(d) => {
+                    index.candidates.insert(d.name.node.clone());
+                }
+                TopLevel::Warden(d) => {
+                    index.candidates.insert(d.name.node.clone());
+                }
+                TopLevel::Contract(d) => {
+                    index.candidates.insert(d.name.node.clone());
+                }
+                TopLevel::System(d) => {
+                    index.candidates.insert(d.name.node.clone());
+                    for binding in &d.bindings {
+                        index.candidates.insert(binding.node.alias.clone());
+                        index.candidates.insert(binding.node.target.clone());
+                    }
+                }
+                TopLevel::Import(d) => {
+                    index.candidates.insert(d.alias.node.clone());
+                }
+                TopLevel::Use(_) | TopLevel::FnMain(_) => {}
             };
         }
+        scan_program(program, &mut index);
         index
     }
 
@@ -128,42 +242,152 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     for item in &program.items {
         match &item.node {
             TopLevel::Task(d) => {
+                let initial = param_names(&d.needs);
+                let mut body_names = initial.clone();
                 match &d.body.node {
-                    TaskBody::Do(stmts) => index.stmts(stmts, file, &mut diagnostics),
-                    TaskBody::Is(expr) => index.expr(expr, file, &mut diagnostics),
+                    TaskBody::Do(stmts) => {
+                        body_names = index.run_body(stmts, initial, true, file, &mut diagnostics);
+                    }
+                    TaskBody::Is(expr) => {
+                        index.run_expr(expr, initial, true, file, &mut diagnostics);
+                    }
                 }
                 if let Some(if_fails) = &d.if_fails {
-                    index.stmts(if_fails, file, &mut diagnostics);
+                    index.run_body(if_fails, body_names, true, file, &mut diagnostics);
                 }
             }
-            TopLevel::Pure(d) => index.stmts(&d.body, file, &mut diagnostics),
+            TopLevel::Pure(d) => {
+                let initial = param_names(&d.needs);
+                index.run_body(&d.body, initial, true, file, &mut diagnostics);
+            }
             TopLevel::Flow(d) => {
+                let flow_params = param_names(&d.needs);
                 for stage in &d.stages {
-                    index.stmts(&stage.node.body, file, &mut diagnostics);
+                    let mut initial = flow_params.clone();
+                    for needs in &stage.node.needs {
+                        initial.insert(needs.node.stage.clone());
+                    }
+                    index.run_body(&stage.node.body, initial, true, file, &mut diagnostics);
                 }
             }
             TopLevel::Agent(d) => {
+                let unknown_lifecycle = d
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|lifecycle| !index.states.contains_key(&lifecycle.node));
+                let mut agent_names = HashSet::from(["memory".to_string()]);
+                if let Some(lifecycle) = &d.lifecycle {
+                    if let Some(states) = index.states.get(&lifecycle.node) {
+                        agent_names.insert("lifecycle".to_string());
+                        agent_names.extend(states.iter().cloned());
+                    }
+                }
+                let mut all_handler_names = agent_names.clone();
                 for handler in &d.handlers {
-                    index.stmts(&handler.node.body, file, &mut diagnostics);
+                    let dynamic = unknown_lifecycle
+                        || index.dynamic_events.contains(&handler.node.event.node);
+                    let mut handler_names = agent_names.clone();
+                    for param in &handler.node.params {
+                        handler_names.insert(param.node.name.clone());
+                    }
+                    index.add_event_bindings(&handler.node.event.node, &mut handler_names);
+                    if handler.node.event.node == "start" {
+                        handler_names.remove("event");
+                    }
+                    if handler.node.event.node.ends_with(".expired") {
+                        handler_names.remove("event");
+                    }
+                    if handler.node.event.node.ends_with(".expired")
+                        && handler.node.params.is_empty()
+                    {
+                        handler_names.insert("context".to_string());
+                    }
+                    all_handler_names.extend(handler_names.iter().cloned());
+
+                    let mut reported = HashSet::new();
+                    let required_names = handler_names.clone();
+                    for requires in &handler.node.requires {
+                        index.run_expr_with(
+                            &requires.node.condition,
+                            &required_names,
+                            &mut reported,
+                            !dynamic,
+                            file,
+                            &mut diagnostics,
+                        );
+                        if let Some(on_fail) = &requires.node.on_fail {
+                            if let FailPolicy::Give(expr) = &on_fail.node {
+                                index.run_expr_with(
+                                    expr,
+                                    &required_names,
+                                    &mut reported,
+                                    !dynamic,
+                                    file,
+                                    &mut diagnostics,
+                                );
+                            }
+                        }
+                    }
+                    let mut names = handler_names;
+                    index.walk_body(
+                        &handler.node.body,
+                        &mut HashMap::new(),
+                        &mut names,
+                        &mut reported,
+                        !dynamic,
+                        file,
+                        &mut diagnostics,
+                    );
+                    all_handler_names.extend(names);
                 }
                 index.decl_exprs(d, file, &mut diagnostics);
                 if let Some(stuck) = &d.stuck_policy {
-                    index.stmts(&stuck.node.body, file, &mut diagnostics);
+                    index.run_body(
+                        &stuck.node.body,
+                        all_handler_names,
+                        true,
+                        file,
+                        &mut diagnostics,
+                    );
                 }
             }
-            TopLevel::Endpoint(d) => index.stmts(&d.body, file, &mut diagnostics),
-            TopLevel::FnMain(d) => index.stmts(&d.body, file, &mut diagnostics),
-            TopLevel::Import(d) => index.expr(&d.source, file, &mut diagnostics),
+            TopLevel::Endpoint(d) => {
+                let mut initial = param_names(&d.params);
+                initial.insert("request".to_string());
+                index.run_body(&d.body, initial, true, file, &mut diagnostics);
+            }
+            TopLevel::FnMain(d) => {
+                index.run_body(&d.body, HashSet::new(), true, file, &mut diagnostics);
+            }
+            TopLevel::Import(d) => {
+                index.run_expr_no_names(&d.source, file, &mut diagnostics);
+            }
             TopLevel::States(d) => {
                 for t in &d.transitions {
                     if let Some(cond) = &t.node.condition {
-                        index.expr(cond, file, &mut diagnostics);
+                        // Transition guards are not evaluated by the runtime
+                        // yet (`StateMachine::new` drops them), so there is no
+                        // Env to resolve names against.
+                        index.run_expr_no_names(cond, file, &mut diagnostics);
                     }
                 }
             }
             TopLevel::System(d) => {
+                let mut initial = HashSet::new();
+                for binding in &d.bindings {
+                    initial.insert(binding.node.alias.clone());
+                    initial.insert(binding.node.target.clone());
+                }
+                let mut reported = HashSet::new();
                 for wire in &d.wiring {
-                    index.expr(wire, file, &mut diagnostics);
+                    index.run_expr_with(
+                        wire,
+                        &initial,
+                        &mut reported,
+                        true,
+                        file,
+                        &mut diagnostics,
+                    );
                 }
             }
             // No expression or type slots to walk; `removed_types` already
@@ -181,56 +405,151 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
 
 impl Index {
     /// Declaration-level expressions that no statement body owns: knowledge
-    /// store paths and project ids, schedule prompts, subscribe filters and
-    /// handler `requires` guards. A `{!expr}` in any of them would otherwise
-    /// slip past E163 — and a schedule prompt would be dropped silently by
-    /// `extract_prompt_text` at wake time.
+    /// store paths and project ids, schedule prompts and subscribe filters. A
+    /// `{!expr}` in any of them would otherwise slip past E163 — and a schedule
+    /// prompt would be dropped silently by `extract_prompt_text` at wake time.
     fn decl_exprs(&self, agent: &AgentDecl, file: &str, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(knowledge) = &agent.knowledge {
-            self.expr(&knowledge.node.store_path, file, diagnostics);
+            // These slots are read as text only by `resolve_store_config`; no
+            // Env exists for their interpolations.
+            self.run_expr_no_names(&knowledge.node.store_path, file, diagnostics);
             if let Some(project_id) = &knowledge.node.project_id {
-                self.expr(project_id, file, diagnostics);
+                self.run_expr_no_names(project_id, file, diagnostics);
             }
         }
         for schedule in &agent.schedules {
             if let Some(prompt) = &schedule.node.prompt {
-                self.expr(prompt, file, diagnostics);
+                self.run_expr_no_names(prompt, file, diagnostics);
             }
         }
         for subscription in &agent.subscriptions {
             if let Some(filter) = &subscription.node.filter {
-                self.expr(filter, file, diagnostics);
-            }
-        }
-        for handler in &agent.handlers {
-            for requires in &handler.node.requires {
-                self.expr(&requires.node.condition, file, diagnostics);
-                if let Some(on_fail) = &requires.node.on_fail {
-                    match &on_fail.node {
-                        FailPolicy::Give(expr) => self.expr(expr, file, diagnostics),
-                        // No expression payload.
-                        FailPolicy::Silent
-                        | FailPolicy::Log
-                        | FailPolicy::Escalate
-                        | FailPolicy::Crash => {}
-                    }
-                }
+                let mut names = HashSet::from(["memory".to_string()]);
+                self.add_event_bindings(&subscription.node.event_name.node, &mut names);
+                let event = &subscription.node.event_name.node;
+                let dynamic =
+                    self.dynamic_events.contains(event) || !self.event_fields.contains_key(event);
+                let mut reported = HashSet::new();
+                self.run_expr_with(filter, &names, &mut reported, !dynamic, file, diagnostics);
             }
         }
     }
-    fn stmts(&self, stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
-        self.stmts_with(stmts, &mut HashMap::new(), file, diagnostics);
+
+    fn add_event_bindings(&self, event: &str, names: &mut HashSet<String>) {
+        names.insert("event".to_string());
+        if let Some(fields) = self.event_fields.get(event) {
+            names.extend(fields.iter().cloned());
+        }
+        if let Some(schema) = reserved_event_fields(event) {
+            for (field, _) in schema {
+                names.insert((*field).to_string());
+            }
+        }
+        if let Some(count) = self.event_arg_counts.get(event) {
+            for i in 0..*count {
+                names.insert(format!("arg{i}"));
+            }
+        }
+    }
+
+    fn run_body(
+        &self,
+        stmts: &[Spanned<Stmt>],
+        mut names: HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> HashSet<String> {
+        let mut bindings = HashMap::new();
+        let mut reported = HashSet::new();
+        self.stmts_with(
+            stmts,
+            &mut bindings,
+            &mut names,
+            &mut reported,
+            check_names,
+            file,
+            diagnostics,
+        );
+        names
+    }
+
+    fn run_expr(
+        &self,
+        expr: &Spanned<Expr>,
+        names: HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let mut reported = HashSet::new();
+        self.run_expr_with(expr, &names, &mut reported, check_names, file, diagnostics);
+    }
+
+    fn run_expr_with(
+        &self,
+        expr: &Spanned<Expr>,
+        names: &HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        self.expr_with(expr, names, reported, check_names, file, diagnostics);
+    }
+
+    fn run_expr_no_names(
+        &self,
+        expr: &Spanned<Expr>,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let names = HashSet::new();
+        let mut reported = HashSet::new();
+        self.run_expr_with(expr, &names, &mut reported, false, file, diagnostics);
+    }
+
+    fn walk_body(
+        &self,
+        stmts: &[Spanned<Stmt>],
+        bindings: &mut HashMap<String, Values>,
+        names: &mut HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        self.stmts_with(
+            stmts,
+            bindings,
+            names,
+            reported,
+            check_names,
+            file,
+            diagnostics,
+        );
     }
 
     fn stmts_with(
         &self,
         stmts: &[Spanned<Stmt>],
         bindings: &mut HashMap<String, Values>,
+        names: &mut HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for stmt in stmts {
-            self.stmt(stmt, bindings, file, diagnostics);
+            self.stmt(
+                stmt,
+                bindings,
+                names,
+                reported,
+                check_names,
+                file,
+                diagnostics,
+            );
         }
     }
 
@@ -242,31 +561,44 @@ impl Index {
         &self,
         stmt: &Spanned<Stmt>,
         bindings: &mut HashMap<String, Values>,
+        names: &mut HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         match &stmt.node {
             Stmt::Bind(name, expr) => {
+                self.expr_with(expr, names, reported, check_names, file, diagnostics);
                 match bind_value(expr, self) {
                     Some(values) => bindings.insert(name.node.clone(), values),
                     None => bindings.remove(&name.node),
                 };
-                self.expr(expr, file, diagnostics);
+                names.insert(name.node.clone());
             }
             Stmt::Give(e, metas) => {
-                self.expr(e, file, diagnostics);
+                self.expr_with(e, names, reported, check_names, file, diagnostics);
                 // `give x with key: value` — metadata values are ordinary
                 // expressions, so `{!y}` there must be rejected as well.
                 for meta in metas {
-                    self.expr(&meta.node.value, file, diagnostics);
+                    self.expr_with(
+                        &meta.node.value,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
-            Stmt::Say(e) | Stmt::ExprStmt(e) => self.expr(e, file, diagnostics),
+            Stmt::Say(e) | Stmt::ExprStmt(e) => {
+                self.expr_with(e, names, reported, check_names, file, diagnostics);
+            }
             Stmt::MemoryUpdate(_, index, value) => {
                 if let Some(i) = index {
-                    self.expr(i, file, diagnostics);
+                    self.expr_with(i, names, reported, check_names, file, diagnostics);
                 }
-                self.expr(value, file, diagnostics);
+                self.expr_with(value, names, reported, check_names, file, diagnostics);
             }
             Stmt::Emit(name, args) => {
                 if let Some(diag) =
@@ -275,22 +607,32 @@ impl Index {
                     diagnostics.push(diag);
                 }
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(
+                        &arg.node.value,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
             Stmt::Forward(src, dst) => {
-                self.expr(src, file, diagnostics);
-                self.expr(dst, file, diagnostics);
+                self.expr_with(src, names, reported, check_names, file, diagnostics);
+                // A bare destination is a target name, not a value read.
+                let dst_check_names = check_names && !matches!(&dst.node, Expr::Ident(_));
+                self.expr_with(dst, names, reported, dst_check_names, file, diagnostics);
             }
             Stmt::Learn(source, category) => {
-                self.learn(source, file, diagnostics);
+                self.learn(source, names, reported, check_names, file, diagnostics);
                 if let Some(c) = category {
-                    self.expr(c, file, diagnostics);
+                    self.expr_with(c, names, reported, check_names, file, diagnostics);
                 }
             }
             Stmt::Match(m) => {
-                self.expr(&m.subject, file, diagnostics);
+                self.expr_with(&m.subject, names, reported, check_names, file, diagnostics);
                 let values = scrutinee_values(&m.subject, bindings);
+                let mut after = names.clone();
                 for arm in &m.arms {
                     self.pattern(
                         &arm.node.pattern,
@@ -299,71 +641,162 @@ impl Index {
                         file,
                         diagnostics,
                     );
-                    let mut inner = bindings.clone();
-                    self.stmt(&arm.node.body, &mut inner, file, diagnostics);
+                    let mut inner_values = bindings.clone();
+                    let mut inner_names = names.clone();
+                    collect_pattern_bindings(&arm.node.pattern, &mut inner_names);
+                    self.stmt(
+                        &arm.node.body,
+                        &mut inner_values,
+                        &mut inner_names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
+                    after.extend(inner_names);
                 }
+                *names = after;
             }
             Stmt::IfElse(ie) => {
-                self.expr(&ie.condition, file, diagnostics);
+                self.expr_with(
+                    &ie.condition,
+                    names,
+                    reported,
+                    check_names,
+                    file,
+                    diagnostics,
+                );
+                let mut after = names.clone();
                 let mut then_b = bindings.clone();
-                self.stmts_with(&ie.then_body, &mut then_b, file, diagnostics);
+                let mut then_names = names.clone();
+                self.stmts_with(
+                    &ie.then_body,
+                    &mut then_b,
+                    &mut then_names,
+                    reported,
+                    check_names,
+                    file,
+                    diagnostics,
+                );
+                after.extend(then_names);
                 for (cond, body) in &ie.else_ifs {
-                    self.expr(cond, file, diagnostics);
+                    self.expr_with(cond, names, reported, check_names, file, diagnostics);
                     let mut b = bindings.clone();
-                    self.stmts_with(body, &mut b, file, diagnostics);
+                    let mut branch_names = names.clone();
+                    self.stmts_with(
+                        body,
+                        &mut b,
+                        &mut branch_names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
+                    after.extend(branch_names);
                 }
                 if let Some(body) = &ie.else_body {
                     let mut b = bindings.clone();
-                    self.stmts_with(body, &mut b, file, diagnostics);
-                }
-            }
-            Stmt::For(f) => {
-                self.expr(&f.iterable, file, diagnostics);
-                let mut body_b = bindings.clone();
-                body_b.remove(&f.binding.node);
-                self.stmts_with(&f.body, &mut body_b, file, diagnostics);
-            }
-            Stmt::When(w) => {
-                for clause in &w.clauses {
-                    let mut body_b = bindings.clone();
+                    let mut branch_names = names.clone();
                     self.stmts_with(
-                        std::slice::from_ref(&clause.node.body),
-                        &mut body_b,
+                        body,
+                        &mut b,
+                        &mut branch_names,
+                        reported,
+                        check_names,
                         file,
                         diagnostics,
                     );
+                    after.extend(branch_names);
+                }
+                *names = after;
+            }
+            Stmt::For(f) => {
+                self.expr_with(&f.iterable, names, reported, check_names, file, diagnostics);
+                let mut body_b = bindings.clone();
+                body_b.remove(&f.binding.node);
+                let mut body_names = names.clone();
+                body_names.insert(f.binding.node.clone());
+                // The body runs for each item; a binding anywhere in the body
+                // can be present from an earlier iteration.
+                collect_bound_names_in_stmts(&f.body, &mut body_names);
+                self.stmts_with(
+                    &f.body,
+                    &mut body_b,
+                    &mut body_names,
+                    reported,
+                    check_names,
+                    file,
+                    diagnostics,
+                );
+                names.extend(body_names);
+            }
+            Stmt::When(w) => {
+                let mut after = names.clone();
+                for clause in &w.clauses {
+                    let subject = &clause.node.predicate.node.subject;
+                    self.check_name_read(
+                        &subject.node,
+                        subject.span,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
+                    let mut body_b = bindings.clone();
+                    let mut body_names = names.clone();
+                    self.stmt(
+                        &clause.node.body,
+                        &mut body_b,
+                        &mut body_names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
+                    after.extend(body_names);
                 }
                 if let Some(else_clause) = &w.else_body {
                     let mut body_b = bindings.clone();
-                    self.stmts_with(
-                        std::slice::from_ref(&else_clause.node.body),
+                    let mut body_names = names.clone();
+                    self.stmt(
+                        &else_clause.node.body,
                         &mut body_b,
+                        &mut body_names,
+                        reported,
+                        check_names,
                         file,
                         diagnostics,
                     );
+                    after.extend(body_names);
                 }
+                *names = after;
             }
             Stmt::StartTimer { context, .. } | Stmt::CancelTimer { context, .. } => {
                 if let Some(c) = context {
-                    self.expr(c, file, diagnostics);
+                    self.expr_with(c, names, reported, check_names, file, diagnostics);
                 }
             }
             Stmt::Retire(r) => {
                 if let Some(target) = &r.target {
-                    self.expr(target, file, diagnostics);
+                    self.expr_with(target, names, reported, check_names, file, diagnostics);
                 }
                 if let Some(path) = &r.knowledge_export {
-                    self.expr(path, file, diagnostics);
+                    self.expr_with(path, names, reported, check_names, file, diagnostics);
                 }
             }
             Stmt::Spawn(s) => {
                 if let Some(alias) = &s.alias {
-                    self.expr(alias, file, diagnostics);
+                    self.expr_with(alias, names, reported, check_names, file, diagnostics);
                 }
                 for option in &s.options {
                     if let Some(e) = spawn_option_expr(&option.node) {
-                        self.expr(e, file, diagnostics);
+                        self.expr_with(e, names, reported, check_names, file, diagnostics);
                     }
+                }
+                if let Some(binding) = &s.binding {
+                    bindings.remove(&binding.node);
+                    names.insert(binding.node.clone());
                 }
             }
             // Plain names with no expression slot: `escalate to x`,
@@ -372,41 +805,106 @@ impl Index {
         }
     }
 
-    fn learn(&self, source: &Spanned<LearnSource>, file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    fn learn(
+        &self,
+        source: &Spanned<LearnSource>,
+        names: &HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         match &source.node {
             LearnSource::Direct(e) | LearnSource::FromDocument(e) => {
-                self.expr(e, file, diagnostics)
+                self.expr_with(e, names, reported, check_names, file, diagnostics)
             }
             LearnSource::FromInteraction(args) => {
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(
+                        &arg.node.value,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
         }
     }
 
-    /// E160 — a plain call whose target resolves to nothing.
-    fn expr(&self, expr: &Spanned<Expr>, file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    fn check_name_read(
+        &self,
+        name: &str,
+        span: Span,
+        names: &HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if !check_names || names.contains(name) || name.starts_with(|c: char| c.is_uppercase()) {
+            return;
+        }
+        if !reported.insert(name.to_string()) {
+            return;
+        }
+        diagnostics.push(undefined_name(name, span, names, self, file));
+    }
+
+    /// E160 — a plain call whose target resolves to nothing, and E168 — a
+    /// plain name read before any path in the same body can bind it.
+    fn expr_with(
+        &self,
+        expr: &Spanned<Expr>,
+        names: &HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         if let Expr::Call(call) = &expr.node {
             if !self.is_callable(&call.name.node) {
                 diagnostics.push(undefined_call(&call.name, self, file));
             }
         }
-        self.walk_expr(expr, file, diagnostics);
+        self.walk_expr(expr, names, reported, check_names, file, diagnostics);
     }
 
-    fn walk_expr(&self, expr: &Spanned<Expr>, file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    fn walk_expr(
+        &self,
+        expr: &Spanned<Expr>,
+        names: &HashSet<String>,
+        reported: &mut HashSet<String>,
+        check_names: bool,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         match &expr.node {
-            Expr::NumberLit(_) | Expr::BoolLit(_) | Expr::Ident(_) => {}
+            Expr::NumberLit(_) | Expr::BoolLit(_) => {}
+            Expr::Ident(name) => {
+                self.check_name_read(
+                    name,
+                    expr.span,
+                    names,
+                    reported,
+                    check_names,
+                    file,
+                    diagnostics,
+                );
+            }
             Expr::TypeAccess(type_name, _) => push_removed_type(type_name, file, diagnostics),
             Expr::Template(parts) => {
                 for part in parts {
                     match &part.node {
-                        TemplatePart::Interp(e) => self.expr(e, file, diagnostics),
+                        TemplatePart::Interp(e) => {
+                            self.expr_with(e, names, reported, check_names, file, diagnostics);
+                        }
                         TemplatePart::RawInterp(e) => {
                             diagnostics.push(raw_interp_removed(&part.span, file));
-                            // Keep walking so nested problems still surface.
-                            self.expr(e, file, diagnostics);
+                            // Keep walking so nested E160/E163 surfaces, but
+                            // raw interpolation is already rejected as a whole.
+                            self.expr_with(e, names, reported, false, file, diagnostics);
                         }
                         TemplatePart::Text(_) => {}
                     }
@@ -414,65 +912,135 @@ impl Index {
             }
             Expr::Call(c) => {
                 for arg in &c.args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(
+                        &arg.node.value,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
             Expr::Constructor(c) => {
                 push_removed_type(&c.type_name, file, diagnostics);
                 for arg in &c.args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(
+                        &arg.node.value,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
-            Expr::Reason(r) => self.expr(&r.prompt, file, diagnostics),
-            Expr::Classify(c) => self.expr(&c.input, file, diagnostics),
+            Expr::Reason(r) => {
+                self.expr_with(&r.prompt, names, reported, check_names, file, diagnostics);
+            }
+            Expr::Classify(c) => {
+                self.expr_with(&c.input, names, reported, check_names, file, diagnostics);
+            }
             Expr::Search(e)
             | Expr::Recall(e)
             | Expr::Exec(e)
             | Expr::Paren(e)
-            | Expr::GlobAccess(e) => self.expr(e, file, diagnostics),
+            | Expr::GlobAccess(e) => {
+                self.expr_with(e, names, reported, check_names, file, diagnostics);
+            }
             Expr::Command(c) => {
-                self.expr(&c.cmd, file, diagnostics);
+                self.expr_with(&c.cmd, names, reported, check_names, file, diagnostics);
                 if let Some(dir) = &c.working_dir {
-                    self.expr(dir, file, diagnostics);
+                    self.expr_with(dir, names, reported, check_names, file, diagnostics);
                 }
                 if let Some(env) = &c.env {
                     for entry in env {
-                        self.expr(&entry.node.value, file, diagnostics);
+                        self.expr_with(
+                            &entry.node.value,
+                            names,
+                            reported,
+                            check_names,
+                            file,
+                            diagnostics,
+                        );
                     }
                 }
             }
             Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(
+                        &arg.node.value,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
             Expr::TryOr(a, b) | Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
-                self.expr(a, file, diagnostics);
-                self.expr(b, file, diagnostics);
+                self.expr_with(a, names, reported, check_names, file, diagnostics);
+                self.expr_with(b, names, reported, check_names, file, diagnostics);
             }
-            Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) => self.expr(e, file, diagnostics),
-            Expr::Compose(items) | Expr::FanOut(items) | Expr::ArrayLit(items) => {
+            Expr::UnaryOp(_, e) => {
+                self.expr_with(e, names, reported, check_names, file, diagnostics);
+            }
+            Expr::FieldAccess(e, _) => {
+                if !matches!(&e.node, Expr::Ident(name) if name == "skill") {
+                    self.expr_with(e, names, reported, check_names, file, diagnostics);
+                }
+            }
+            Expr::Compose(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i == 0 {
+                        self.expr_with(item, names, reported, check_names, file, diagnostics);
+                    } else {
+                        let mut pipe_names = names.clone();
+                        pipe_names.insert("_pipe".to_string());
+                        self.expr_with(item, &pipe_names, reported, check_names, file, diagnostics);
+                    }
+                }
+            }
+            Expr::FanOut(items) | Expr::ArrayLit(items) => {
                 for item in items {
-                    self.expr(item, file, diagnostics);
+                    self.expr_with(item, names, reported, check_names, file, diagnostics);
                 }
             }
             Expr::MethodCall(inner, _, args) => {
                 if expr.node.knowledge_query_args().is_some() {
                     check_knowledge_query_args(expr, args, file, diagnostics);
                 }
-                self.expr(inner, file, diagnostics);
+                let exempt_receiver = match &inner.node {
+                    Expr::Ident(ns) => is_runtime_namespace(ns) || self.pools.contains(ns),
+                    Expr::FieldAccess(target, _) => {
+                        matches!(&target.node, Expr::Ident(prefix) if prefix == "skill")
+                    }
+                    _ => false,
+                };
+                if !exempt_receiver {
+                    self.expr_with(inner, names, reported, check_names, file, diagnostics);
+                }
                 for arg in args {
-                    self.expr(&arg.node.value, file, diagnostics);
+                    self.expr_with(
+                        &arg.node.value,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
             Expr::Session(s) => {
-                self.expr(&s.name, file, diagnostics);
+                self.expr_with(&s.name, names, reported, check_names, file, diagnostics);
                 for e in [&s.agent, &s.prompt, &s.tools, &s.budget]
                     .into_iter()
                     .flatten()
                 {
-                    self.expr(e, file, diagnostics);
+                    self.expr_with(e, names, reported, check_names, file, diagnostics);
                 }
+                let mut hook_names = names.clone();
+                hook_names.insert("it".to_string());
                 for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
                     if let Some(diag) = crate::checker::emit_checker::reserved_event_diagnostic(
                         &hook.node.event,
@@ -481,18 +1049,32 @@ impl Index {
                         diagnostics.push(diag);
                     }
                     for arg in &hook.node.args {
-                        self.expr(&arg.node.value, file, diagnostics);
+                        self.expr_with(
+                            &arg.node.value,
+                            &hook_names,
+                            reported,
+                            check_names,
+                            file,
+                            diagnostics,
+                        );
                     }
                 }
                 if let Some(isolate) = &s.isolate {
-                    self.expr(&isolate.branch, file, diagnostics);
+                    self.expr_with(
+                        &isolate.branch,
+                        names,
+                        reported,
+                        check_names,
+                        file,
+                        diagnostics,
+                    );
                 }
             }
             Expr::Find(f) => {
                 // `find "spec_{topic}"` — the alias is a template, so any call
                 // inside its interpolations still has to resolve.
                 if let FindKind::ByAlias(alias) = &f.kind {
-                    self.expr(alias, file, diagnostics);
+                    self.expr_with(alias, names, reported, check_names, file, diagnostics);
                 }
             }
         }
@@ -525,6 +1107,402 @@ impl Index {
                 if type_name != name && !self.types.contains(name) {
                     diagnostics.push(impossible_pattern(name, subject, values, pattern, file));
                 }
+            }
+        }
+    }
+}
+
+fn param_names(params: &[Spanned<Param>]) -> HashSet<String> {
+    params.iter().map(|param| param.node.name.clone()).collect()
+}
+
+fn is_runtime_namespace(name: &str) -> bool {
+    RUNTIME_NAMESPACES.contains(&name)
+}
+
+fn collect_pattern_bindings(pattern: &Spanned<Pattern>, names: &mut HashSet<String>) {
+    match &pattern.node {
+        Pattern::Wildcard => {}
+        Pattern::Binding(name) => {
+            names.insert(name.clone());
+        }
+        Pattern::Constructor(_, patterns) => {
+            for pattern in patterns {
+                collect_pattern_bindings(pattern, names);
+            }
+        }
+    }
+}
+
+fn collect_bound_names_in_stmts(stmts: &[Spanned<Stmt>], names: &mut HashSet<String>) {
+    for stmt in stmts {
+        collect_bound_names_in_stmt(stmt, names);
+    }
+}
+
+fn collect_bound_names_in_stmt(stmt: &Spanned<Stmt>, names: &mut HashSet<String>) {
+    match &stmt.node {
+        Stmt::Bind(name, _) => {
+            names.insert(name.node.clone());
+        }
+        Stmt::IfElse(ie) => {
+            collect_bound_names_in_stmts(&ie.then_body, names);
+            for (_, body) in &ie.else_ifs {
+                collect_bound_names_in_stmts(body, names);
+            }
+            if let Some(body) = &ie.else_body {
+                collect_bound_names_in_stmts(body, names);
+            }
+        }
+        Stmt::Match(m) => {
+            for arm in &m.arms {
+                collect_pattern_bindings(&arm.node.pattern, names);
+                collect_bound_names_in_stmt(&arm.node.body, names);
+            }
+        }
+        Stmt::For(f) => {
+            names.insert(f.binding.node.clone());
+            collect_bound_names_in_stmts(&f.body, names);
+        }
+        Stmt::When(w) => {
+            for clause in &w.clauses {
+                collect_bound_names_in_stmt(&clause.node.body, names);
+            }
+            if let Some(else_clause) = &w.else_body {
+                collect_bound_names_in_stmt(&else_clause.node.body, names);
+            }
+        }
+        Stmt::Spawn(s) => {
+            if let Some(binding) = &s.binding {
+                names.insert(binding.node.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_event_emit(index: &mut Index, event: &str, args: &[Spanned<CallArg>]) {
+    let mut labels = Vec::new();
+    let mut positional = 0usize;
+    for arg in args {
+        match &arg.node.label {
+            Some(label) => labels.push(label.node.clone()),
+            None => positional += 1,
+        }
+    }
+    let fields = index.event_fields.entry(event.to_string()).or_default();
+    fields.extend(labels);
+    let count = index.event_arg_counts.entry(event.to_string()).or_insert(0);
+    *count = (*count).max(positional);
+}
+
+fn scan_program(program: &Program, index: &mut Index) {
+    for item in &program.items {
+        match &item.node {
+            TopLevel::Task(d) => {
+                for param in &d.needs {
+                    index.candidates.insert(param.node.name.clone());
+                }
+                match &d.body.node {
+                    TaskBody::Do(stmts) => scan_stmts(stmts, index),
+                    TaskBody::Is(expr) => scan_expr(expr, index),
+                }
+                if let Some(stmts) = &d.if_fails {
+                    scan_stmts(stmts, index);
+                }
+            }
+            TopLevel::Pure(d) => {
+                for param in &d.needs {
+                    index.candidates.insert(param.node.name.clone());
+                }
+                scan_stmts(&d.body, index);
+            }
+            TopLevel::Flow(d) => {
+                for param in &d.needs {
+                    index.candidates.insert(param.node.name.clone());
+                }
+                for stage in &d.stages {
+                    for needs in &stage.node.needs {
+                        index.candidates.insert(needs.node.stage.clone());
+                    }
+                    scan_stmts(&stage.node.body, index);
+                }
+            }
+            TopLevel::Agent(d) => {
+                for field in &d.memory {
+                    index.candidates.insert(field.node.name.clone());
+                }
+                if let Some(knowledge) = &d.knowledge {
+                    scan_expr(&knowledge.node.store_path, index);
+                    if let Some(project_id) = &knowledge.node.project_id {
+                        scan_expr(project_id, index);
+                    }
+                }
+                for handler in &d.handlers {
+                    for param in &handler.node.params {
+                        index.candidates.insert(param.node.name.clone());
+                    }
+                    for requires in &handler.node.requires {
+                        scan_expr(&requires.node.condition, index);
+                        if let Some(on_fail) = &requires.node.on_fail {
+                            if let FailPolicy::Give(expr) = &on_fail.node {
+                                scan_expr(expr, index);
+                            }
+                        }
+                    }
+                    scan_stmts(&handler.node.body, index);
+                }
+                for subscription in &d.subscriptions {
+                    if let Some(filter) = &subscription.node.filter {
+                        scan_expr(filter, index);
+                    }
+                }
+                for schedule in &d.schedules {
+                    if let Some(prompt) = &schedule.node.prompt {
+                        scan_expr(prompt, index);
+                    }
+                }
+                if let Some(stuck) = &d.stuck_policy {
+                    scan_stmts(&stuck.node.body, index);
+                }
+            }
+            TopLevel::Endpoint(d) => {
+                for param in &d.params {
+                    index.candidates.insert(param.node.name.clone());
+                }
+                scan_stmts(&d.body, index);
+            }
+            TopLevel::FnMain(d) => scan_stmts(&d.body, index),
+            TopLevel::States(d) => {
+                for transition in &d.transitions {
+                    if let Some(condition) = &transition.node.condition {
+                        scan_expr(condition, index);
+                    }
+                }
+            }
+            TopLevel::System(d) => {
+                for wire in &d.wiring {
+                    scan_expr(wire, index);
+                }
+            }
+            TopLevel::Import(d) => scan_expr(&d.source, index),
+            TopLevel::Use(_)
+            | TopLevel::Pool(_)
+            | TopLevel::Warden(_)
+            | TopLevel::Contract(_)
+            | TopLevel::Event(_)
+            | TopLevel::TypeDef(_) => {}
+        }
+    }
+}
+
+fn scan_stmts(stmts: &[Spanned<Stmt>], index: &mut Index) {
+    for stmt in stmts {
+        scan_stmt(stmt, index);
+    }
+}
+
+fn scan_stmt(stmt: &Spanned<Stmt>, index: &mut Index) {
+    match &stmt.node {
+        Stmt::Bind(name, expr) => {
+            index.candidates.insert(name.node.clone());
+            scan_expr(expr, index);
+        }
+        Stmt::Give(expr, metas) => {
+            scan_expr(expr, index);
+            for meta in metas {
+                scan_expr(&meta.node.value, index);
+            }
+        }
+        Stmt::Say(expr) | Stmt::ExprStmt(expr) => scan_expr(expr, index),
+        Stmt::MemoryUpdate(_, idx, value) => {
+            if let Some(i) = idx {
+                scan_expr(i, index);
+            }
+            scan_expr(value, index);
+        }
+        Stmt::Emit(name, args) => {
+            record_event_emit(index, &name.node, args);
+            for arg in args {
+                scan_expr(&arg.node.value, index);
+            }
+        }
+        Stmt::Forward(src, dst) => {
+            scan_expr(src, index);
+            scan_expr(dst, index);
+        }
+        Stmt::Learn(source, category) => {
+            match &source.node {
+                LearnSource::Direct(e) | LearnSource::FromDocument(e) => scan_expr(e, index),
+                LearnSource::FromInteraction(args) => {
+                    for arg in args {
+                        scan_expr(&arg.node.value, index);
+                    }
+                }
+            }
+            if let Some(category) = category {
+                scan_expr(category, index);
+            }
+        }
+        Stmt::Match(m) => {
+            scan_expr(&m.subject, index);
+            for arm in &m.arms {
+                scan_pattern(&arm.node.pattern, index);
+                scan_stmt(&arm.node.body, index);
+            }
+        }
+        Stmt::IfElse(ie) => {
+            scan_expr(&ie.condition, index);
+            scan_stmts(&ie.then_body, index);
+            for (cond, body) in &ie.else_ifs {
+                scan_expr(cond, index);
+                scan_stmts(body, index);
+            }
+            if let Some(body) = &ie.else_body {
+                scan_stmts(body, index);
+            }
+        }
+        Stmt::For(f) => {
+            scan_expr(&f.iterable, index);
+            index.candidates.insert(f.binding.node.clone());
+            scan_stmts(&f.body, index);
+        }
+        Stmt::When(w) => {
+            for clause in &w.clauses {
+                index
+                    .candidates
+                    .insert(clause.node.predicate.node.subject.node.clone());
+                scan_stmt(&clause.node.body, index);
+            }
+            if let Some(else_clause) = &w.else_body {
+                scan_stmt(&else_clause.node.body, index);
+            }
+        }
+        Stmt::StartTimer { context, .. } | Stmt::CancelTimer { context, .. } => {
+            if let Some(context) = context {
+                scan_expr(context, index);
+            }
+        }
+        Stmt::Retire(r) => {
+            if let Some(target) = &r.target {
+                scan_expr(target, index);
+            }
+            if let Some(path) = &r.knowledge_export {
+                scan_expr(path, index);
+            }
+        }
+        Stmt::Spawn(s) => {
+            if let Some(binding) = &s.binding {
+                index.candidates.insert(binding.node.clone());
+            }
+            if let Some(alias) = &s.alias {
+                scan_expr(alias, index);
+            }
+            for option in &s.options {
+                if let Some(e) = spawn_option_expr(&option.node) {
+                    scan_expr(e, index);
+                }
+            }
+        }
+        Stmt::Escalate(_) | Stmt::TransitionTo(_) | Stmt::ResetTimer(_) => {}
+    }
+}
+
+fn scan_pattern(pattern: &Spanned<Pattern>, index: &mut Index) {
+    match &pattern.node {
+        Pattern::Wildcard => {}
+        Pattern::Binding(name) => {
+            index.candidates.insert(name.clone());
+        }
+        Pattern::Constructor(_, patterns) => {
+            for pattern in patterns {
+                scan_pattern(pattern, index);
+            }
+        }
+    }
+}
+
+fn scan_expr(expr: &Spanned<Expr>, index: &mut Index) {
+    match &expr.node {
+        Expr::NumberLit(_) | Expr::BoolLit(_) | Expr::Ident(_) | Expr::TypeAccess(_, _) => {}
+        Expr::Template(parts) => {
+            for part in parts {
+                match &part.node {
+                    TemplatePart::Interp(e) | TemplatePart::RawInterp(e) => scan_expr(e, index),
+                    TemplatePart::Text(_) => {}
+                }
+            }
+        }
+        Expr::Call(c) => {
+            for arg in &c.args {
+                scan_expr(&arg.node.value, index);
+            }
+        }
+        Expr::Constructor(c) => {
+            for arg in &c.args {
+                scan_expr(&arg.node.value, index);
+            }
+        }
+        Expr::Reason(r) => scan_expr(&r.prompt, index),
+        Expr::Classify(c) => scan_expr(&c.input, index),
+        Expr::Search(e)
+        | Expr::Recall(e)
+        | Expr::Exec(e)
+        | Expr::Paren(e)
+        | Expr::GlobAccess(e) => scan_expr(e, index),
+        Expr::Command(c) => {
+            scan_expr(&c.cmd, index);
+            if let Some(dir) = &c.working_dir {
+                scan_expr(dir, index);
+            }
+            if let Some(env) = &c.env {
+                for entry in env {
+                    scan_expr(&entry.node.value, index);
+                }
+            }
+        }
+        Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
+            for arg in args {
+                scan_expr(&arg.node.value, index);
+            }
+        }
+        Expr::TryOr(a, b) | Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
+            scan_expr(a, index);
+            scan_expr(b, index);
+        }
+        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) => scan_expr(e, index),
+        Expr::Compose(items) | Expr::FanOut(items) | Expr::ArrayLit(items) => {
+            for item in items {
+                scan_expr(item, index);
+            }
+        }
+        Expr::MethodCall(inner, _, args) => {
+            scan_expr(inner, index);
+            for arg in args {
+                scan_expr(&arg.node.value, index);
+            }
+        }
+        Expr::Session(s) => {
+            scan_expr(&s.name, index);
+            for e in [&s.agent, &s.prompt, &s.tools, &s.budget]
+                .into_iter()
+                .flatten()
+            {
+                scan_expr(e, index);
+            }
+            for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
+                record_event_emit(index, &hook.node.event.node, &hook.node.args);
+                for arg in &hook.node.args {
+                    scan_expr(&arg.node.value, index);
+                }
+            }
+            if let Some(isolate) = &s.isolate {
+                scan_expr(&isolate.branch, index);
+            }
+        }
+        Expr::Find(f) => {
+            if let FindKind::ByAlias(alias) = &f.kind {
+                scan_expr(alias, index);
             }
         }
     }
@@ -887,6 +1865,40 @@ fn undefined_call(name: &Spanned<String>, index: &Index, file: &str) -> Diagnost
         format!("call to undeclared function `{target}`"),
         name.span.start..name.span.end,
         "no task, pure, flow, pool or built-in matches this name",
+    )
+    .with_help(help)
+}
+
+fn undefined_name(
+    name: &str,
+    span: Span,
+    names: &HashSet<String>,
+    index: &Index,
+    file: &str,
+) -> Diagnostic {
+    let closest = names
+        .iter()
+        .map(|candidate| (edit_distance(name, candidate), 0u8, candidate.as_str()))
+        .chain(
+            index
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.as_str() != name)
+                .map(|candidate| (edit_distance(name, candidate), 1u8, candidate.as_str())),
+        )
+        .filter(|(distance, _, _)| *distance <= 2)
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)))
+        .map(|(_, _, candidate)| candidate);
+    let help = match closest {
+        Some(closest) => format!("did you mean `{closest}`?"),
+        None => format!("bind `{name}` before reading it"),
+    };
+    Diagnostic::error(
+        "E168",
+        file,
+        format!("undeclared name `{name}`"),
+        span.start..span.end,
+        "no parameter, binding, loop variable or built-in matches this name",
     )
     .with_help(help)
 }
