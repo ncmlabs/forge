@@ -1347,14 +1347,15 @@ impl TaskExecutor {
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
-        let mut worktree_branch: Option<String> = None;
+        let mut worktree: Option<(String, String)> = None;
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
             let dir = crate::runtime::sandbox::create_worktree(&branch)
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
-            config.working_dir = Some(dir.to_string_lossy().to_string());
-            worktree_branch = Some(branch);
+            let working_dir = dir.to_string_lossy().to_string();
+            config.working_dir = Some(working_dir.clone());
+            worktree = Some((branch, working_dir));
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
@@ -1365,6 +1366,7 @@ impl TaskExecutor {
         // The session runs on behalf of this executor's agent (#692): its warden
         // signals name that instance as origin even without tracing, and its
         // reported cost counts against this run (#617).
+        let cleanup_manager = manager.clone();
         let run_fut = manager.run_to_completion_owned(config, vec![listener], context);
         tokio::pin!(run_fut);
 
@@ -1407,9 +1409,12 @@ impl TaskExecutor {
 
         // Cleanup worktree once the session is over: completed, or
         // `run_to_completion_owned` returned an error. A dropped future or a
-        // failing hook while the session still runs leaves it alone (issue #194).
-        if let Some(branch) = worktree_branch {
-            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        // failing hook while the session still runs leaves it alone (issue #194),
+        // and a failed kill keeps the worktree while a session is still live (#763).
+        if let Some((branch, working_dir)) = worktree {
+            if !cleanup_manager.has_non_terminal_session_using(&working_dir) {
+                let _ = crate::runtime::sandbox::remove_worktree(&branch);
+            }
         }
 
         result

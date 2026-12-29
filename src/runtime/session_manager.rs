@@ -967,6 +967,14 @@ impl SessionManager {
             .map(|entry| entry.state.clone())
     }
 
+    /// Whether any non-terminal session uses this working directory (#763).
+    pub fn has_non_terminal_session_using(&self, working_dir: &str) -> bool {
+        self.inner.lock().unwrap().sessions.values().any(|entry| {
+            !entry.state.status.is_terminal()
+                && entry.state.config.working_dir.as_deref() == Some(working_dir)
+        })
+    }
+
     pub fn cancel(&self, id: &str) -> Result<(), String> {
         let session_id = id.to_string();
         let run_owner = {
