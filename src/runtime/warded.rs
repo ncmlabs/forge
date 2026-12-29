@@ -1462,4 +1462,106 @@ agent worker
             .expect("the stop must abort the agent it dropped")
             .expect("the aborted task reports its drop");
     }
+
+    /// A supplied overflow receiver lets the warden's first poll handle a
+    /// recorded overflow while the test holds the bus write lock. Reading the
+    /// receiver from the bus in `run()` would park that first poll on the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_poll_with_supplied_receiver_handles_overflow_under_bus_write_lock() {
+        use std::future::Future;
+
+        let program = crate::parser::parse(
+            r#"event Hold
+  n: Number
+
+warden boss
+  manages [worker]
+
+agent worker
+  subscribe Hold
+  on Hold(n: Number)
+    say "{n}"
+"#,
+        )
+        .expect("test source must parse");
+        let warden_decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        let bus = EventBus::new_shared(None);
+        let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let mut runtime = WardedRuntime::with_shared_infrastructure(
+            warden_decl,
+            &program,
+            Arc::new(providers),
+            None,
+            bus.clone(),
+            registry,
+            None,
+        );
+        let owner = RunOwner::new();
+        runtime.set_run_owner(owner.clone());
+        runtime
+            .spawn_all()
+            .await
+            .expect("the warden spawns its agent");
+        assert_eq!(
+            runtime.snapshot().managed_agents,
+            vec!["worker".to_string()]
+        );
+
+        let overflow_rx = bus.read().await.overflow_watch();
+        runtime.set_overflow_rx(overflow_rx);
+
+        let payload = EventPayload {
+            event_name: "Overflow".to_string(),
+            args: Vec::new(),
+            source_agent: "test".to_string(),
+            fields: HashMap::new(),
+        };
+        let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
+        bus.write()
+            .await
+            .subscribe_into("Overflow", "full", None, full_tx.clone());
+        full_tx
+            .try_send(payload.clone())
+            .expect("prefill full subscriber");
+
+        let guard = bus.write().await;
+        assert_eq!(guard.publish(&payload), 0, "second delivery overflows");
+        assert!(
+            guard.overflow_error().is_some(),
+            "the overflow must be recorded on the bus"
+        );
+        let result = {
+            let mut run = Box::pin(runtime.run());
+            std::future::poll_fn(|cx| match run.as_mut().poll(cx) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(result),
+                std::task::Poll::Pending => panic!(
+                    "run() blocked on the bus write lock instead of using the supplied receiver"
+                ),
+            })
+            .await
+        };
+        drop(guard);
+
+        assert!(
+            matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+            "first poll returned {result:?}"
+        );
+        assert!(owner.is_stopped(), "the overflow must seal the owner");
+        assert!(
+            runtime.snapshot().managed_agents.is_empty(),
+            "the overflow must stop the managed agent"
+        );
+    }
 }
