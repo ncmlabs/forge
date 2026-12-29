@@ -500,7 +500,7 @@ pub struct AgentProcess {
     event_bus: Option<SharedEventBus>,
     /// Shared with this process's registry entry: stopping before shutdown
     /// closes the inbox, ended when the process drops (#768).
-    stopping: SharedProcessState,
+    process_state: SharedProcessState,
     /// Identity this process owns from construction (#677).
     identity: AgentIdentity,
     /// Subscribe on the bus under the identity's instance id, so stopping one
@@ -570,7 +570,7 @@ impl Drop for AgentProcess {
         // Release the live-state claim before the ended state becomes visible
         // so a replacement can take it without a duplicate-state error (#768).
         self.live_claim = None;
-        self.stopping.mark_ended();
+        self.process_state.mark_ended();
     }
 }
 
@@ -769,7 +769,7 @@ impl AgentProcess {
             context,
             executor,
             event_bus: None,
-            stopping: SharedProcessState::running(),
+            process_state: SharedProcessState::running(),
             identity,
             bus_token: false,
             event_inbox: None,
@@ -813,8 +813,8 @@ impl AgentProcess {
     }
 
     /// The shared state its registry entry holds (#768).
-    pub fn stopping_flag(&self) -> SharedProcessState {
-        self.stopping.clone()
+    pub fn process_state(&self) -> SharedProcessState {
+        self.process_state.clone()
     }
 
     /// Tag a signal this process sends about itself with its own instance, so
@@ -1720,7 +1720,7 @@ impl AgentProcess {
     async fn shutdown(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
         // Mark the instance stopping first so wake admission never hands it a
         // wake and waits for its registry entry to leave instead (#768).
-        self.stopping.mark_stopping();
+        self.process_state.mark_stopping();
         self.drain_event_sink().await?;
         // Close the inbox while holding the bus write guard, then prune: no
         // publish can slip between the close and the prune (#768).

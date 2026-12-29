@@ -452,7 +452,7 @@ impl AgentLifecycle {
         }
 
         let instance_id = process.identity().instance_id;
-        let stopping_flag = process.stopping_flag();
+        let process_state = process.process_state();
         process = process.with_identity_token();
         if let Some(owner) = self.run_owner.clone() {
             process = process.with_run_owner(owner);
@@ -498,12 +498,12 @@ impl AgentLifecycle {
         }
 
         process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
-        registry.register_with_id_with_context_and_stopping(
+        registry.register_with_id_with_context_and_state(
             instance_id,
             agent_name,
             Some(alias),
             context_ref,
-            stopping_flag,
+            process_state,
         );
         drop(admission);
 
@@ -653,19 +653,21 @@ impl AgentLifecycle {
         deadline: tokio::time::Instant,
     ) -> Result<(), AgentLifecycleError> {
         let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(AgentLifecycleError::EndingTimeout(alias.to_string()));
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(WAKE_ENDING_POLL);
+        if matches!(
+            tokio::time::timeout(wait, changes.changed()).await,
+            Ok(Err(_))
+        ) {
+            // A closed watch returns at once; wait out the poll interval
+            // instead of spinning until the deadline.
+            tokio::time::sleep(wait).await;
         }
-        let wait = (deadline - now).min(WAKE_ENDING_POLL);
-        match tokio::time::timeout(wait, changes.changed()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Ok(()),
-            Err(_) if tokio::time::Instant::now() >= deadline => {
-                Err(AgentLifecycleError::EndingTimeout(alias.to_string()))
-            }
-            // Re-inspect promptly: the instance may have gone `Ended` without
-            // touching registry membership.
-            Err(_) => Ok(()),
+        if tokio::time::Instant::now() >= deadline {
+            Err(AgentLifecycleError::EndingTimeout(alias.to_string()))
+        } else {
+            Ok(())
         }
     }
 

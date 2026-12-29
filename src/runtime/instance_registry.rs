@@ -4,7 +4,6 @@
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -43,77 +42,34 @@ pub enum ProcessState {
     Ended,
 }
 
-impl ProcessState {
-    fn as_u8(self) -> u8 {
-        match self {
-            ProcessState::Running => 0,
-            ProcessState::Stopping => 1,
-            ProcessState::Ended => 2,
-        }
-    }
-
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => ProcessState::Stopping,
-            2 => ProcessState::Ended,
-            _ => ProcessState::Running,
-        }
-    }
-}
-
 /// Shared cell for one process's [`ProcessState`] (#768).
 #[derive(Debug, Clone)]
 pub struct SharedProcessState {
-    state: Arc<AtomicU8>,
+    state: Arc<Mutex<ProcessState>>,
 }
 
 impl SharedProcessState {
     pub fn running() -> Self {
         Self {
-            state: Arc::new(AtomicU8::new(ProcessState::Running.as_u8())),
+            state: Arc::new(Mutex::new(ProcessState::Running)),
         }
     }
 
     pub fn get(&self) -> ProcessState {
-        ProcessState::from_u8(self.state.load(Ordering::SeqCst))
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Mark the process as stopping; an already-ended process stays ended.
     pub fn mark_stopping(&self) {
-        let _ = self.state.compare_exchange(
-            ProcessState::Running.as_u8(),
-            ProcessState::Stopping.as_u8(),
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == ProcessState::Running {
+            *state = ProcessState::Stopping;
+        }
     }
 
     /// Mark the process as ended.
     pub fn mark_ended(&self) {
-        self.state
-            .store(ProcessState::Ended.as_u8(), Ordering::SeqCst);
-    }
-
-    /// Boolean view used by the old stopping-flag API.
-    pub fn store(&self, stopping: bool, _ordering: Ordering) {
-        if stopping {
-            self.mark_stopping();
-        } else {
-            self.state
-                .store(ProcessState::Running.as_u8(), Ordering::SeqCst);
-        }
-    }
-}
-
-impl From<Arc<AtomicBool>> for SharedProcessState {
-    fn from(flag: Arc<AtomicBool>) -> Self {
-        Self {
-            state: Arc::new(AtomicU8::new(if flag.load(Ordering::SeqCst) {
-                ProcessState::Stopping.as_u8()
-            } else {
-                ProcessState::Running.as_u8()
-            })),
-        }
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ProcessState::Ended;
     }
 }
 
@@ -411,13 +367,13 @@ impl InstanceRegistry {
 
     /// Register an agent instance under a caller-supplied ID with a shared
     /// context and the process-owned shared state (#768).
-    pub fn register_with_id_with_context_and_stopping(
+    pub fn register_with_id_with_context_and_state(
         &mut self,
         id: Uuid,
         agent_name: &str,
         alias: Option<&str>,
         context: Arc<Mutex<AgentContext>>,
-        stopping: impl Into<SharedProcessState>,
+        process_state: SharedProcessState,
     ) -> Uuid {
         self.register_full(
             Some(id),
@@ -425,19 +381,19 @@ impl InstanceRegistry {
             alias,
             Some(context),
             None,
-            Some(stopping.into()),
+            Some(process_state),
         )
     }
 
     /// Register an agent instance under a caller-supplied ID with a worktree
     /// branch and the process-owned shared state (#768).
-    pub fn register_with_id_with_worktree_and_stopping(
+    pub fn register_with_id_with_worktree_and_state(
         &mut self,
         id: Uuid,
         agent_name: &str,
         alias: Option<&str>,
         worktree_branch: Option<String>,
-        stopping: impl Into<SharedProcessState>,
+        process_state: SharedProcessState,
     ) -> Uuid {
         self.register_full(
             Some(id),
@@ -445,7 +401,7 @@ impl InstanceRegistry {
             alias,
             None,
             worktree_branch,
-            Some(stopping.into()),
+            Some(process_state),
         )
     }
 
@@ -466,7 +422,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
         worktree_branch: Option<String>,
-        stopping: Option<SharedProcessState>,
+        process_state: Option<SharedProcessState>,
     ) -> Uuid {
         let id = id.unwrap_or_else(Uuid::new_v4);
         if self.by_id.contains_key(&id) {
@@ -479,7 +435,7 @@ impl InstanceRegistry {
             lifecycle_state: None,
             spawned_at: Instant::now(),
             status: InstanceStatus::Running,
-            process_state: stopping.unwrap_or_else(SharedProcessState::running),
+            process_state: process_state.unwrap_or_else(SharedProcessState::running),
             context,
             worktree_branch,
         };

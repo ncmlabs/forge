@@ -2,7 +2,6 @@
 // Ordering uses held guards, gated handlers and paused time; no sleeps.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -20,7 +19,9 @@ use forge::runtime::correlation_driver::{CorrelationDriver, CorrelationRegistrat
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::http_server::ForgeServer;
-use forge::runtime::instance_registry::{InstanceRegistry, InstanceStatus, SharedInstanceRegistry};
+use forge::runtime::instance_registry::{
+    InstanceRegistry, InstanceStatus, SharedInstanceRegistry, SharedProcessState,
+};
 use forge::runtime::storage::{ForgeStorage, SharedStorage};
 use forge::runtime::wake_service::{
     BudgetQuery, FireOutcome, ScheduleRegistration, WakeService, WakeServiceConfig,
@@ -327,17 +328,17 @@ async fn begin_gated_teardown(
     .with_identity_token();
     let old_id = process.identity().instance_id;
     let context = process.context().clone();
-    let stopping = process.stopping_flag();
+    let process_state = process.process_state();
     process = process.with_event_bus(bus.clone()).await;
     registry
         .write()
         .await
-        .register_with_id_with_context_and_stopping(
+        .register_with_id_with_context_and_state(
             old_id,
             "worker",
             Some("worker"),
             context,
-            stopping.clone(),
+            process_state.clone(),
         );
     let cleanup_registry = registry.clone();
     tokio::spawn(async move {
@@ -349,9 +350,9 @@ async fn begin_gated_teardown(
     let prompt = entered.recv().await.expect("provider channel closed");
     assert!(prompt.contains("gate"), "unexpected prompt: {prompt}");
     // The handler has written the new state and is gated before `retire`.
-    // Mark the instance stopping through its shared flag as shutdown admission
+    // Mark the instance stopping through its shared state as shutdown admission
     // would, while keeping it in the registry until the handler retires.
-    stopping.store(true, Ordering::SeqCst);
+    process_state.mark_stopping();
     old_id
 }
 
@@ -941,13 +942,15 @@ fn main
 "#;
 
 fn stopped_dummy(registry: &SharedInstanceRegistry) -> Uuid {
+    let process_state = SharedProcessState::running();
+    process_state.mark_stopping();
     let mut guard = registry.try_write().expect("registry free");
-    guard.register_with_id_with_worktree_and_stopping(
+    guard.register_with_id_with_worktree_and_state(
         Uuid::new_v4(),
         "worker",
         Some("worker"),
         None,
-        Arc::new(AtomicBool::new(true)),
+        process_state,
     )
 }
 
@@ -1476,17 +1479,17 @@ async fn wake_after_panicked_agent_task_replaces_stale_instance_without_waiting_
     .with_identity_token();
     let old_id = process.identity().instance_id;
     let context = process.context().clone();
-    let stopping_flag = process.stopping_flag();
+    let process_state = process.process_state();
     process = process.with_event_bus(bus.clone()).await;
     registry
         .write()
         .await
-        .register_with_id_with_context_and_stopping(
+        .register_with_id_with_context_and_state(
             old_id,
             "worker",
             Some("worker"),
             context,
-            stopping_flag,
+            process_state,
         );
 
     let task = tokio::spawn(async move { process.run().await });

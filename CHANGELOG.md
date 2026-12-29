@@ -417,17 +417,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- Wake admission through agent teardown (#768): a wake that finds its target
-  stopping waits (bounded to 5 s) for it to leave the registry and starts a new
-  instance, failing without publishing at the bound (webhook 503); a process
-  that ended (returned, panicked or was aborted) is marked ended, its live-state
-  claim is released first, and its stale registry entry is replaced by the next
-  wake. Unread events dropped when an agent ends, including aborted and panicked
-  tasks, are traced with reason `agent ended`; a `mode: wake` webhook implies
-  the subscription on its `emit` event (an explicit `subscribe` still delivers
-  it once) and answers `503` with no `webhook_received` when nothing was
-  delivered, while a correlated `emit` that woke an agent returns an error when
-  nothing was delivered.
+- Wakes are no longer lost when their target agent is ending or has ended
+  (#768): an ended child is replaced by a new instance restoring stored
+  state, and an ending instance is waited for up to 5 s (webhook `503` at the
+  bound). A `mode: wake` webhook implies the subscription on its `emit` event
+  (an explicit `subscribe` still delivers once), and a wake that reaches no
+  subscriber fails instead of reporting success: webhook `503` with no
+  `webhook_received`, correlated `emit` error; unread events dropped when an
+  agent ends are traced with reason `agent ended`.
 - Fatal state errors (`Storage`, `DuplicateAgentState`) now end the run in the
   remaining #615 paths: a warden signal race joins with the error and takes the
   terminal stop, warden startup and restart reject damaged state before

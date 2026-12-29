@@ -684,7 +684,7 @@ impl WardedRuntime {
             // identity before subscription, registry write guard then bus write
             // guard, and no suspension point after the guards are taken.
             let instance_id = process.identity().instance_id;
-            let stopping_flag = process.stopping_flag();
+            let process_state = process.process_state();
             process = process.with_identity_token().with_run_owner(owner.clone());
             let mut registry = self.instance_registry.write().await;
             if owner.is_stopped() {
@@ -695,12 +695,12 @@ impl WardedRuntime {
                 return Err(spawn_refused());
             }
             process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
-            registry.register_with_id_with_context_and_stopping(
+            registry.register_with_id_with_context_and_state(
                 instance_id,
                 name,
                 None,
                 context_ref,
-                stopping_flag,
+                process_state,
             );
             if !owner.own_instance(instance_id) {
                 registry.unregister(&instance_id);
@@ -735,14 +735,14 @@ impl WardedRuntime {
         // reverse). Keep the registry write guard until the subscriptions exist
         // so no observer sees a live instance before it is on the bus (#575).
         let instance_id = process.identity().instance_id;
-        let stopping_flag = process.stopping_flag();
+        let process_state = process.process_state();
         let mut registry = self.instance_registry.write().await;
-        registry.register_with_id_with_context_and_stopping(
+        registry.register_with_id_with_context_and_state(
             instance_id,
             name,
             None,
             context_ref,
-            stopping_flag,
+            process_state,
         );
         process = process
             .with_identity_token()
