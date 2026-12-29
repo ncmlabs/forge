@@ -1153,6 +1153,50 @@ async fn stream_close_kill_failure_keeps_session_live_until_cancel_retries() {
     assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
 }
 
+#[tokio::test]
+async fn stream_close_kill_failure_during_stop_keeps_one_request_cancel() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let cancel_gate = Gate::new();
+    *controller.cancel_gate.lock().unwrap() = Some(cancel_gate.clone());
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let id = manager.spawn(config).await.unwrap();
+
+    controller.kill_failures.store(1, Ordering::SeqCst);
+    manager.cancel(&id).unwrap();
+    cancel_gate.entered().await;
+    assert_eq!(controller.cancel_count(), 1);
+    hub.close_events();
+    wait_until(|| {
+        controller.kill_count() == 1
+            && manager.session_state(&id).is_some_and(|state| {
+                state
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("force kill failed"))
+            })
+    })
+    .await;
+    assert!(!manager.session_state(&id).unwrap().status.is_terminal());
+
+    manager.cancel(&id).unwrap();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(controller.cancel_count(), 1);
+
+    controller.cancel_fail.store(true, Ordering::SeqCst);
+    cancel_gate.release();
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Cancelled);
+    assert_eq!(controller.cancel_count(), 1);
+    assert_eq!(controller.kill_count(), 2);
+}
+
 // ── R4: stop during start or resume ─────────────────────────────────────────
 
 async fn wait_spawned(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> String {

@@ -896,7 +896,7 @@ impl SessionManager {
                     }
                     None => format!("force kill failed: {}", err),
                 };
-                self.record_kill_failure(&session_id, error);
+                self.record_kill_failure(&session_id, error, true);
             }
         }
     }
@@ -1233,7 +1233,7 @@ impl SessionManager {
                 self.mark_failed(&session_id, storage_error.clone()).await;
             }
             Err(err) => {
-                self.record_kill_failure(&session_id, format!("force kill failed: {}", err));
+                self.record_kill_failure(&session_id, format!("force kill failed: {}", err), false);
             }
         }
         while let Ok(event) = events.try_recv() {
@@ -1787,7 +1787,7 @@ impl SessionManager {
             live.controller.clone()
         };
         if let Err(err) = controller.force_kill().await {
-            self.record_kill_failure(session_id, format!("force kill failed: {}", err));
+            self.record_kill_failure(session_id, format!("force kill failed: {}", err), false);
             return;
         }
         let (stop, budget_error, attach_error) = {
@@ -1828,7 +1828,7 @@ impl SessionManager {
         }
     }
 
-    fn record_kill_failure(&self, session_id: &str, error: String) {
+    fn record_kill_failure(&self, session_id: &str, error: String, stop_task_failed: bool) {
         let snapshot = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
@@ -1839,7 +1839,9 @@ impl SessionManager {
             }
             entry.state.error = Some(error.clone());
             entry.state.updated_at = Utc::now();
-            entry.stop_task_active = false;
+            if stop_task_failed {
+                entry.stop_task_active = false;
+            }
             entry.state.clone()
         };
         let _ = self.persist_state(&snapshot);
