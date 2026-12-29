@@ -200,7 +200,8 @@ fn openai_provider(base_url: String, api_key: &str) -> OpenAICompatProvider {
         model: Some("test-model".to_string()),
         base_url: Some(base_url),
         api_key: None,
-        timeout_secs: Some(1),
+        // Windows retries a refused loopback connection for about 2 s.
+        timeout_secs: Some(10),
         fallback: None,
         capabilities: None,
         headers: None,

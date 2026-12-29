@@ -373,7 +373,8 @@ mod tests {
             model: Some("claude-sonnet".to_string()),
             base_url: None,
             api_key: None,
-            timeout_secs: Some(1),
+            // Windows retries a refused loopback connection for about 2 s.
+            timeout_secs: Some(10),
             fallback: None,
             capabilities: None,
             headers: None,
