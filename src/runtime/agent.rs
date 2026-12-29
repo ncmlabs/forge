@@ -432,6 +432,20 @@ fn restored_memory_keys(json: &str, declared: &[Spanned<FieldDef>]) -> Vec<Strin
 
 // ── Agent Process ────────────────────────────────────────────────────────────
 
+/// Errors from a supervised `if stuck` recovery body that keep their own type
+/// instead of becoming `StuckRecoveryFailed` (#692).
+fn stuck_recovery_error_passthrough(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Storage { .. }
+            | RuntimeError::DuplicateAgentState { .. }
+            | RuntimeError::BudgetExceeded { .. }
+            | RuntimeError::InboxOverflow { .. }
+            | RuntimeError::RetryLimitExceeded { .. }
+            | RuntimeError::Exit(_)
+    )
+}
+
 /// Runtime agent process: holds declaration, context, and executor.
 pub struct AgentProcess {
     pub decl: AgentDecl,
@@ -673,6 +687,7 @@ impl AgentProcess {
             crate::runtime::command_manager::CommandManager::new(),
         ));
         let mut executor = TaskExecutor::new(program, registry, tracer)
+            .with_identity(identity.clone())
             .with_agent_context(context.clone())
             .with_timer_engine(timer_engine.clone())
             .with_command_manager(cmd_mgr);
@@ -747,6 +762,26 @@ impl AgentProcess {
         AgentSignal::From {
             origin: self.identity.instance_id,
             signal: Box::new(signal),
+        }
+    }
+
+    /// Send the warden this dispatch's stuck signals, `Hallucination` before
+    /// `Stuck` (#679). A supervised recovery calls this only after its body
+    /// succeeds (#692).
+    fn send_stuck_signals(&self, is_stuck: bool, is_hallucinating: bool, event: &str) {
+        let Some(ref tx) = self.warden_tx else {
+            return;
+        };
+        if is_hallucinating {
+            let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
+                agent_name: self.decl.name.node.clone(),
+                detail: format!("repeated low confidence responses in handler '{}'", event),
+            }));
+        }
+        if is_stuck {
+            let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
+                agent_name: self.decl.name.node.clone(),
+            }));
         }
     }
 
@@ -910,6 +945,15 @@ impl AgentProcess {
         // detected during verification can reach the warden.
         self.executor.set_session_warden_signal(tx.clone());
         self.warden_tx = Some(tx);
+        self
+    }
+
+    /// Attach the run's session manager to this process (#692).
+    pub fn with_session_manager(
+        mut self,
+        mgr: crate::runtime::session_manager::SharedSessionManager,
+    ) -> Self {
+        self.executor = self.executor.clone().with_session_manager(mgr);
         self
     }
 
@@ -1100,10 +1144,10 @@ impl AgentProcess {
 
         // Check stuck detection and execute stuck policy if needed. One
         // dispatch can satisfy both detectors at once; Hallucination is sent
-        // first, then Stuck, both before the local stuck policy body, as Stuck
-        // always was. A warden action that replaces the instance can stop that
-        // body part-way. The supervisor's origin check drops the second signal
-        // if the first replaced the instance (#679).
+        // first, then Stuck. Under a warden with a declared `if stuck` policy
+        // the local recovery body runs first and the warden is told only after
+        // it succeeds (#692): the supervisor's origin check can then drop the
+        // second signal if the first replaced the instance (#679).
         let (is_stuck, is_hallucinating) = {
             let ctx = self.context.lock().unwrap();
             (
@@ -1111,21 +1155,12 @@ impl AgentProcess {
                 ctx.stuck_detector.is_hallucinating(),
             )
         };
-        if is_hallucinating {
-            if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
-                    agent_name: self.decl.name.node.clone(),
-                    detail: format!("repeated low confidence responses in handler '{}'", event),
-                }));
-            }
+        let recovery_first =
+            is_stuck && self.warden_tx.is_some() && self.decl.stuck_policy.is_some();
+        if !recovery_first {
+            self.send_stuck_signals(is_stuck, is_hallucinating, event);
         }
         if is_stuck {
-            // Signal warden if attached
-            if let Some(ref tx) = self.warden_tx {
-                let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
-                    agent_name: self.decl.name.node.clone(),
-                }));
-            }
             if let Some(ref policy) = self.decl.stuck_policy {
                 // Re-bind memory for stuck policy body
                 {
@@ -1135,14 +1170,67 @@ impl AgentProcess {
                         ConfidentValue::deterministic(ctx.memory.to_record()),
                     );
                 }
-                match self.executor.exec_stmts(&policy.node.body, &mut env).await {
-                    Ok(_) => {}
-                    Err(RuntimeError::GiveSignal(val, ..)) => return Ok(Some(val)),
+                let outcome = if recovery_first {
+                    let body = self.executor.exec_stmts(&policy.node.body, &mut env);
+                    match tokio::time::timeout(handler_timeout, body).await {
+                        Ok(Ok(_)) => Ok(None),
+                        Ok(Err(RuntimeError::GiveSignal(val, ..))) => Ok(Some(val)),
+                        Ok(Err(RuntimeError::RetireSignal)) => Err(RuntimeError::RetireSignal),
+                        Ok(Err(e)) => {
+                            let owner_stopped = self
+                                .run_owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.is_stopped());
+                            if owner_stopped || stuck_recovery_error_passthrough(&e) {
+                                Err(e)
+                            } else {
+                                Err(RuntimeError::StuckRecoveryFailed {
+                                    agent: self.decl.name.node.clone(),
+                                    detail: e.to_string(),
+                                })
+                            }
+                        }
+                        Err(_elapsed) => Err(RuntimeError::StuckRecoveryFailed {
+                            agent: self.decl.name.node.clone(),
+                            detail: format!(
+                                "stuck recovery exceeded handler limit of {}s",
+                                handler_timeout.as_secs()
+                            ),
+                        }),
+                    }
+                } else {
+                    match self.executor.exec_stmts(&policy.node.body, &mut env).await {
+                        Ok(_) => Ok(None),
+                        Err(RuntimeError::GiveSignal(val, ..)) => Ok(Some(val)),
+                        Err(e) => Err(e),
+                    }
+                };
+                let give = match outcome {
+                    Ok(None) => None,
+                    Ok(Some(val)) => Some(val),
                     Err(RuntimeError::RetireSignal) => {
                         self.persist_state()?;
                         return Err(RuntimeError::RetireSignal);
                     }
                     Err(e) => return Err(e),
+                };
+                if recovery_first {
+                    // Persist the recovery body's memory, deliver what it
+                    // emitted, and only then tell the warden. A persist or
+                    // delivery failure sends nothing.
+                    self.persist_state()?;
+                    if self.event_bus.is_some() {
+                        self.drain_event_sink().await?;
+                        if let Some(ref bus) = self.event_bus {
+                            if let Some(err) = bus.read().await.overflow_error() {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    self.send_stuck_signals(is_stuck, is_hallucinating, event);
+                }
+                if let Some(val) = give {
+                    return Ok(Some(val));
                 }
             }
         }

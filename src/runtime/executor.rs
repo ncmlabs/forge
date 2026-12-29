@@ -20,7 +20,7 @@ use crate::runtime::session_manager::{
 use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
-use crate::tracer::{LLMResponseInfo, Tracer};
+use crate::tracer::{AgentIdentity, LLMResponseInfo, Tracer};
 
 /// Default token estimate for `recall "query"`; `knowledge.query` takes the
 /// caller's `max_tokens` instead. Both share `KnowledgeStore::recall`.
@@ -107,6 +107,11 @@ pub enum RuntimeError {
         handler: String,
         seconds: u64,
     },
+
+    /// A supervised agent's own `if stuck` recovery failed or exceeded the
+    /// handler limit (#692). Classified as `Stuck`, never `Crash`.
+    #[error("agent '{agent}' stuck recovery failed: {detail}")]
+    StuckRecoveryFailed { agent: String, detail: String },
 
     // Control flow — not a real error, used to propagate `give` values
     #[error("give signal (internal)")]
@@ -326,6 +331,10 @@ pub struct TaskExecutor {
     /// Owner of this run's work (#639): every spawn the executor admits is
     /// registered, owned and tracked through it.
     run_owner: Option<RunOwner>,
+    /// The agent instance on whose behalf this executor runs (#692). Seeded
+    /// from a scoped tracer or explicitly set by `AgentProcess`. Session
+    /// warden signals name it as origin.
+    identity: Option<AgentIdentity>,
     /// Working directory override for sandbox isolation (issue #194).
     working_dir: Option<std::path::PathBuf>,
     /// Correlation driver for inbound event routing (issue #334).
@@ -373,6 +382,7 @@ impl Clone for TaskExecutor {
             lazy_session_manager: self.lazy_session_manager.clone(),
             session_warden_signal: self.session_warden_signal.clone(),
             run_owner: self.run_owner.clone(),
+            identity: self.identity.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
             agent_lifecycle: self.agent_lifecycle.clone(),
@@ -458,6 +468,7 @@ impl TaskExecutor {
         let type_registry = Arc::new(crate::runtime::type_registry::TypeRegistry::from_program(
             &program,
         ));
+        let identity = tracer.as_ref().and_then(|t| t.identity()).cloned();
 
         Self {
             program,
@@ -490,6 +501,7 @@ impl TaskExecutor {
             lazy_session_manager: Arc::new(OnceLock::new()),
             session_warden_signal: None,
             run_owner: None,
+            identity,
             working_dir: None,
             correlation_driver: None,
             agent_lifecycle: None,
@@ -780,6 +792,12 @@ impl TaskExecutor {
     /// Attach the run owner that admits and tracks this run's spawns (#639).
     pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
         self.run_owner = Some(owner);
+        self
+    }
+
+    /// Set the agent identity sessions started by this executor act for (#692).
+    pub fn with_identity(mut self, identity: AgentIdentity) -> Self {
+        self.identity = Some(identity);
         self
     }
 
@@ -1222,9 +1240,9 @@ impl TaskExecutor {
             let _ = tx.send(event);
         });
 
-        // The session runs on behalf of the agent whose scoped tracer reached
-        // this executor (#679); its warden signals name that instance as origin.
-        let owner = self.tracer.as_ref().and_then(|t| t.identity()).cloned();
+        // The session runs on behalf of this executor's agent (#692); its
+        // warden signals name that instance as origin even without tracing.
+        let owner = self.identity.clone();
         let run_fut = manager.run_to_completion_owned(config, vec![listener], owner);
         tokio::pin!(run_fut);
 
