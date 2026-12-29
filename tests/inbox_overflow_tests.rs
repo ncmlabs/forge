@@ -400,6 +400,270 @@ system one
     );
 }
 
+struct FlowGateProvider {
+    name: String,
+    caps: forge::llm::ProviderCapabilities,
+    started: tokio::sync::mpsc::UnboundedSender<String>,
+    releases: std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::Receiver<()>>>,
+}
+
+#[async_trait::async_trait]
+impl forge::llm::LLMProvider for FlowGateProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &forge::llm::ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(
+        &self,
+        req: forge::llm::CompletionRequest,
+    ) -> Result<forge::llm::CompletionResponse, forge::llm::ProviderError> {
+        let label = if req.prompt.contains("overflow") {
+            "overflow"
+        } else {
+            "plain"
+        };
+        let _ = self.started.send(label.to_string());
+        let release = self
+            .releases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label)
+            .expect("one release per stage");
+        release.recv().expect("the test releases both stages");
+        if label == "overflow" {
+            Ok(forge::llm::CompletionResponse {
+                content: "overflow answer".to_string(),
+                tool_calls: Vec::new(),
+                tokens_in: 1,
+                tokens_out: 1,
+                latency_ms: 1,
+                model_used: "mock-model".to_string(),
+                provider_name: self.name.clone(),
+                cost_usd: 0.0,
+            })
+        } else {
+            Err(forge::llm::ProviderError::Rejected {
+                provider: self.name.clone(),
+                reason: "plain failed".to_string(),
+            })
+        }
+    }
+}
+
+fn flow_gate_provider() -> (
+    std::sync::Arc<forge::llm::registry::ProviderRegistry>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    std::collections::HashMap<String, std::sync::mpsc::Sender<()>>,
+) {
+    let mut releases = std::collections::HashMap::new();
+    let mut senders = std::collections::HashMap::new();
+    for label in ["plain", "overflow"] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        senders.insert(label.to_string(), tx);
+        releases.insert(label.to_string(), rx);
+    }
+    let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut registry = forge::llm::registry::ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        std::sync::Arc::new(FlowGateProvider {
+            name: "mock".to_string(),
+            caps: forge::llm::ProviderCapabilities::default(),
+            started: started_tx,
+            releases: std::sync::Mutex::new(releases),
+        }),
+    );
+    (std::sync::Arc::new(registry), started_rx, senders)
+}
+
+async fn release_flow_in_order(
+    first: &str,
+    second: &str,
+    started: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    senders: &std::collections::HashMap<String, std::sync::mpsc::Sender<()>>,
+    owner: &forge::runtime::task_owner::RunOwner,
+) {
+    let mut seen = std::collections::HashSet::new();
+    while seen.len() < 2 {
+        let label = started
+            .recv()
+            .await
+            .expect("both stages must reach their provider");
+        seen.insert(label);
+    }
+    assert_eq!(owner.running(), 2, "both stages must be owner tasks");
+    senders[first].send(()).expect("release first stage");
+    while owner.running() != 1 {
+        tokio::task::yield_now().await;
+    }
+    senders[second].send(()).expect("release second stage");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_overflow_wins_over_ordinary_stage_error_in_both_orders() {
+    use forge::runtime::executor::{RuntimeError, TaskExecutor};
+    use forge::runtime::task_owner::RunOwner;
+
+    for (first, second) in [("plain", "overflow"), ("overflow", "plain")] {
+        let program = forge::parser::parse(
+            r#"use
+  llm.reason
+
+event Item
+  n: Number
+
+flow competing
+  gives Text
+
+  stage plain
+    result = reason "plain probe"
+    give result
+
+  stage overflowing
+    result = reason "overflow probe"
+    emit Item(n: 1)
+    give result
+
+fn main
+  result = try competing() or "fallback"
+  say result
+"#,
+        )
+        .expect("parse");
+        let (providers, mut started, senders) = flow_gate_provider();
+        let bus = EventBus::new_shared(None);
+        let (full_tx, _keep_full) = tokio::sync::mpsc::channel(1);
+        bus.write()
+            .await
+            .subscribe_into("Item", "full", None, full_tx.clone());
+        full_tx
+            .try_send(EventPayload {
+                event_name: "Item".to_string(),
+                args: Vec::new(),
+                source_agent: "prefill".to_string(),
+                fields: std::collections::HashMap::new(),
+            })
+            .expect("prefill full subscriber");
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, providers, None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone())
+            .with_stdout_echo(false);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (result, ()) = tokio::join!(
+                executor.run(),
+                release_flow_in_order(first, second, &mut started, &senders, &owner)
+            );
+            result
+        })
+        .await
+        .expect("the flow must end");
+        assert!(
+            matches!(outcome, Err(RuntimeError::InboxOverflow { .. })),
+            "{first}-then-{second}: overflow must win, got {outcome:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn endpoint_flow_overflow_wins_over_ordinary_stage_error_as_503() {
+    use forge::runtime::executor::TaskExecutor;
+    use forge::runtime::http_server::ForgeServer;
+    use forge::runtime::task_owner::RunOwner;
+
+    for (first, second) in [("plain", "overflow"), ("overflow", "plain")] {
+        let program = forge::parser::parse(
+            r#"#! boundary: server
+
+use
+  llm.reason
+
+event Item
+  n: Number
+
+flow competing
+  gives Text
+
+  stage plain
+    result = reason "plain probe"
+    give result
+
+  stage overflowing
+    result = reason "overflow probe"
+    emit Item(n: 1)
+    give result
+
+endpoint wait() -> Text
+  result = try competing() or "fallback"
+  give result
+"#,
+        )
+        .expect("parse");
+        let (providers, mut started, senders) = flow_gate_provider();
+        let bus = EventBus::new_shared(None);
+        let (full_tx, _keep_full) = tokio::sync::mpsc::channel(1);
+        bus.write()
+            .await
+            .subscribe_into("Item", "full", None, full_tx.clone());
+        full_tx
+            .try_send(EventPayload {
+                event_name: "Item".to_string(),
+                args: Vec::new(),
+                source_agent: "prefill".to_string(),
+                fields: std::collections::HashMap::new(),
+            })
+            .expect("prefill full subscriber");
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, providers, None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone())
+            .with_stdout_echo(false);
+        let server = ForgeServer::new(executor, None).with_event_bus(bus.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, server.build_router()).await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server did not start");
+
+        let client = reqwest::Client::new();
+        let request = client.get(format!("http://127.0.0.1:{port}/wait")).send();
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                request,
+                release_flow_in_order(first, second, &mut started, &senders, &owner)
+            )
+        })
+        .await
+        .expect("the endpoint must answer");
+        let response = response.expect("endpoint request");
+        assert_eq!(
+            response.status().as_u16(),
+            503,
+            "{first}-then-{second}: expected overflow to win"
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains("InboxOverflow"), "{body}");
+        server_handle.abort();
+    }
+}
+
 #[test]
 fn spawned_children_and_grandchildren_keep_configured_capacity() {
     let dir = TempDir::new("spawn-capacity");
@@ -486,9 +750,7 @@ system one
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains(&format!(
-                "could not be delivered to agent '{target}'"
-            )),
+            stderr.contains(&format!("could not be delivered to agent '{target}'")),
             "{label}: wrong overflow target: {stderr}"
         );
         assert!(

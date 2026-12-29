@@ -4591,7 +4591,7 @@ impl TaskExecutor {
                             if let Some(done) = stage_joined.get_mut(index) {
                                 *done = true;
                             }
-                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                            if Self::flow_failure_wins(index, &e, failure.as_ref()) {
                                 failure = Some((index, e));
                             }
                             failed = true;
@@ -4618,11 +4618,10 @@ impl TaskExecutor {
                             if let Some(done) = stage_joined.get_mut(index) {
                                 *done = true;
                             }
-                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
-                                failure = Some((
-                                    index,
-                                    RuntimeError::FlowError(format!("stage join error: {}", e)),
-                                ));
+                            let join_error =
+                                RuntimeError::FlowError(format!("stage join error: {}", e));
+                            if Self::flow_failure_wins(index, &join_error, failure.as_ref()) {
+                                failure = Some((index, join_error));
                             }
                             failed = true;
                         }
@@ -4697,6 +4696,27 @@ impl TaskExecutor {
         }
 
         Ok(last_result)
+    }
+
+    /// Pick the wave error: an `InboxOverflow` wins over any other stage
+    /// failure regardless of declaration or completion order; otherwise the
+    /// lowest-declared failure wins (#607).
+    fn flow_failure_wins(
+        index: usize,
+        error: &RuntimeError,
+        current: Option<&(usize, RuntimeError)>,
+    ) -> bool {
+        let Some((first_index, first_error)) = current else {
+            return true;
+        };
+        match (
+            matches!(error, RuntimeError::InboxOverflow { .. }),
+            matches!(first_error, RuntimeError::InboxOverflow { .. }),
+        ) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => index < *first_index,
+        }
     }
 
     /// Abort a wave's remaining stages and wait for the ones that can still
