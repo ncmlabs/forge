@@ -730,7 +730,7 @@ impl AgentProcess {
 
     /// Set the capacity of this agent's single event inbox (#607).
     pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
-        self.inbox_capacity = capacity.max(1);
+        self.inbox_capacity = capacity;
         self
     }
 
@@ -1244,21 +1244,19 @@ impl AgentProcess {
             // the registered one only feeds subscription introspection.
             let bus_filter = name_filters.iter().flatten().next().cloned();
             if self.bus_token {
-                bus_guard.subscribe_instance_into_with_capacity(
+                bus_guard.subscribe_instance_into(
                     event_name,
                     &self.decl.name.node,
                     self.identity.instance_id,
                     bus_filter,
                     tx.clone(),
-                    capacity,
                 );
             } else {
-                bus_guard.subscribe_into_with_capacity(
+                bus_guard.subscribe_into(
                     event_name,
                     &self.decl.name.node,
                     bus_filter,
                     tx.clone(),
-                    capacity,
                 );
             }
         }

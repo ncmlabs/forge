@@ -319,7 +319,7 @@ impl WardedRuntime {
 
     /// Hand the configured event inbox capacity to every spawned agent (#607).
     pub fn set_inbox_capacity(&mut self, capacity: usize) {
-        self.inbox_capacity = capacity.max(1);
+        self.inbox_capacity = capacity;
     }
 
     /// Hand the system start gate to every agent spawned from here (#545).

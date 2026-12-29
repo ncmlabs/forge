@@ -193,7 +193,7 @@ impl AgentLifecycle {
     }
 
     pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
-        self.inbox_capacity = capacity.max(1);
+        self.inbox_capacity = capacity;
         self
     }
 

@@ -43,7 +43,6 @@ pub struct Subscriber {
     pub instance_id: Option<Uuid>,
     pub filter: Option<Spanned<Expr>>,
     pub sender: mpsc::Sender<EventPayload>,
-    pub capacity: usize,
     /// Internal listeners (task history, statistics) are not inboxes: a full
     /// channel is traced, never recorded and not counted as not delivered.
     pub internal: bool,
@@ -132,7 +131,7 @@ impl EventBus {
             subscribers: HashMap::new(),
             routes: HashMap::new(),
             tracer,
-            channel_capacity: channel_capacity.max(1),
+            channel_capacity,
             overflow_tx,
             overflow_rx,
         }
@@ -160,7 +159,7 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
     ) -> mpsc::Receiver<EventPayload> {
         let (tx, rx) = mpsc::channel(self.channel_capacity);
-        self.subscribe_into_with_capacity(event_name, agent_id, filter, tx, self.channel_capacity);
+        self.push_subscriber(event_name, agent_id, None, filter, tx);
         rx
     }
 
@@ -176,24 +175,7 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
         sender: mpsc::Sender<EventPayload>,
     ) {
-        self.subscribe_into_with_capacity(
-            event_name,
-            agent_id,
-            filter,
-            sender,
-            self.channel_capacity,
-        );
-    }
-
-    pub fn subscribe_into_with_capacity(
-        &mut self,
-        event_name: &str,
-        agent_id: &str,
-        filter: Option<Spanned<Expr>>,
-        sender: mpsc::Sender<EventPayload>,
-        capacity: usize,
-    ) {
-        self.push_subscriber(event_name, agent_id, None, filter, sender, capacity);
+        self.push_subscriber(event_name, agent_id, None, filter, sender);
     }
 
     /// Register an internal listener (#607) with a fixed 64-event channel.
@@ -214,7 +196,6 @@ impl EventBus {
                 instance_id: None,
                 filter: None,
                 sender: tx,
-                capacity: INTERNAL_CHANNEL_CAPACITY,
                 internal: true,
             });
         rx
@@ -232,33 +213,7 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
         sender: mpsc::Sender<EventPayload>,
     ) {
-        self.subscribe_instance_into_with_capacity(
-            event_name,
-            agent_id,
-            instance_id,
-            filter,
-            sender,
-            self.channel_capacity,
-        );
-    }
-
-    pub fn subscribe_instance_into_with_capacity(
-        &mut self,
-        event_name: &str,
-        agent_id: &str,
-        instance_id: Uuid,
-        filter: Option<Spanned<Expr>>,
-        sender: mpsc::Sender<EventPayload>,
-        capacity: usize,
-    ) {
-        self.push_subscriber(
-            event_name,
-            agent_id,
-            Some(instance_id),
-            filter,
-            sender,
-            capacity,
-        );
+        self.push_subscriber(event_name, agent_id, Some(instance_id), filter, sender);
     }
 
     fn push_subscriber(
@@ -268,7 +223,6 @@ impl EventBus {
         instance_id: Option<Uuid>,
         filter: Option<Spanned<Expr>>,
         sender: mpsc::Sender<EventPayload>,
-        capacity: usize,
     ) {
         self.subscribers
             .entry(event_name.to_string())
@@ -278,7 +232,6 @@ impl EventBus {
                 instance_id,
                 filter,
                 sender,
-                capacity: capacity.max(1),
                 internal: false,
             });
     }
@@ -387,7 +340,7 @@ impl EventBus {
                             first_full = Some(FullTarget {
                                 target: sub.agent_id.clone(),
                                 instance: sub.instance_id,
-                                capacity: sub.capacity,
+                                capacity: sub.sender.max_capacity(),
                             });
                         }
                     }
@@ -496,7 +449,7 @@ impl EventBus {
                             full: (!sub.internal).then(|| FullTarget {
                                 target: sub.agent_id.clone(),
                                 instance: sub.instance_id,
-                                capacity: sub.capacity,
+                                capacity: sub.sender.max_capacity(),
                             }),
                         };
                     }
@@ -649,7 +602,6 @@ mod tests {
                 instance_id: None,
                 filter: None,
                 sender: tx,
-                capacity: 2,
                 internal: false,
             });
 

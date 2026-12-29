@@ -192,8 +192,7 @@ impl SystemRuntime {
 
         let inbox_capacity = config
             .map(SystemConfig::inbox_capacity_or_default)
-            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
-            .max(1);
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY);
 
         // Create shared infrastructure
         let event_bus: SharedEventBus = Arc::new(tokio::sync::RwLock::new(

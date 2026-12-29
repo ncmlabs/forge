@@ -331,8 +331,8 @@ async fn publish_with_full_and_healthy_subscribers_reports_partial_delivery() {
     let mut bus = EventBus::new(None);
     let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
     let (healthy_tx, mut healthy_rx) = tokio::sync::mpsc::channel(4);
-    bus.subscribe_into_with_capacity("Item", "full", None, full_tx, 1);
-    bus.subscribe_into_with_capacity("Item", "healthy", None, healthy_tx, 4);
+    bus.subscribe_into("Item", "full", None, full_tx);
+    bus.subscribe_into("Item", "healthy", None, healthy_tx);
 
     let payload = EventPayload {
         event_name: "Item".to_string(),
@@ -830,7 +830,7 @@ endpoint ping() -> Text
     let (tx, _keep_rx) = tokio::sync::mpsc::channel(1);
     {
         let mut guard = bus.write().await;
-        guard.subscribe_into_with_capacity("ApprovalResponse", "slow", None, tx, 1);
+        guard.subscribe_into("ApprovalResponse", "slow", None, tx);
         let payload = EventPayload {
             event_name: "ApprovalResponse".to_string(),
             args: Vec::new(),
