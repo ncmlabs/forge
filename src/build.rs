@@ -723,6 +723,8 @@ async fn dispatch(
     match agent.dispatch(event, params).await {{
         Ok(Some(val)) => println!("{{}}", val.value),
         Ok(None) => {{}},
+        // `retire` is the handler's normal end; state is already persisted (#618).
+        Err(forge::runtime::executor::RuntimeError::RetireSignal) => {{}},
         // Raised by the `exit(code)` capability (issue #258). Bypass the
         // error-formatting path — the handler has already emitted any
         // user-facing message via `say`.
@@ -851,6 +853,8 @@ async fn run_repl(
         match agent.dispatch(event, params).await {{
             Ok(Some(val)) => println!("{{}}", val.value),
             Ok(None) => {{}},
+            // The agent retired: leave the REPL and end normally (#618).
+            Err(forge::runtime::executor::RuntimeError::RetireSignal) => break,
             Err(e) => eprintln!("error: {{}}", e),
         }}
     }}
@@ -1329,6 +1333,32 @@ mod tests {
         assert!(
             main_rs.contains(r#"cfg.env.push(("FORGE_CONFIG".into(), c.display().to_string()));"#),
             "the service unit must store the canonical config path"
+        );
+    }
+
+    #[test]
+    fn generated_agent_cli_treats_retire_signal_as_a_normal_end() {
+        let source_entries =
+            vec![r#"    ("agent.forge", include_str!("../sources/agent.forge"))"#.to_string()];
+        let agent = AgentInfo {
+            name: "retirer".to_string(),
+            version: "0.1.0".to_string(),
+            handlers: vec![HandlerInfo {
+                event: "start".to_string(),
+                params: vec![],
+            }],
+            client_boundary: false,
+        };
+
+        let main_rs = generate_agent_cli_main(&source_entries, None, &agent);
+
+        assert!(
+            main_rs.contains("Err(forge::runtime::executor::RuntimeError::RetireSignal) => {},"),
+            "generated one-shot dispatch must treat a retire as Ok(None)"
+        );
+        assert!(
+            main_rs.contains("Err(forge::runtime::executor::RuntimeError::RetireSignal) => break,"),
+            "generated REPL must leave the loop when the agent retires"
         );
     }
 }

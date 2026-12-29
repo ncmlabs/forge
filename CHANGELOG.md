@@ -411,6 +411,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A handler that ends with `retire` is a normal end in `forge send`, the
+  `forge agent` REPL and generated agent binaries (#618): no
+  `error: retire signal (internal)` line and exit 0 (`forge send --json` emits
+  a success envelope with `result: null`), and the REPL stops instead of
+  dispatching the next event.
 - Provider health checks no longer send a paid completion (#617). A generated
   server now asks OpenAI-compatible and Anthropic providers for their model
   list. A server without that route (`404`, `405`) counts as reachable; other
