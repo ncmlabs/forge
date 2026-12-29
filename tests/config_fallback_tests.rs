@@ -217,6 +217,54 @@ fn explicit_mock_allows_missing_forge_config_override() {
     }
 }
 
+/// #447/#625 — explicit mock also covers a FORGE_CONFIG that exists but is
+/// invalid, through both `try_load_or_default` and `load_or_default`.
+#[test]
+fn explicit_mock_covers_invalid_pinned_forge_config() {
+    for var in [("FORGE_MOCK", "1"), ("FORGE_PROVIDER", "mock")] {
+        let _env = IsolatedEnv::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("broken.config.toml");
+        std::fs::write(
+            &path,
+            "[llm]\ndefault = \"no-such-provider\"\n\n[providers.mock]\ntype = \"mock\"\n",
+        )
+        .unwrap();
+        std::env::set_var("FORGE_CONFIG", path.display().to_string());
+        std::env::set_var(var.0, var.1);
+        let try_config = ForgeConfig::try_load_or_default()
+            .unwrap_or_else(|e| panic!("try_load_or_default {}={} failed: {e}", var.0, var.1));
+        assert_eq!(try_config.llm.default, "mock");
+        let default_config = ForgeConfig::load_or_default()
+            .unwrap_or_else(|e| panic!("load_or_default {}={} failed: {e}", var.0, var.1));
+        assert_eq!(default_config.llm.default, "mock");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_forge_config_does_not_fall_back_to_another_config() {
+    use std::os::unix::ffi::OsStringExt;
+    let _env = IsolatedEnv::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_current_dir(dir.path()).unwrap();
+    std::fs::write(
+        dir.path().join("forge.config.toml"),
+        "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n",
+    )
+    .unwrap();
+    let bad = std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
+    std::env::set_var("FORGE_CONFIG", &bad);
+    assert!(
+        ForgeConfig::resolve_path().is_err(),
+        "non-Unicode FORGE_CONFIG must not fall back to the discovered config"
+    );
+    assert!(
+        ForgeConfig::load_or_default().is_err(),
+        "non-Unicode FORGE_CONFIG must not fall back to the discovered config"
+    );
+}
+
 const EMBEDDED_CONFIG: &str = r#"[llm]
 default = "mock"
 

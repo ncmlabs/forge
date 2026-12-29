@@ -383,17 +383,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- A `FORGE_CONFIG` override that cannot be loaded is now an error everywhere
-  (#625): built binaries (`resolve_for_binary`) no longer fall through to
-  discovered or embedded configuration when the named file is missing,
-  unreadable, or invalid, and `load_or_default` returns an error instead of
-  warning and falling back to mock for the `cost`, `store recover`, `wake`,
-  and `run --dry-run` commands. Every failure names the path, exits non-zero,
-  and does nothing else; `--json` emits the usual error envelope. An empty
-  `FORGE_CONFIG` behaves as a missing path, so it fails unless mock is
-  explicitly selected with `FORGE_MOCK=1` or `FORGE_PROVIDER=mock`. Unset
-  `FORGE_CONFIG` discovery/embedded behavior, `FORGE_APP_CONFIG`, and the
-  warning-plus-mock ambient fallback are unchanged.
+- A `FORGE_CONFIG` override that cannot be loaded now fails instead of
+  silently selecting another configuration (#625): built binaries
+  (`resolve_for_binary`) no longer fall through to discovered or embedded
+  configuration when the named file is missing, unreadable, or invalid, and
+  `load_or_default` returns an error instead of warning and falling back to
+  mock for `cost`, `store recover`, `wake`, and `run --dry-run` when
+  `FORGE_CONFIG` is set. Failures name the path, exit non-zero, and do nothing
+  else; `--json` emits the usual error envelope. An empty `FORGE_CONFIG` is a
+  missing path, and a non-Unicode value is not treated as unset. Unset
+  `FORGE_CONFIG` discovery/embedded behavior, `FORGE_APP_CONFIG`, the explicit
+  mock selection (`FORGE_MOCK=1` or `FORGE_PROVIDER=mock`) covering a missing
+  or invalid override in `try_load_or_default`/`load_or_default`, and the
+  warning-plus-mock ambient fallback for other errors are unchanged.
 - A background `command` now publishes its terminal status (`completed`,
   `cancelled`, or `timed_out`) only after its output readers have drained
   within the 200 ms bound and stopped, so polling `command.status(handle)`

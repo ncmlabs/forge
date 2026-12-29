@@ -278,29 +278,6 @@ impl ForgeConfig {
                 .unwrap_or(false)
     }
 
-    /// The single decision point for a `FORGE_CONFIG` override (#625).
-    ///
-    /// `Ok(Some(path))` when it names an existing file, `Ok(None)` when the
-    /// variable is unset or names a missing file while mock was explicitly
-    /// selected (#447), and an error naming `path` otherwise. An empty value is
-    /// a missing path, matching the pre-#625 `try_load_or_default` behavior.
-    fn resolve_forge_config_override() -> Result<Option<std::path::PathBuf>, ConfigError> {
-        let Ok(path) = std::env::var("FORGE_CONFIG") else {
-            return Ok(None);
-        };
-        let p = std::path::PathBuf::from(&path);
-        if p.exists() {
-            return Ok(Some(p));
-        }
-        if Self::explicit_mock_selected() {
-            return Ok(None);
-        }
-        Err(ConfigError::FileNotFound(
-            path,
-            "FORGE_* config override points to a missing file".to_string(),
-        ))
-    }
-
     /// Startup configuration resolution for compiled binaries: use a
     /// discoverable disk config, otherwise the embedded TOML, then apply the
     /// environment overrides exactly once to that chosen config. Validation
@@ -357,12 +334,21 @@ impl ForgeConfig {
         Ok(config)
     }
 
-    /// Resolve the config file path discovered after the `FORGE_CONFIG`
-    /// override: `FORGE_APP_CONFIG`, then local and home config.
+    /// Resolve the config file path that would be used by
+    /// `try_load_or_default` / `load_or_default`.
     pub fn resolve_path() -> Result<Option<std::path::PathBuf>, ConfigError> {
         // 1. Explicit override
-        if let Some(path) = Self::resolve_forge_config_override()? {
-            return Ok(Some(path));
+        if let Some(path) = std::env::var_os("FORGE_CONFIG") {
+            let p = std::path::PathBuf::from(path);
+            if p.exists() {
+                return Ok(Some(p));
+            }
+            if !Self::explicit_mock_selected() {
+                return Err(ConfigError::FileNotFound(
+                    p.display().to_string(),
+                    "FORGE_* config override points to a missing file".to_string(),
+                ));
+            }
         }
         // 2. App-specific config (set by wrapper scripts for installed apps)
         if let Ok(path) = std::env::var("FORGE_APP_CONFIG") {
@@ -396,38 +382,33 @@ impl ForgeConfig {
     ///   broken launch can never print `mock response` and look like a
     ///   successful real-provider run.
     pub fn try_load_or_default() -> Result<Self, ConfigError> {
-        let has_forge_config = std::env::var("FORGE_CONFIG").is_ok();
-        if let Some(path) = Self::resolve_forge_config_override()? {
-            return Self::load(&path).and_then(Self::apply_env_overrides);
-        }
-        Self::try_load_after_explicit_override(has_forge_config)
-    }
-
-    /// Legacy ambient loading once `FORGE_CONFIG` has been ruled out. When
-    /// `FORGE_CONFIG` was set but skipped (missing file under explicit mock),
-    /// `FORGE_APP_CONFIG` is ignored exactly as the pre-#625 loop did.
-    fn try_load_after_explicit_override(forge_config_was_set: bool) -> Result<Self, ConfigError> {
         let explicit_mock = Self::explicit_mock_selected();
 
-        // 1. App-specific env-override config path
-        let app_override = if forge_config_was_set {
-            None
-        } else {
-            std::env::var("FORGE_APP_CONFIG").ok()
-        };
-        if let Some(path) = app_override {
-            let app_config = std::path::Path::new(&path);
-            if app_config.exists() {
-                match Self::load(app_config) {
-                    Ok(config) => return Self::apply_env_overrides(config),
-                    Err(_) if explicit_mock => {}
-                    Err(e) => return Err(e),
+        // 1. Explicit env-override config path
+        for var in ["FORGE_CONFIG", "FORGE_APP_CONFIG"] {
+            if let Some(path) = std::env::var_os(var) {
+                let path = std::path::PathBuf::from(path);
+                // A pinned env path that does not exist is a hard error in
+                // production; only fall back to mock when explicitly asked.
+                if !path.exists() {
+                    if explicit_mock {
+                        // fall through to mock below
+                        break;
+                    }
+                    return Err(ConfigError::FileNotFound(
+                        path.display().to_string(),
+                        "FORGE_* config override points to a missing file".to_string(),
+                    ));
                 }
-            } else if !explicit_mock {
-                return Err(ConfigError::FileNotFound(
-                    path,
-                    "FORGE_* config override points to a missing file".to_string(),
-                ));
+                match Self::load(&path) {
+                    Ok(config) => return Self::apply_env_overrides(config),
+                    Err(e) => {
+                        if explicit_mock {
+                            break;
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
 
@@ -458,16 +439,17 @@ impl ForgeConfig {
         })
     }
 
-    /// Legacy ambient loader for non-LLM subcommands. A pinning `FORGE_CONFIG`
-    /// that cannot be loaded propagates its error (#625); every other failure
-    /// keeps the historical warning plus mock config.
+    /// Legacy alias kept for ambient subcommands (cost estimate, wake secret
+    /// management) that can run without LLM resolution. Production agent
+    /// entrypoints (check/run/serve/send) must use [`Self::try_load_or_default`]
+    /// so broken launches hard-error instead of silently running on mock (#447).
+    /// One documented exception: `check` treats *no configuration found* as a
+    /// config with no skills, because it contacts no provider at all; a config
+    /// that exists but fails to load is still an error there (#495).
     pub fn load_or_default() -> Result<Self, ConfigError> {
-        let has_forge_config = std::env::var("FORGE_CONFIG").is_ok();
-        if let Some(path) = Self::resolve_forge_config_override()? {
-            return Self::load(&path).and_then(Self::apply_env_overrides);
-        }
-        match Self::try_load_after_explicit_override(has_forge_config) {
+        match Self::try_load_or_default() {
             Ok(config) => Ok(config),
+            Err(e) if std::env::var_os("FORGE_CONFIG").is_some() => Err(e),
             Err(e) => {
                 // Preserve the historical ambient behavior for non-LLM
                 // subcommands but be LOUD about it.
