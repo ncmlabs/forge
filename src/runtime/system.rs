@@ -653,6 +653,7 @@ impl SystemRuntime {
     }
 
     async fn start_runtime(mut self, lifecycle: Arc<AgentLifecycle>) -> Result<(), RuntimeError> {
+        let overflow_rx = self.event_bus.read().await.overflow_watch();
         self.validate_storage_state()?;
         eprintln!("system '{}': starting", self.name);
 
@@ -725,11 +726,7 @@ impl SystemRuntime {
         // Monitor until all agents have exited
         let mut cleanup_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let overflow = self
-                .event_bus
-                .try_read()
-                .ok()
-                .and_then(|bus| bus.overflow_error());
+            let overflow = overflow_rx.borrow().clone().map(|r| r.to_runtime_error());
             if let Some(e) = overflow {
                 lifecycle.terminate();
                 self.stop_system_work(&mut warded_handles, &mut wake_handle)
@@ -879,11 +876,7 @@ impl SystemRuntime {
         }
 
         self.drain_wake_service(&mut wake_handle).await;
-        let overflow = self
-            .event_bus
-            .try_read()
-            .ok()
-            .and_then(|bus| bus.overflow_error());
+        let overflow = overflow_rx.borrow().clone().map(|r| r.to_runtime_error());
         if let Some(e) = overflow {
             lifecycle.terminate();
             self.stop_system_work(&mut warded_handles, &mut wake_handle)

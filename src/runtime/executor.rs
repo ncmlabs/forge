@@ -789,9 +789,13 @@ impl TaskExecutor {
             .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
     }
 
-    async fn bus_overflow_error(&self) -> Option<RuntimeError> {
-        let bus = self.event_bus.as_ref()?;
-        bus.try_read().ok().and_then(|bus| bus.overflow_error())
+    fn bus_overflow_error(
+        rx: Option<
+            &tokio::sync::watch::Receiver<Option<crate::runtime::event_bus::OverflowRecord>>,
+        >,
+    ) -> Option<RuntimeError> {
+        rx.and_then(|rx| rx.borrow().clone())
+            .map(|record| record.to_runtime_error())
     }
 
     /// Attach a standalone knowledge store for endpoint/webhook context.
@@ -1418,6 +1422,10 @@ impl TaskExecutor {
     }
 
     pub async fn run(&self) -> Result<ConfidentValue, RuntimeError> {
+        let overflow_rx = match self.event_bus.as_ref() {
+            Some(bus) => Some(bus.read().await.overflow_watch()),
+            None => None,
+        };
         if self.storage.is_none() {
             let mut warned = std::collections::HashSet::new();
             for item in &self.program.items {
@@ -1474,7 +1482,7 @@ impl TaskExecutor {
                     result = &mut body => break result,
                     _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
                 }
-                if let Some(e) = self.bus_overflow_error().await {
+                if let Some(e) = Self::bus_overflow_error(overflow_rx.as_ref()) {
                     drop(body);
                     self.stop_run(&owner, &registry).await;
                     return Err(e);
@@ -1516,7 +1524,7 @@ impl TaskExecutor {
                 // until nothing is running and nothing finished is unconsumed.
                 let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
-                    if let Some(e) = self.bus_overflow_error().await {
+                    if let Some(e) = Self::bus_overflow_error(overflow_rx.as_ref()) {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
@@ -1567,7 +1575,7 @@ impl TaskExecutor {
                 }
             }
 
-            if let Some(e) = self.bus_overflow_error().await {
+            if let Some(e) = Self::bus_overflow_error(overflow_rx.as_ref()) {
                 self.stop_run(&owner, &registry).await;
                 return Err(e);
             }

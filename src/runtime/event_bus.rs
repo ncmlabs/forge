@@ -261,6 +261,13 @@ impl EventBus {
         });
     }
 
+    /// A receiver for the first overflow recorded on this bus (#607). Taken
+    /// while holding the bus read guard, then read without the bus lock so a
+    /// locked bus cannot hide an overflow from a finishing run.
+    pub fn overflow_watch(&self) -> watch::Receiver<Option<OverflowRecord>> {
+        self.overflow_rx.clone()
+    }
+
     /// The first overflow recorded on this bus, if any (#607).
     pub fn overflow_record(&self) -> Option<OverflowRecord> {
         self.overflow_rx.borrow().clone()

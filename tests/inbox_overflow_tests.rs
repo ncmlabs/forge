@@ -176,6 +176,141 @@ fn configured_capacity_two_passes_two_and_fails_three_and_zero_is_refused() {
     assert!(stderr.contains("inbox_capacity"), "{stderr}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use forge::ast::TopLevel;
+    use forge::config::SystemConfig;
+    use forge::llm::registry::ProviderRegistry;
+    use forge::llm::{
+        CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
+    };
+    use forge::runtime::executor::RuntimeError;
+    use forge::runtime::instance_registry::InstanceRegistry;
+    use forge::runtime::system::SystemRuntime;
+
+    struct GatedProvider {
+        name: String,
+        caps: ProviderCapabilities,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LLMProvider for GatedProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn capabilities(&self) -> &ProviderCapabilities {
+            &self.caps
+        }
+        async fn complete(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            self.release.notified().await;
+            Ok(CompletionResponse {
+                content: "done".to_string(),
+                tool_calls: Vec::new(),
+                tokens_in: 1,
+                tokens_out: 1,
+                latency_ms: 1,
+                model_used: "gated-model".to_string(),
+                provider_name: self.name.clone(),
+                cost_usd: 0.0,
+            })
+        }
+    }
+
+    let source = r#"
+use
+  llm.reason
+
+event Item
+  n: Number
+
+agent emitter
+  on start
+    emit Item(n: 1)
+    emit Item(n: 2)
+    retire
+
+agent keeper
+  subscribe Item
+  on Item(n: Number)
+    result = reason "wait"
+    retire
+
+system one
+  use
+    emitter: emitter
+    keeper: keeper
+"#;
+    let program = forge::parser::parse(source).expect("parse");
+    let system_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("system declaration");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut registry = ProviderRegistry::new("gated");
+    registry.register(
+        "gated",
+        Arc::new(GatedProvider {
+            name: "gated".to_string(),
+            caps: ProviderCapabilities::default(),
+            release: release.clone(),
+        }),
+    );
+    let config = SystemConfig {
+        max_agents: None,
+        max_memory_mb: None,
+        inbox_capacity: Some(1),
+    };
+    let bus = EventBus::new_shared(None);
+    let registry_handle =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        Arc::new(registry),
+        None,
+        Some(&config),
+    )
+    .expect("runtime")
+    .with_shared_infrastructure(bus.clone(), registry_handle);
+    let mut overflow_rx = bus.read().await.overflow_watch();
+    let run = tokio::spawn(async move { runtime.start().await });
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        overflow_rx.wait_for(|record| record.is_some()),
+    )
+    .await
+    .expect("overflow was not recorded")
+    .expect("overflow watch closed");
+
+    // The bus write guard stays held while the last agent finishes: the old
+    // try_read checks would miss the overflow and end the run with Ok(()).
+    let guard = bus.write().await;
+    release.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(guard);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("run did not finish")
+        .expect("run task panicked");
+    assert!(
+        matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+        "run returned {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn publish_with_full_and_healthy_subscribers_reports_partial_delivery() {
     let mut bus = EventBus::new(None);

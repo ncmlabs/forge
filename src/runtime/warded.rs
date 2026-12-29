@@ -789,11 +789,10 @@ impl WardedRuntime {
     /// The main monitoring loop.
     /// Watches for agent crashes (JoinHandle completion) and stuck signals.
     /// Returns when all agents have exited normally or escalation is triggered.
-    async fn overflow_error(&self) -> Option<RuntimeError> {
-        self.event_bus
-            .try_read()
-            .ok()
-            .and_then(|bus| bus.overflow_error())
+    fn overflow_error(
+        rx: &tokio::sync::watch::Receiver<Option<crate::runtime::event_bus::OverflowRecord>>,
+    ) -> Option<RuntimeError> {
+        rx.borrow().clone().map(|record| record.to_runtime_error())
     }
 
     async fn stop_for_overflow(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
@@ -804,8 +803,9 @@ impl WardedRuntime {
     }
 
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
+        let overflow_rx = self.event_bus.read().await.overflow_watch();
         loop {
-            if let Some(err) = self.overflow_error().await {
+            if let Some(err) = Self::overflow_error(&overflow_rx) {
                 return self.stop_for_overflow(err).await;
             }
             // If no agents left, we're done
@@ -827,7 +827,7 @@ impl WardedRuntime {
                         return Ok(());
                     }
                     let Some(signal) = signal else { break };
-                    if let Some(err) = self.overflow_error().await {
+                    if let Some(err) = Self::overflow_error(&overflow_rx) {
                         return self.stop_for_overflow(err).await;
                     }
                     // Origin gate (#679): a signal an instance sent about
@@ -899,7 +899,7 @@ impl WardedRuntime {
                 // Poll for completed agent tasks
                 result = poll_agents(&mut self.agents) => {
                     let (name, instance_id, result) = result;
-                    if let Some(err) = self.overflow_error().await {
+                    if let Some(err) = Self::overflow_error(&overflow_rx) {
                         return self.stop_for_overflow(err).await;
                     }
                     match result {
@@ -1006,7 +1006,7 @@ impl WardedRuntime {
             self.update_shared_snapshot().await;
         }
 
-        if let Some(err) = self.overflow_error().await {
+        if let Some(err) = Self::overflow_error(&overflow_rx) {
             return Err(err);
         }
         Ok(())
