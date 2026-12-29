@@ -1068,18 +1068,37 @@ impl TaskExecutor {
                                 &hit.target_alias,
                             );
                         }
-                        if let Err(e) = lifecycle.rehydrate_or_spawn(&hit.target_alias).await {
-                            if let Some(t) = &self.tracer {
-                                t.session_rehydrate_failed(
-                                    &hit.target_alias,
-                                    "correlation",
-                                    &e.to_string(),
+                        match lifecycle.rehydrate_or_spawn(&hit.target_alias).await {
+                            Ok(_) => {}
+                            Err(e) => {
+                                if let Some(t) = &self.tracer {
+                                    t.session_rehydrate_failed(
+                                        &hit.target_alias,
+                                        "correlation",
+                                        &e.to_string(),
+                                    );
+                                }
+                                let terminal = match &e {
+                                    crate::runtime::agent_lifecycle::AgentLifecycleError::Storage(
+                                        err,
+                                    ) if matches!(
+                                        err,
+                                        RuntimeError::Storage { .. }
+                                            | RuntimeError::DuplicateAgentState { .. }
+                                    ) =>
+                                    {
+                                        Some(err.clone())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(err) = terminal {
+                                    return Err(err);
+                                }
+                                eprintln!(
+                                    "correlation rehydrate failed for '{}': {e}",
+                                    hit.target_alias
                                 );
                             }
-                            eprintln!(
-                                "correlation rehydrate failed for '{}': {e}",
-                                hit.target_alias
-                            );
                         }
                     }
                     Ok(None) => {
