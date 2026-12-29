@@ -796,7 +796,8 @@ async fn child_spawned_while_the_run_stops_is_not_left_running() {
 /// lock from outside, so the body's acquisition is queued first. The monitor
 /// ticks while the body is not being polled: waiting for the lock there would
 /// take it only behind the body's FIFO handoff, which the unpolled body never
-/// claims, and the run would never return (#623 follow-up).
+/// claims, and the run would never return (#623 follow-up). Time is paused so
+/// the tick happens before the guard is released (#635).
 const FN_MAIN_INLINE_SPAWN: &str = r#"agent leaf
   on start
     say "leaf-alive"
@@ -806,7 +807,7 @@ fn main
   say "main-finished"
 "#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn the_monitor_never_waits_for_the_registry_lock_while_the_body_is_unpolled() {
     let tracer = Tracer::with_capture();
     let registry: SharedInstanceRegistry =
@@ -819,18 +820,38 @@ async fn the_monitor_never_waits_for_the_registry_lock_while_the_body_is_unpolle
     .with_stdout_echo(false)
     .with_instance_registry(registry.clone());
 
-    // Hold the lock across more than two monitor ticks: the body queues on it,
-    // and the monitor must not queue behind the body.
+    // Hold the lock across one monitor tick: the body queues on it, and the
+    // monitor must not queue behind the body.
     let held = registry.write().await;
-    let release = async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        drop(held);
-    };
-    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(executor.run(), release)
-    })
-    .await
-    .expect("the run must complete once the registry lock is released");
+    let mut run = std::pin::pin!(executor.run());
+
+    // The first poll parks the body on the held registry lock and arms the
+    // monitor's poll interval.
+    tokio::select! {
+        biased;
+        outcome = &mut run => {
+            panic!("the run must not finish while the registry lock is held: {outcome:?}")
+        }
+        _ = std::future::ready(()) => {}
+    }
+
+    // Advance virtual time through exactly one monitor tick and poll the run
+    // once to execute it while the guard is still held. If the monitor waits
+    // for the lock here, the body is not polled again and the run cannot
+    // complete after the guard is dropped.
+    tokio::time::advance(Duration::from_millis(50)).await;
+    tokio::select! {
+        biased;
+        outcome = &mut run => {
+            panic!("the run must not finish while the registry lock is held: {outcome:?}")
+        }
+        _ = std::future::ready(()) => {}
+    }
+    drop(held);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), &mut run)
+        .await
+        .expect("the run must complete once the registry lock is released");
 
     assert!(outcome.is_ok(), "unexpected error: {:?}", outcome.err());
     let lines = executor.outputs();
