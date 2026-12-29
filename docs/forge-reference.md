@@ -2463,11 +2463,11 @@ sends nothing, and a failed or timed-out body is a single `Stuck` failure (never
 
 ### Release and adopt
 
-A warden acts on a name only while it manages that name, that is while the name
-has a blueprint. `release` removes the blueprint but leaves a running agent
-alive: its failure signals and exits are ignored (a wrapped signal is traced as
-dropped like a stale one), `snapshot()` and the supervision tree omit the
-released name, and scopes (`downstream`, `all`) skip its running sibling.
+A warden acts on a name only while it manages that agent. `release` stops
+managing the agent but leaves it running: its failure signals and exits are
+ignored (a wrapped signal is traced as dropped like a stale one), `snapshot()`
+and the supervision tree omit the released name, and scopes (`downstream`,
+`all`) skip its running sibling.
 Budget exhaustion is exempt: a released agent that hits the budget still stops
 the run. Shutdown and terminal stops still stop a released agent that is
 running. `adopt` takes a running agent back into supervision as the same
