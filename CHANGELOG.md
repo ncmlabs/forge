@@ -417,6 +417,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- E020 now keeps a copy of an uncertain name uncertain, counts a value as
+  checked only if it was checked on every path, and treats `match` on
+  `.success` / `.exit_code` of a `command` as a gate (#621).
 - A `pure` function now rejects every side-effecting statement, not just LLM
   operations (#593): `emit`, `forward`, memory updates, `transition to`,
   `start`/`cancel`/`reset` timer and `retire` fail `forge check` with the new

@@ -2926,9 +2926,11 @@ FORGE enforces **taint tracking** on LLM oracle outputs to guarantee that uncert
 | Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
 | Taint blocks `give` | A tainted value **cannot** be passed directly to `give` -- this is a compile error |
 | Clearing taint | The value must be dispatched through `when` or `match` before it can be used in `give` |
-| Taint propagates through assignment | Assigning a tainted value to a new variable keeps it tainted |
+| Taint propagates through assignment | Assigning a tainted value to a new variable with a plain name (also parenthesised) keeps it tainted and puts both names in one group of names known to hold the same value; confidence dispatch on any name in the group clears the whole group |
 | Taint propagates through field access | Accessing a field on a tainted value remains tainted |
-| Reassignment clears taint | Reassigning a variable to a non-oracle expression clears its taint |
+| Reassignment clears taint | Reassigning a variable to a non-oracle expression clears its taint; a plain copy of an uncertain name (`b = a`) is not such a reassignment and joins the source's group instead |
+
+Accepted limits: after a branch or loop, a value counts as checked only if it was checked on every path, and a loop may run zero times: `for item in [1]` with the check inside, or checks under `if c` and `if not c`, need one check outside. Two names count as the same value only if they are so on every path.
 
 ### Compiler Enforcement
 
@@ -2983,7 +2985,7 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`. Reading `.success` / `.exit_code` on an `exec` binding or a background handle is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` of the direct foreground `command` binding (the field itself, also parenthesised) clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding, a background handle, or an alias is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 
