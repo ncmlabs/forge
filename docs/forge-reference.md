@@ -1509,7 +1509,7 @@ With storage enabled, `forge run` validates stored state when the system
 starts and at each handler checkpoint; a corrupt value or a second live
 instance of a stateful declaration found there fails the run with an error
 naming the key. Storage errors on warden signal-race, startup and restart
-paths, and failures of detached children or of wake-created agent tasks are
+paths, and failures of detached children or of wake-created agent tasks
 fail the run; failures of stored memory and lifecycle state are also traced as
 `storage_error` (a failing `learn` fails the run without that trace event). A
 pool call returns such an error instead of using another worker's answer or the
