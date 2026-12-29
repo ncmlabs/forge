@@ -803,7 +803,7 @@ impl WardedRuntime {
     }
 
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
-        let overflow_rx = self.event_bus.read().await.overflow_watch();
+        let mut overflow_rx = self.event_bus.read().await.overflow_watch();
         loop {
             if let Some(err) = Self::overflow_error(&overflow_rx) {
                 return self.stop_for_overflow(err).await;
@@ -814,6 +814,12 @@ impl WardedRuntime {
             }
 
             tokio::select! {
+                // An overflow wakes a warden even when every agent is idle.
+                _ = overflow_rx.changed() => {
+                    if let Some(err) = Self::overflow_error(&overflow_rx) {
+                        return self.stop_for_overflow(err).await;
+                    }
+                }
                 // Check for agent signals (stuck, timeout, hallucination, budget)
                 signal = self.signal_rx.recv() => {
                     // A stop sealed elsewhere is not a supervision failure, and

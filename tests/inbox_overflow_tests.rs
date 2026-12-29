@@ -469,6 +469,83 @@ fn overflow_under_warden_restart_does_not_restart_and_exits_one() {
 }
 
 #[tokio::test]
+async fn standalone_warden_wakes_on_overflow_with_idle_agents() {
+    use std::future::Future;
+    use std::sync::Arc;
+
+    use forge::ast::TopLevel;
+    use forge::llm::registry::ProviderRegistry;
+    use forge::runtime::executor::RuntimeError;
+    use forge::runtime::warded::WardedRuntime;
+
+    let program = forge::parser::parse(
+        r#"event Other
+  n: Number
+
+agent sleeper
+  subscribe Other
+  on Other(n: Number)
+    say "awake"
+
+warden boss
+  manages [sleeper]
+  on crash: restart, self
+"#,
+    )
+    .expect("parse");
+    let warden_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Warden(w) => Some(w.clone()),
+            _ => None,
+        })
+        .expect("warden declaration");
+    let providers = Arc::new(
+        ProviderRegistry::from_config(forge::config::ForgeConfig::default_mock_config()).unwrap(),
+    );
+    let mut runtime = WardedRuntime::new(warden_decl, &program, providers, None);
+    runtime.spawn_all().await.expect("spawn agents");
+    let bus = runtime.event_bus().clone();
+    let (tx, _keep_full) = tokio::sync::mpsc::channel(1);
+    {
+        let mut guard = bus.write().await;
+        guard.subscribe_into("Overflow", "full", None, tx);
+    }
+
+    let mut run = Box::pin(runtime.run());
+    // Poll once so the warden is parked in its select with every agent idle.
+    std::future::poll_fn(|cx| {
+        assert!(
+            run.as_mut().poll(cx).is_pending(),
+            "warden returned before the overflow"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    {
+        let guard = bus.read().await;
+        let payload = EventPayload {
+            event_name: "Overflow".to_string(),
+            args: Vec::new(),
+            source_agent: "test".to_string(),
+            fields: std::collections::HashMap::new(),
+        };
+        assert_eq!(guard.publish(&payload), 1, "first delivery fills the inbox");
+        assert_eq!(guard.publish(&payload), 0, "second delivery overflows");
+    }
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), run)
+        .await
+        .expect("standalone warden did not wake for the overflow");
+    assert!(
+        matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+        "warden returned {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn http_overflow_returns_503_and_server_still_answers_next_request() {
     use std::sync::Arc;
 
