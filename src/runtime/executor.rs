@@ -1054,6 +1054,10 @@ impl TaskExecutor {
                                     &e.to_string(),
                                 );
                             }
+                            eprintln!(
+                                "correlation rehydrate failed for '{}': {e}",
+                                hit.target_alias
+                            );
                         }
                     }
                     Ok(None) => {

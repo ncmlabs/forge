@@ -14,6 +14,7 @@ use forge::runtime::agent_lifecycle::AgentLifecycle;
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::correlation_driver::{CorrelationDriver, CorrelationRegistration};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
+use forge::runtime::executor::TaskExecutor;
 use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::storage::{ForgeStorage, SharedStorage};
 use forge::runtime::warded::AgentBlueprint;
@@ -267,4 +268,67 @@ async fn memory_and_correlation_land_in_one_write_txn() {
         .match_event(&mention_payload("T-new"))
         .unwrap()
         .is_some());
+}
+
+#[tokio::test]
+async fn emit_refuses_supervised_correlation_target_and_still_publishes_to_others() {
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let (_dir, storage) = temp_storage();
+    storage
+        .upsert_correlation("slack_specialist", "thread_ts", "T1", "slack_specialist")
+        .unwrap();
+
+    let program = forge::parser::parse(
+        "event SlackMention\n  thread_ts: Text\n\nfn main\n  emit SlackMention(thread_ts: \"T1\")\n",
+    )
+    .expect("test source must parse");
+    let driver = CorrelationDriver::new(
+        storage.clone(),
+        vec![CorrelationRegistration {
+            agent_alias: "slack_specialist".into(),
+            event_type: "SlackMention".into(),
+            field_name: "thread_ts".into(),
+            mode: ScheduleMode::Wake,
+            emit: None,
+        }],
+    );
+    let mut bps = HashMap::new();
+    bps.insert(
+        "slack_specialist".to_string(),
+        blueprint_for(slack_specialist_decl()),
+    );
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let mut supervised = std::collections::HashSet::new();
+    supervised.insert("slack_specialist".to_string());
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(bps),
+            registry.clone(),
+            bus.clone(),
+            Some(storage),
+            None,
+        )
+        .with_supervised_declarations(supervised),
+    );
+
+    let mut rx = bus
+        .write()
+        .await
+        .subscribe("SlackMention", "listener", None);
+    let executor = TaskExecutor::new(
+        program,
+        Arc::new(ProviderRegistry::new("test")),
+        Some(tracer),
+    )
+    .with_stdout_echo(false)
+    .with_event_bus(bus.clone())
+    .with_correlation(driver, lifecycle);
+    executor.run().await.expect("emit must succeed");
+
+    let delivered = rx
+        .try_recv()
+        .expect("another subscriber must get the event");
+    assert_eq!(delivered.event_name, "SlackMention");
+    assert_eq!(registry.read().await.len(), 0);
 }
