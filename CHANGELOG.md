@@ -426,7 +426,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waited for up to 5 s, and a wake reaching no subscriber fails (webhook `503`
   with no `webhook_received`, correlated `emit` error). A `mode: wake` webhook
   implies the subscription on its `emit` event unless one is already declared
-  (filters still apply; explicit `subscribe` delivers once), and a
+  (its `where` filter still applies; explicit `subscribe` delivers once), and a
   `correlate ... emit: E` publishes `E` after the inbound event for the woken
   agent; unread events dropped when an agent ends trace `agent ended`.
 - Fatal state errors (`Storage`, `DuplicateAgentState`) now end the run in the
