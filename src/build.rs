@@ -868,6 +868,7 @@ async fn main() -> anyhow::Result<()> {{
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
     let config = resolve_config()?;
+    let inbox_capacity = config.inbox_capacity();
     let storage_config = config.storage.clone();
     let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
@@ -898,6 +899,7 @@ async fn main() -> anyhow::Result<()> {{
         Some(instance_registry),
         None,
     )
+    .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
 
     match cli.command {{
@@ -1123,7 +1125,10 @@ async fn main() -> anyhow::Result<()> {{
     ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
     .with_cost_tracker(cost_tracker);
 
-    let event_bus = forge::runtime::event_bus::EventBus::new_shared(None);
+    let event_bus = forge::runtime::event_bus::EventBus::new_shared_with_capacity(
+        None,
+        config.inbox_capacity(),
+    );
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry =
         Arc::new(tokio::sync::RwLock::new(
             forge::runtime::instance_registry::InstanceRegistry::new(),

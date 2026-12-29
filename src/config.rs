@@ -44,6 +44,38 @@ pub struct ServerConfig {
 pub struct SystemConfig {
     pub max_agents: Option<usize>,
     pub max_memory_mb: Option<usize>,
+    /// Per-agent event inbox capacity (#607). Positive integer; default 64.
+    #[serde(default, deserialize_with = "deserialize_inbox_capacity")]
+    pub inbox_capacity: Option<usize>,
+}
+
+impl SystemConfig {
+    pub fn inbox_capacity_or_default(&self) -> usize {
+        self.inbox_capacity
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+    }
+}
+
+fn deserialize_inbox_capacity<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const MAX: usize = tokio::sync::Semaphore::MAX_PERMITS;
+    let invalid = |value: &dyn std::fmt::Display| {
+        serde::de::Error::custom(format!(
+            "[system] inbox_capacity must be an integer between 1 and {MAX} (got {value})"
+        ))
+    };
+    let value = <Option<toml::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(toml::Value::Integer(n)) => usize::try_from(n)
+            .ok()
+            .filter(|n| (1..=MAX).contains(n))
+            .map(Some)
+            .ok_or_else(|| invalid(&n)),
+        Some(other) => Err(invalid(&other)),
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -297,6 +329,14 @@ impl ForgeConfig {
         }
     }
 
+    /// Per-agent event inbox capacity from `[system] inbox_capacity`.
+    pub fn inbox_capacity(&self) -> usize {
+        self.system
+            .as_ref()
+            .map(SystemConfig::inbox_capacity_or_default)
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+    }
+
     /// Parse a ForgeConfig from a TOML string (used by embedded configs in built binaries).
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let config: ForgeConfig =
@@ -508,6 +548,7 @@ impl ForgeConfig {
                 let system = config.system.get_or_insert(SystemConfig {
                     max_agents: None,
                     max_memory_mb: None,
+                    inbox_capacity: None,
                 });
                 system.max_agents = Some(n);
             }

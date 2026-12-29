@@ -105,6 +105,12 @@ pub struct WardedRuntime {
     /// Run owner of the enclosing system (#640); `None` — a standalone warden
     /// keeps its existing behaviour.
     run_owner: Option<RunOwner>,
+    /// Event inbox capacity handed to every agent this warden spawns,
+    /// including restarts (#607).
+    inbox_capacity: usize,
+    /// Overflow watch receiver taken by `SystemRuntime` before the start gate
+    /// opens (#607); `None` reads the bus at the start of `run`.
+    overflow_rx: Option<tokio::sync::watch::Receiver<Option<RuntimeError>>>,
 }
 
 impl WardedRuntime {
@@ -181,6 +187,8 @@ impl WardedRuntime {
             start_gate: None,
             terminal_circuit_breaker: false,
             run_owner: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
+            overflow_rx: None,
         }
     }
 
@@ -254,6 +262,8 @@ impl WardedRuntime {
             start_gate: None,
             terminal_circuit_breaker: false,
             run_owner: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
+            overflow_rx: None,
         }
     }
 
@@ -312,10 +322,22 @@ impl WardedRuntime {
         self.run_owner = Some(owner);
     }
 
+    /// Hand the configured event inbox capacity to every spawned agent (#607).
+    pub fn set_inbox_capacity(&mut self, capacity: usize) {
+        self.inbox_capacity = capacity;
+    }
+
     /// Hand the system start gate to every agent spawned from here (#545).
     /// Call before `spawn_all`.
     pub fn set_start_gate(&mut self, gate: tokio::sync::watch::Receiver<bool>) {
         self.start_gate = Some(gate);
+    }
+
+    /// Hand the system's overflow watch receiver to this warden so `run` does
+    /// not need a bus read lock before supervising (#607). Call before the
+    /// start gate opens.
+    pub fn set_overflow_rx(&mut self, rx: tokio::sync::watch::Receiver<Option<RuntimeError>>) {
+        self.overflow_rx = Some(rx);
     }
 
     /// Build a read-only snapshot of current warden state.
@@ -576,6 +598,7 @@ impl WardedRuntime {
             Some(self.instance_registry.clone()),
             None,
         )
+        .with_inbox_capacity(self.inbox_capacity)
         .with_warden_signal(self.signal_tx.clone());
 
         // Write into the starting run's record (#550), including warden restarts.
@@ -775,17 +798,39 @@ impl WardedRuntime {
         }
     }
 
+    async fn stop_for_overflow(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        self.stop_agents_terminal(&names, "inbox-overflow").await;
+        self.update_shared_snapshot().await;
+        Err(error)
+    }
+
     /// The main monitoring loop.
     /// Watches for agent crashes (JoinHandle completion) and stuck signals.
     /// Returns when all agents have exited normally or escalation is triggered.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
+        let mut overflow_rx = match self.overflow_rx.clone() {
+            Some(rx) => rx,
+            None => self.event_bus.read().await.overflow_watch(),
+        };
         loop {
+            let overflow = overflow_rx.borrow().clone();
+            if let Some(err) = overflow {
+                return self.stop_for_overflow(err).await;
+            }
             // If no agents left, we're done
             if self.agents.is_empty() {
                 break;
             }
 
             tokio::select! {
+                // An overflow wakes a warden even when every agent is idle.
+                _ = overflow_rx.changed() => {
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
+                        return self.stop_for_overflow(err).await;
+                    }
+                }
                 // Check for agent signals (stuck, timeout, hallucination, budget)
                 signal = self.signal_rx.recv() => {
                     // A stop sealed elsewhere is not a supervision failure, and
@@ -799,6 +844,10 @@ impl WardedRuntime {
                         return Ok(());
                     }
                     let Some(signal) = signal else { break };
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
+                        return self.stop_for_overflow(err).await;
+                    }
                     // Origin gate (#679): a signal an instance sent about
                     // itself acts only while that instance is still the one
                     // under its name. A nested wrapper is dropped rather than
@@ -868,6 +917,10 @@ impl WardedRuntime {
                 // Poll for completed agent tasks
                 result = poll_agents(&mut self.agents) => {
                     let (name, instance_id, result) = result;
+                    let overflow = overflow_rx.borrow().clone();
+                    if let Some(err) = overflow {
+                        return self.stop_for_overflow(err).await;
+                    }
                     match result {
                         Ok(Ok(())) => {
                             // Normal exit — agent finished cleanly
@@ -875,6 +928,12 @@ impl WardedRuntime {
                         }
                         Ok(Err(runtime_err)) => {
                             self.forget_finished_instance(&instance_id).await;
+                            if matches!(&runtime_err, RuntimeError::InboxOverflow { .. }) {
+                                let names: Vec<String> = self.agents.keys().cloned().collect();
+                                self.stop_agents_terminal(&names, "inbox-overflow").await;
+                                self.update_shared_snapshot().await;
+                                return Err(runtime_err);
+                            }
                             if matches!(
                                 &runtime_err,
                                 RuntimeError::Storage { .. }
@@ -966,6 +1025,10 @@ impl WardedRuntime {
             self.update_shared_snapshot().await;
         }
 
+        let overflow = overflow_rx.borrow().clone();
+        if let Some(err) = overflow {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1398,5 +1461,107 @@ agent worker
             .await
             .expect("the stop must abort the agent it dropped")
             .expect("the aborted task reports its drop");
+    }
+
+    /// A supplied overflow receiver lets the warden's first poll handle a
+    /// recorded overflow while the test holds the bus write lock. Reading the
+    /// receiver from the bus in `run()` would park that first poll on the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_poll_with_supplied_receiver_handles_overflow_under_bus_write_lock() {
+        use std::future::Future;
+
+        let program = crate::parser::parse(
+            r#"event Hold
+  n: Number
+
+warden boss
+  manages [worker]
+
+agent worker
+  subscribe Hold
+  on Hold(n: Number)
+    say "{n}"
+"#,
+        )
+        .expect("test source must parse");
+        let warden_decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        let bus = EventBus::new_shared(None);
+        let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let mut runtime = WardedRuntime::with_shared_infrastructure(
+            warden_decl,
+            &program,
+            Arc::new(providers),
+            None,
+            bus.clone(),
+            registry,
+            None,
+        );
+        let owner = RunOwner::new();
+        runtime.set_run_owner(owner.clone());
+        runtime
+            .spawn_all()
+            .await
+            .expect("the warden spawns its agent");
+        assert_eq!(
+            runtime.snapshot().managed_agents,
+            vec!["worker".to_string()]
+        );
+
+        let overflow_rx = bus.read().await.overflow_watch();
+        runtime.set_overflow_rx(overflow_rx);
+
+        let payload = EventPayload {
+            event_name: "Overflow".to_string(),
+            args: Vec::new(),
+            source_agent: "test".to_string(),
+            fields: HashMap::new(),
+        };
+        let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
+        bus.write()
+            .await
+            .subscribe_into("Overflow", "full", None, full_tx.clone());
+        full_tx
+            .try_send(payload.clone())
+            .expect("prefill full subscriber");
+
+        let guard = bus.write().await;
+        assert_eq!(guard.publish(&payload), 0, "second delivery overflows");
+        assert!(
+            guard.overflow_error().is_some(),
+            "the overflow must be recorded on the bus"
+        );
+        let result = {
+            let mut run = Box::pin(runtime.run());
+            std::future::poll_fn(|cx| match run.as_mut().poll(cx) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(result),
+                std::task::Poll::Pending => panic!(
+                    "run() blocked on the bus write lock instead of using the supplied receiver"
+                ),
+            })
+            .await
+        };
+        drop(guard);
+
+        assert!(
+            matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+            "first poll returned {result:?}"
+        );
+        assert!(owner.is_stopped(), "the overflow must seal the owner");
+        assert!(
+            runtime.snapshot().managed_agents.is_empty(),
+            "the overflow must stop the managed agent"
+        );
     }
 }

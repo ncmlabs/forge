@@ -167,7 +167,7 @@ pub async fn spawn_task_listener(
     let mut rx = bus
         .write()
         .await
-        .subscribe("TaskCompleted", "__task_history_aggregator", None);
+        .subscribe_internal("TaskCompleted", "__task_history_aggregator");
     tokio::spawn(async move {
         while let Some(payload) = rx.recv().await {
             aggregator.write().await.record_from_payload(&payload);

@@ -1476,6 +1476,9 @@ async fn handle_wake_webhook(
 
     if let Some(ref bus) = state.event_bus {
         let guard = bus.read().await;
+        if let Some(err) = guard.overflow_error() {
+            return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
+        }
         if state
             .agent_lifecycle
             .as_ref()
@@ -1483,7 +1486,11 @@ async fn handle_wake_webhook(
         {
             return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
         }
-        guard.publish(&event_payload);
+        let outcome = guard.publish_unrecorded(&event_payload);
+        drop(guard);
+        if let Some(err) = outcome.overflow {
+            return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
+        }
     } else if state
         .agent_lifecycle
         .as_ref()
@@ -1680,14 +1687,19 @@ async fn dispatch_endpoint(
         }
         Err(e) => {
             let duration_ms = start.elapsed().as_millis() as u64;
+            let (status, body) = match e {
+                crate::runtime::executor::RuntimeError::InboxOverflow { .. } => {
+                    (StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+                }
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("runtime error: {e}"),
+                ),
+            };
             if let Some(tracer) = executor.tracer() {
-                tracer.http_response(endpoint_name, 500, duration_ms);
+                tracer.http_response(endpoint_name, status.as_u16(), duration_ms);
             }
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("runtime error: {e}"),
-            )
-                .into_response()
+            (status, body).into_response()
         }
     }
 }
@@ -1940,8 +1952,13 @@ async fn handle_approval_webhook(
         fields,
     };
 
-    let bus_guard = bus.read().await;
-    bus_guard.publish(&payload);
+    let outcome = {
+        let bus_guard = bus.read().await;
+        bus_guard.publish_unrecorded(&payload)
+    };
+    if let Some(err) = outcome.overflow {
+        return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
+    }
 
     // Update the Slack message via response_url (async, non-blocking).
     if let Some(url) = response_url {

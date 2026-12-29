@@ -19,7 +19,9 @@ use crate::runtime::executor::RuntimeError;
 pub(crate) fn detached_terminal(err: &RuntimeError) -> bool {
     matches!(
         err,
-        RuntimeError::BudgetExceeded { .. } | RuntimeError::RetryLimitExceeded { .. }
+        RuntimeError::BudgetExceeded { .. }
+            | RuntimeError::RetryLimitExceeded { .. }
+            | RuntimeError::InboxOverflow { .. }
     )
 }
 

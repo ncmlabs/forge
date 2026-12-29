@@ -77,6 +77,19 @@ pub enum RuntimeError {
     )]
     BudgetExceeded { spent: f32, budget: f32 },
 
+    #[error(
+        "inbox overflow (InboxOverflow): event '{event}' could not be delivered to agent '{target}'{}: inbox capacity {capacity} exceeded; partial delivery: {delivered} received the event, {not_delivered} did not receive the event",
+        instance.as_ref().map(|id| format!(" (instance {id})")).unwrap_or_default()
+    )]
+    InboxOverflow {
+        event: String,
+        target: String,
+        instance: Option<uuid::Uuid>,
+        capacity: usize,
+        delivered: usize,
+        not_delivered: usize,
+    },
+
     #[error("storage error for key '{key}': {message}")]
     Storage { key: String, message: String },
 
@@ -286,6 +299,13 @@ pub struct TaskExecutor {
     agent_name: Option<String>,
     memory_persistent: bool,
     config: Option<crate::config::ForgeConfig>,
+    /// Per-agent event inbox capacity (#607), inherited by spawned agents even
+    /// when this executor has no config (children of an agent).
+    inbox_capacity: usize,
+    /// First `InboxOverflow` this executor tree returned from emit (#607).
+    /// Shared by clones so a flow or stage that drops the error still reports
+    /// it at `run` or `exec_endpoint`; endpoints start from a fresh latch.
+    emit_overflow: Arc<OnceLock<RuntimeError>>,
     /// Standalone knowledge store for endpoint/webhook context (no agent required).
     knowledge_store: Option<Arc<Mutex<crate::runtime::knowledge_store::KnowledgeStore>>>,
     /// Skill executor for LLM-mediated skill bridge (issue #40).
@@ -342,6 +362,8 @@ impl Clone for TaskExecutor {
             agent_name: self.agent_name.clone(),
             memory_persistent: self.memory_persistent,
             config: self.config.clone(),
+            inbox_capacity: self.inbox_capacity,
+            emit_overflow: self.emit_overflow.clone(),
             knowledge_store: self.knowledge_store.clone(),
             skill_executor: self.skill_executor.clone(),
             embedding_provider: self.embedding_provider.clone(),
@@ -457,6 +479,8 @@ impl TaskExecutor {
             agent_name: None,
             memory_persistent: false,
             config: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
+            emit_overflow: Arc::new(OnceLock::new()),
             knowledge_store: None,
             skill_executor: None,
             embedding_provider: None,
@@ -661,7 +685,14 @@ impl TaskExecutor {
 
     /// Attach a ForgeConfig for system runtime configuration.
     pub fn with_config(mut self, config: crate::config::ForgeConfig) -> Self {
+        self.inbox_capacity = config.inbox_capacity();
         self.config = Some(config);
+        self
+    }
+
+    /// Set the per-agent event inbox capacity handed to spawned agents (#607).
+    pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
+        self.inbox_capacity = capacity;
         self
     }
 
@@ -965,6 +996,11 @@ impl TaskExecutor {
         arg_vals: Vec<ConfidentValue>,
         fields: HashMap<String, ConfidentValue>,
     ) -> Result<(), RuntimeError> {
+        let latch_overflow = |err: &RuntimeError| {
+            if matches!(err, RuntimeError::InboxOverflow { .. }) {
+                let _ = self.emit_overflow.set(err.clone());
+            }
+        };
         if reserved_event_fields(event_name).is_some() {
             return Err(RuntimeError::Unsupported(format!(
                 "`{event_name}` is a reserved warden event published by the runtime"
@@ -1039,6 +1075,12 @@ impl TaskExecutor {
             // a stop that begins after a correlation rehydrate must not publish
             // into a run that is being torn down.
             let bus_guard = bus.read().await;
+            // A recorded overflow is reported before the lifecycle-stopped
+            // drop (#607): an endpoint after a failed system must not answer 200.
+            if let Some(err) = bus_guard.overflow_error() {
+                latch_overflow(&err);
+                return Err(err);
+            }
             if self.run_owner().is_some_and(|owner| owner.is_stopped())
                 || self
                     .agent_lifecycle
@@ -1048,7 +1090,13 @@ impl TaskExecutor {
                 return Ok(());
             }
             // EventBus::publish traces event_emit internally (#325); don't double-trace here.
-            bus_guard.publish(&payload);
+            // No agent context (#607): an emit from an endpoint or `fn main`
+            // reports a full inbox without recording a terminal overflow.
+            let outcome = bus_guard.publish_unrecorded(&payload);
+            if let Some(err) = outcome.overflow {
+                latch_overflow(&err);
+                return Err(err);
+            }
         } else {
             return Err(RuntimeError::Unsupported("emit outside agent".into()));
         }
@@ -1387,7 +1435,10 @@ impl TaskExecutor {
             env.bind(&k, v);
         }
 
-        match self.exec_stmts(&endpoint.body, &mut env).await {
+        // Each request gets its own latch: concurrent endpoints must not see
+        // one another's overflow (#607).
+        let exec = self.with_fresh_overflow_latch();
+        let result = match exec.exec_stmts(&endpoint.body, &mut env).await {
             Ok(val) => Ok(EndpointResult {
                 value: val,
                 status: None,
@@ -1401,7 +1452,32 @@ impl TaskExecutor {
                 default_content_type: default_ct,
             }),
             Err(e) => Err(e),
+        };
+        // Whatever the body returned, a latched overflow is the endpoint's
+        // result (#607).
+        if let Some(err) = exec.emit_overflow.get() {
+            return Err(err.clone());
         }
+        result
+    }
+
+    /// The terminal overflow observed by this executor tree: the bus watch or
+    /// an emit this tree latched (#607).
+    fn observed_overflow(
+        &self,
+        overflow_rx: Option<&tokio::sync::watch::Receiver<Option<RuntimeError>>>,
+    ) -> Option<RuntimeError> {
+        overflow_rx
+            .and_then(|rx| rx.borrow().clone())
+            .or_else(|| self.emit_overflow.get().cloned())
+    }
+
+    /// A clone that starts a fresh latch (#607): each run and endpoint request
+    /// must not inherit an overflow from an earlier one.
+    fn with_fresh_overflow_latch(&self) -> Self {
+        let mut exec = self.clone();
+        exec.emit_overflow = Arc::new(OnceLock::new());
+        exec
     }
 
     /// Run the program starting from `fn main`, or from a `system` declaration
@@ -1538,6 +1614,10 @@ impl TaskExecutor {
     }
 
     pub async fn run(&self) -> Result<ConfidentValue, RuntimeError> {
+        let overflow_rx = match self.event_bus.as_ref() {
+            Some(bus) => Some(bus.read().await.overflow_watch()),
+            None => None,
+        };
         if self.storage.is_none() {
             let mut warned = std::collections::HashSet::new();
             for item in &self.program.items {
@@ -1578,7 +1658,7 @@ impl TaskExecutor {
                     .set_owner(owner.clone());
             }
             let exec = self
-                .clone()
+                .with_fresh_overflow_latch()
                 .with_instance_registry(registry.clone())
                 .with_run_owner(owner.clone());
             let mut body = exec.exec_stmts(&main_decl.body, &mut env);
@@ -1593,6 +1673,11 @@ impl TaskExecutor {
                     biased;
                     result = &mut body => break result,
                     _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
+                }
+                if let Some(e) = exec.observed_overflow(overflow_rx.as_ref()) {
+                    drop(body);
+                    self.stop_run(&owner, &registry).await;
+                    return Err(e);
                 }
                 // Never wait for the registry lock here: the body is not polled
                 // while this runs, and a body queued on that lock is the only
@@ -1624,13 +1709,25 @@ impl TaskExecutor {
                 Err(e) if !matches!(e, RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal)
             );
             if body_failed {
+                let error = match exec.observed_overflow(overflow_rx.as_ref()) {
+                    Some(e) => e,
+                    None => match body_result {
+                        Err(e) => e,
+                        Ok(_) => unreachable!("body_failed means a terminal error"),
+                    },
+                };
                 self.stop_run(&owner, &registry).await;
+                return Err(error);
             } else {
                 // Decision 3: wait for every detached descendant, with or
                 // without a budget. Children can spawn children, so re-check
                 // until nothing is running and nothing finished is unconsumed.
                 let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
+                    if let Some(e) = exec.observed_overflow(overflow_rx.as_ref()) {
+                        self.stop_run(&owner, &registry).await;
+                        return Err(e);
+                    }
                     if let Some(e) = Self::drain_detached(&registry).await {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
@@ -1676,6 +1773,11 @@ impl TaskExecutor {
                     }
                     tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
                 }
+            }
+
+            if let Some(e) = exec.observed_overflow(overflow_rx.as_ref()) {
+                self.stop_run(&owner, &registry).await;
+                return Err(e);
             }
 
             return match body_result {
@@ -2378,7 +2480,8 @@ impl TaskExecutor {
                         self.storage.clone(),
                         self.instance_registry.clone(),
                         None,
-                    );
+                    )
+                    .with_inbox_capacity(self.inbox_capacity);
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
                     // removes it on drop (#639).
@@ -4338,8 +4441,18 @@ impl TaskExecutor {
                 // ── Composition ───────────────────────────────────────────────
                 Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
                     Ok(val) => Ok(val),
-                    Err(e @ RuntimeError::BudgetExceeded { .. }) => Err(e),
-                    Err(_) => self.eval_expr(fallback, env).await,
+                    Err(e) => match self.emit_overflow.get() {
+                        Some(overflow) => Err(overflow.clone()),
+                        None if matches!(
+                            e,
+                            RuntimeError::BudgetExceeded { .. }
+                                | RuntimeError::InboxOverflow { .. }
+                        ) =>
+                        {
+                            Err(e)
+                        }
+                        None => self.eval_expr(fallback, env).await,
+                    },
                 },
 
                 Expr::Compose(parts) => {
