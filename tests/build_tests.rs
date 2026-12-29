@@ -329,3 +329,52 @@ fn embed_config_with_server_static_fails_the_build() {
         "{msg}"
     );
 }
+
+// ── install-service --config validation (#625) ────────────────
+
+#[test]
+fn install_service_config_missing_file_names_path_and_creates_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("missing.config.toml");
+    let err = forge::build::canonical_service_config(Some(missing.to_str().expect("utf-8 path")))
+        .expect_err("a missing --config must fail before installing");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(missing.to_str().expect("utf-8 path")),
+        "error must name the missing path: {msg}"
+    );
+    assert!(
+        !dir.path().join(".forge").exists(),
+        "no log directory may be created on a config error"
+    );
+}
+
+#[test]
+fn install_service_config_stores_the_canonical_path() {
+    let rel_dir = std::path::PathBuf::from("target")
+        .join(format!("install-service-config-{}", std::process::id()));
+    std::fs::create_dir_all(&rel_dir).expect("create relative config dir");
+    let rel_config = rel_dir.join("forge.config.toml");
+    std::fs::write(
+        &rel_config,
+        "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n",
+    )
+    .expect("write config");
+
+    let resolved = forge::build::canonical_service_config(Some(
+        rel_config.to_str().expect("utf-8 config path"),
+    ))
+    .expect("valid config resolves")
+    .expect("path returned");
+    assert!(
+        resolved.is_absolute(),
+        "service config path must be absolute: {}",
+        resolved.display()
+    );
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(&rel_config).expect("canonical config path")
+    );
+
+    let _ = std::fs::remove_dir_all(&rel_dir);
+}

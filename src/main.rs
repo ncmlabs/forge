@@ -861,7 +861,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
         Command::Cost { file } => {
             let source = read_source(&file)?;
             let program = parse_or_exit(&source, &file, "cost", out);
-            let config = forge::config::ForgeConfig::load_or_default();
+            let config = forge::config::ForgeConfig::load_or_default()?;
             let estimate = forge::cost_estimator::estimate(&program, &config);
             if !out.json {
                 print!("{}", estimate);
@@ -1357,7 +1357,7 @@ fn run_store_command(
             let root = match root {
                 Some(r) => r,
                 None => {
-                    let config = forge::config::ForgeConfig::load_or_default();
+                    let config = forge::config::ForgeConfig::load_or_default()?;
                     std::path::PathBuf::from(
                         config
                             .storage
@@ -1450,7 +1450,7 @@ fn run_store_command(
 
 fn run_wake_command(action: WakeAction, out: &forge::cli_output::OutputMode) -> anyhow::Result<()> {
     use std::io::Read;
-    let config = forge::config::ForgeConfig::load_or_default();
+    let config = forge::config::ForgeConfig::load_or_default()?;
     let storage = open_forge_storage(&config)?;
 
     match action {
@@ -1747,7 +1747,7 @@ fn dry_run_program(file: &Path, out: &forge::cli_output::OutputMode) -> anyhow::
     }
 
     let estimate =
-        forge::cost_estimator::estimate(&program, &forge::config::ForgeConfig::load_or_default());
+        forge::cost_estimator::estimate(&program, &forge::config::ForgeConfig::load_or_default()?);
     let mut data = plan_json(file, &estimate);
     data["dry_run"] = serde_json::Value::Bool(true);
 
@@ -2944,7 +2944,7 @@ async fn serve_program(
     manifest_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     // Auto-discover forge.config.toml next to the served file when FORGE_CONFIG is not set.
-    if std::env::var("FORGE_CONFIG").is_err() {
+    if std::env::var_os("FORGE_CONFIG").is_none() {
         if let Some(parent) = file.parent() {
             let local_config = parent.join("forge.config.toml");
             if local_config.exists() {
@@ -2970,18 +2970,15 @@ async fn serve_program(
         (None, None)
     };
 
-    // Build once and serve. Exits on errors.
+    // Build once and serve.
     let (events_tx, _) = tokio::sync::broadcast::channel::<String>(256);
-    let (executor, config, _skill_sigs, _skill_exec) = match try_build_executor_multi(
+    let (executor, config, _skill_sigs, _skill_exec) = try_build_executor_multi(
         file,
         sources,
         Some(events_tx.clone()),
         manifest.as_ref(),
         base_dir.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(_) => std::process::exit(1),
-    };
+    )?;
 
     // Open every declared knowledge store before anything else at startup can
     // change state (#721). The first is the endpoint and mastery store (#309).
