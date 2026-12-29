@@ -417,6 +417,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Fatal state errors (`Storage`, `DuplicateAgentState`) now end the run in the
+  remaining #615 paths: a warden signal race joins with the error and takes the
+  terminal stop, warden startup and restart reject damaged state before
+  subscribing or running `on start`, and detached children propagate them.
 - A session adapter's process is owned by one task: a forced stop reaches the
   agent even after it closes stdout and stderr, and a signal-ended process fails
   with its signal number; stdout and stderr are read concurrently with a bounded
@@ -669,8 +673,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now fails the run and stops remaining system work (exit 1 under `forge
   run`; the system stops while HTTP stays up under `forge serve`), preserving
   the first terminal error even after the finished handle is pruned by a
-  later spawn. Ordinary detached child errors stay discarded and storage
-  errors remain traced-only (#615).
+  later spawn. Ordinary detached child errors stay discarded; `Storage` and
+  `DuplicateAgentState` errors are terminal (#615).
 - The engineering-team proof now asserts the fixed behaviour for the closed
   adoption blockers (#609): the three gate-bypass fixtures are expected `E150`
   check errors and blocked runs, `retry-cap` runs in both passes and asserts
@@ -721,9 +725,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent prints one warning per run. With storage enabled, `forge run` validates
   stored state when the system starts and at each handler checkpoint; a corrupt
   value or a second live instance of a stateful declaration found there fails
-  the run with an error naming the key. Errors on wake, correlation-routing and
-  warden signal-race paths, and in detached children, are traced as
-  `storage_error` but may not fail the run; see #615. Not restored: instruction
+  the run with an error naming the key. Storage errors on warden signal-race,
+  startup and restart paths, and failures of detached children or of
+  wake-created agent tasks fail the run; failures of stored memory and
+  lifecycle state are also traced as `storage_error` (a failing `learn` fails
+  the run without that trace event). A pool call returns such an error instead
+  of using another worker's answer or the fallback. A wake refused before the
+  agent starts is reported to its caller (webhook 500, schedule failed,
+  correlated `emit` returns the error) (#615). Not restored: instruction
   position, inbox contents, timers and schedule lease state.
 - The command gate (E150) now follows a command result to every use (#577):
   copying a result's output into a variable, passing it to a task or function,
