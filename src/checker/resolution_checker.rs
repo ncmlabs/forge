@@ -164,6 +164,11 @@ impl Index {
                     for field in &d.fields {
                         fields.insert(field.node.name.clone());
                     }
+                    if d.name.node == "ApprovalResponse" {
+                        for field in ["request_id", "approved", "comment"] {
+                            fields.insert(field.to_string());
+                        }
+                    }
                 }
                 TopLevel::States(d) => {
                     let states = index.states.entry(d.name.node.clone()).or_default();
@@ -1924,6 +1929,13 @@ fn main
     #[test]
     fn resolution_accepts_pool_arg_underscore_and_event_args_in_handlers() {
         let src = "event Work\n  n: Text\n\nagent worker\n  on Work\n    say arg_0\n    say arg0\n\npool team\n  workers: worker * 1\n  strategy: all\n\nfn main\n  team.send(\"Work\", \"hello\")\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_accepts_approval_response_runtime_fields() {
+        let src = "event ApprovalResponse\n  note: Text\n\nagent approver\n  on ApprovalResponse\n    say \"{request_id} {approved} {comment} {note}\"\n";
         let ds = diags(src);
         assert!(ds.is_empty(), "{ds:?}");
     }
