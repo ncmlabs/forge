@@ -246,6 +246,13 @@ impl DriverHub {
     fn close_events(&self) {
         self.start_txs.lock().unwrap().clear();
     }
+
+    fn send_resume(&self, event: SessionDriverEvent) {
+        let tx = self.resume_txs.lock().unwrap().last().cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(event);
+        }
+    }
 }
 
 enum ResumeOutcome {
@@ -308,6 +315,21 @@ impl ScriptedDriver {
 
     fn with_resume_error(mut self, error: &str) -> Self {
         self.resume_outcome = ResumeOutcome::Error(error.to_string());
+        self
+    }
+
+    fn with_resume_events(mut self, events: Vec<SessionDriverEvent>) -> Self {
+        self.resume_events = events;
+        self
+    }
+
+    fn with_on_start(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_start = Some(Arc::new(hook));
+        self
+    }
+
+    fn with_on_resume(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_resume = Some(Arc::new(hook));
         self
     }
 }
@@ -393,6 +415,23 @@ fn write_saved_state(temp: &tempfile::TempDir, state: &SessionState) {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{}.json", state.id));
     fs::write(path, serde_json::to_string_pretty(state).unwrap()).unwrap();
+}
+
+fn break_sessions_dir(sessions_dir: &std::path::Path, backup: &std::path::Path) {
+    if sessions_dir.is_dir() {
+        let _ = fs::remove_dir_all(backup);
+        fs::rename(sessions_dir, backup).unwrap();
+    }
+    fs::write(sessions_dir, b"not a directory").unwrap();
+}
+
+fn restore_sessions_dir(sessions_dir: &std::path::Path, backup: &std::path::Path) {
+    if sessions_dir.is_file() {
+        fs::remove_file(sessions_dir).unwrap();
+    }
+    if backup.is_dir() {
+        fs::rename(backup, sessions_dir).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1547,4 +1586,264 @@ async fn run_budget_exhausted_during_resume_stops_after_handle_arrives() {
     assert_eq!(controller.kill_count(), 1);
     let events = drain_events(&mut events);
     assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+// ── R5: attach persist failure ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn start_attach_save_failure_kills_fails_with_storage_error_and_charges_costs() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    let sessions_dir = default_session_dir(temp.path());
+    let backup = temp.path().join("sessions-backup");
+    let sessions_dir_hook = sessions_dir.clone();
+    let backup_hook = backup.clone();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub.clone())
+                .with_on_start(move || break_sessions_dir(&sessions_dir_hook, &backup_hook))
+                .with_start_events(vec![
+                    SessionDriverEvent::Progress {
+                        payload: text_value("working"),
+                        cost_delta_usd: 0.25,
+                    },
+                    SessionDriverEvent::Completed {
+                        result: agent_result_with_cost(0.5),
+                    },
+                ]),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let manager_run = manager.clone();
+    let tracker_run = tracker.clone();
+    let run_task = tokio::spawn(async move {
+        manager_run
+            .run_to_completion_owned(
+                config,
+                Vec::new(),
+                SessionRunContext::new(None, Some(tracker_run), None, None),
+            )
+            .await
+    });
+    let SessionEvent::Spawned { session_id: id } = wait_event(&mut events, |event| {
+        matches!(event, SessionEvent::Spawned { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let result = tokio::time::timeout(Duration::from_secs(3), run_task)
+        .await
+        .expect("run timed out")
+        .unwrap();
+    let storage_error = match result {
+        Err(SessionRunError::Other(error)) => error,
+        other => panic!("expected storage error, got {other:?}"),
+    };
+    assert!(!storage_error.is_empty());
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some(storage_error.as_str()));
+    assert!(state.output.is_none());
+    assert!((state.cost_usd - 0.5).abs() < 1e-6, "{}", state.cost_usd);
+    assert!((tracker.summary().total_cost_usd - 0.5).abs() < 1e-6);
+    assert_eq!(controller.kill_count(), 1);
+    assert_eq!(controller.cancel_count(), 0);
+    let events_so_far = drain_events(&mut events);
+    assert_eq!(
+        terminal_counts(&events_so_far),
+        (0, 0, 1),
+        "{events_so_far:?}"
+    );
+    assert!(
+        !events_so_far
+            .iter()
+            .any(|event| matches!(event, SessionEvent::ResumeFailed { .. })),
+        "{events_so_far:?}"
+    );
+
+    hub.send(SessionDriverEvent::Cost { delta_usd: 0.25 });
+    wait_until(|| {
+        manager
+            .session_state(&id)
+            .is_some_and(|state| (state.cost_usd - 0.75).abs() < 1e-6)
+    })
+    .await;
+    let state = manager.session_state(&id).unwrap();
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some(storage_error.as_str()));
+    assert!((tracker.summary().total_cost_usd - 0.75).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn resume_attach_save_failure_kills_reports_resume_failed_and_resumes_others() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut first = saved_state("a-first", "fake");
+    first.config.cancel_timeout_secs = 30;
+    write_saved_state(&temp, &first);
+    let mut second = saved_state("b-second", "fake");
+    second.config.cancel_timeout_secs = 30;
+    write_saved_state(&temp, &second);
+    let sessions_dir = default_session_dir(temp.path());
+    let backup = temp.path().join("sessions-backup");
+    let controller = FakeController::new();
+    {
+        let sessions_dir = sessions_dir.clone();
+        let backup = backup.clone();
+        *controller.on_kill.lock().unwrap() = Some(Box::new(move || {
+            restore_sessions_dir(&sessions_dir, &backup);
+        }));
+    }
+    let broken = Arc::new(AtomicBool::new(false));
+    let hub = DriverHub::new(controller.clone());
+    let sessions_dir_hook = sessions_dir.clone();
+    let backup_hook = backup.clone();
+    let broken_hook = broken.clone();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_resume_handle()
+                .with_on_resume(move || {
+                    if !broken_hook.swap(true, Ordering::SeqCst) {
+                        break_sessions_dir(&sessions_dir_hook, &backup_hook);
+                    }
+                }),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let resumed = tokio::time::timeout(Duration::from_secs(3), manager.resume_all())
+        .await
+        .expect("resume timed out");
+    assert_eq!(
+        resumed.len(),
+        1,
+        "one session must still resume: {resumed:?}"
+    );
+    let resumed_id = &resumed[0];
+    let failed_id = if resumed_id == "a-first" {
+        "b-second"
+    } else {
+        "a-first"
+    };
+    assert_eq!(
+        manager.status(failed_id),
+        Some(SessionStatus::Failed),
+        "failed attach must end the session Failed"
+    );
+    let failed_state = manager.session_state(failed_id).unwrap();
+    let storage_error = failed_state.error.expect("storage error on failed attach");
+    assert!(!storage_error.is_empty());
+    assert_eq!(controller.kill_count(), 1);
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(
+        manager.status(resumed_id),
+        Some(SessionStatus::Running),
+        "the other stored session must still be resumed"
+    );
+
+    let events = drain_events(&mut events);
+    let mut saw_resume_failed = false;
+    let mut resume_attempted = 0;
+    for event in &events {
+        match event {
+            SessionEvent::ResumeFailed { session_id, error } => {
+                assert_eq!(session_id, failed_id);
+                assert_eq!(error, &storage_error);
+                saw_resume_failed = true;
+            }
+            SessionEvent::ResumeAttempted { .. } => resume_attempted += 1,
+            _ => {}
+        }
+    }
+    assert!(saw_resume_failed, "{events:?}");
+    assert_eq!(resume_attempted, 2, "{events:?}");
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
+}
+
+#[tokio::test]
+async fn resume_attach_save_failure_charges_reported_costs() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-cost", "fake");
+    saved.config.cancel_timeout_secs = 30;
+    write_saved_state(&temp, &saved);
+    let sessions_dir = default_session_dir(temp.path());
+    let backup = temp.path().join("sessions-backup");
+    let sessions_dir_hook = sessions_dir.clone();
+    let backup_hook = backup.clone();
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub.clone())
+                .with_resume_handle()
+                .with_on_resume(move || break_sessions_dir(&sessions_dir_hook, &backup_hook))
+                .with_resume_events(vec![
+                    SessionDriverEvent::Progress {
+                        payload: text_value("working"),
+                        cost_delta_usd: 0.25,
+                    },
+                    SessionDriverEvent::Completed {
+                        result: agent_result_with_cost(0.5),
+                    },
+                ]),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let tracker_resume = tracker.clone();
+    let resumed = tokio::time::timeout(
+        Duration::from_secs(3),
+        manager.resume_all_with_context(SessionRunContext::new(
+            None,
+            Some(tracker_resume),
+            None,
+            None,
+        )),
+    )
+    .await
+    .expect("resume timed out");
+    assert!(resumed.is_empty());
+    let id = "resume-cost";
+    let state = manager.session_state(id).unwrap();
+    assert_eq!(state.status, SessionStatus::Failed);
+    let storage_error = state.error.expect("storage error on failed attach");
+    assert!(!storage_error.is_empty());
+    assert!((state.cost_usd - 0.5).abs() < 1e-6, "{}", state.cost_usd);
+    assert!((tracker.summary().total_cost_usd - 0.5).abs() < 1e-6);
+    assert_eq!(controller.kill_count(), 1);
+    assert_eq!(controller.cancel_count(), 0);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::ResumeFailed {
+                session_id,
+                error
+            } if session_id == id && *error == storage_error
+        )),
+        "{events:?}"
+    );
+
+    hub.send_resume(SessionDriverEvent::Cost { delta_usd: 0.25 });
+    wait_until(|| {
+        manager
+            .session_state(id)
+            .is_some_and(|state| (state.cost_usd - 0.75).abs() < 1e-6)
+    })
+    .await;
+    let state = manager.session_state(id).unwrap();
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some(storage_error.as_str()));
+    assert!((tracker.summary().total_cost_usd - 0.75).abs() < 1e-6);
 }

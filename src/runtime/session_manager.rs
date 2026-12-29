@@ -1078,7 +1078,7 @@ impl SessionManager {
         &self,
         session_id: SessionId,
         handle: SessionRuntimeHandle,
-        _resumed: bool,
+        resumed: bool,
     ) -> Result<(), String> {
         let SessionRuntimeHandle {
             external_session_id,
@@ -1099,14 +1099,20 @@ impl SessionManager {
             if !entry.state.status.is_terminal() {
                 entry.state.status = SessionStatus::Running;
             }
-            entry.live = Some(LiveSession { controller });
+            entry.live = Some(LiveSession {
+                controller: controller.clone(),
+            });
             let tracker = entry.context.tracker.clone();
             let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
             let run_owner = entry.context.run_owner.clone();
             (entry.state.clone(), tracker, tracker_watch, run_owner)
         };
 
-        self.persist_state(&snapshot)?;
+        if let Err(storage_error) = self.persist_state(&snapshot) {
+            return Err(self
+                .fail_attach(session_id, storage_error, events, controller, resumed)
+                .await);
+        }
         self.trace_state_changed(&session_id, &SessionStatus::Running);
         self.dispatch_event(SessionEvent::StateChanged {
             session_id: session_id.clone(),
@@ -1182,6 +1188,45 @@ impl SessionManager {
         });
 
         Ok(())
+    }
+
+    async fn fail_attach(
+        &self,
+        session_id: SessionId,
+        storage_error: String,
+        mut events: mpsc::UnboundedReceiver<SessionDriverEvent>,
+        controller: Arc<dyn SessionController>,
+        resumed: bool,
+    ) -> String {
+        if resumed {
+            self.trace_resume_failed(&session_id, &storage_error);
+            self.dispatch_event(SessionEvent::ResumeFailed {
+                session_id: session_id.clone(),
+                error: storage_error.clone(),
+            });
+        }
+        match controller.force_kill().await {
+            Ok(()) => {
+                self.mark_failed(&session_id, storage_error.clone()).await;
+            }
+            Err(err) => {
+                self.record_kill_failure(&session_id, format!("force kill failed: {}", err));
+            }
+        }
+        while let Ok(event) = events.try_recv() {
+            self.handle_driver_event(&session_id, event).await;
+        }
+        let manager = self.clone();
+        let session_id_for_events = session_id;
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                manager
+                    .handle_driver_event(&session_id_for_events, event)
+                    .await;
+            }
+            manager.finish_stream_closed(&session_id_for_events).await;
+        });
+        storage_error
     }
 
     async fn mark_timeout_if_still_running(&self, session_id: &str, timeout_secs: u64) {
