@@ -421,6 +421,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A large session prompt no longer blocks the start (it is written in the
+  background while the timeout already runs), a panicking output reader fails
+  the session with `adapter '<name>': reading output failed`, and a run that
+  ends through an exit (`forge run`, `forge trace`, generated binaries) stops
+  its live agent processes and kills late-starting handles; stored session
+  state stays `running` so the session can be resumed, worktrees stay, and a
+  session that is still live keeps its worktree (#763).
 - Session stops are ordered against completion, during start or resume (#763): first
   stop wins; own timeout or own budget fails its `session` expression with that error
   and no `on complete` (before: empty result and `on complete`); a final cost at the
