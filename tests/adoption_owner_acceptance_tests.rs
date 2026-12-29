@@ -80,7 +80,10 @@ fn temp_storage() -> (tempfile::TempDir, SharedStorage) {
 
 // ── (3) correlation path: a held emit publishes nothing after stop ───────────
 
-const CORRELATION_SRC: &str = r#"event Inbound
+const CORRELATION_SRC: &str = r#"use
+  llm.reason
+
+event Inbound
   thread_ts: Text
 
 agent specialist
@@ -89,6 +92,7 @@ agent specialist
     say "specialist-handled"
 
 fn main
+  result = reason "hold"
   emit Inbound(thread_ts: "T1")
   say "main-done"
 "#;
@@ -110,7 +114,21 @@ async fn held_correlation_emit_publishes_nothing_after_stop() {
     let registry: SharedInstanceRegistry =
         Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let owner = RunOwner::new();
-    let providers = mock_providers();
+    let gate = Arc::new(Notify::new());
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let (dropped_tx, _dropped) = mpsc::unbounded_channel();
+    let mut registry_providers = ProviderRegistry::new("mock");
+    registry_providers.register(
+        "mock",
+        Arc::new(GatedMock {
+            inner: MockProvider::new("mock"),
+            gates: vec![("hold", gate.clone())],
+            calls: Arc::new(AtomicUsize::new(0)),
+            entered: entered_tx,
+            dropped: dropped_tx,
+        }),
+    );
+    let providers = Arc::new(registry_providers);
     let blueprint = blueprint_from(&program, "specialist", providers.clone(), &tracer);
     let lifecycle = Arc::new(
         AgentLifecycle::new(
@@ -147,9 +165,15 @@ async fn held_correlation_emit_publishes_nothing_after_stop() {
         .with_correlation(driver, lifecycle);
 
     let mut foreign_rx = bus.write().await.subscribe("Inbound", "foreign", None);
-    let bus_guard = bus.write().await;
     let runner = executor.clone();
     let run_task = tokio::spawn(async move { runner.run().await });
+    let prompt = tokio::time::timeout(Duration::from_secs(5), entered.recv())
+        .await
+        .expect("run must reach its provider before the held emit")
+        .expect("provider channel closed");
+    assert!(prompt.contains("hold"), "unexpected call: {prompt}");
+    let bus_guard = bus.write().await;
+    gate.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !tracer
             .captured_log()
