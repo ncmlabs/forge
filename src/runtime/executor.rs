@@ -354,6 +354,95 @@ impl Clone for TaskExecutor {
     }
 }
 
+/// Accounts one paid `data.search` embedding call exactly once.
+///
+/// The provider call has already returned when this guard is created. If the
+/// task is cancelled while waiting for the vector-index lock, `Drop` settles
+/// the call with confidence 0.0 so the response trace and usage totals still
+/// include it. Explicit settlement after the search records the best score.
+struct SearchAccounting {
+    tracer: Option<Tracer>,
+    cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    request_id: String,
+    provider: String,
+    model: String,
+    tokens_in: u32,
+    cost_usd: f32,
+    agent_name: Option<String>,
+    confidence: f32,
+    settled: bool,
+}
+
+impl SearchAccounting {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        tracer: Option<Tracer>,
+        cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+        request_id: String,
+        provider: &str,
+        model: &str,
+        tokens_in: u32,
+        cost_usd: f32,
+        agent_name: Option<String>,
+    ) -> Self {
+        Self {
+            tracer,
+            cost_tracker,
+            request_id,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            tokens_in,
+            cost_usd,
+            agent_name,
+            confidence: 0.0,
+            settled: false,
+        }
+    }
+
+    fn settle(mut self, confidence: f32) -> Result<(), RuntimeError> {
+        self.confidence = confidence;
+        self.settled = true;
+        self.record()
+    }
+
+    fn record(&self) -> Result<(), RuntimeError> {
+        if let Some(ref tracer) = self.tracer {
+            tracer.llm_response(&LLMResponseInfo {
+                request_id: &self.request_id,
+                operation: "search",
+                provider: &self.provider,
+                model: &self.model,
+                tokens_in: self.tokens_in,
+                tokens_out: 0,
+                cost_usd: self.cost_usd,
+                confidence: self.confidence,
+                agent_name: self.agent_name.as_deref(),
+                phase: None,
+            });
+        }
+        let Some(ref tracker) = self.cost_tracker else {
+            return Ok(());
+        };
+        if let Some(ref tracer) = self.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        match tracker.record_usage(self.tokens_in, 0, self.cost_usd) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(TaskExecutor::runtime_budget_error_from(
+                tracker.budget_error(),
+            )),
+        }
+    }
+}
+
+impl Drop for SearchAccounting {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.record();
+        }
+    }
+}
+
 impl TaskExecutor {
     pub fn new(program: Program, providers: Arc<ProviderRegistry>, tracer: Option<Tracer>) -> Self {
         let mut task_map = HashMap::new();
@@ -3163,6 +3252,16 @@ impl TaskExecutor {
                                     let resp = provider.embed(req).await.map_err(|e| {
                                         RuntimeError::FlowError(format!("data.search: {e}"))
                                     })?;
+                                    let accounting = SearchAccounting::new(
+                                        self.tracer.clone(),
+                                        self.cost_tracker.clone(),
+                                        request_id,
+                                        provider.name(),
+                                        &resp.model_used,
+                                        resp.tokens_used,
+                                        resp.cost_usd,
+                                        self.agent_name.clone(),
+                                    );
                                     let query_embedding = resp.embeddings.into_iter().next();
                                     let has_embedding = query_embedding.is_some();
                                     let (results, best_score) =
@@ -3176,23 +3275,7 @@ impl TaskExecutor {
                                             (Vec::new(), 0.0)
                                         };
 
-                                    if let Some(ref tracer) = self.tracer {
-                                        tracer.llm_response(&LLMResponseInfo {
-                                            request_id: &request_id,
-                                            operation: "search",
-                                            provider: provider.name(),
-                                            model: &resp.model_used,
-                                            tokens_in: resp.tokens_used,
-                                            tokens_out: 0,
-                                            cost_usd: resp.cost_usd,
-                                            confidence: best_score,
-                                            agent_name: self.agent_name.as_deref(),
-                                            phase: None,
-                                        });
-                                    }
-                                    let usage =
-                                        self.track_usage(resp.tokens_used, 0, resp.cost_usd);
-                                    usage?;
+                                    accounting.settle(best_score)?;
                                     if !has_embedding {
                                         return Err(RuntimeError::FlowError(
                                             "data.search: no embedding returned".to_string(),

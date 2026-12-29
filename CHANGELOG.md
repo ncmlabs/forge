@@ -370,6 +370,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A `data.search` cancelled while waiting for the vector-index lock after the
+  paid embedding provider returned is now accounted exactly once (#686): its
+  `llm_response` is traced with confidence `0.0` and its tokens and cost are
+  recorded in the run totals; a call that crosses the budget traces
+  `llm_response` before `budget_exceeded` and leaves later paid calls refused.
+  A completed search still settles once with the best score as confidence.
 - A failed vector-index write or a damaged index file is now an error (#708):
   `data.embed` reports a failed write as a storage error naming the index path
   and rolls back the in-memory change (including an upsert of an existing id),
