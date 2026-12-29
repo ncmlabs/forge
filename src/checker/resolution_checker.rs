@@ -398,7 +398,6 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 let mut initial = HashSet::new();
                 for binding in &d.bindings {
                     initial.insert(binding.node.alias.clone());
-                    initial.insert(binding.node.target.clone());
                 }
                 let mut ctx = Ctx::new(initial, true, false, file, &mut diagnostics);
                 for wire in &d.wiring {
@@ -1974,6 +1973,18 @@ fn main
         let ds = diags(reported);
         assert_eq!(codes(reported), vec!["E168"], "{ds:?}");
         assert!(ds[0].message.contains("`sink`"), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_system_wiring_binds_only_aliases() {
+        let accepted = "agent a\n  on start\n    say \"a\"\n\nagent b\n  on start\n    say \"b\"\n\nsystem s\n  use\n    x: a\n    y: b\n  x >> y\n";
+        assert!(diags(accepted).is_empty(), "{:?}", diags(accepted));
+
+        let reported =
+            "agent a\n  on start\n    say \"a\"\n\nsystem s\n  use\n    x: a\n  x >> a\n";
+        let ds = diags(reported);
+        assert_eq!(codes(reported), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`a`"), "{ds:?}");
     }
 
     // ── E161/E162 — impossible and case-mismatched patterns ─────
