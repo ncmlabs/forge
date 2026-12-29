@@ -417,6 +417,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A pool worker (agent or task) that ends with `retire` now gives no answer:
+  `all` records `Unit` and continues, while `fastest`, `first`, `majority` and
+  `quorum` leave it out and run their fallback or fail with the pool error
+  instead of ending the caller silently (#751).
 - A handler that ends with `retire` is a normal end in `forge send`, the
   `forge agent` REPL and generated agent binaries (#618): no
   `error: retire signal (internal)` line and exit 0 (`forge send --json` emits
