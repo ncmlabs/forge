@@ -431,6 +431,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A handler that ends with `retire` now traces exactly one `HandlerCompleted`
+  with status `success` after its state is saved; a failed save still traces
+  `error` (#780).
 - Ended child agents now report status `ended` in `find` and
   `/__forge/inspect/agents` instead of `running`, and no longer count toward
   `max_agents`, so a later wake or spawn is not refused after a child has
