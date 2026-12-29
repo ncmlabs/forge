@@ -144,6 +144,8 @@ pub struct ForgeStorage {
     /// State is keyed by declaration name, so two simultaneous instances of the
     /// same declaration must not share it.
     live_declarations: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 /// Shared handle to a ForgeStorage instance.
@@ -311,7 +313,15 @@ impl ForgeStorage {
         Ok(Self {
             db,
             live_declarations: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_writes(&self, fail: bool) {
+        self.fail_writes
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Reserve the single live instance identity for a declaration (#601).
@@ -722,6 +732,12 @@ impl ForgeStorage {
         rows: &[(String, String, String, String)],
         lifecycle: Option<(&str, &str)>,
     ) -> Result<(), StorageError> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected storage write failure",
+            )));
+        }
         let txn = self
             .db
             .begin_write()
