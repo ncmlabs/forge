@@ -136,6 +136,22 @@ fn deliver_line(buf: &mut Vec<u8>, state: &Arc<Mutex<ProcessState>>, stderr: boo
     true
 }
 
+/// Deliver every complete line left in `buf`, then the remainder as a partial
+/// line. Stops at the first line `deliver_line` rejects.
+fn deliver_buffered_lines(
+    buf: &mut Vec<u8>,
+    state: &Arc<Mutex<ProcessState>>,
+    stderr: bool,
+) -> bool {
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let mut line: Vec<u8> = buf.drain(..=pos).collect();
+        if !deliver_line(&mut line, state, stderr) {
+            return false;
+        }
+    }
+    deliver_line(buf, state, stderr)
+}
+
 /// Read one stream into lines. The buffer lives across a stop signal, so a
 /// trailing line without a newline is delivered when the watcher stops the
 /// reader at the drain bound (issues #661, #665).
@@ -154,7 +170,8 @@ async fn read_output<R: AsyncRead + Unpin>(
         };
         match result {
             None => {
-                deliver_line(&mut buf, &state, stderr);
+                buf.extend_from_slice(reader.buffer());
+                deliver_buffered_lines(&mut buf, &state, stderr);
                 break;
             }
             Some(Ok(0)) => break,
@@ -562,6 +579,97 @@ mod tests {
         match &cv.value {
             Value::Record(fields) => fields,
             other => panic!("expected a Record, got {:?}", other),
+        }
+    }
+
+    /// Returns `bytes` in one poll, then stays pending. Optionally sends the
+    /// stop signal or a read notification during that first poll.
+    struct BurstThenPending {
+        bytes: Vec<u8>,
+        read: bool,
+        stop: Option<tokio::sync::watch::Sender<bool>>,
+        read_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    }
+
+    impl tokio::io::AsyncRead for BurstThenPending {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            out: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.read {
+                return std::task::Poll::Pending;
+            }
+            this.read = true;
+            out.put_slice(&this.bytes);
+            if let Some(stop) = this.stop.take() {
+                let _ = stop.send(true);
+            }
+            if let Some(tx) = this.read_tx.take() {
+                let _ = tx.try_send(());
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `read_output` must deliver lines already buffered inside its `BufReader`
+    /// when the stop signal wins `select!`, including a partial tail (#665).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_output_delivers_lines_buffered_before_stop() {
+        const RUNS: usize = 50;
+        const WAIT: Duration = Duration::from_secs(5);
+        let bytes = b"first\nsecond\nthird\npart".to_vec();
+        let expected: Vec<String> = ["first", "second", "third", "part"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        for run in 0..RUNS {
+            let mgr = manager_in(ProcessStatus::Running);
+            let state = Arc::clone(&mgr.processes["h"]);
+            drop(mgr);
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let stream = BurstThenPending {
+                bytes: bytes.clone(),
+                read: false,
+                stop: Some(stop_tx),
+                read_tx: None,
+            };
+            let handle = tokio::spawn(read_output(stream, Arc::clone(&state), stop_rx, false));
+            tokio::time::timeout(WAIT, handle)
+                .await
+                .unwrap_or_else(|_| panic!("first variant run {run} timed out"))
+                .expect("read_output task");
+            let got = state.lock().unwrap().stdout_buf.clone();
+            assert_eq!(got, expected, "first variant run {run}");
+        }
+
+        for run in 0..RUNS {
+            let mgr = manager_in(ProcessStatus::Running);
+            let state = Arc::clone(&mgr.processes["h"]);
+            drop(mgr);
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let (read_tx, read_rx) = std::sync::mpsc::sync_channel(1);
+            let stream = BurstThenPending {
+                bytes: bytes.clone(),
+                read: false,
+                stop: None,
+                read_tx: Some(read_tx),
+            };
+            let guard = state.lock().unwrap();
+            let handle = tokio::spawn(read_output(stream, Arc::clone(&state), stop_rx, false));
+            read_rx
+                .recv_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("second variant run {run}: stream was not polled"));
+            stop_tx.send(true).unwrap();
+            drop(guard);
+            tokio::time::timeout(WAIT, handle)
+                .await
+                .unwrap_or_else(|_| panic!("second variant run {run} timed out"))
+                .expect("read_output task");
+            let got = state.lock().unwrap().stdout_buf.clone();
+            assert_eq!(got, expected, "second variant run {run}");
         }
     }
 
@@ -1320,8 +1428,9 @@ mod tests {
         let (direct_pid, grandchild_pid) = read_pids(&pid_file);
         let _grandchild = KillPid(grandchild_pid);
         wait_process_gone(direct_pid);
+        let status = state.lock().unwrap().status.clone();
         assert_eq!(
-            state.lock().unwrap().status,
+            status,
             ProcessStatus::Running,
             "the drain window closed before cancel"
         );
