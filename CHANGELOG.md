@@ -389,6 +389,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run --dry-run` no longer continue with a warning and the mock configuration.
   The error names the path. Nothing changes when `FORGE_CONFIG` is not set, or
   when mock is selected with `FORGE_MOCK=1` or `FORGE_PROVIDER=mock`.
+  `forge serve` reports the same error with the path instead of exiting
+  silently. A generated server binary's `install-service --config` validates
+  the file and stores its canonical path before creating the log directory or
+  service unit.
 - A background `command` now publishes its terminal status (`completed`,
   `cancelled`, or `timed_out`) only after its output readers have drained
   within the 200 ms bound and stopped, so polling `command.status(handle)`

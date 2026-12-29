@@ -2944,7 +2944,7 @@ async fn serve_program(
     manifest_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     // Auto-discover forge.config.toml next to the served file when FORGE_CONFIG is not set.
-    if std::env::var("FORGE_CONFIG").is_err() {
+    if std::env::var_os("FORGE_CONFIG").is_none() {
         if let Some(parent) = file.parent() {
             let local_config = parent.join("forge.config.toml");
             if local_config.exists() {
@@ -2970,18 +2970,15 @@ async fn serve_program(
         (None, None)
     };
 
-    // Build once and serve. Exits on errors.
+    // Build once and serve.
     let (events_tx, _) = tokio::sync::broadcast::channel::<String>(256);
-    let (executor, config, _skill_sigs, _skill_exec) = match try_build_executor_multi(
+    let (executor, config, _skill_sigs, _skill_exec) = try_build_executor_multi(
         file,
         sources,
         Some(events_tx.clone()),
         manifest.as_ref(),
         base_dir.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(_) => std::process::exit(1),
-    };
+    )?;
 
     // Open every declared knowledge store before anything else at startup can
     // change state (#721). The first is the endpoint and mastery store (#309).

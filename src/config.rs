@@ -384,30 +384,29 @@ impl ForgeConfig {
     pub fn try_load_or_default() -> Result<Self, ConfigError> {
         let explicit_mock = Self::explicit_mock_selected();
 
-        // 1. Explicit env-override config path
-        for var in ["FORGE_CONFIG", "FORGE_APP_CONFIG"] {
-            if let Some(path) = std::env::var_os(var) {
-                let path = std::path::PathBuf::from(path);
-                // A pinned env path that does not exist is a hard error in
-                // production; only fall back to mock when explicitly asked.
-                if !path.exists() {
-                    if explicit_mock {
-                        // fall through to mock below
-                        break;
-                    }
+        // 1. Explicit env-override config path. Only FORGE_CONFIG accepts
+        // non-Unicode values; FORGE_APP_CONFIG keeps the existing lookup.
+        let override_path = match std::env::var_os("FORGE_CONFIG") {
+            Some(path) => Some(std::path::PathBuf::from(path)),
+            None => std::env::var("FORGE_APP_CONFIG")
+                .ok()
+                .map(std::path::PathBuf::from),
+        };
+        if let Some(path) = override_path {
+            // A pinned env path that does not exist is a hard error in
+            // production; only fall back to mock when explicitly asked.
+            if !path.exists() {
+                if !explicit_mock {
                     return Err(ConfigError::FileNotFound(
                         path.display().to_string(),
                         "FORGE_* config override points to a missing file".to_string(),
                     ));
                 }
+            } else {
                 match Self::load(&path) {
                     Ok(config) => return Self::apply_env_overrides(config),
-                    Err(e) => {
-                        if explicit_mock {
-                            break;
-                        }
-                        return Err(e);
-                    }
+                    Err(e) if !explicit_mock => return Err(e),
+                    Err(_) => {}
                 }
             }
         }

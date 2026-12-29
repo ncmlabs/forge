@@ -12,9 +12,21 @@ use std::process::{Command, Output, Stdio};
 /// process-global state (env vars + cwd).
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+const ISOLATED_ENV_VARS: [&str; 7] = [
+    "FORGE_CONFIG",
+    "FORGE_APP_CONFIG",
+    "FORGE_MOCK",
+    "FORGE_PROVIDER",
+    "FORGE_BUDGET",
+    "FORGE_STATIC_ROOT",
+    "HOME",
+];
+
 struct IsolatedEnv {
     _lock: std::sync::MutexGuard<'static, ()>,
     old_cwd: std::path::PathBuf,
+    _tmp: tempfile::TempDir,
+    saved_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl IsolatedEnv {
@@ -22,34 +34,32 @@ impl IsolatedEnv {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let old_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-        // Clear every env knob the loader consults.
-        for var in [
-            "FORGE_CONFIG",
-            "FORGE_APP_CONFIG",
-            "FORGE_MOCK",
-            "FORGE_PROVIDER",
-        ] {
+        let saved_env: Vec<_> = ISOLATED_ENV_VARS
+            .iter()
+            .map(|&var| (var, std::env::var_os(var)))
+            .collect();
+        for var in ISOLATED_ENV_VARS {
             std::env::remove_var(var);
         }
+        std::env::set_current_dir(tmp.path()).unwrap();
         // Never read the developer's ~/.forge/config.toml.
         std::env::set_var("HOME", tmp.path());
         IsolatedEnv {
             _lock: lock,
             old_cwd,
+            _tmp: tmp,
+            saved_env,
         }
     }
 }
 
 impl Drop for IsolatedEnv {
     fn drop(&mut self) {
-        for var in [
-            "FORGE_CONFIG",
-            "FORGE_APP_CONFIG",
-            "FORGE_MOCK",
-            "FORGE_PROVIDER",
-        ] {
-            std::env::remove_var(var);
+        for (var, value) in self.saved_env.drain(..) {
+            match value {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
         }
         let _ = std::env::set_current_dir(&self.old_cwd);
     }
@@ -245,8 +255,8 @@ fn explicit_mock_covers_invalid_pinned_forge_config() {
 #[test]
 fn non_unicode_forge_config_does_not_fall_back_to_another_config() {
     use std::os::unix::ffi::OsStringExt;
-    let _env = IsolatedEnv::new();
     let dir = tempfile::tempdir().unwrap();
+    let _env = IsolatedEnv::new();
     std::env::set_current_dir(dir.path()).unwrap();
     std::fs::write(
         dir.path().join("forge.config.toml"),
@@ -450,6 +460,33 @@ fn cli_dry_run_missing_forge_config_fails() {
     )
     .output()
     .expect("run forge run --dry-run");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&missing_str),
+        "error must name the path: {stderr}"
+    );
+    assert_no_storage(dir.path());
+}
+
+/// #625 — `serve` returns the config error instead of exiting silently.
+#[test]
+fn cli_serve_missing_forge_config_fails_with_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("server.forge"),
+        "#! boundary: server\n\nendpoint health() -> Text\n  give \"ok\"\n",
+    )
+    .unwrap();
+    let missing = dir.path().join("missing.config.toml");
+    let missing_str = missing.display().to_string();
+    let output = forge_dir(
+        dir.path(),
+        &[("FORGE_CONFIG", &missing_str)],
+        &["serve", "server.forge"],
+    )
+    .output()
+    .expect("run forge serve");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
