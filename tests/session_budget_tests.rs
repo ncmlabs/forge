@@ -114,6 +114,14 @@ fn read_persisted_states(temp: &tempfile::TempDir) -> Vec<SessionState> {
         .collect()
 }
 
+fn break_sessions_dir(sessions_dir: &Path, backup: &Path) {
+    if sessions_dir.is_dir() {
+        let _ = fs::remove_dir_all(backup);
+        fs::rename(sessions_dir, backup).unwrap();
+    }
+    fs::write(sessions_dir, b"not a directory").unwrap();
+}
+
 fn session_cost_frames(tracer: &Tracer) -> Vec<serde_json::Value> {
     tracer
         .captured_log()
@@ -190,6 +198,7 @@ impl Drop for TempRepo {
 struct TestController {
     cancel_requests: AtomicUsize,
     kill_requests: AtomicUsize,
+    kill_failures: AtomicUsize,
     cancel_notify: Notify,
     on_cancel: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -199,6 +208,7 @@ impl TestController {
         Arc::new(Self {
             cancel_requests: AtomicUsize::new(0),
             kill_requests: AtomicUsize::new(0),
+            kill_failures: AtomicUsize::new(0),
             cancel_notify: Notify::new(),
             on_cancel: Mutex::new(None),
         })
@@ -222,7 +232,12 @@ impl SessionController for TestController {
 
     async fn force_kill(&self) -> Result<(), String> {
         self.kill_requests.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        if self.kill_failures.load(Ordering::SeqCst) > 0 {
+            self.kill_failures.fetch_sub(1, Ordering::SeqCst);
+            Err("force_kill failed".to_string())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -279,6 +294,7 @@ struct ScriptedDriver {
     resume_events: Vec<SessionDriverEvent>,
     resume_available: bool,
     gate: Option<StartGate>,
+    on_start: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ScriptedDriver {
@@ -289,6 +305,7 @@ impl ScriptedDriver {
             resume_events: Vec::new(),
             resume_available: false,
             gate: None,
+            on_start: None,
         }
     }
 
@@ -307,6 +324,11 @@ impl ScriptedDriver {
         self.gate = Some(gate);
         self
     }
+
+    fn with_on_start(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_start = Some(Arc::new(hook));
+        self
+    }
 }
 
 #[async_trait]
@@ -320,6 +342,9 @@ impl SessionDriver for ScriptedDriver {
         if let Some(ref gate) = self.gate {
             gate.entered.notify_one();
             gate.release.notified().await;
+        }
+        if let Some(ref hook) = self.on_start {
+            hook();
         }
         let (tx, rx) = mpsc::unbounded_channel();
         for event in &self.start_events {
@@ -666,6 +691,93 @@ async fn session_budget_error_removes_worktree() {
     assert!(
         !worktree.exists(),
         "a session that ended with the budget error left its worktree behind: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
+async fn completed_session_removes_worktree() {
+    let repo = TempRepo::new();
+    let branch = "feature/763-completed-worktree";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}"
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start(vec![SessionDriverEvent::Completed {
+                result: text_value("done"),
+            }]),
+        ),
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_session_manager(manager);
+
+    executor
+        .run()
+        .await
+        .expect("a completed session must finish the expression");
+
+    assert!(
+        !worktree.exists(),
+        "a completed session kept its worktree behind: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
+async fn failed_kill_keeps_worktree_of_live_session() {
+    let repo = TempRepo::new();
+    let branch = "feature/763-live-worktree";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}"
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = TestController::new();
+    controller.kill_failures.store(1, Ordering::SeqCst);
+    let hub = DriverHub::new(controller.clone());
+    let sessions_dir = default_session_dir(temp.path());
+    let backup = temp.path().join("sessions-backup");
+    let sessions_dir_hook = sessions_dir.clone();
+    let backup_hook = backup.clone();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub)
+                .with_on_start(move || break_sessions_dir(&sessions_dir_hook, &backup_hook)),
+        ),
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_session_manager(manager);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("saving failure must fail the session expression");
+
+    assert!(matches!(err, RuntimeError::FlowError(_)), "{err:?}");
+    assert_eq!(controller.kill_requests.load(Ordering::SeqCst), 1);
+    assert!(
+        worktree.exists(),
+        "the worktree of a still-live session was removed: {}",
         worktree.display()
     );
 }

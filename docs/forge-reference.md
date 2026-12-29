@@ -3319,9 +3319,11 @@ A stop is accepted once per session and the first reason wins:
 
 - A cancel asks the adapter to stop, waits `cancel_timeout_secs` (default 5) for a graceful end, then forces the kill; a valid result that is delivered and verified during the grace period still ends the session `done` with its output and `on complete`; a failure or closed event stream after a cancel ends it `cancelled` with the error. After escalation every completion ends `cancelled`.
 - A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. A session whose final cost reaches the run budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the budget error; after an accepted `cancel` the cancel rule above applies instead, and the cost still counts. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
-- A cancel, timeout or budget accepted while the session is starting or resuming is carried to the handle once it arrives; the timeout and run budget are watched from the start of the attempt.
+- A cancel, timeout or budget accepted while the session is starting or resuming is carried to the handle once it arrives; the timeout and run budget are watched from the start of the attempt. The prompt is written in the background while the timeout already runs, so a large prompt to an agent that never reads stdin does not block the start.
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
+
+When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills the session processes it started, including a handle that arrives from a driver still in `start`/`resume`; the stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
 
 ### AgentResult
 

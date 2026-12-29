@@ -447,6 +447,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (its `where` filter still applies; explicit `subscribe` delivers once), and a
   `correlate ... emit: E` publishes `E` after the inbound event for the woken
   agent; unread events dropped when an agent ends trace `agent ended`.
+- A large session prompt no longer blocks the start (it is written in the
+  background while the timeout already runs), a panicking output reader fails
+  the session with `adapter '<name>': reading output failed`, and a run that
+  ends through an exit (every `forge` command and generated program that runs a
+  program, success or error, not Ctrl-C) stops its live agent processes and
+  kills late-starting handles; stored session state stays as it was (`starting`
+  or `running`), except a session with an accepted stop is stored `cancelled`
+  unless its process could not be killed; worktrees stay, and a session that is
+  still live keeps its worktree (#763).
 - Session stops are ordered against completion, during start or resume (#763): first
   stop wins; own timeout or own budget fails its `session` expression with that error
   and no `on complete` (before: empty result and `on complete`); a final cost at the

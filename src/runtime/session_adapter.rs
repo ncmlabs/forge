@@ -563,18 +563,15 @@ where
         } else {
             usize::MAX
         };
-        let filled = if stopped {
-            tokio::select! {
-                biased;
-                res = reader.fill_buf() => Some(res),
-                _ = std::future::ready(()) => None,
+        let stop_wait = async {
+            if !stopped {
+                let _ = stop.changed().await;
             }
-        } else {
-            tokio::select! {
-                biased;
-                res = reader.fill_buf() => Some(res),
-                _ = stop.changed() => None,
-            }
+        };
+        let filled = tokio::select! {
+            biased;
+            res = reader.fill_buf() => Some(res),
+            _ = stop_wait => None,
         };
         let Some(filled) = filled else {
             if stopped {
@@ -632,11 +629,15 @@ fn deliver_buffered_lines(
 }
 
 async fn drain_output_readers(
+    adapter_name: &str,
     mut stdout_task: JoinHandle<String>,
     mut stderr_task: JoinHandle<String>,
     stop: watch::Sender<bool>,
-) -> (String, String) {
+) -> Result<(String, String), String> {
     let deadline = tokio::time::Instant::now() + READER_DRAIN_TIMEOUT;
+    let reading_failed = |err: tokio::task::JoinError| {
+        format!("adapter '{}': reading output failed: {}", adapter_name, err)
+    };
     let mut stdout_done = false;
     let mut stderr_done = false;
     let mut stdout = String::new();
@@ -645,11 +646,11 @@ async fn drain_output_readers(
         tokio::select! {
             res = &mut stdout_task, if !stdout_done => {
                 stdout_done = true;
-                stdout = res.unwrap_or_default();
+                stdout = res.map_err(reading_failed)?;
             }
             res = &mut stderr_task, if !stderr_done => {
                 stderr_done = true;
-                stderr = res.unwrap_or_default();
+                stderr = res.map_err(reading_failed)?;
             }
             _ = tokio::time::sleep_until(deadline) => break,
         }
@@ -657,13 +658,13 @@ async fn drain_output_readers(
     if !(stdout_done && stderr_done) {
         let _ = stop.send(true);
         if !stdout_done {
-            stdout = stdout_task.await.unwrap_or_default();
+            stdout = stdout_task.await.map_err(reading_failed)?;
         }
         if !stderr_done {
-            stderr = stderr_task.await.unwrap_or_default();
+            stderr = stderr_task.await.map_err(reading_failed)?;
         }
     }
-    (stdout, stderr)
+    Ok((stdout, stderr))
 }
 
 fn spawn_reader(
@@ -691,7 +692,13 @@ fn spawn_reader(
         }
         let outcome = outcome_rx.borrow().clone();
         let (collected_stdout, collected_stderr) =
-            drain_output_readers(stdout_task, stderr_task, stop_tx).await;
+            match drain_output_readers(&adapter.name, stdout_task, stderr_task, stop_tx).await {
+                Ok(output) => output,
+                Err(error) => {
+                    let _ = tx.send(SessionDriverEvent::Failed { error });
+                    return;
+                }
+            };
 
         match parse_outcome(&adapter, &collected_stdout, &collected_stderr, outcome) {
             Ok((result, _external_id)) => {
@@ -782,6 +789,7 @@ impl ConfigDrivenDriver {
         let process_id = child.id();
         let controller = ProcessController::new(child);
         let reader_outcome = controller.outcome.clone();
+        let prompt_outcome = controller.outcome.clone();
         let controller = Arc::new(controller);
         let (tx, rx) = mpsc::unbounded_channel();
         spawn_reader(
@@ -792,12 +800,20 @@ impl ConfigDrivenDriver {
             reader_outcome,
         );
 
-        // Write prompt to stdin if needed, then close. The owner already owns
-        // the child, so dropping this future ends the process (#763).
+        // Write prompt to stdin in its own task so a large prompt to an agent
+        // that never reads cannot block the start (#763). The task ends with
+        // the process, so a descendant holding stdin open leaves none behind.
         if let (Some(payload), Some(mut stdin)) = (cmd.stdin_payload, stdin) {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-            // stdin is dropped here, closing the pipe
+            let mut outcome = prompt_outcome;
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = async {
+                        let _ = stdin.write_all(payload.as_bytes()).await;
+                        let _ = stdin.shutdown().await;
+                    } => {}
+                    _ = outcome.wait_for(|outcome| outcome.is_some()) => {}
+                }
+            });
         }
 
         Ok(SessionRuntimeHandle {
@@ -1160,6 +1176,21 @@ mod tests {
         assert!(err.contains("exited with code 1"));
     }
 
+    #[tokio::test]
+    async fn reader_panic_fails_output_drain() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let stdout_task: JoinHandle<String> = tokio::spawn(async { panic!("reader failed") });
+        let stderr_task = tokio::spawn(async { "stderr".to_string() });
+
+        let error = drain_output_readers("json-agent", stdout_task, stderr_task, stop_tx)
+            .await
+            .expect_err("a panicking reader must fail the drain");
+        assert!(
+            error.starts_with("adapter 'json-agent': reading output failed: "),
+            "{error}"
+        );
+    }
+
     // ── Process control tests (#763) ─────────────────────────
 
     #[cfg(unix)]
@@ -1188,6 +1219,32 @@ plan = "result"
 cost_usd = "total_cost_usd"
 "#;
         parse_adapter_toml_str(content, Path::new("json/ADAPTER.toml")).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn shell_adapter(name: &str, script: &str) -> AdapterConfig {
+        AdapterConfig {
+            name: name.to_string(),
+            description: String::new(),
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            prompt_delivery: PromptDelivery::Stdin,
+            output_format: OutputFormat::Text,
+            flags: HashMap::new(),
+            resume: None,
+            permissions: None,
+            result_mapping: crate::runtime::adapter_loader::ResultMappingConfig {
+                plan: None,
+                patch_summary: None,
+                files_changed: None,
+                cost_usd: None,
+                session_id: None,
+                confidence_default: 0.5,
+                metadata: HashMap::new(),
+            },
+            progress: None,
+            path: std::path::PathBuf::from("test/ADAPTER.toml"),
+        }
     }
 
     #[cfg(unix)]
@@ -1266,6 +1323,20 @@ cost_usd = "total_cost_usd"
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
             let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    #[cfg(unix)]
+    struct PidFileGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for PidFileGuard {
+        fn drop(&mut self) {
+            if let Ok(text) = std::fs::read_to_string(&self.0) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
         }
     }
 
@@ -1641,31 +1712,104 @@ exit 0
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_start_future_while_writing_large_prompt_ends_process() {
+    async fn large_prompt_does_not_block_start_and_force_kill_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let ready_path = dir.path().join("ready");
-        let script = format!(
-            "echo $$ > {}\ndd bs=1 count=1 of=/dev/null 2>/dev/null\ntouch {}\nexec sleep 600\n",
-            shell_path(&pid_path),
-            shell_path(&ready_path),
-        );
-        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let _guard = PidFileGuard(pid_path.clone());
+        let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path),);
+        let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
+            "test-agent",
+        )));
         let payload = "x".repeat(4 * 1024 * 1024);
-        let mut start = Box::pin(driver.spawn_process(shell_command(script, Some(payload))));
-
-        with_timeout("ready file", async {
-            tokio::select! {
-                result = &mut start => {
-                    panic!("spawn_process finished unexpectedly: {:?}", result.map(|_| ()))
-                }
-                _ = wait_for_path(&ready_path) => {}
+        let spawn_task = tokio::spawn({
+            let driver = driver.clone();
+            async move {
+                driver
+                    .spawn_process(shell_command(script, Some(payload)))
+                    .await
             }
-        })
-        .await;
-        drop(start);
+        });
 
-        let pid = read_pid(&pid_path);
+        let pid = wait_for_pid(&pid_path).await;
+        let handle = with_timeout("spawn_process", async {
+            spawn_task.await.expect("spawn task panicked")
+        })
+        .await
+        .expect("spawn_process with a large prompt must return");
+
+        with_timeout("force_kill", handle.controller.force_kill())
+            .await
+            .expect("force_kill should succeed");
+        assert_pid_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_handle_while_writing_large_prompt_ends_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let _guard = PidFileGuard(pid_path.clone());
+        let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
+        let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
+            "test-agent",
+        )));
+        let payload = "x".repeat(4 * 1024 * 1024);
+        let spawn_task = tokio::spawn({
+            let driver = driver.clone();
+            async move {
+                driver
+                    .spawn_process(shell_command(script, Some(payload)))
+                    .await
+            }
+        });
+
+        let pid = wait_for_pid(&pid_path).await;
+        let handle = with_timeout("spawn_process", async {
+            spawn_task.await.expect("spawn task panicked")
+        })
+        .await
+        .expect("spawn_process with a large prompt must return");
+
+        drop(handle);
         wait_pid_gone(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_with_large_prompt_and_timeout_ends_cancelled() {
+        use crate::runtime::session_manager::{
+            default_session_dir, SessionConfig, SessionManager, SessionStatus,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let _guard = PidFileGuard(pid_path.clone());
+        let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
+        let manager = SessionManager::new(default_session_dir(dir.path()));
+        manager.register_driver(
+            "slow",
+            Arc::new(ConfigDrivenDriver::new(shell_adapter("slow", &script))),
+        );
+        let mut config = SessionConfig::new("s", "slow");
+        config.prompt = Some("x".repeat(4 * 1024 * 1024));
+        config.timeout_secs = Some(1);
+        config.cancel_timeout_secs = 0;
+
+        let spawn_task = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.spawn(config).await }
+        });
+        let pid = wait_for_pid(&pid_path).await;
+        let id = with_timeout("spawn", async {
+            spawn_task.await.expect("spawn task panicked")
+        })
+        .await
+        .expect("session spawn with a large prompt must return");
+        let state = with_timeout("session wait", manager.wait(&id))
+            .await
+            .expect("session wait failed");
+        assert_eq!(state.status, SessionStatus::Cancelled);
+        assert_eq!(state.error.as_deref(), Some("session timed out after 1s"));
+        assert_pid_gone(pid);
     }
 }
