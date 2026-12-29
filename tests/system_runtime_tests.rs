@@ -1201,7 +1201,7 @@ agent worker
     say \"woke\"
 
 agent keeper
-  timer wait: 3s
+  timer wait: 8s
   subscribe Hold
   on start
     start wait
