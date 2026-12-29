@@ -467,6 +467,7 @@ system partial
     let config = SystemConfig {
         max_agents: Some(1),
         max_memory_mb: None,
+        inbox_capacity: None,
     };
     let runtime = build_runtime(src, Arc::new(providers), None, Some(&config), None);
     let owner = runtime.run_owner().clone();
@@ -1443,6 +1444,7 @@ system partial_storage
     let config = SystemConfig {
         max_agents: Some(1),
         max_memory_mb: None,
+        inbox_capacity: None,
     };
     let runtime = SystemRuntime::new(&decl, &program, Arc::new(providers), None, Some(&config))
         .expect("system builds")

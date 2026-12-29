@@ -75,6 +75,8 @@ pub struct AgentLifecycle {
     event_bus: SharedEventBus,
     storage: Option<SharedStorage>,
     max_agents: Option<usize>,
+    /// Event inbox capacity handed to every rehydrated agent (#607).
+    inbox_capacity: usize,
     /// Set once the owning system has stopped; a later wake must not spawn.
     terminated: Arc<AtomicBool>,
     /// The owning run's owner, when this lifecycle belongs to a run (#641).
@@ -175,6 +177,7 @@ impl AgentLifecycle {
             event_bus,
             storage,
             max_agents,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             terminated: Arc::new(AtomicBool::new(false)),
             run_owner: None,
             cost_tracker: None,
@@ -186,6 +189,11 @@ impl AgentLifecycle {
     /// lifecycle and wake-created agents are admitted and tracked by it.
     pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
         self.run_owner = Some(owner);
+        self
+    }
+
+    pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
+        self.inbox_capacity = capacity.max(1);
         self
     }
 
@@ -273,7 +281,8 @@ impl AgentLifecycle {
             self.storage.clone(),
             Some(self.instance_registry.clone()),
             None,
-        );
+        )
+        .with_inbox_capacity(self.inbox_capacity);
         if let Some(ref tracker) = self.cost_tracker {
             process = process.with_cost_tracker_opt(Some(tracker.clone()));
         }

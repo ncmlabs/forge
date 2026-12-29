@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `[system] inbox_capacity` in `forge.config.toml` (#607): a positive integer
+  (default `64`) sizing every agent's ordered event inbox across `forge run`,
+  `forge serve`, `forge agent`, `forge send`, generated programs, warden
+  restarts and rehydrated agents. `0`, a negative number or a non-integer is a
+  configuration error naming `inbox_capacity`.
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per
@@ -250,6 +255,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- An event that does not fit a full agent inbox now raises the terminal
+  `InboxOverflow` error (`event`, `target`, `instance`, `capacity`, plus the
+  partial-delivery counts in its message) instead of being silently dropped
+  (#607). The emitter never blocks and accepted deliveries to other subscribers
+  stay; `forge run` stops the agents in order and exits `1` with tracing on or
+  off, `try ... or` does not swallow it, warden policy does not run for it, a
+  warden restart does not clear it, and `--json` reports it as a runtime error.
+  HTTP webhook and approval ingress is the exception: a full inbox answers
+  `503` naming the event and stating partial delivery, the server keeps running
+  and nothing is recorded as terminal. A closed inbox (retired listener) is
+  unchanged and is not an overflow.
 - Servers (`forge serve` and generated server binaries) now open every declared
   knowledge store before listening or starting an agent, keep them alive for the
   server's lifetime, and refuse to start on a damaged store; endpoint `recall`

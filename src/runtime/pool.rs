@@ -24,7 +24,10 @@ const ABORT_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// worker answer (#602 decision 14). In this change only budget exhaustion is
 /// terminal for pools.
 pub fn is_terminal(err: &RuntimeError) -> bool {
-    matches!(err, RuntimeError::BudgetExceeded { .. })
+    matches!(
+        err,
+        RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. }
+    )
 }
 
 fn budget_runtime_error(tracker: &CostTracker) -> RuntimeError {
@@ -62,6 +65,7 @@ pub struct PoolExecutor {
     /// fire-and-forget wiring for a directly built pool.
     instance_registry: Option<SharedInstanceRegistry>,
     run_owner: Option<RunOwner>,
+    inbox_capacity: usize,
 }
 
 impl PoolExecutor {
@@ -107,6 +111,7 @@ impl PoolExecutor {
             cost_tracker: None,
             instance_registry: None,
             run_owner: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
         })
     }
 
@@ -153,6 +158,11 @@ impl PoolExecutor {
         if let Some(owner) = owner {
             self.run_owner = Some(owner);
         }
+        self
+    }
+
+    pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
+        self.inbox_capacity = capacity.max(1);
         self
     }
 
@@ -349,12 +359,14 @@ impl PoolExecutor {
                     let cost_tracker = self.cost_tracker.clone();
                     let registry = self.instance_registry.clone();
                     let owner = self.run_owner.clone();
+                    let inbox_capacity = self.inbox_capacity;
                     let event = event.to_string();
                     let args = args.to_vec();
                     let fut = async move {
                         let mut process = AgentProcess::new(
                             decl, None, providers, tracer, program, None, registry, None,
                         )
+                        .with_inbox_capacity(inbox_capacity)
                         .with_shared_output(output)
                         .with_stdout_echo(stdout_echo)
                         .with_cost_tracker_opt(cost_tracker);

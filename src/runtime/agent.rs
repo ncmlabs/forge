@@ -448,6 +448,8 @@ pub struct AgentProcess {
     /// schedule, correlate — delivers into this receiver, in publish order.
     /// Dropped on shutdown so the bus can forget the agent (#576).
     event_inbox: Option<mpsc::Receiver<EventPayload>>,
+    /// Per-agent event inbox capacity (#607), from `[system] inbox_capacity`.
+    inbox_capacity: usize,
     /// Declared filters per event name, in declaration order. A published
     /// event is dispatched once when the list holds an unfiltered entry or
     /// any filter accepts it.
@@ -700,6 +702,7 @@ impl AgentProcess {
             identity,
             bus_token: false,
             event_inbox: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             event_filters: HashMap::new(),
             timer_engine,
             timer_rx,
@@ -723,6 +726,12 @@ impl AgentProcess {
     /// site can reject before spawning.
     pub fn take_startup_error(&mut self) -> Option<RuntimeError> {
         self.startup_error.take()
+    }
+
+    /// Set the capacity of this agent's single event inbox (#607).
+    pub fn with_inbox_capacity(mut self, capacity: usize) -> Self {
+        self.inbox_capacity = capacity.max(1);
+        self
     }
 
     /// The identity this process owns from construction (#677).
@@ -1224,7 +1233,7 @@ impl AgentProcess {
             filters.entry(event_name).or_default().push(None);
         }
 
-        let capacity = crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY;
+        let capacity = self.inbox_capacity;
         let (tx, rx) = mpsc::channel(capacity);
         // A previous instance of this agent may have died without running
         // its shutdown path (warden abort, panic): forget its dead
@@ -1235,15 +1244,22 @@ impl AgentProcess {
             // the registered one only feeds subscription introspection.
             let bus_filter = name_filters.iter().flatten().next().cloned();
             if self.bus_token {
-                bus_guard.subscribe_instance_into(
+                bus_guard.subscribe_instance_into_with_capacity(
                     event_name,
                     &self.decl.name.node,
                     self.identity.instance_id,
                     bus_filter,
                     tx.clone(),
+                    capacity,
                 );
             } else {
-                bus_guard.subscribe_into(event_name, &self.decl.name.node, bus_filter, tx.clone());
+                bus_guard.subscribe_into_with_capacity(
+                    event_name,
+                    &self.decl.name.node,
+                    bus_filter,
+                    tx.clone(),
+                    capacity,
+                );
             }
         }
         // Every live sender belongs to the bus now: dropping ours lets the

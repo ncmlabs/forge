@@ -1483,7 +1483,18 @@ async fn handle_wake_webhook(
         {
             return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
         }
-        guard.publish(&event_payload);
+        let outcome = guard.publish_http(&event_payload);
+        drop(guard);
+        if outcome.not_delivered > 0 {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "inbox overflow for event '{}': {} received the event, {} did not receive it (partial delivery)",
+                    event_payload.event_name, outcome.delivered, outcome.not_delivered
+                ),
+            )
+                .into_response();
+        }
     } else if state
         .agent_lifecycle
         .as_ref()
@@ -1940,8 +1951,20 @@ async fn handle_approval_webhook(
         fields,
     };
 
-    let bus_guard = bus.read().await;
-    bus_guard.publish(&payload);
+    let outcome = {
+        let bus_guard = bus.read().await;
+        bus_guard.publish_http(&payload)
+    };
+    if outcome.not_delivered > 0 {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "inbox overflow for event '{}': {} received the event, {} did not receive it (partial delivery)",
+                payload.event_name, outcome.delivered, outcome.not_delivered
+            ),
+        )
+            .into_response();
+    }
 
     // Update the Slack message via response_url (async, non-blocking).
     if let Some(url) = response_url {

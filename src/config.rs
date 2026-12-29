@@ -44,6 +44,39 @@ pub struct ServerConfig {
 pub struct SystemConfig {
     pub max_agents: Option<usize>,
     pub max_memory_mb: Option<usize>,
+    /// Per-agent event inbox capacity (#607). Positive integer; default 64.
+    #[serde(default, deserialize_with = "deserialize_inbox_capacity")]
+    pub inbox_capacity: Option<usize>,
+}
+
+impl SystemConfig {
+    pub fn inbox_capacity_or_default(&self) -> usize {
+        self.inbox_capacity
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+            .max(1)
+    }
+}
+
+fn deserialize_inbox_capacity<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<toml::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(toml::Value::Integer(n)) => usize::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "[system] inbox_capacity must be a positive integer (got {n})"
+                ))
+            }),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "[system] inbox_capacity must be a positive integer (got {other})"
+        ))),
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -297,6 +330,15 @@ impl ForgeConfig {
         }
     }
 
+    /// Per-agent event inbox capacity from `[system] inbox_capacity`.
+    pub fn inbox_capacity(&self) -> usize {
+        self.system
+            .as_ref()
+            .map(SystemConfig::inbox_capacity_or_default)
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+            .max(1)
+    }
+
     /// Parse a ForgeConfig from a TOML string (used by embedded configs in built binaries).
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let config: ForgeConfig =
@@ -508,6 +550,7 @@ impl ForgeConfig {
                 let system = config.system.get_or_insert(SystemConfig {
                     max_agents: None,
                     max_memory_mb: None,
+                    inbox_capacity: None,
                 });
                 system.max_agents = Some(n);
             }
@@ -556,6 +599,20 @@ impl ForgeConfig {
         self.check_fallback_cycles()?;
         self.validate_budget()?;
         self.validate_costs()?;
+        self.validate_system()?;
+        Ok(())
+    }
+
+    fn validate_system(&self) -> Result<(), ConfigError> {
+        if let Some(system) = self.system.as_ref() {
+            if let Some(capacity) = system.inbox_capacity {
+                if capacity == 0 {
+                    return Err(ConfigError::InvalidInboxCapacity {
+                        value: capacity.to_string(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -706,6 +763,11 @@ pub enum ConfigError {
     /// #602: configured per-1k-token prices must be finite and non-negative.
     #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
     InvalidCost { field: String, value: String },
+    /// #607: `[system] inbox_capacity` must be a positive integer.
+    #[error(
+        "invalid [system] inbox_capacity in config: must be a positive integer (got '{value}')"
+    )]
+    InvalidInboxCapacity { value: String },
     /// #485: `[server.static]` left core with static file serving.
     #[error("`[server.static]` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)")]
     StaticRemoved,

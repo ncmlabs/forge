@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, watch, RwLock};
 use uuid::Uuid;
 
 use crate::ast::{Expr, Spanned};
 use crate::runtime::confidence::ConfidentValue;
+use crate::runtime::executor::RuntimeError;
 use crate::tracer::Tracer;
 
 // ── Types ───────────────────────────────────────────────────────────────────
@@ -42,6 +43,52 @@ pub struct Subscriber {
     pub instance_id: Option<Uuid>,
     pub filter: Option<Spanned<Expr>>,
     pub sender: mpsc::Sender<EventPayload>,
+    pub capacity: usize,
+}
+
+/// The first event that did not fit a full inbox (#607). Kept in the bus until
+/// the run ends, so a warden restart cannot clear it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverflowRecord {
+    pub event: String,
+    pub target: String,
+    pub instance: Option<Uuid>,
+    pub capacity: usize,
+    pub delivered: usize,
+    pub not_delivered: usize,
+}
+
+impl OverflowRecord {
+    pub fn to_runtime_error(&self) -> RuntimeError {
+        RuntimeError::InboxOverflow {
+            event: self.event.clone(),
+            target: self.target.clone(),
+            instance: self.instance,
+            capacity: self.capacity,
+            delivered: self.delivered,
+            not_delivered: self.not_delivered,
+        }
+    }
+}
+
+/// Counts of one publish's fan-out, used by the HTTP ingress exception (#607).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublishOutcome {
+    pub delivered: usize,
+    pub not_delivered: usize,
+}
+
+#[derive(Debug, Clone)]
+struct FullTarget {
+    target: String,
+    instance: Option<Uuid>,
+    capacity: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ForwardResult {
+    delivered: bool,
+    full: Option<FullTarget>,
 }
 
 /// Central event bus for inter-agent communication.
@@ -53,6 +100,8 @@ pub struct EventBus {
     routes: HashMap<String, Vec<String>>,
     tracer: Option<Tracer>,
     channel_capacity: usize,
+    overflow_tx: watch::Sender<Option<OverflowRecord>>,
+    overflow_rx: watch::Receiver<Option<OverflowRecord>>,
 }
 
 pub type SharedEventBus = Arc<RwLock<EventBus>>;
@@ -66,16 +115,33 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 64;
 
 impl EventBus {
     pub fn new(tracer: Option<Tracer>) -> Self {
+        Self::new_with_capacity(tracer, DEFAULT_CHANNEL_CAPACITY)
+    }
+
+    pub fn new_with_capacity(tracer: Option<Tracer>, channel_capacity: usize) -> Self {
+        let (overflow_tx, overflow_rx) = watch::channel(None);
         Self {
             subscribers: HashMap::new(),
             routes: HashMap::new(),
             tracer,
-            channel_capacity: DEFAULT_CHANNEL_CAPACITY,
+            channel_capacity: channel_capacity.max(1),
+            overflow_tx,
+            overflow_rx,
         }
     }
 
     pub fn new_shared(tracer: Option<Tracer>) -> SharedEventBus {
         Arc::new(RwLock::new(Self::new(tracer)))
+    }
+
+    pub fn new_shared_with_capacity(
+        tracer: Option<Tracer>,
+        channel_capacity: usize,
+    ) -> SharedEventBus {
+        Arc::new(RwLock::new(Self::new_with_capacity(
+            tracer,
+            channel_capacity,
+        )))
     }
 
     /// Register a subscriber for an event. Returns the receiving channel.
@@ -86,7 +152,7 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
     ) -> mpsc::Receiver<EventPayload> {
         let (tx, rx) = mpsc::channel(self.channel_capacity);
-        self.subscribe_into(event_name, agent_id, filter, tx);
+        self.subscribe_into_with_capacity(event_name, agent_id, filter, tx, self.channel_capacity);
         rx
     }
 
@@ -102,7 +168,24 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
         sender: mpsc::Sender<EventPayload>,
     ) {
-        self.push_subscriber(event_name, agent_id, None, filter, sender);
+        self.subscribe_into_with_capacity(
+            event_name,
+            agent_id,
+            filter,
+            sender,
+            self.channel_capacity,
+        );
+    }
+
+    pub fn subscribe_into_with_capacity(
+        &mut self,
+        event_name: &str,
+        agent_id: &str,
+        filter: Option<Spanned<Expr>>,
+        sender: mpsc::Sender<EventPayload>,
+        capacity: usize,
+    ) {
+        self.push_subscriber(event_name, agent_id, None, filter, sender, capacity);
     }
 
     /// Register a subscription identified by a concrete agent instance.
@@ -117,7 +200,33 @@ impl EventBus {
         filter: Option<Spanned<Expr>>,
         sender: mpsc::Sender<EventPayload>,
     ) {
-        self.push_subscriber(event_name, agent_id, Some(instance_id), filter, sender);
+        self.subscribe_instance_into_with_capacity(
+            event_name,
+            agent_id,
+            instance_id,
+            filter,
+            sender,
+            self.channel_capacity,
+        );
+    }
+
+    pub fn subscribe_instance_into_with_capacity(
+        &mut self,
+        event_name: &str,
+        agent_id: &str,
+        instance_id: Uuid,
+        filter: Option<Spanned<Expr>>,
+        sender: mpsc::Sender<EventPayload>,
+        capacity: usize,
+    ) {
+        self.push_subscriber(
+            event_name,
+            agent_id,
+            Some(instance_id),
+            filter,
+            sender,
+            capacity,
+        );
     }
 
     fn push_subscriber(
@@ -127,6 +236,7 @@ impl EventBus {
         instance_id: Option<Uuid>,
         filter: Option<Spanned<Expr>>,
         sender: mpsc::Sender<EventPayload>,
+        capacity: usize,
     ) {
         self.subscribers
             .entry(event_name.to_string())
@@ -136,7 +246,30 @@ impl EventBus {
                 instance_id,
                 filter,
                 sender,
+                capacity: capacity.max(1),
             });
+    }
+
+    fn record_overflow(&self, record: OverflowRecord) {
+        self.overflow_tx.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(record);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// The first overflow recorded on this bus, if any (#607).
+    pub fn overflow_record(&self) -> Option<OverflowRecord> {
+        self.overflow_rx.borrow().clone()
+    }
+
+    /// The terminal error for the first overflow recorded on this bus.
+    pub fn overflow_error(&self) -> Option<RuntimeError> {
+        self.overflow_record()
+            .map(|record| record.to_runtime_error())
     }
 
     /// Remove every subscription belonging to one agent instance (#576).
@@ -176,17 +309,29 @@ impl EventBus {
     /// Filter evaluation is agent-side — the bus delivers to all name-matched subscribers.
     /// Returns the number of successful deliveries.
     pub fn publish(&self, payload: &EventPayload) -> usize {
+        self.publish_inner(payload, true).delivered
+    }
+
+    /// Publish for HTTP ingress (#607): report a full inbox to the caller
+    /// instead of recording a terminal overflow that stops the server's run.
+    pub fn publish_http(&self, payload: &EventPayload) -> PublishOutcome {
+        self.publish_inner(payload, false)
+    }
+
+    fn publish_inner(&self, payload: &EventPayload, record_terminal: bool) -> PublishOutcome {
         let subs = match self.subscribers.get(&payload.event_name) {
             Some(s) => s,
             None => {
                 if let Some(ref t) = self.tracer {
                     t.event_emit(&payload.source_agent, &payload.event_name, 0);
                 }
-                return 0;
+                return PublishOutcome::default();
             }
         };
 
         let mut delivered = 0;
+        let mut not_delivered = 0;
+        let mut first_full: Option<FullTarget> = None;
         for sub in subs {
             match sub.sender.try_send(payload.clone()) {
                 Ok(()) => {
@@ -196,6 +341,14 @@ impl EventBus {
                     delivered += 1;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    not_delivered += 1;
+                    if first_full.is_none() {
+                        first_full = Some(FullTarget {
+                            target: sub.agent_id.clone(),
+                            instance: sub.instance_id,
+                            capacity: sub.capacity,
+                        });
+                    }
                     if let Some(ref t) = self.tracer {
                         t.event_delivery_failed(&payload.event_name, &sub.agent_id, "channel full");
                     }
@@ -215,21 +368,63 @@ impl EventBus {
         // Apply routing rules: forward to downstream agents
         if let Some(targets) = self.routes.get(&payload.source_agent) {
             for target in targets {
-                delivered += if self.forward(payload, target) { 1 } else { 0 };
+                let result = self.forward_inner(payload, target);
+                if result.delivered {
+                    delivered += 1;
+                } else if let Some(full) = result.full {
+                    not_delivered += 1;
+                    if first_full.is_none() {
+                        first_full = Some(full);
+                    }
+                }
+            }
+        }
+
+        if record_terminal {
+            if let Some(full) = first_full {
+                self.record_overflow(OverflowRecord {
+                    event: payload.event_name.clone(),
+                    target: full.target,
+                    instance: full.instance,
+                    capacity: full.capacity,
+                    delivered,
+                    not_delivered,
+                });
             }
         }
 
         if let Some(ref t) = self.tracer {
             t.event_emit(&payload.source_agent, &payload.event_name, delivered);
         }
-        delivered
+        PublishOutcome {
+            delivered,
+            not_delivered,
+        }
     }
 
     /// Forward an event to a specific agent by ID through a matching event subscription.
     /// Returns true if the agent subscribed to this event and the event was delivered.
     pub fn forward(&self, payload: &EventPayload, target_agent: &str) -> bool {
+        let result = self.forward_inner(payload, target_agent);
+        if let Some(full) = result.full.clone() {
+            self.record_overflow(OverflowRecord {
+                event: payload.event_name.clone(),
+                target: full.target,
+                instance: full.instance,
+                capacity: full.capacity,
+                delivered: 0,
+                not_delivered: 1,
+            });
+        }
+        result.delivered
+    }
+
+    fn forward_inner(&self, payload: &EventPayload, target_agent: &str) -> ForwardResult {
         let Some(subs) = self.subscribers.get(&payload.event_name) else {
-            return false;
+            return ForwardResult {
+                delivered: false,
+                full: None,
+            };
         };
 
         for sub in subs {
@@ -239,9 +434,12 @@ impl EventBus {
                         if let Some(ref t) = self.tracer {
                             t.event_delivered(&payload.event_name, target_agent);
                         }
-                        return true;
+                        return ForwardResult {
+                            delivered: true,
+                            full: None,
+                        };
                     }
-                    Err(_) => {
+                    Err(mpsc::error::TrySendError::Full(_)) => {
                         if let Some(ref t) = self.tracer {
                             t.event_delivery_failed(
                                 &payload.event_name,
@@ -249,12 +447,35 @@ impl EventBus {
                                 "forward failed",
                             );
                         }
-                        return false;
+                        return ForwardResult {
+                            delivered: false,
+                            full: Some(FullTarget {
+                                target: sub.agent_id.clone(),
+                                instance: sub.instance_id,
+                                capacity: sub.capacity,
+                            }),
+                        };
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        if let Some(ref t) = self.tracer {
+                            t.event_delivery_failed(
+                                &payload.event_name,
+                                target_agent,
+                                "forward failed",
+                            );
+                        }
+                        return ForwardResult {
+                            delivered: false,
+                            full: None,
+                        };
                     }
                 }
             }
         }
-        false
+        ForwardResult {
+            delivered: false,
+            full: None,
+        }
     }
 
     /// Number of subscribers for a given event name.
@@ -384,6 +605,7 @@ mod tests {
                 instance_id: None,
                 filter: None,
                 sender: tx,
+                capacity: 2,
             });
 
         // Fill channel

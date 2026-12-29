@@ -195,6 +195,7 @@ async fn system_enforces_max_agents_limit() {
     let config = SystemConfig {
         max_agents: Some(1),
         max_memory_mb: None,
+        inbox_capacity: None,
     };
 
     let runtime =

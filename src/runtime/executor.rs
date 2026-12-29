@@ -72,6 +72,19 @@ pub enum RuntimeError {
     )]
     BudgetExceeded { spent: f32, budget: f32 },
 
+    #[error(
+        "inbox overflow (InboxOverflow): event '{event}' could not be delivered to agent '{target}'{}: inbox capacity {capacity} exceeded; partial delivery: {delivered} received the event, {not_delivered} did not receive the event",
+        instance.as_ref().map(|id| format!(" (instance {id})")).unwrap_or_default()
+    )]
+    InboxOverflow {
+        event: String,
+        target: String,
+        instance: Option<uuid::Uuid>,
+        capacity: usize,
+        delivered: usize,
+        not_delivered: usize,
+    },
+
     #[error("storage error for key '{key}': {message}")]
     Storage { key: String, message: String },
 
@@ -769,6 +782,18 @@ impl TaskExecutor {
         self.event_bus.as_ref()
     }
 
+    fn inbox_capacity(&self) -> usize {
+        self.config
+            .as_ref()
+            .map(|config| config.inbox_capacity())
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+    }
+
+    async fn bus_overflow_error(&self) -> Option<RuntimeError> {
+        let bus = self.event_bus.as_ref()?;
+        bus.try_read().ok().and_then(|bus| bus.overflow_error())
+    }
+
     /// Attach a standalone knowledge store for endpoint/webhook context.
     /// Allows `recall` and `learn` to work outside agent handlers.
     pub fn with_knowledge_store(
@@ -1449,6 +1474,11 @@ impl TaskExecutor {
                     result = &mut body => break result,
                     _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
                 }
+                if let Some(e) = self.bus_overflow_error().await {
+                    drop(body);
+                    self.stop_run(&owner, &registry).await;
+                    return Err(e);
+                }
                 // Never wait for the registry lock here: the body is not polled
                 // while this runs, and a body queued on that lock is the only
                 // future that can release the guard it waits for. The lock is
@@ -1486,6 +1516,10 @@ impl TaskExecutor {
                 // until nothing is running and nothing finished is unconsumed.
                 let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
+                    if let Some(e) = self.bus_overflow_error().await {
+                        self.stop_run(&owner, &registry).await;
+                        return Err(e);
+                    }
                     if let Some(e) = Self::drain_detached(&registry).await {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
@@ -1531,6 +1565,11 @@ impl TaskExecutor {
                     }
                     tokio::time::sleep(DETACHED_POLL_INTERVAL).await;
                 }
+            }
+
+            if let Some(e) = self.bus_overflow_error().await {
+                self.stop_run(&owner, &registry).await;
+                return Err(e);
             }
 
             return match body_result {
@@ -2233,7 +2272,8 @@ impl TaskExecutor {
                         self.storage.clone(),
                         self.instance_registry.clone(),
                         None,
-                    );
+                    )
+                    .with_inbox_capacity(self.inbox_capacity());
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
                     // removes it on drop (#639).
@@ -3329,7 +3369,8 @@ impl TaskExecutor {
                                 .with_stdout_echo(self.stdout_echo)
                                 .with_cost_tracker_opt(self.cost_tracker.clone())
                                 .with_instance_registry_opt(self.instance_registry.clone())
-                                .with_run_owner_opt(self.run_owner().cloned());
+                                .with_run_owner_opt(self.run_owner().cloned())
+                                .with_inbox_capacity(self.inbox_capacity());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -4211,7 +4252,10 @@ impl TaskExecutor {
                 // ── Composition ───────────────────────────────────────────────
                 Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
                     Ok(val) => Ok(val),
-                    Err(e @ RuntimeError::BudgetExceeded { .. }) => Err(e),
+                    Err(
+                        e @ (RuntimeError::BudgetExceeded { .. }
+                        | RuntimeError::InboxOverflow { .. }),
+                    ) => Err(e),
                     Err(_) => self.eval_expr(fallback, env).await,
                 },
 

@@ -105,6 +105,9 @@ pub struct WardedRuntime {
     /// Run owner of the enclosing system (#640); `None` — a standalone warden
     /// keeps its existing behaviour.
     run_owner: Option<RunOwner>,
+    /// Event inbox capacity handed to every agent this warden spawns,
+    /// including restarts (#607).
+    inbox_capacity: usize,
 }
 
 impl WardedRuntime {
@@ -181,6 +184,7 @@ impl WardedRuntime {
             start_gate: None,
             terminal_circuit_breaker: false,
             run_owner: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
         }
     }
 
@@ -254,6 +258,7 @@ impl WardedRuntime {
             start_gate: None,
             terminal_circuit_breaker: false,
             run_owner: None,
+            inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
         }
     }
 
@@ -310,6 +315,11 @@ impl WardedRuntime {
     /// drops, for a caller that attaches the owner later (#655).
     pub fn set_run_owner(&mut self, owner: RunOwner) {
         self.run_owner = Some(owner);
+    }
+
+    /// Hand the configured event inbox capacity to every spawned agent (#607).
+    pub fn set_inbox_capacity(&mut self, capacity: usize) {
+        self.inbox_capacity = capacity.max(1);
     }
 
     /// Hand the system start gate to every agent spawned from here (#545).
@@ -576,6 +586,7 @@ impl WardedRuntime {
             Some(self.instance_registry.clone()),
             None,
         )
+        .with_inbox_capacity(self.inbox_capacity)
         .with_warden_signal(self.signal_tx.clone());
 
         // Write into the starting run's record (#550), including warden restarts.
@@ -778,8 +789,25 @@ impl WardedRuntime {
     /// The main monitoring loop.
     /// Watches for agent crashes (JoinHandle completion) and stuck signals.
     /// Returns when all agents have exited normally or escalation is triggered.
+    async fn overflow_error(&self) -> Option<RuntimeError> {
+        self.event_bus
+            .try_read()
+            .ok()
+            .and_then(|bus| bus.overflow_error())
+    }
+
+    async fn stop_for_overflow(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        self.stop_agents_terminal(&names, "inbox-overflow").await;
+        self.update_shared_snapshot().await;
+        Err(error)
+    }
+
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
         loop {
+            if let Some(err) = self.overflow_error().await {
+                return self.stop_for_overflow(err).await;
+            }
             // If no agents left, we're done
             if self.agents.is_empty() {
                 break;
@@ -799,6 +827,9 @@ impl WardedRuntime {
                         return Ok(());
                     }
                     let Some(signal) = signal else { break };
+                    if let Some(err) = self.overflow_error().await {
+                        return self.stop_for_overflow(err).await;
+                    }
                     // Origin gate (#679): a signal an instance sent about
                     // itself acts only while that instance is still the one
                     // under its name. A nested wrapper is dropped rather than
@@ -868,6 +899,9 @@ impl WardedRuntime {
                 // Poll for completed agent tasks
                 result = poll_agents(&mut self.agents) => {
                     let (name, instance_id, result) = result;
+                    if let Some(err) = self.overflow_error().await {
+                        return self.stop_for_overflow(err).await;
+                    }
                     match result {
                         Ok(Ok(())) => {
                             // Normal exit — agent finished cleanly
@@ -875,6 +909,12 @@ impl WardedRuntime {
                         }
                         Ok(Err(runtime_err)) => {
                             self.forget_finished_instance(&instance_id).await;
+                            if matches!(&runtime_err, RuntimeError::InboxOverflow { .. }) {
+                                let names: Vec<String> = self.agents.keys().cloned().collect();
+                                self.stop_agents_terminal(&names, "inbox-overflow").await;
+                                self.update_shared_snapshot().await;
+                                return Err(runtime_err);
+                            }
                             if matches!(
                                 &runtime_err,
                                 RuntimeError::Storage { .. }
@@ -966,6 +1006,9 @@ impl WardedRuntime {
             self.update_shared_snapshot().await;
         }
 
+        if let Some(err) = self.overflow_error().await {
+            return Err(err);
+        }
         Ok(())
     }
 

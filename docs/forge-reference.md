@@ -1316,6 +1316,21 @@ unobserved: its budget error is recorded and later paid calls are refused, but
 nothing is stopped (#632). A `FORGE_CONFIG` path that does not exist is ignored
 (#625).
 
+#### System Settings
+
+`[system] inbox_capacity` sets the capacity of every agent's ordered event
+inbox. It is a positive integer, defaults to `64`, and applies to `forge run`,
+`forge serve`, `forge agent`, `forge send`, generated programs, warden
+restarts and rehydrated agents.
+
+```toml
+[system]
+inbox_capacity = 64
+```
+
+`0`, a negative number or a non-integer is a configuration error naming
+`inbox_capacity`.
+
 ### Environment Variable Overrides
 
 Environment variables override configuration file settings:
@@ -1656,7 +1671,25 @@ subscribe <EventName> where <expr>
 
 ### Delivery Order and Shutdown
 
-An agent has one ordered inbox: every event it subscribes to arrives through a single queue, in the order it was published. An agent subscribed to `One`, `Two` and `Three`, whose emitter publishes them in that order, handles them in that order — event names never race each other. Declaring the same event twice handles one published event once, if any of its `where` filters accepts it. The order is guaranteed for events from one publisher: the `emit` statements of a single handler run in the order written. Events published concurrently by different agents may interleave differently between runs. An agent's inbox holds 64 events; an event published to a full inbox is dropped and traced as `event_delivery_failed` with `event_name` naming the dropped event and reason `channel full`.
+An agent has one ordered inbox: every event it subscribes to arrives through a single queue, in the order it was published. An agent subscribed to `One`, `Two` and `Three`, whose emitter publishes them in that order, handles them in that order — event names never race each other. Declaring the same event twice handles one published event once, if any of its `where` filters accepts it. The order is guaranteed for events from one publisher: the `emit` statements of a single handler run in the order written. Events published concurrently by different agents may interleave differently between runs.
+
+An agent's inbox holds `[system] inbox_capacity` events (default `64`). An
+event that does not fit a full inbox is a terminal `InboxOverflow` error naming
+the event, target agent, instance and capacity: the emitter never blocks, the
+deliveries other subscribers already accepted are kept, and the error message
+reports how many subscribers received the event and how many did not. `forge
+run` stops the agents and exits `1`, with tracing on or off; the first overflow
+is kept in the bus, warden policy does not run for it and a warden restart does
+not clear it. A closed inbox — a retired listener — is not an overflow: that
+delivery is skipped and traced as `event_delivery_failed` with reason
+`subscriber disconnected`. Full-inbox delivery is also traced as
+`event_delivery_failed` with `event_name` naming the event and reason `channel
+full`.
+
+Events arriving over HTTP are the exception: a webhook or approval request
+whose event hits a full inbox answers `503` naming the event and stating the
+partial delivery, the server keeps running, and nothing is recorded as a
+terminal overflow.
 
 `retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and a system whose agents have all retired exits.
 
@@ -2524,8 +2557,10 @@ Limits:
   declaring, emitting, or correlating on either is `E166` (warden events do
   not wake suspended instances), and a handler parameter that is not a schema
   field, has the wrong type or repeats a field is `E167`.
-- **Best effort.** Each agent's inbox holds 64 events; a publish to a full
-  inbox drops the event and traces `event_delivery_failed`. Delivery is not
+- **Best effort at the transport.** Each agent's inbox holds
+  `[system] inbox_capacity` events (default `64`). A publish to a full inbox
+  is not dropped: the first overflow is terminal (`InboxOverflow`), warden
+  policy does not run for it and a restart does not clear it. Delivery is not
   durable.
 - **No ordering promise with `on start`.** No order is guaranteed between a
   replacement's `on start` and `WardenRestarted`, so a handler that
@@ -3284,8 +3319,8 @@ ready_specialists = find all specialist where lifecycle == ready
 
 Inside an agent handler, `spawn` starts a detached child and the parent
 continues; the system waits for detached children before it exits. A detached
-child's terminal budget or retry-limit error fails the run, while ordinary
-child errors are discarded and storage errors are traced only.
+child's terminal budget, retry-limit or inbox-overflow error fails the run,
+while ordinary child errors are discarded and storage errors are traced only.
 
 `retire` shuts down an agent instance and can export knowledge:
 

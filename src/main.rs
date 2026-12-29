@@ -2991,7 +2991,10 @@ async fn serve_program(
     // Inject the executor's tracer so agent-originated emits reach SSE (#325):
     // without this, EventBus::publish has no tracer and the agent-handler emit
     // path never produces event_emit/event_delivered frames.
-    let event_bus = forge::runtime::event_bus::EventBus::new_shared(executor.tracer().cloned());
+    let event_bus = forge::runtime::event_bus::EventBus::new_shared_with_capacity(
+        executor.tracer().cloned(),
+        config.inbox_capacity(),
+    );
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry = Arc::new(
         tokio::sync::RwLock::new(forge::runtime::instance_registry::InstanceRegistry::new()),
     );
@@ -3277,6 +3280,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
 
     let config =
         forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let inbox_capacity = config.inbox_capacity();
     let storage = if agent_decl.memory_persistent {
         Some(open_forge_storage(&config)?)
     } else {
@@ -3296,6 +3300,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         None,
         None,
     )
+    .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
 
     // Print banner
@@ -3599,6 +3604,7 @@ async fn send_to_agent(
 
     let config =
         forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let inbox_capacity = config.inbox_capacity();
     // Always open storage in CLI mode — even non-persistent agents need
     // memory to survive across forge-send invocations
     let storage = Some(open_forge_storage(&config)?);
@@ -3621,6 +3627,7 @@ async fn send_to_agent(
         Some(instance_registry),
         None,
     )
+    .with_inbox_capacity(inbox_capacity)
     // `forge send --json` must not let a handler `say` reach stdout; the lines
     // go into the envelope's `data.output` instead (#475).
     .with_stdout_echo(!out.json)

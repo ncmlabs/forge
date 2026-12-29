@@ -1,0 +1,399 @@
+// Issue #607 — an event that does not fit an inbox is a terminal error.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use forge::runtime::event_bus::{EventBus, EventPayload};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "forge-inbox-overflow-{}-{}-{n}",
+            std::process::id(),
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn file(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const MOCK_CONFIG: &str = r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+"#;
+
+fn config_with_capacity(capacity: &str) -> String {
+    format!(
+        r#"{MOCK_CONFIG}
+[system]
+inbox_capacity = {capacity}
+"#
+    )
+}
+
+fn forge(config: &Path, args: &[&str], trace: bool) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.args(args)
+        .env("FORGE_CONFIG", config)
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_MOCK")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_TRACE");
+    if trace {
+        cmd.env("FORGE_TRACE", "1");
+    }
+    cmd.output().expect("failed to execute forge")
+}
+
+fn self_publisher_source(emits: usize, retire: bool) -> String {
+    let mut source =
+        String::from("event Item\n  n: Number\n\nagent keeper\n  subscribe Item\n  on start\n");
+    for n in 1..=emits {
+        source.push_str(&format!("    emit Item(n: {n})\n"));
+    }
+    if retire {
+        source.push_str("    retire\n");
+    }
+    source.push_str(&format!(
+        "  on Item(n: Number)\n    say \"{{n}}\"\n    if n == {emits}\n      retire\n\n\
+         system one\n  use\n    keeper: keeper\n"
+    ));
+    source
+}
+
+fn source_with_warden(emits: usize) -> String {
+    let mut source = self_publisher_source(emits, false);
+    source.push_str("\nwarden boss\n  manages [keeper]\n  on crash: restart, self\n");
+    source
+}
+
+fn json(output: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {stdout}"))
+}
+
+fn assert_exit(output: &Output, expected: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "exit code mismatch; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn self_publisher_at_capacity_delivers_every_event_once_in_order() {
+    let dir = TempDir::new("capacity-64");
+    let config = dir.file("forge.config.toml", MOCK_CONFIG);
+    let program = dir.file("program.forge", &self_publisher_source(64, false));
+
+    let output = forge(
+        &config,
+        &["run", "--json", program.to_str().unwrap()],
+        false,
+    );
+    assert_exit(&output, 0);
+    let doc = json(&output);
+    let expected: Vec<serde_json::Value> = (1..=64)
+        .map(|n| serde_json::Value::String(n.to_string()))
+        .collect();
+    assert_eq!(doc["data"]["output"], serde_json::Value::Array(expected));
+    assert!(doc["error"].is_null());
+}
+
+#[test]
+fn self_publisher_over_capacity_fails_in_text_and_json_with_tracing_off() {
+    let dir = TempDir::new("overflow-65");
+    let config = dir.file("forge.config.toml", MOCK_CONFIG);
+    let program = dir.file("program.forge", &self_publisher_source(65, false));
+
+    let text = forge(&config, &["run", program.to_str().unwrap()], false);
+    assert_exit(&text, 1);
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert!(stderr.contains("InboxOverflow"), "{stderr}");
+    assert!(stderr.contains("Item"), "{stderr}");
+    assert!(stderr.contains("keeper"), "{stderr}");
+
+    let json_out = forge(
+        &config,
+        &["run", "--json", program.to_str().unwrap()],
+        false,
+    );
+    assert_exit(&json_out, 1);
+    let doc = json(&json_out);
+    assert_eq!(doc["status"], "error");
+    assert_eq!(doc["error"]["type"], "runtime");
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("InboxOverflow"), "{message}");
+    assert!(message.contains("Item"), "{message}");
+    assert!(message.contains("keeper"), "{message}");
+}
+
+#[test]
+fn configured_capacity_two_passes_two_and_fails_three_and_zero_is_refused() {
+    let dir = TempDir::new("capacity-2");
+    let config = dir.file("forge.config.toml", &config_with_capacity("2"));
+    let two = dir.file("two.forge", &self_publisher_source(2, false));
+    let three = dir.file("three.forge", &self_publisher_source(3, false));
+
+    let ok = forge(&config, &["run", "--json", two.to_str().unwrap()], false);
+    assert_exit(&ok, 0);
+    assert_eq!(json(&ok)["data"]["output"], serde_json::json!(["1", "2"]));
+
+    let failed = forge(&config, &["run", three.to_str().unwrap()], false);
+    assert_exit(&failed, 1);
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("InboxOverflow"));
+
+    let zero_config = dir.file("zero.config.toml", &config_with_capacity("0"));
+    let refused = forge(&zero_config, &["run", two.to_str().unwrap()], false);
+    assert_exit(&refused, 1);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("inbox_capacity"), "{stderr}");
+}
+
+#[tokio::test]
+async fn publish_with_full_and_healthy_subscribers_reports_partial_delivery() {
+    let mut bus = EventBus::new(None);
+    let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
+    let (healthy_tx, mut healthy_rx) = tokio::sync::mpsc::channel(4);
+    bus.subscribe_into_with_capacity("Item", "full", None, full_tx, 1);
+    bus.subscribe_into_with_capacity("Item", "healthy", None, healthy_tx, 4);
+
+    let payload = EventPayload {
+        event_name: "Item".to_string(),
+        args: Vec::new(),
+        source_agent: "emitter".to_string(),
+        fields: std::collections::HashMap::new(),
+    };
+
+    assert_eq!(bus.publish(&payload), 2);
+    assert_eq!(healthy_rx.recv().await.unwrap().event_name, "Item");
+    assert!(
+        bus.overflow_record().is_none(),
+        "capacity 1 is not full yet"
+    );
+
+    assert_eq!(bus.publish(&payload), 1);
+    let record = bus.overflow_record().expect("full subscriber overflowed");
+    assert_eq!(record.event, "Item");
+    assert_eq!(record.target, "full");
+    assert_eq!(record.capacity, 1);
+    assert_eq!(record.delivered, 1);
+    assert_eq!(record.not_delivered, 1);
+    let message = bus.overflow_error().unwrap().to_string();
+    assert!(message.contains("InboxOverflow"), "{message}");
+    assert!(message.contains("1 received the event"), "{message}");
+    assert!(message.contains("1 did not receive the event"), "{message}");
+    assert_eq!(healthy_rx.try_recv().unwrap().event_name, "Item");
+    assert!(healthy_rx.try_recv().is_err());
+}
+
+#[test]
+fn no_subscriber_and_retired_listener_are_not_overflows() {
+    let dir = TempDir::new("not-overflow");
+    let config = dir.file("forge.config.toml", MOCK_CONFIG);
+    let no_subscriber = dir.file(
+        "no-subscriber.forge",
+        r#"event Ghost
+  n: Number
+
+agent keeper
+  on start
+    emit Ghost(n: 1)
+    retire
+
+system one
+  use
+    keeper: keeper
+"#,
+    );
+    let output = forge(&config, &["run", no_subscriber.to_str().unwrap()], false);
+    assert_exit(&output, 0);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("InboxOverflow"));
+
+    let retired = dir.file(
+        "retired.forge",
+        r#"event Go
+  n: Number
+
+event Gone
+  n: Number
+
+event Late
+  n: Number
+
+agent listener
+  subscribe Go
+  on Go(n: Number)
+    emit Gone(n: 1)
+    retire
+
+agent emitter
+  subscribe Gone
+  on start
+    emit Go(n: 1)
+  on Gone(n: Number)
+    emit Late(n: 1)
+    retire
+
+system one
+  use
+    listener: listener
+    emitter: emitter
+"#,
+    );
+    let output = forge(&config, &["run", retired.to_str().unwrap()], false);
+    assert_exit(&output, 0);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("InboxOverflow"));
+
+    let mut bus = EventBus::new(None);
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    drop(rx);
+    bus.subscribe_into("Ping", "retired", None, tx);
+    let payload = EventPayload {
+        event_name: "Ping".to_string(),
+        args: Vec::new(),
+        source_agent: "src".to_string(),
+        fields: std::collections::HashMap::new(),
+    };
+    assert_eq!(bus.publish(&payload), 0);
+    assert!(bus.overflow_record().is_none());
+}
+
+#[test]
+fn overflow_then_all_agents_retire_still_fails_repeatedly() {
+    let dir = TempDir::new("retire-race");
+    let config = dir.file("forge.config.toml", MOCK_CONFIG);
+    let program = dir.file("program.forge", &self_publisher_source(65, true));
+    for iteration in 0..25 {
+        let output = forge(
+            &config,
+            &["run", "--json", program.to_str().unwrap()],
+            false,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "iteration {iteration}: stderr {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc = json(&output);
+        assert_eq!(doc["status"], "error", "iteration {iteration}");
+        assert!(
+            doc["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("InboxOverflow"),
+            "iteration {iteration}: {doc}"
+        );
+    }
+}
+
+#[test]
+fn overflow_under_warden_restart_does_not_restart_and_exits_one() {
+    let dir = TempDir::new("warden-overflow");
+    let config = dir.file("forge.config.toml", MOCK_CONFIG);
+    let program = dir.file("program.forge", &source_with_warden(65));
+    let output = forge(&config, &["run", program.to_str().unwrap()], true);
+    assert_exit(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("InboxOverflow"), "{stderr}");
+    assert!(
+        !stderr.contains("WardenRestarted"),
+        "overflow must not trigger a warden restart: {stderr}"
+    );
+    assert!(
+        !stderr.contains("\"event\":\"ward_action\""),
+        "warden policy must not run for overflow: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn http_overflow_returns_503_and_server_still_answers_next_request() {
+    use std::sync::Arc;
+
+    use forge::llm::registry::ProviderRegistry;
+    use forge::runtime::executor::TaskExecutor;
+    use forge::runtime::http_server::ForgeServer;
+
+    let program = forge::parser::parse(
+        r#"#! boundary: server
+
+endpoint ping() -> Text
+  give "pong"
+"#,
+    )
+    .expect("parse");
+    let providers = Arc::new(
+        ProviderRegistry::from_config(forge::config::ForgeConfig::default_mock_config()).unwrap(),
+    );
+    let executor = TaskExecutor::new(program, providers, None);
+    let bus = EventBus::new_shared(None);
+    let (tx, _keep_rx) = tokio::sync::mpsc::channel(1);
+    {
+        let mut guard = bus.write().await;
+        guard.subscribe_into_with_capacity("ApprovalResponse", "slow", None, tx, 1);
+        let payload = EventPayload {
+            event_name: "ApprovalResponse".to_string(),
+            args: Vec::new(),
+            source_agent: "prefill".to_string(),
+            fields: std::collections::HashMap::new(),
+        };
+        assert_eq!(guard.publish(&payload), 1);
+    }
+    let server = ForgeServer::new(executor, None).with_event_bus(bus.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, server.build_router()).await;
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/webhook/approval"))
+        .header("content-type", "application/json")
+        .body(r#"{"request_id":"req-1","approved":true,"comment":"ok"}"#)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(resp.status().as_u16(), 503);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("ApprovalResponse"), "{body}");
+    assert!(body.contains("partial delivery"), "{body}");
+    assert!(
+        bus.read().await.overflow_record().is_none(),
+        "HTTP ingress must not record a terminal overflow"
+    );
+
+    let next = reqwest::get(format!("{base}/ping"))
+        .await
+        .expect("next request");
+    assert_eq!(next.status().as_u16(), 200);
+    assert_eq!(next.text().await.unwrap(), "pong");
+}

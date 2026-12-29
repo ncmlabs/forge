@@ -77,6 +77,7 @@ pub struct SystemRuntime {
     unsupervised_blueprints: Vec<String>, // aliases not covered by any warden
     unsupervised_agents: HashMap<String, UnsupervisedAgent>,
     max_agents: Option<usize>,
+    inbox_capacity: usize,
     tracer: Option<Tracer>,
     clock: Option<SharedClock>,
     budget_query: Option<BudgetQuery>,
@@ -189,9 +190,15 @@ impl SystemRuntime {
         // Parse wiring expressions into alias chains
         let wiring = Self::parse_wiring(&system_decl.wiring)?;
 
+        let inbox_capacity = config
+            .map(SystemConfig::inbox_capacity_or_default)
+            .unwrap_or(crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY)
+            .max(1);
+
         // Create shared infrastructure
-        let event_bus: SharedEventBus =
-            Arc::new(tokio::sync::RwLock::new(EventBus::new(tracer.clone())));
+        let event_bus: SharedEventBus = Arc::new(tokio::sync::RwLock::new(
+            EventBus::new_with_capacity(tracer.clone(), inbox_capacity),
+        ));
         let registry = InstanceRegistry::new();
         let instance_registry: SharedInstanceRegistry =
             Arc::new(tokio::sync::RwLock::new(registry));
@@ -219,7 +226,7 @@ impl SystemRuntime {
                     }
                 }
 
-                let warded = WardedRuntime::with_shared_infrastructure(
+                let mut warded = WardedRuntime::with_shared_infrastructure(
                     warden_decl,
                     program,
                     providers.clone(),
@@ -228,6 +235,7 @@ impl SystemRuntime {
                     instance_registry.clone(),
                     skill_executor.clone(),
                 );
+                warded.set_inbox_capacity(inbox_capacity);
                 warded_runtimes.push(warded);
             }
         }
@@ -254,6 +262,7 @@ impl SystemRuntime {
             unsupervised_blueprints,
             unsupervised_agents: HashMap::new(),
             max_agents,
+            inbox_capacity,
             tracer,
             clock: None,
             budget_query: None,
@@ -277,6 +286,7 @@ impl SystemRuntime {
             self.storage.clone(),
             self.max_agents,
         )
+        .with_inbox_capacity(self.inbox_capacity)
         .with_run_owner(self.run_owner.clone());
         if let Some(tracker) = self
             .run_record
@@ -553,7 +563,8 @@ impl SystemRuntime {
             self.storage.clone(),
             Some(self.instance_registry.clone()),
             None,
-        );
+        )
+        .with_inbox_capacity(self.inbox_capacity);
         if let Some(claim) = live_claim {
             process = process.with_live_claim(claim);
         }
@@ -714,6 +725,17 @@ impl SystemRuntime {
         // Monitor until all agents have exited
         let mut cleanup_deadline: Option<tokio::time::Instant> = None;
         loop {
+            let overflow = self
+                .event_bus
+                .try_read()
+                .ok()
+                .and_then(|bus| bus.overflow_error());
+            if let Some(e) = overflow {
+                lifecycle.terminate();
+                self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                    .await;
+                return Err(e);
+            }
             // Check unsupervised agents
             let mut finished = Vec::new();
             for (alias, agent) in &self.unsupervised_agents {
@@ -733,7 +755,8 @@ impl SystemRuntime {
                         Ok(Err(e)) => match e {
                             e @ (RuntimeError::Storage { .. }
                             | RuntimeError::DuplicateAgentState { .. }
-                            | RuntimeError::BudgetExceeded { .. }) => {
+                            | RuntimeError::BudgetExceeded { .. }
+                            | RuntimeError::InboxOverflow { .. }) => {
                                 lifecycle.terminate();
                                 self.stop_system_work(&mut warded_handles, &mut wake_handle)
                                     .await;
@@ -856,6 +879,17 @@ impl SystemRuntime {
         }
 
         self.drain_wake_service(&mut wake_handle).await;
+        let overflow = self
+            .event_bus
+            .try_read()
+            .ok()
+            .and_then(|bus| bus.overflow_error());
+        if let Some(e) = overflow {
+            lifecycle.terminate();
+            self.stop_system_work(&mut warded_handles, &mut wake_handle)
+                .await;
+            return Err(e);
+        }
 
         eprintln!("system '{}': all agents exited", self.name);
         Ok(())
