@@ -543,12 +543,7 @@ impl Index {
             }
             Stmt::Forward(src, dst) => {
                 self.expr_with(src, ctx);
-                // A bare destination is a target name, not a value read.
-                let dst_check_names = ctx.check_names && !matches!(&dst.node, Expr::Ident(_));
-                ctx.scoped(|dst_ctx| {
-                    dst_ctx.check_names = dst_check_names;
-                    self.expr_with(dst, dst_ctx);
-                });
+                self.expr_with(dst, ctx);
             }
             Stmt::Learn(source, category) => {
                 self.learn(source, ctx);
@@ -1969,6 +1964,18 @@ fn main
         }
     }
 
+    #[test]
+    fn resolution_forward_target_is_a_name_read() {
+        let accepted =
+            "agent a\n  on start\n    x = \"a\"\n    target = \"sink\"\n    forward x to target\n";
+        assert!(diags(accepted).is_empty(), "{:?}", diags(accepted));
+
+        let reported = "agent a\n  on start\n    x = \"a\"\n    forward x to sink\n";
+        let ds = diags(reported);
+        assert_eq!(codes(reported), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("`sink`"), "{ds:?}");
+    }
+
     // ── E161/E162 — impossible and case-mismatched patterns ─────
 
     const CLASSIFY_TASK: &str = "task t\n  needs pick: Text\n  gives Text\n  do\n";
@@ -2177,7 +2184,10 @@ fn main
                 "memory update index",
                 "agent a\n  memory\n    f: Text\n  on start\n    memory.f[\"{!y}\"] = \"x\"\n",
             ),
-            ("forward", "fn main\n  forward \"{!y}\" to out\n"),
+            (
+                "forward",
+                "fn main\n  out = \"x\"\n  forward \"{!y}\" to out\n",
+            ),
             ("learn", "fn main\n  learn \"{!y}\"\n"),
             ("learn category", "fn main\n  learn \"fact\" category: \"{!y}\"\n"),
             (
