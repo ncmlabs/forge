@@ -514,9 +514,9 @@ The compiler builds a directed acyclic graph (DAG) of stage dependencies and com
 - All stages in the same wave execute concurrently as independent tokio tasks
 
 Every multi-stage wave carries a publish gate that closes when the wave ends by
-success, error, early return or cancellation: a publish that has already begun
-is delivered once, and a late `emit` or `forward` in a stage fails without
-delivering an event (#741).
+success, error, early return or cancellation: once a flow call has returned, a
+stage of it that is still running executes no further statement and publishes
+nothing, and a publish that has already begun is delivered once (#741).
 
 ### Dependency Declaration
 

@@ -422,8 +422,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with its signal number; stdout and stderr are read concurrently with a bounded
   post-exit drain (#763).
 - A flow stage that outlives its wave (for example, held in a synchronous call
-  past the drain limit) now publishes nothing after the flow returns: its emit
-  fails without recording an overflow or delivering an event (#741).
+  past the drain limit) now executes no further statement and publishes
+  nothing after the flow returns; a publish already begun is delivered once (#741).
 - Records and skill arguments render in field-name order instead of random
   `HashMap` order (#764): templates, `say`, prompts, persisted JSON and skill
   prompts (positional `_0`..`_10` numerically); type errors print values with

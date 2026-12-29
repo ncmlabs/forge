@@ -203,9 +203,9 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Closes a flow wave's publishing (#741): a stage executor carries the gates
-/// of every wave that encloses it. The lock orders a publish that has begun
-/// with the close, so a close waits for it and nothing publishes after.
+/// Closes a flow wave's publishing (#741): the gates live in the stage task's
+/// `ACTIVE_PUBLISH_GATES` scope. The lock orders a publish that has begun with
+/// the close, so a close waits for it and nothing publishes after.
 struct PublishGate {
     closed: Mutex<bool>,
 }
@@ -247,6 +247,19 @@ tokio::task_local! {
     /// covers work a stage starts inline in its own task; a detached agent
     /// runs in a new task and inherits neither the gates nor this scope.
     static ACTIVE_PUBLISH_GATES: Vec<Arc<PublishGate>>;
+}
+
+/// Refuses if any gate of the current stage scope has closed (#741). Each
+/// guard is dropped at once: the caller only checks and publishes nothing.
+fn check_publish_gates() -> Result<(), RuntimeError> {
+    ACTIVE_PUBLISH_GATES
+        .try_with(|gates| {
+            for gate in gates {
+                drop(gate.lock_open()?);
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
 }
 
 /// Removes the worktree of a spawn that never handed it to a child process
@@ -1064,6 +1077,7 @@ impl TaskExecutor {
         arg_vals: Vec<ConfidentValue>,
         fields: HashMap<String, ConfidentValue>,
     ) -> Result<(), RuntimeError> {
+        check_publish_gates()?;
         let latch_overflow = |err: &RuntimeError| {
             if matches!(err, RuntimeError::InboxOverflow { .. }) {
                 let _ = self.emit_overflow.set(err.clone());
@@ -2021,6 +2035,7 @@ impl TaskExecutor {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RuntimeError>> + Send + 'a>>
     {
         Box::pin(async move {
+            check_publish_gates()?;
             match &stmt.node {
                 Stmt::Bind(name, expr) => {
                     let val = self.eval_expr(expr, env).await?;
@@ -2329,12 +2344,15 @@ impl TaskExecutor {
                 }
                 Stmt::Escalate(target) => {
                     if let Some(ref ctx_arc) = self.agent_context {
-                        ctx_arc
-                            .lock()
-                            .unwrap()
-                            .event_sink
-                            .escalations
-                            .push(target.node.clone());
+                        self.with_open_publish_gates(|| {
+                            ctx_arc
+                                .lock()
+                                .unwrap()
+                                .event_sink
+                                .escalations
+                                .push(target.node.clone());
+                            Ok(())
+                        })?;
                     } else {
                         return Err(RuntimeError::Unsupported("escalate outside agent".into()));
                     }
@@ -5773,26 +5791,25 @@ fn main
         let close_guard = PublishGateGuard(gate.clone());
         let (begun_tx, begun_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
+        let (order_tx, order_rx) = mpsc::channel();
         let publisher_gate = gate.clone();
+        let publisher_order = order_tx.clone();
         let publisher = std::thread::spawn(move || {
-            let _open = publisher_gate.lock_open().expect("gate starts open");
+            let open = publisher_gate.lock_open().expect("gate starts open");
             begun_tx.send(()).expect("signal publish begun");
             release_rx.recv().expect("test releases publish");
+            publisher_order
+                .send("published")
+                .expect("note publish before the guard drops");
+            drop(open);
             1usize
         });
         begun_rx.recv().expect("publish must begin");
 
-        let (closed_tx, closed_rx) = mpsc::channel();
         let closer = std::thread::spawn(move || {
             drop(close_guard);
-            let _ = closed_tx.send(());
+            order_tx.send("closed").expect("note close after the drop");
         });
-        assert!(
-            closed_rx
-                .recv_timeout(std::time::Duration::from_millis(100))
-                .is_err(),
-            "closing the gate returned while a publish was in progress"
-        );
 
         release_tx.send(()).expect("release publish");
         assert_eq!(
@@ -5800,10 +5817,13 @@ fn main
             1,
             "the in-progress publish is delivered once"
         );
-        closed_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("the close must finish after the publish");
         closer.join().expect("closer thread");
+        let order: Vec<&str> = order_rx.try_iter().collect();
+        assert_eq!(
+            order,
+            vec!["published", "closed"],
+            "the close must wait for the in-progress publish"
+        );
         assert!(gate.lock_open().is_err(), "the gate must be closed");
     }
 

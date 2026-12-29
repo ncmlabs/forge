@@ -5,19 +5,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use forge::ast::TopLevel;
+use forge::ast::{ScheduleMode, TopLevel};
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::agent::AgentProcess;
+use forge::runtime::agent_lifecycle::AgentLifecycle;
 use forge::runtime::confidence::{ConfidentValue, Value};
+use forge::runtime::correlation_driver::{CorrelationDriver, CorrelationRegistration};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::http_server::ForgeServer;
 use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::storage::ForgeStorage;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::task_owner::RunOwner;
+use forge::runtime::warded::AgentBlueprint;
 use forge::tracer::Tracer;
 use tokio::sync::mpsc;
 
@@ -203,6 +208,112 @@ agent host
 system detach
   use
     h: host
+"#;
+
+const LATE_SAY_FLOW: &str = r#"#! boundary: server
+
+use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = reason "held probe"
+    say "late say"
+    give result
+
+endpoint probe() -> Text
+  result = try twostage() or "fallback"
+  give result
+"#;
+
+const LATE_ESCALATE_FLOW: &str = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = reason "held probe"
+    escalate to human
+    give result
+
+agent host
+  on start
+    result = try twostage() or "fallback"
+    say result
+"#;
+
+const TRY_LATE_SAY_FLOW: &str = r#"#! boundary: server
+
+use
+  llm.reason
+
+event Item
+  n: Number
+
+flow inner
+  gives Text
+
+  stage one
+    emit Item(n: 1)
+    give "inner"
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = reason "held probe"
+    x = try inner() or "late"
+    say x
+    give result
+
+endpoint probe() -> Text
+  result = try twostage() or "fallback"
+  give result
+"#;
+
+const CORRELATED_LATE_ARGUMENT_EMIT: &str = r#"#! boundary: server
+
+use
+  llm.reason
+
+event Item
+  n: Text
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    emit Item(n: reason "held probe")
+    give "late"
+
+agent target
+  subscribe Item
+  on start
+    say "target started"
+    retire
+
+endpoint probe() -> Text
+  result = try twostage() or "fallback"
+  give result
 "#;
 
 fn response(name: &str, content: &str) -> CompletionResponse {
@@ -931,5 +1042,247 @@ async fn normal_flow_stages_emit_unchanged() {
     assert!(rx.try_recv().is_err());
     assert_eq!(item_emits(&tracer), 2);
     assert!(!owner.is_stopped(), "the server's owner must stay open");
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_say_after_the_held_call_is_not_traced() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(LATE_SAY_FLOW).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held"]);
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_event_bus(bus.clone())
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+    let (base, server_handle) = start_server(executor, bus.clone()).await;
+
+    let client = reqwest::Client::new();
+    let request = tokio::spawn(async move {
+        client
+            .get(format!("{base}/probe"))
+            .send()
+            .await
+            .expect("request")
+    });
+    wait_started(&mut started, &["fail", "held"]).await;
+    gates.release("fail");
+
+    let response = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("the endpoint must answer")
+        .expect("request task");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.text().await.unwrap(), "fallback");
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    assert!(
+        !said(&tracer, "late say"),
+        "a statement after the held call in a released stage ran"
+    );
+    assert!(
+        !tracer.captured_log().iter().any(|(name, _)| name == "say"),
+        "a released stage said something"
+    );
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_escalate_in_an_agent_flow_is_not_recorded() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(LATE_ESCALATE_FLOW).expect("parse");
+    let host_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) if agent.name.node == "host" => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("host agent declaration");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held"]);
+    let owner = RunOwner::new();
+    let agent = AgentProcess::new(
+        host_decl,
+        None,
+        providers,
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    )
+    .with_run_owner(owner.clone());
+    let context = agent.context().clone();
+    let dispatch = tokio::spawn(async move { agent.dispatch("start", HashMap::new()).await });
+
+    wait_started(&mut started, &["fail", "held"]).await;
+    gates.release("fail");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), dispatch)
+        .await
+        .expect("the handler must return")
+        .expect("dispatch task");
+    outcome.expect("handler dispatch");
+    assert!(
+        said(&tracer, "fallback"),
+        "the handler must catch the refusal"
+    );
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    assert!(
+        context.lock().unwrap().event_sink.escalations.is_empty(),
+        "a released stage recorded an escalation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn try_after_the_held_call_cannot_catch_the_refusal_and_say() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(TRY_LATE_SAY_FLOW).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held"]);
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_event_bus(bus.clone())
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+    let (base, server_handle) = start_server(executor, bus.clone()).await;
+
+    let client = reqwest::Client::new();
+    let request = tokio::spawn(async move {
+        client
+            .get(format!("{base}/probe"))
+            .send()
+            .await
+            .expect("request")
+    });
+    wait_started(&mut started, &["fail", "held"]).await;
+    gates.release("fail");
+
+    let response = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("the endpoint must answer")
+        .expect("request task");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.text().await.unwrap(), "fallback");
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    assert!(
+        !said(&tracer, "late"),
+        "the statement after a caught refusal said its fallback"
+    );
+    assert!(
+        !tracer.captured_log().iter().any(|(name, _)| name == "say"),
+        "a released stage said something"
+    );
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn correlated_emit_with_a_held_argument_starts_no_agent_and_publishes_nothing() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(CORRELATED_LATE_ARGUMENT_EMIT).expect("parse");
+    let target_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) if agent.name.node == "target" => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("target agent declaration");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held"]);
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let (tx, mut rx) = mpsc::channel(8);
+    bus.write()
+        .await
+        .subscribe_into("Item", "outside", None, tx);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Arc::new(ForgeStorage::open(&dir.path().join("late_emit.redb")).expect("storage"));
+    storage
+        .upsert_correlation("target", "n", "stage answer", "target")
+        .expect("seed correlation row");
+    let owner = RunOwner::new();
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(HashMap::from([(
+                "target".to_string(),
+                AgentBlueprint {
+                    decl: target_decl,
+                    states: None,
+                    program: program.clone(),
+                    registry: providers.clone(),
+                    tracer: Some(tracer.clone()),
+                    skill_executor: None,
+                },
+            )])),
+            registry.clone(),
+            bus.clone(),
+            Some(storage.clone()),
+            None,
+        )
+        .with_run_owner(owner.clone()),
+    );
+    let driver = CorrelationDriver::new(
+        storage,
+        vec![CorrelationRegistration {
+            agent_alias: "target".into(),
+            event_type: "Item".into(),
+            field_name: "n".into(),
+            mode: ScheduleMode::Wake,
+            emit: None,
+        }],
+    );
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_event_bus(bus.clone())
+        .with_run_owner(owner.clone())
+        .with_correlation(driver, lifecycle)
+        .with_stdout_echo(false);
+    let (base, server_handle) = start_server(executor, bus.clone()).await;
+
+    let client = reqwest::Client::new();
+    let request = tokio::spawn(async move {
+        client
+            .get(format!("{base}/probe"))
+            .send()
+            .await
+            .expect("request")
+    });
+    wait_started(&mut started, &["fail", "held"]).await;
+    gates.release("fail");
+
+    let response = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("the endpoint must answer")
+        .expect("request task");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.text().await.unwrap(), "fallback");
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    assert!(rx.try_recv().is_err(), "a released emit published an event");
+    assert_eq!(item_emits(&tracer), 0);
+    assert!(
+        !tracer
+            .captured_log()
+            .iter()
+            .any(|(name, value)| name == "correlation_hit"
+                || (name == "AgentStarted" && value["agent"] == "target")),
+        "a released emit woke a correlated agent"
+    );
+    assert!(!said(&tracer, "target started"), "the correlated agent ran");
+    assert_eq!(
+        registry.read().await.len(),
+        0,
+        "the correlated agent was registered"
+    );
     server_handle.abort();
 }
