@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Sessions count against the run budget (#617). With a zero or used-up
+  `max_cost_usd` no session starts or resumes; a saved session stays as it is
+  for a later run. A session's reported cost is charged once, as it is
+  reported, also when the session fails, and appears in the run summary under
+  the agent that started it. When the budget is used up, the run's sessions are
+  cancelled, and a session that finishes at the limit fails without a result.
 - `[system] inbox_capacity` in `forge.config.toml` (#607): a positive integer
   up to the runtime channel limit (default `64`) sizing every agent's ordered
   event inbox across `forge run`, `forge serve`, `forge agent`, `forge send`,

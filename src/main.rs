@@ -2308,8 +2308,11 @@ async fn run_program(
             out.done(&env);
         }
     };
-    let session_mgr =
-        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
+        Some(tracer.clone()),
+        Some(cost_tracker.clone()),
+    )
+    .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program,
@@ -2502,8 +2505,11 @@ async fn run_manifest(
             out.done(&env);
         }
     };
-    let session_mgr =
-        forge::runtime::executor::resume_default_sessions_if_present(Some(tracer.clone())).await;
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
+        Some(tracer.clone()),
+        Some(cost_tracker.clone()),
+    )
+    .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,

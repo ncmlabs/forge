@@ -17,9 +17,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
+use crate::llm::cost_tracker::{BudgetError, CostTracker};
 use crate::runtime::agent::AgentSignal;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventPayload, SharedEventBus};
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::verification::{ContradictionSeverity, VerificationResult};
 use crate::tracer::{AgentIdentity, Tracer};
 
@@ -27,6 +29,69 @@ pub type SessionId = String;
 pub type ListenerId = String;
 pub type SharedSessionManager = Arc<SessionManager>;
 pub type SessionListener = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum SessionRunError {
+    #[error("{0}")]
+    Budget(#[from] BudgetError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for SessionRunError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// The run-bound resources a session charges and reports through (#617).
+/// Stored on the session entry, never on `SessionState` or the manager, so
+/// executors that share a manager charge their own runs.
+#[derive(Clone, Default)]
+pub struct SessionRunContext {
+    pub owner: Option<AgentIdentity>,
+    pub tracker: Option<CostTracker>,
+    pub tracer: Option<Tracer>,
+    pub run_owner: Option<RunOwner>,
+}
+
+impl SessionRunContext {
+    pub fn new(
+        owner: Option<AgentIdentity>,
+        tracker: Option<CostTracker>,
+        tracer: Option<Tracer>,
+        run_owner: Option<RunOwner>,
+    ) -> Self {
+        Self {
+            owner,
+            tracker,
+            tracer,
+            run_owner,
+        }
+    }
+
+    pub fn with_owner(owner: Option<AgentIdentity>) -> Self {
+        Self {
+            owner,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_tracker(tracker: Option<CostTracker>) -> Self {
+        Self {
+            tracker,
+            ..Self::default()
+        }
+    }
+
+    fn cost_tracer(&self) -> Option<Tracer> {
+        let tracer = self.tracer.clone()?;
+        Some(match &self.owner {
+            Some(owner) => tracer.scoped(owner.clone()),
+            None => tracer,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SessionStatus {
@@ -271,10 +336,17 @@ struct SessionEntry {
     state: SessionState,
     local_listeners: Vec<SessionListener>,
     live: Option<LiveSession>,
-    /// The agent instance this invocation runs on behalf of (#679); its warden
-    /// signals carry that instance as origin. `None` — no scoped tracer — keeps
-    /// the historical behaviour of naming the adapter.
-    owner: Option<AgentIdentity>,
+    /// Run-bound resources this session charges and reports through (#617,
+    /// #679): owner identity, cost tracker, caller tracer and run owner.
+    context: SessionRunContext,
+    /// The run-budget error this session hit, if any (#617). Remembered on the
+    /// entry (not `SessionState`) so completion and cancellation agree.
+    budget_error: Option<BudgetError>,
+}
+
+enum SessionCostUpdate {
+    Delta(f32),
+    FinalTotal(f64),
 }
 
 struct SessionManagerInner {
@@ -436,7 +508,9 @@ impl SessionManager {
     }
 
     pub async fn spawn(&self, config: SessionConfig) -> Result<SessionId, String> {
-        self.spawn_with_listeners(config, Vec::new(), None).await
+        self.spawn_with_listeners(config, Vec::new(), SessionRunContext::default())
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn run_to_completion(
@@ -444,32 +518,59 @@ impl SessionManager {
         config: SessionConfig,
         local_listeners: Vec<SessionListener>,
     ) -> Result<SessionState, String> {
-        self.run_to_completion_owned(config, local_listeners, None)
+        self.run_to_completion_owned(config, local_listeners, SessionRunContext::default())
             .await
+            .map_err(|e| e.to_string())
     }
 
-    /// Run a session on behalf of `owner` — the agent instance whose scoped
-    /// tracer evaluated the `session` expression (#679). The session's warden
-    /// signals then name that agent and instance instead of the adapter, so a
-    /// session that finishes after its owner was replaced acts on nothing.
+    /// Admission: attach the caller's tracer and refuse when the shared run
+    /// budget is exhausted, before any worktree, storage or driver start
+    /// (#617). A session's price is unknown, so a zero limit refuses every
+    /// session. No caller tracer means no attach — never the manager's tracer.
+    pub fn admit(context: &SessionRunContext) -> Result<(), SessionRunError> {
+        let Some(ref tracker) = context.tracker else {
+            return Ok(());
+        };
+        if let Some(ref tracer) = context.tracer {
+            tracker.attach_tracer(tracer.clone());
+        }
+        tracker.check_exhausted().map_err(SessionRunError::Budget)
+    }
+
+    /// Run a session on behalf of the caller's run context: the owner identity
+    /// names the warden origin (#679), and the tracker, tracer and run owner
+    /// charge and cancel this run's work (#617). Neither lives on the manager,
+    /// so executors sharing it charge their own runs.
     pub async fn run_to_completion_owned(
         &self,
         config: SessionConfig,
         local_listeners: Vec<SessionListener>,
-        owner: Option<AgentIdentity>,
-    ) -> Result<SessionState, String> {
+        context: SessionRunContext,
+    ) -> Result<SessionState, SessionRunError> {
         let id = self
-            .spawn_with_listeners(config, local_listeners, owner)
+            .spawn_with_listeners(config, local_listeners, context)
             .await?;
-        self.wait(&id).await
+        let state = self.wait(&id).await?;
+        let budget_error = self
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id)
+            .and_then(|entry| entry.budget_error.clone());
+        match budget_error {
+            Some(error) => Err(SessionRunError::Budget(error)),
+            None => Ok(state),
+        }
     }
 
     async fn spawn_with_listeners(
         &self,
         config: SessionConfig,
         local_listeners: Vec<SessionListener>,
-        owner: Option<AgentIdentity>,
-    ) -> Result<SessionId, String> {
+        context: SessionRunContext,
+    ) -> Result<SessionId, SessionRunError> {
+        Self::admit(&context)?;
         let session_id = Uuid::new_v4().to_string();
         let state = SessionState::new(session_id.clone(), config.clone());
         let driver = {
@@ -495,7 +596,8 @@ impl SessionManager {
                     state: state.clone(),
                     local_listeners,
                     live: None,
-                    owner,
+                    context,
+                    budget_error: None,
                 },
             );
             driver
@@ -519,7 +621,7 @@ impl SessionManager {
             }
             Err(err) => {
                 self.mark_failed(&session_id, err.clone()).await;
-                Err(err)
+                Err(SessionRunError::Other(err))
             }
         }
     }
@@ -650,6 +752,14 @@ impl SessionManager {
     }
 
     pub async fn resume_all(&self) -> Vec<SessionId> {
+        self.resume_all_with_context(SessionRunContext::default())
+            .await
+    }
+
+    /// Resume stored sessions under the run's context (#617). A refused
+    /// session leaves its saved file byte for byte unchanged, never calls the
+    /// driver and never marks the session failed.
+    pub async fn resume_all_with_context(&self, context: SessionRunContext) -> Vec<SessionId> {
         let mut resumed = Vec::new();
         let Ok(entries) = fs::read_dir(&self.base_dir) else {
             return resumed;
@@ -669,8 +779,18 @@ impl SessionManager {
             };
             let session_id = state.id.clone();
 
-            self.insert_persisted_state(state.clone());
+            self.insert_persisted_state(state.clone(), context.clone());
             if state.status.is_terminal() {
+                continue;
+            }
+
+            if let Err(err) = Self::admit(&context) {
+                let err = err.to_string();
+                self.trace_resume_failed(&session_id, &err);
+                self.dispatch_event(SessionEvent::ResumeFailed {
+                    session_id: session_id.clone(),
+                    error: err,
+                });
                 continue;
             }
 
@@ -732,17 +852,17 @@ impl SessionManager {
         resumed
     }
 
-    fn insert_persisted_state(&self, state: SessionState) {
-        self.inner
-            .lock()
-            .unwrap()
+    fn insert_persisted_state(&self, state: SessionState, context: SessionRunContext) {
+        let mut inner = self.inner.lock().unwrap();
+        inner
             .sessions
             .entry(state.id.clone())
             .or_insert(SessionEntry {
                 state,
                 local_listeners: Vec::new(),
                 live: None,
-                owner: None,
+                context,
+                budget_error: None,
             });
     }
 
@@ -760,7 +880,7 @@ impl SessionManager {
             controller,
         } = handle;
 
-        let snapshot = {
+        let (snapshot, tracker, tracker_watch) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
@@ -776,7 +896,9 @@ impl SessionManager {
                 controller,
                 notify: notify.clone(),
             });
-            entry.state.clone()
+            let tracker = entry.context.tracker.clone();
+            let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
+            (entry.state.clone(), tracker, tracker_watch)
         };
 
         self.persist_state(&snapshot)?;
@@ -789,48 +911,48 @@ impl SessionManager {
         let manager = self.clone();
         let session_id_for_events = session_id.clone();
         tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                match event {
-                    SessionDriverEvent::Progress {
-                        payload,
-                        cost_delta_usd,
-                    } => {
+            let mut budget_watch = tracker_watch;
+            loop {
+                let next = if let Some(ref mut rx) = budget_watch {
+                    tokio::select! {
+                        biased;
+                        reached = async { rx.wait_for(|v| *v).await.is_ok() } => {
+                            if reached {
+                                if let Some(error) = tracker.as_ref().map(|t| t.budget_error()) {
+                                    manager
+                                        .handle_run_budget_exceeded(&session_id_for_events, error)
+                                        .await;
+                                }
+                            }
+                            None
+                        }
+                        event = events.recv() => Some(event),
+                    }
+                } else {
+                    Some(events.recv().await)
+                };
+
+                match next {
+                    None => {
+                        // The watch fired: keep reading events until the stream
+                        // ends, so a late cost is still charged (#617).
+                        budget_watch = None;
+                    }
+                    Some(None) => break,
+                    Some(Some(event)) => {
                         manager
-                            .handle_progress(&session_id_for_events, payload, cost_delta_usd)
-                            .await
-                    }
-                    SessionDriverEvent::Cost { delta_usd } => {
-                        manager
-                            .handle_cost_delta(&session_id_for_events, delta_usd)
-                            .await
-                    }
-                    SessionDriverEvent::Completing => {
-                        manager
-                            .transition_status(&session_id_for_events, SessionStatus::Completing);
-                    }
-                    SessionDriverEvent::Completed { result } => {
-                        manager.mark_completed(&session_id_for_events, result).await;
-                        return;
-                    }
-                    SessionDriverEvent::Failed { error } => {
-                        manager.mark_failed(&session_id_for_events, error).await;
-                        return;
-                    }
-                    SessionDriverEvent::Cancelled => {
-                        manager.mark_cancelled(&session_id_for_events).await;
-                        return;
+                            .handle_driver_event(&session_id_for_events, event)
+                            .await;
                     }
                 }
             }
 
             if let Some(status) = manager.status(&session_id_for_events) {
                 if !status.is_terminal() {
-                    manager
-                        .mark_failed(
-                            &session_id_for_events,
-                            "session driver event stream closed".to_string(),
-                        )
-                        .await;
+                    let error = manager
+                        .remembered_budget_error_string(&session_id_for_events)
+                        .unwrap_or_else(|| "session driver event stream closed".to_string());
+                    manager.mark_failed(&session_id_for_events, error).await;
                 }
             }
         });
@@ -871,13 +993,162 @@ impl SessionManager {
         }
     }
 
+    async fn handle_driver_event(&self, session_id: &str, event: SessionDriverEvent) {
+        match event {
+            SessionDriverEvent::Progress {
+                payload,
+                cost_delta_usd,
+            } => {
+                self.handle_progress(session_id, payload, cost_delta_usd)
+                    .await;
+            }
+            SessionDriverEvent::Cost { delta_usd } => {
+                self.handle_cost_delta(session_id, delta_usd).await;
+            }
+            SessionDriverEvent::Completing => {
+                self.transition_status(session_id, SessionStatus::Completing);
+            }
+            SessionDriverEvent::Completed { result } => {
+                self.mark_completed(session_id, result).await;
+            }
+            SessionDriverEvent::Failed { error } => {
+                self.mark_failed(session_id, error).await;
+            }
+            SessionDriverEvent::Cancelled => {
+                self.mark_cancelled(session_id).await;
+            }
+        }
+    }
+
+    /// Remember the run-budget error on the entry and persist a still-live
+    /// session's state. Returns the entry's run owner the first time it is
+    /// remembered for a live session, so the caller cancels exactly once.
+    fn remember_budget_error(
+        &self,
+        session_id: &str,
+        error: BudgetError,
+    ) -> Option<Option<RunOwner>> {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get_mut(session_id)?;
+        if entry.state.status.is_terminal() || entry.budget_error.is_some() {
+            return None;
+        }
+        entry.budget_error = Some(error.clone());
+        entry.state.budget_exceeded = true;
+        entry.state.error = Some(error.to_string());
+        entry.state.updated_at = Utc::now();
+        Some(entry.context.run_owner.clone())
+    }
+
+    fn remembered_budget_error_string(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .and_then(|entry| entry.budget_error.as_ref())
+            .map(|error| error.to_string())
+    }
+
+    async fn handle_run_budget_exceeded(&self, session_id: &str, error: BudgetError) {
+        let Some(run_owner) = self.remember_budget_error(session_id, error) else {
+            return;
+        };
+        if let Some(state) = self.session_state(session_id) {
+            let _ = self.persist_state(&state);
+        }
+        self.spawn_cancel(session_id.to_string(), run_owner);
+        // Let the cancellation task request the driver cancel before more
+        // driver events are processed (#617).
+        tokio::task::yield_now().await;
+    }
+
+    fn spawn_cancel(&self, session_id: SessionId, run_owner: Option<RunOwner>) {
+        if let Some(owner) = run_owner {
+            let manager = self.clone();
+            let sid = session_id.clone();
+            if owner
+                .spawn_cleanup(async move { manager.cancel_impl(sid).await })
+                .is_some()
+            {
+                return;
+            }
+        }
+        let manager = self.clone();
+        tokio::spawn(async move { manager.cancel_impl(session_id).await });
+    }
+
+    /// The one cost helper: raise the session's cost by `increase`, emit
+    /// `session_cost` first (positive finite increases only), then charge the
+    /// same increase once through `CostTracker::record_usage(0, 0, raw)` and
+    /// return the tracker's budget error, if any (#617).
+    fn charge_session_cost(
+        &self,
+        session_id: &str,
+        update: SessionCostUpdate,
+    ) -> Option<(SessionState, Option<BudgetError>)> {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get_mut(session_id)?;
+        let current = entry.state.cost_usd;
+
+        let (increase, tracker_raw, new_cost) = match update {
+            SessionCostUpdate::Delta(raw) => {
+                if raw.is_finite() && raw > 0.0 {
+                    let new_cost = current + raw;
+                    if new_cost.is_finite() {
+                        (Some(raw), Some(raw), Some(new_cost))
+                    } else {
+                        (None, Some(raw), None)
+                    }
+                } else {
+                    (None, Some(raw), None)
+                }
+            }
+            SessionCostUpdate::FinalTotal(raw) => {
+                let final_f32 = raw as f32;
+                if !raw.is_finite() || raw < 0.0 || !final_f32.is_finite() {
+                    (None, Some(final_f32), None)
+                } else if final_f32 > current {
+                    let increase = final_f32 - current;
+                    if increase.is_finite() && increase > 0.0 {
+                        (Some(increase), Some(increase), Some(final_f32))
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
+                }
+            }
+        };
+
+        if let Some(increase) = increase {
+            if let Some(tracer) = entry.context.cost_tracer() {
+                tracer.session_cost(session_id, increase);
+            }
+        }
+
+        let mut budget_error = None;
+        if let (Some(raw), Some(tracker)) = (tracker_raw, entry.context.tracker.as_ref()) {
+            if tracker.record_usage(0, 0, raw).is_err() {
+                budget_error = Some(tracker.budget_error());
+            }
+        }
+
+        if let Some(new_cost) = new_cost {
+            entry.state.cost_usd = new_cost;
+            entry.state.updated_at = Utc::now();
+        }
+
+        Some((entry.state.clone(), budget_error))
+    }
+
     async fn handle_progress(
         &self,
         session_id: &str,
         payload: ConfidentValue,
         cost_delta_usd: f32,
     ) {
-        let maybe_snapshot = {
+        {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -886,17 +1157,22 @@ impl SessionManager {
                 entry.state.status = SessionStatus::Running;
             }
             entry.state.updated_at = Utc::now();
-            entry.state.cost_usd += cost_delta_usd.max(0.0);
             entry.state.latest_progress = Some(payload.clone());
+            let recorded_delta = if cost_delta_usd.is_finite() {
+                cost_delta_usd
+            } else {
+                0.0
+            };
             entry.state.progress_events.push(SessionProgress {
                 ts: Utc::now(),
                 payload: payload.clone(),
-                cost_delta_usd,
+                cost_delta_usd: recorded_delta,
             });
-            Some(entry.state.clone())
-        };
+        }
 
-        let Some(snapshot) = maybe_snapshot else {
+        let Some((snapshot, budget_error)) =
+            self.charge_session_cost(session_id, SessionCostUpdate::Delta(cost_delta_usd))
+        else {
             return;
         };
 
@@ -917,29 +1193,39 @@ impl SessionManager {
             total_cost_usd: snapshot.cost_usd,
         });
         self.trace_budget_updated(session_id, snapshot.cost_usd);
+        if let Some(error) = budget_error {
+            self.handle_run_budget_exceeded(session_id, error).await;
+            return;
+        }
         self.enforce_budget_if_needed(session_id).await;
     }
 
     async fn handle_cost_delta(&self, session_id: &str, delta_usd: f32) {
-        let maybe_snapshot = {
+        {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
             entry.state.updated_at = Utc::now();
-            entry.state.cost_usd += delta_usd.max(0.0);
-            Some(entry.state.clone())
+        }
+
+        let Some((snapshot, budget_error)) =
+            self.charge_session_cost(session_id, SessionCostUpdate::Delta(delta_usd))
+        else {
+            return;
         };
 
-        if let Some(snapshot) = maybe_snapshot {
-            let _ = self.persist_state(&snapshot);
-            self.dispatch_event(SessionEvent::BudgetUpdated {
-                session_id: session_id.to_string(),
-                total_cost_usd: snapshot.cost_usd,
-            });
-            self.trace_budget_updated(session_id, snapshot.cost_usd);
-            self.enforce_budget_if_needed(session_id).await;
+        let _ = self.persist_state(&snapshot);
+        self.dispatch_event(SessionEvent::BudgetUpdated {
+            session_id: session_id.to_string(),
+            total_cost_usd: snapshot.cost_usd,
+        });
+        self.trace_budget_updated(session_id, snapshot.cost_usd);
+        if let Some(error) = budget_error {
+            self.handle_run_budget_exceeded(session_id, error).await;
+            return;
         }
+        self.enforce_budget_if_needed(session_id).await;
     }
 
     async fn enforce_budget_if_needed(&self, session_id: &str) {
@@ -996,7 +1282,26 @@ impl SessionManager {
 
     async fn mark_completed(&self, session_id: &str, result: ConfidentValue) {
         self.transition_status(session_id, SessionStatus::Completing);
-        let result = self.inject_cost(result, session_id);
+        let (result, charge_budget_error) = self.inject_cost(result, session_id);
+        if let Some(error) = charge_budget_error {
+            let _ = self.remember_budget_error(session_id, error);
+        }
+
+        let (terminal, remembered_error) = {
+            let inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get(session_id) else {
+                return;
+            };
+            (entry.state.status.is_terminal(), entry.budget_error.clone())
+        };
+        if terminal {
+            return;
+        }
+        if let Some(error) = remembered_error {
+            self.mark_failed(session_id, error.to_string()).await;
+            return;
+        }
+
         let result = self.run_verification(result, session_id).await;
 
         // Extract verification result for contradiction handling (issue #205).
@@ -1021,19 +1326,36 @@ impl SessionManager {
             }
         });
 
-        let (snapshot, notify, owner) = {
+        let mut budget_error = None;
+        let done = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
-            entry.state.status = SessionStatus::Done;
-            entry.state.output = Some(result.clone());
-            entry.state.contradiction_summary = contradiction_summary.clone();
-            entry.state.updated_at = Utc::now();
-            let notify = entry.live.as_ref().map(|live| live.notify.clone());
-            let owner = entry.owner.clone();
-            entry.live = None;
-            (entry.state.clone(), notify, owner)
+            // Terminal is final: a cancel or failure during verification wins.
+            if entry.state.status.is_terminal() {
+                return;
+            }
+            if let Some(error) = entry.budget_error.clone() {
+                budget_error = Some(error);
+                None
+            } else {
+                entry.state.status = SessionStatus::Done;
+                entry.state.output = Some(result.clone());
+                entry.state.contradiction_summary = contradiction_summary.clone();
+                entry.state.updated_at = Utc::now();
+                let notify = entry.live.as_ref().map(|live| live.notify.clone());
+                let owner = entry.context.owner.clone();
+                entry.live = None;
+                Some((entry.state.clone(), notify, owner))
+            }
+        };
+
+        let Some((snapshot, notify, owner)) = done else {
+            if let Some(error) = budget_error {
+                self.mark_failed(session_id, error.to_string()).await;
+            }
+            return;
         };
 
         let _ = self.persist_state(&snapshot);
@@ -1099,6 +1421,14 @@ impl SessionManager {
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
+            if entry.state.status.is_terminal() {
+                return;
+            }
+            let error = entry
+                .budget_error
+                .as_ref()
+                .map(|error| error.to_string())
+                .unwrap_or(error);
             entry.state.status = SessionStatus::Failed;
             entry.state.error = Some(error.clone());
             entry.state.updated_at = Utc::now();
@@ -1108,6 +1438,10 @@ impl SessionManager {
         };
 
         let _ = self.persist_state(&snapshot);
+        let error = snapshot
+            .error
+            .clone()
+            .unwrap_or_else(|| "session failed".to_string());
         self.trace_failed(session_id, &error);
         self.dispatch_event(SessionEvent::Failed {
             session_id: session_id.to_string(),
@@ -1123,43 +1457,46 @@ impl SessionManager {
     }
 
     async fn mark_cancelled(&self, session_id: &str) {
-        let (snapshot, notify, changed) = {
+        let (snapshot, notify) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
-            let changed = entry.state.status != SessionStatus::Cancelled;
+            if entry.state.status.is_terminal() {
+                return;
+            }
             entry.state.status = SessionStatus::Cancelled;
             entry.state.updated_at = Utc::now();
             let notify = entry.live.as_ref().map(|live| live.notify.clone());
             entry.live = None;
-            (entry.state.clone(), notify, changed)
+            (entry.state.clone(), notify)
         };
 
         let _ = self.persist_state(&snapshot);
-        if changed {
-            self.trace_cancelled(session_id);
-            self.dispatch_event(SessionEvent::Cancelled {
-                session_id: session_id.to_string(),
-            });
-            self.dispatch_event(SessionEvent::StateChanged {
-                session_id: session_id.to_string(),
-                status: SessionStatus::Cancelled,
-            });
-        }
+        self.trace_cancelled(session_id);
+        self.dispatch_event(SessionEvent::Cancelled {
+            session_id: session_id.to_string(),
+        });
+        self.dispatch_event(SessionEvent::StateChanged {
+            session_id: session_id.to_string(),
+            status: SessionStatus::Cancelled,
+        });
         if let Some(notify) = notify {
             notify.notify_waiters();
         }
     }
 
-    fn inject_cost(&self, result: ConfidentValue, session_id: &str) -> ConfidentValue {
+    fn inject_cost(
+        &self,
+        result: ConfidentValue,
+        session_id: &str,
+    ) -> (ConfidentValue, Option<BudgetError>) {
         match result.value {
             Value::Record(mut fields) => {
                 // The adapter's parse_final() writes total_cost_usd into
                 // fields["cost_usd"] via result_mapping. Take that as the
-                // authoritative final total when it exceeds the session
-                // accumulator — adapters like Claude CLI (stream-json) only
-                // report cost at completion, so streaming deltas stay at 0.
+                // authoritative final total; compare as f32 and charge only
+                // the excess so no f64 ghost remainder is charged (#617).
                 let adapter_cost = fields
                     .get("cost_usd")
                     .and_then(|cv| match &cv.value {
@@ -1168,53 +1505,53 @@ impl SessionManager {
                     })
                     .unwrap_or(0.0);
 
-                let snapshot = {
-                    let mut inner = self.inner.lock().unwrap();
-                    if let Some(entry) = inner.sessions.get_mut(session_id) {
-                        let resolved = adapter_cost.max(entry.state.cost_usd as f64);
-                        if (resolved - entry.state.cost_usd as f64).abs() > f64::EPSILON {
-                            entry.state.cost_usd = resolved as f32;
-                            entry.state.updated_at = Utc::now();
-                        }
-                        Some(entry.state.clone())
-                    } else {
-                        None
-                    }
+                let Some((snapshot, budget_error)) = self
+                    .charge_session_cost(session_id, SessionCostUpdate::FinalTotal(adapter_cost))
+                else {
+                    return (
+                        ConfidentValue {
+                            value: Value::Record(fields),
+                            confidence: result.confidence,
+                            source: result.source,
+                        },
+                        None,
+                    );
                 };
 
-                let resolved_cost = snapshot
-                    .as_ref()
-                    .map(|s| s.cost_usd as f64)
-                    .unwrap_or(adapter_cost);
+                let resolved_cost = snapshot.cost_usd as f64;
 
-                if let Some(ref snap) = snapshot {
-                    let _ = self.persist_state(snap);
-                    self.dispatch_event(SessionEvent::BudgetUpdated {
-                        session_id: session_id.to_string(),
-                        total_cost_usd: snap.cost_usd,
-                    });
-                    self.trace_budget_updated(session_id, snap.cost_usd);
-                }
+                let _ = self.persist_state(&snapshot);
+                self.dispatch_event(SessionEvent::BudgetUpdated {
+                    session_id: session_id.to_string(),
+                    total_cost_usd: snapshot.cost_usd,
+                });
+                self.trace_budget_updated(session_id, snapshot.cost_usd);
 
                 if fields.contains_key("cost_usd") {
                     fields.insert(
                         "cost_usd".to_string(),
                         ConfidentValue::deterministic(Value::Number(resolved_cost)),
                     );
-                    ConfidentValue::from_agent_result(fields)
+                    (ConfidentValue::from_agent_result(fields), budget_error)
                 } else {
-                    ConfidentValue {
-                        value: Value::Record(fields),
-                        confidence: result.confidence,
-                        source: result.source,
-                    }
+                    (
+                        ConfidentValue {
+                            value: Value::Record(fields),
+                            confidence: result.confidence,
+                            source: result.source,
+                        },
+                        budget_error,
+                    )
                 }
             }
-            other => ConfidentValue {
-                value: other,
-                confidence: result.confidence,
-                source: result.source,
-            },
+            other => (
+                ConfidentValue {
+                    value: other,
+                    confidence: result.confidence,
+                    source: result.source,
+                },
+                None,
+            ),
         }
     }
 

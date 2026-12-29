@@ -10,7 +10,8 @@ use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::session_manager::{
     default_session_dir, NoopSessionController, SessionConfig, SessionDriver, SessionDriverEvent,
-    SessionEvent, SessionListener, SessionManager, SessionRuntimeHandle, SessionState,
+    SessionEvent, SessionListener, SessionManager, SessionRunContext, SessionRuntimeHandle,
+    SessionState,
 };
 use forge::runtime::verification::{
     Claim, ClaimKind, Contradiction, ContradictionSeverity, Evidence, EvidenceKind,
@@ -682,7 +683,11 @@ async fn session_completed_after_its_owner_was_replaced_acts_on_nothing() {
     let config = SessionConfig::new("late-review", "fake");
     let state = fixture
         .sessions
-        .run_to_completion_owned(config, vec![], Some(replaced))
+        .run_to_completion_owned(
+            config,
+            vec![],
+            SessionRunContext::with_owner(Some(replaced)),
+        )
         .await
         .expect("session completes");
     assert_eq!(state.status.as_str(), "done");
@@ -723,7 +728,7 @@ async fn session_from_the_live_owner_acts_on_its_instance() {
     let config = SessionConfig::new("review", "fake");
     fixture
         .sessions
-        .run_to_completion_owned(config, vec![], Some(owner))
+        .run_to_completion_owned(config, vec![], SessionRunContext::with_owner(Some(owner)))
         .await
         .expect("session completes");
 
