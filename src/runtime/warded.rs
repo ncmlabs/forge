@@ -1108,9 +1108,7 @@ impl WardedRuntime {
         let managed = agent_name.is_some_and(|name| self.blueprints.contains_key(name));
         let budget = matches!(*signal, AgentSignal::BudgetExceeded { .. });
         let current = agent_name.and_then(|name| self.agents.get(name));
-        if (managed || budget)
-            && current.is_some_and(|instance| instance.instance_id == origin)
-        {
+        if (managed || budget) && current.is_some_and(|instance| instance.instance_id == origin) {
             return Some(*signal);
         }
         if !managed && !budget {
@@ -1141,8 +1139,7 @@ impl WardedRuntime {
     /// Handle a failure signal: resolve policy, execute response, apply scope.
     async fn handle_signal(&mut self, signal: FailureSignal) -> Result<(), RuntimeError> {
         let agent_name = signal.agent_name.clone();
-        if signal.failure_type != FailureType::Budget
-            && !self.blueprints.contains_key(&agent_name)
+        if signal.failure_type != FailureType::Budget && !self.blueprints.contains_key(&agent_name)
         {
             return Ok(());
         }
@@ -1348,9 +1345,7 @@ impl WardedRuntime {
                 let mut other_names: Vec<String> = self
                     .agents
                     .keys()
-                    .filter(|n| {
-                        n.as_str() != failing_agent && self.blueprints.contains_key(*n)
-                    })
+                    .filter(|n| n.as_str() != failing_agent && self.blueprints.contains_key(*n))
                     .cloned()
                     .collect();
                 other_names.sort();

@@ -928,6 +928,26 @@ impl AgentProcess {
         self
     }
 
+    /// Attach the run's session manager to this process (#692).
+    pub fn with_session_manager(
+        mut self,
+        mgr: crate::runtime::session_manager::SharedSessionManager,
+    ) -> Self {
+        self.executor = self.executor.clone().with_session_manager(mgr);
+        self
+    }
+
+    /// Attach or keep the current session manager (#692).
+    pub fn with_session_manager_opt(
+        mut self,
+        mgr: Option<crate::runtime::session_manager::SharedSessionManager>,
+    ) -> Self {
+        if let Some(mgr) = mgr {
+            self = self.with_session_manager(mgr);
+        }
+        self
+    }
+
     /// Dispatch an event to the appropriate handler.
     pub async fn dispatch(
         &self,
@@ -1133,10 +1153,7 @@ impl AgentProcess {
                 if let Some(ref tx) = self.warden_tx {
                     let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
                         agent_name: self.decl.name.node.clone(),
-                        detail: format!(
-                            "repeated low confidence responses in handler '{}'",
-                            event
-                        ),
+                        detail: format!("repeated low confidence responses in handler '{}'", event),
                     }));
                 }
             }
@@ -1197,6 +1214,11 @@ impl AgentProcess {
                     self.persist_state()?;
                     if self.event_bus.is_some() {
                         self.drain_event_sink().await?;
+                        if let Some(ref bus) = self.event_bus {
+                            if let Some(err) = bus.read().await.overflow_error() {
+                                return Err(err);
+                            }
+                        }
                     }
                     if is_hallucinating {
                         if let Some(ref tx) = self.warden_tx {

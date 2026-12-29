@@ -851,7 +851,18 @@ impl TaskExecutor {
         if let Some(ref bus) = self.event_bus {
             mgr.set_event_bus(bus.clone());
         }
+        if let Some(ref tx) = self.session_warden_signal {
+            mgr.set_warden_signal(tx.clone());
+        }
         self.session_manager = Some(mgr);
+        self
+    }
+
+    /// Attach or keep the current session manager (#692).
+    pub fn with_session_manager_opt(mut self, mgr: Option<SharedSessionManager>) -> Self {
+        if let Some(mgr) = mgr {
+            self = self.with_session_manager(mgr);
+        }
         self
     }
 
@@ -2505,7 +2516,8 @@ impl TaskExecutor {
                         self.instance_registry.clone(),
                         None,
                     )
-                    .with_inbox_capacity(self.inbox_capacity);
+                    .with_inbox_capacity(self.inbox_capacity)
+                    .with_session_manager_opt(self.session_manager.clone());
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
                     // removes it on drop (#639).
@@ -3605,6 +3617,7 @@ impl TaskExecutor {
                                     self.tracer.clone(),
                                 )?
                                 .with_identity_opt(self.identity.clone())
+                                .with_session_manager_opt(self.session_manager.clone())
                                 .with_shared_output(self.output.clone())
                                 .with_stdout_echo(self.stdout_echo)
                                 .with_cost_tracker_opt(self.cost_tracker.clone())
@@ -3841,6 +3854,7 @@ impl TaskExecutor {
                             self.tracer.clone(),
                         )?
                         .with_identity_opt(self.identity.clone())
+                        .with_session_manager_opt(self.session_manager.clone())
                         .with_shared_output(self.output.clone())
                         .with_stdout_echo(self.stdout_echo)
                         .with_cost_tracker_opt(self.cost_tracker.clone())
