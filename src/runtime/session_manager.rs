@@ -1116,7 +1116,9 @@ impl SessionManager {
             SessionCostUpdate::FinalTotal(raw) => {
                 let final_f32 = raw as f32;
                 if !raw.is_finite() || raw < 0.0 || !final_f32.is_finite() {
-                    (None, Some(final_f32), None)
+                    // Never narrow an invalid total: a tiny negative rounds to
+                    // -0.0_f32, which `record_usage` would accept as zero.
+                    (None, Some(f32::NAN), None)
                 } else if final_f32 > current {
                     let increase = final_f32 - current;
                     if increase.is_finite() && increase > 0.0 {

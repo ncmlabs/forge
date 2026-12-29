@@ -1192,7 +1192,7 @@ async fn invalid_increment_costs_without_limit_are_ignored_and_stay_readable() {
 
 #[tokio::test]
 async fn invalid_final_total_fails_closed_with_limit() {
-    for value in [-0.5_f64, f64::NAN, f64::INFINITY] {
+    for value in [-1e-100_f64, -0.5_f64, f64::NAN, f64::INFINITY] {
         let tracker = CostTracker::new(Some(1.0), 100);
         let tracer = Tracer::with_capture();
         let (result, temp, _manager, _hub) = run_scripted(
@@ -1227,7 +1227,7 @@ async fn invalid_final_total_fails_closed_with_limit() {
 
 #[tokio::test]
 async fn invalid_final_total_without_limit_stays_finite_and_readable() {
-    for value in [-0.5_f64, f64::NAN, f64::INFINITY] {
+    for value in [-1e-100_f64, -0.5_f64, f64::NAN, f64::INFINITY] {
         let tracker = CostTracker::new(None, 100);
         let tracer = Tracer::with_capture();
         let (result, temp, _manager, _hub) = run_scripted(
