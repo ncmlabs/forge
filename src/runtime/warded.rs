@@ -352,8 +352,18 @@ impl WardedRuntime {
             .collect();
         WardenSnapshot {
             name: self.warden.decl.name.node.clone(),
-            managed_agents: self.agents.keys().cloned().collect(),
-            degraded_agents: self.degraded_agents.iter().cloned().collect(),
+            managed_agents: self
+                .agents
+                .keys()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .cloned()
+                .collect(),
+            degraded_agents: self
+                .degraded_agents
+                .iter()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .cloned()
+                .collect(),
             retry_counts,
             circuit_breaker_tripped: self.terminal_circuit_breaker
                 || self.warden.circuit_breaker_tripped(now_ms),
@@ -549,6 +559,9 @@ impl WardedRuntime {
     pub async fn spawn_all(&mut self) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.blueprints.keys().cloned().collect();
         for name in names {
+            if self.agents.contains_key(&name) {
+                continue;
+            }
             self.spawn_one(&name).await?;
         }
         // Trace supervision tree after startup
@@ -560,8 +573,18 @@ impl WardedRuntime {
     /// Emit a supervision tree trace event showing active and degraded agents.
     fn trace_supervision_tree(&self) {
         if let Some(tracer) = self.warden.tracer() {
-            let active: Vec<&str> = self.agents.keys().map(|s| s.as_str()).collect();
-            let degraded: Vec<&str> = self.degraded_agents.iter().map(|s| s.as_str()).collect();
+            let active: Vec<&str> = self
+                .agents
+                .keys()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .map(|s| s.as_str())
+                .collect();
+            let degraded: Vec<&str> = self
+                .degraded_agents
+                .iter()
+                .filter(|name| self.blueprints.contains_key(*name))
+                .map(|s| s.as_str())
+                .collect();
             tracer.supervision_tree(&self.warden.decl.name.node, &active, &degraded);
         }
     }
@@ -729,30 +752,38 @@ impl WardedRuntime {
         }
     }
 
-    /// Remove agents from supervision: unregister, unsubscribe and forget them
-    /// from the owner, then abort their tasks. Returns the aborted handles so
-    /// the caller chooses whether to wait for them.
+    /// Remove agents from supervision, unregister, unsubscribe and forget them
+    /// from the owner, and abort their tasks. Without a system owner every
+    /// task is aborted before the cleanup locks are taken (#692). Returns the
+    /// aborted handles so the caller chooses whether to wait for them.
     async fn remove_agents(
         &mut self,
         names: &[String],
     ) -> Vec<(String, JoinHandle<Result<(), RuntimeError>>)> {
-        let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
-        for name in names {
-            if let Some(agent) = self.agents.remove(name) {
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&agent.instance_id);
-                self.event_bus
-                    .write()
-                    .await
-                    .unsubscribe_instance(&agent.instance_id);
-                if let Some(owner) = &self.run_owner {
-                    owner.forget_instance(&agent.instance_id);
-                }
+        let removed: Vec<(String, ManagedAgent)> = names
+            .iter()
+            .filter_map(|name| self.agents.remove(name).map(|agent| (name.clone(), agent)))
+            .collect();
+        if self.run_owner.is_none() {
+            for (_, agent) in &removed {
                 agent.handle.abort();
-                stopped.push((name.clone(), agent.handle));
             }
+        }
+        let mut stopped = Vec::with_capacity(removed.len());
+        for (name, agent) in removed {
+            self.instance_registry
+                .write()
+                .await
+                .unregister(&agent.instance_id);
+            self.event_bus
+                .write()
+                .await
+                .unsubscribe_instance(&agent.instance_id);
+            if let Some(owner) = &self.run_owner {
+                owner.forget_instance(&agent.instance_id);
+            }
+            agent.handle.abort();
+            stopped.push((name, agent.handle));
         }
         stopped
     }
@@ -977,6 +1008,10 @@ impl WardedRuntime {
                                     FailureType::Timeout,
                                     "handler execution timed out".to_string(),
                                 ),
+                                RuntimeError::StuckRecoveryFailed { .. } => (
+                                    FailureType::Stuck,
+                                    runtime_err.to_string(),
+                                ),
                                 _ => (FailureType::Crash, format!("{:?}", runtime_err)),
                             };
                             let fs = FailureSignal {
@@ -1051,7 +1086,13 @@ impl WardedRuntime {
             return Some(signal);
         };
         let agent_name = signal.agent_name();
-        let current = agent_name.and_then(|name| self.agents.get(name));
+        let managed = agent_name.is_some_and(|name| self.blueprints.contains_key(name));
+        let budget = matches!(*signal, AgentSignal::BudgetExceeded { .. });
+        let current = if managed || budget {
+            agent_name.and_then(|name| self.agents.get(name))
+        } else {
+            None
+        };
         if current.is_some_and(|instance| instance.instance_id == origin) {
             return Some(*signal);
         }
@@ -1070,6 +1111,10 @@ impl WardedRuntime {
     /// Handle a failure signal: resolve policy, execute response, apply scope.
     async fn handle_signal(&mut self, signal: FailureSignal) -> Result<(), RuntimeError> {
         let agent_name = signal.agent_name.clone();
+        if signal.failure_type != FailureType::Budget && !self.blueprints.contains_key(&agent_name)
+        {
+            return Ok(());
+        }
 
         // Look up agent overrides
         let overrides = self
@@ -1272,7 +1317,7 @@ impl WardedRuntime {
                 let mut other_names: Vec<String> = self
                     .agents
                     .keys()
-                    .filter(|n| n.as_str() != failing_agent)
+                    .filter(|n| n.as_str() != failing_agent && self.blueprints.contains_key(*n))
                     .cloned()
                     .collect();
                 other_names.sort();

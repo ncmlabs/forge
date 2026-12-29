@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,7 +6,7 @@ use async_trait::async_trait;
 use forge::ast::TopLevel;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
-use forge::runtime::agent::AgentSignal;
+use forge::runtime::agent::{AgentProcess, AgentSignal};
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::session_manager::{
@@ -833,4 +834,78 @@ fn started_count(tracer: &Tracer, agent: &str) -> usize {
         .iter()
         .filter(|(name, v)| name == "AgentStarted" && v["agent"] == agent)
         .count()
+}
+
+// ── Issue #692: session owner without a tracer ──────────────────────────────
+
+fn session_manager_with_contradiction(
+    temp: &tempfile::TempDir,
+    tx: tokio::sync::mpsc::Sender<AgentSignal>,
+) -> Arc<SessionManager> {
+    let manager = Arc::new(
+        SessionManager::new(default_session_dir(temp.path()))
+            .with_verification_engine(contradicted_engine()),
+    );
+    manager.set_warden_signal(tx);
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver {
+            events: vec![SessionDriverEvent::Completed {
+                result: agent_result_value(),
+            }],
+        }),
+    );
+    manager
+}
+
+async fn recv_contradiction_owner(
+    rx: &mut tokio::sync::mpsc::Receiver<AgentSignal>,
+) -> (uuid::Uuid, String) {
+    let signal = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for contradiction signal")
+        .expect("signal channel closed");
+    match signal {
+        AgentSignal::From { origin, signal } => match *signal {
+            AgentSignal::Contradiction { agent_name, .. } => (origin, agent_name),
+            other => panic!("expected contradiction, got {other:?}"),
+        },
+        other => panic!("session signal had no owner origin: {other:?}"),
+    }
+}
+
+/// An agent without a tracer still owns its session through the identity that
+/// `AgentProcess` put in its executor.
+#[tokio::test]
+async fn agent_without_tracer_owns_its_session() {
+    let program = parse_source(
+        r#"
+agent worker
+  on go
+    result = session "review" agent "fake" prompt "go" gives AgentResult
+    say result.plan
+"#,
+    );
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("worker agent");
+    let temp = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let manager = session_manager_with_contradiction(&temp, tx.clone());
+    let agent = AgentProcess::new(decl, None, mock_registry(), None, program, None, None, None)
+        .with_session_manager(manager)
+        .with_warden_signal(tx);
+    let identity = agent.identity().instance_id;
+    agent
+        .dispatch("go", HashMap::new())
+        .await
+        .expect("handler completes");
+    let (origin, agent_name) = recv_contradiction_owner(&mut rx).await;
+    assert_eq!(origin, identity);
+    assert_eq!(agent_name, "worker");
 }

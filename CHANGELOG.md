@@ -269,6 +269,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A supervised agent's `if stuck` recovery body now runs before the warden is
+  told: no `Hallucination` or `Stuck` signal is sent until the body ends
+  normally or with `give`, after state is persisted and emitted events are
+  delivered; `give` keeps its value and `retire` sends nothing. The body uses
+  the handler limit (`FORGE_HANDLER_TIMEOUT_SECS`, 60 s by default); a
+  supervised recovery that waits longer, such as one waiting for a person,
+  needs a higher limit. Unsupervised recovery is unchanged (#692).
 - An event that does not fit a full agent inbox now ends the run with the
   terminal `InboxOverflow` error (`event`, `target`, `instance`, `capacity`,
   plus the partial-delivery counts in its message) instead of being silently
@@ -413,6 +420,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   correlation routing and webhooks report the refusal instead of spawning an
   unsupervised attempt, with wake and correlation refusals also printed to
   stderr and the refusal recorded as the schedule's error.
+- A failed or timed-out supervised recovery is classified as `Stuck`, not
+  `Crash`, and sends no signal (#692).
+- The warden no longer acts on a released name: wrapped signals are dropped as
+  stale, exits and scopes ignore it, snapshot and supervision-tree lists name
+  only managed agents, and adopting a released name supervises it again; budget
+  errors still stop the run (#692).
+- Spawning all agents twice keeps one instance per name, and stopping agents
+  without a system owner aborts every named agent before waiting for cleanup
+  locks (#692).
+- A session started by an agent carries the owning instance as its
+  warden-signal origin even without tracing (#692).
 - A background `command` now publishes its terminal status (`completed`,
   `cancelled`, or `timed_out`) only after its output readers have drained
   within the 200 ms bound and stopped, so polling `command.status(handle)`
