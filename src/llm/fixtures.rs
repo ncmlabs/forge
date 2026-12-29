@@ -206,6 +206,10 @@ impl LLMProvider for RecordingProvider {
         });
         Ok(resp)
     }
+
+    async fn health_check(&self) -> Result<(), ProviderError> {
+        self.inner.health_check().await
+    }
 }
 
 struct ReplayState {
@@ -707,5 +711,70 @@ mod tests {
         };
         let with_tool = base.clone().with_tools(vec![tool]);
         assert_ne!(call_key("mock", &with_tool), key);
+    }
+
+    #[tokio::test]
+    async fn recording_delegates_health_check_and_writes_no_fixture() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct HealthSpy {
+            caps: ProviderCapabilities,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl LLMProvider for HealthSpy {
+            fn name(&self) -> &str {
+                "mock"
+            }
+            fn capabilities(&self) -> &ProviderCapabilities {
+                &self.caps
+            }
+            async fn complete(
+                &self,
+                _request: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                panic!("complete must not be called by a health check")
+            }
+            async fn health_check(&self) -> Result<(), ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ProviderError::Network("inner health failure".to_string()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture_path(&dir);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner: BoxedProvider = Arc::new(HealthSpy {
+            caps: ProviderCapabilities::default(),
+            calls: Arc::clone(&calls),
+        });
+        let mut recording = one(inner);
+        wrap_providers(&mut recording, &FixtureMode::Record(path.clone())).unwrap();
+
+        let err = recording["mock"]
+            .health_check()
+            .await
+            .expect_err("the inner health check result is delegated");
+        assert_eq!(err.to_string(), "network error: inner health failure");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !path.exists(),
+            "a health check must not write a fixture entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_health_check_needs_no_fixture_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture_path(&dir);
+        std::fs::write(&path, r#"{"version":1,"calls":[]}"#).unwrap();
+
+        let mut replaying = one(mock("unused"));
+        wrap_providers(&mut replaying, &FixtureMode::Replay(path)).unwrap();
+        replaying["mock"]
+            .health_check()
+            .await
+            .expect("replay health check needs no recorded call");
     }
 }

@@ -404,6 +404,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Provider health checks no longer send a paid completion (#617): the default
+  check returns without a call, OpenAI-compatible providers ask
+  `GET {base_url}/models` and Anthropic asks
+  `GET https://api.anthropic.com/v1/models` with the provider's existing
+  credentials and timeout. `2xx`, `404` and `405` report healthy; every other
+  status and a connection failure use the provider's normal error mapping, and
+  the API key is never included in an error. A health check proves the
+  provider answers and accepts the key, not that the configured model exists or
+  that a completion succeeds. Recording delegates to the wrapped provider
+  without writing a fixture entry; replay is healthy without one.
 - A warden-supervised agent with no live instance is no longer recreated
   outside its warden (#692): `AgentLifecycle::rehydrate_or_spawn` returns
   `AgentLifecycleError::Supervised` (`agent '<name>' is supervised by a warden

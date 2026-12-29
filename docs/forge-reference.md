@@ -1279,7 +1279,10 @@ HTTP server stays up. Non-terminal detached child errors are discarded, and
 storage errors of detached children stay traced-only (see #615).
 
 Sessions are limited by their own per-session budget and are not part of the
-shared limit; provider health checks are not counted. See #617.
+shared limit. Provider health checks ask for the model list instead of sending
+a completion, so they spend nothing: they prove that the provider answers and
+accepts the key, not that the configured model exists or that a completion
+succeeds. See #617.
 
 Under `fn main`, `forge run` waits for every agent spawned from an agent
 handler, and for the agents those spawn, before it reports: with or without a
