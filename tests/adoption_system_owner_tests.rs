@@ -1759,6 +1759,45 @@ fn build_system_runtime_does_not_share_the_executor_run_owner() {
     );
 }
 
+const SYSTEM_ENTRY_TERMINAL_ERROR: &str = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "bomb budget call"
+    say result
+
+system entry_failure
+  use
+    w: worker
+"#;
+
+/// Guards: `TaskExecutor::run` gives its owner to a system entry point, so a
+/// terminal system error stops the owner the caller supplied. Fails without
+/// that wiring in `run()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_entry_run_stops_the_given_owner_on_terminal_error() {
+    let (providers, _events, _release) = gated_providers();
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(parse_program(SYSTEM_ENTRY_TERMINAL_ERROR), providers, None)
+        .with_cost_tracker(tracker)
+        .with_run_owner(owner.clone());
+
+    let result = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the system run must end");
+
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    assert!(
+        owner.is_stopped(),
+        "the given run owner must be stopped after a terminal system error"
+    );
+}
+
 // ── Normal completion bounds the cleanup wait (#655) ─────────────────────────
 
 const NORMAL_CLEANUP_SYSTEM: &str = r#"use

@@ -725,8 +725,16 @@ impl SessionManager {
 
         match driver.start(&session_id, &config).await {
             Ok(handle) => {
-                self.attach_runtime(session_id.clone(), handle, false)
-                    .await?;
+                if let Err(error) = self.attach_runtime(session_id.clone(), handle, false).await {
+                    self.cancel_impl(session_id.clone()).await;
+                    if !self
+                        .status(&session_id)
+                        .is_some_and(|status| status.is_terminal())
+                    {
+                        self.mark_failed(&session_id, error.clone()).await;
+                    }
+                    return Err(SessionRunError::Other(error));
+                }
                 Ok((session_id, hold))
             }
             Err(err) => {

@@ -279,6 +279,7 @@ struct ScriptedDriver {
     resume_events: Vec<SessionDriverEvent>,
     resume_available: bool,
     gate: Option<StartGate>,
+    on_start: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ScriptedDriver {
@@ -289,6 +290,7 @@ impl ScriptedDriver {
             resume_events: Vec::new(),
             resume_available: false,
             gate: None,
+            on_start: None,
         }
     }
 
@@ -307,6 +309,11 @@ impl ScriptedDriver {
         self.gate = Some(gate);
         self
     }
+
+    fn with_on_start(mut self, on_start: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_start = Some(Arc::new(on_start));
+        self
+    }
 }
 
 #[async_trait]
@@ -320,6 +327,9 @@ impl SessionDriver for ScriptedDriver {
         if let Some(ref gate) = self.gate {
             gate.entered.notify_one();
             gate.release.notified().await;
+        }
+        if let Some(ref on_start) = self.on_start {
+            on_start();
         }
         let (tx, rx) = mpsc::unbounded_channel();
         for event in &self.start_events {
@@ -863,6 +873,85 @@ async fn dropped_expression_removes_worktree_after_session_ends_and_frees_branch
         .run()
         .await
         .expect("a second session with the same branch must start");
+    assert!(
+        !worktree.exists(),
+        "the second session left its worktree behind: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
+async fn attach_runtime_failure_cancels_started_session_and_removes_worktree() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-attach-failure";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    forge::runtime::sandbox::create_worktree(branch).expect("create worktree");
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let sessions_dir = default_session_dir(temp.path());
+    let controller = TestController::new();
+    let hub = DriverHub::new(controller.clone());
+    let sessions_for_driver = sessions_dir.clone();
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_on_start(move || {
+            let _ = fs::remove_dir_all(&sessions_for_driver);
+            fs::write(&sessions_for_driver, b"blocked")
+                .expect("replace sessions directory with a file");
+        })),
+    );
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 0;
+    let mut context = SessionRunContext::new(None, None, None, None);
+    context.worktree_branch = Some(branch.to_string());
+
+    let result = manager
+        .run_to_completion_owned(config, Vec::new(), context)
+        .await;
+
+    match result {
+        Err(SessionRunError::Other(error)) => assert!(!error.is_empty()),
+        other => panic!("expected the storage error, got {other:?}"),
+    }
+    assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
+    let id = spawned_session_id(&mut events).await;
+    let state = manager.session_state(&id).expect("session entry");
+    assert!(
+        state.status.is_terminal(),
+        "session must be terminal, got {:?}",
+        state.status
+    );
+    assert!(
+        !worktree.exists(),
+        "the worktree stayed after the attach failure: {}",
+        worktree.display()
+    );
+
+    let second_temp = tempfile::tempdir().unwrap();
+    let second_manager = new_manager(&second_temp);
+    let second_hub = DriverHub::default_hub();
+    second_manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(second_hub).with_start(vec![SessionDriverEvent::Completed {
+                result: text_value("again"),
+            }]),
+        ),
+    );
+    forge::runtime::sandbox::create_worktree(branch)
+        .expect("the same branch must be free for a new session");
+    let mut second_config = SessionConfig::new("s2", "fake");
+    second_config.cancel_timeout_secs = 0;
+    let mut second_context = SessionRunContext::new(None, None, None, None);
+    second_context.worktree_branch = Some(branch.to_string());
+    let state = second_manager
+        .run_to_completion_owned(second_config, Vec::new(), second_context)
+        .await
+        .expect("a new session with the same branch must start");
+    assert_eq!(state.status, SessionStatus::Done);
     assert!(
         !worktree.exists(),
         "the second session left its worktree behind: {}",
@@ -1918,6 +2007,107 @@ async fn normal_run_end_leaves_resumed_session_running() {
     assert_eq!(
         manager.status("resume-normal"),
         Some(SessionStatus::Running)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_default_sessions_shares_the_run_owner_with_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new();
+    let root = repo.path.clone();
+    let script = root.join("fake-agent.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\ntrap 'echo cancelled >> .forge-data/cancel-count' INT\necho ready > .forge-data/script-ready\nwhile :; do sleep 0.2; done\n",
+    )
+    .expect("write scripted adapter");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("make scripted adapter executable");
+    let adapter_dir = root.join("adapters").join("fake");
+    fs::create_dir_all(&adapter_dir).expect("create adapter directory");
+    fs::write(
+        adapter_dir.join("ADAPTER.toml"),
+        format!(
+            r#"[adapter]
+name = "fake"
+command = "{}"
+args = []
+prompt_delivery = "stdin"
+output_format = "text"
+
+[adapter.resume]
+args = []
+"#,
+            script.display()
+        ),
+    )
+    .expect("write adapter config");
+
+    let sessions_dir = default_session_dir(&root);
+    fs::create_dir_all(&sessions_dir).expect("create sessions directory");
+    let mut saved = saved_state("resume-owner", "fake", SessionStatus::Running, 0.0);
+    saved.external_session_id = Some("external-owner".to_string());
+    saved.config.cancel_timeout_secs = 1;
+    fs::write(
+        sessions_dir.join("resume-owner.json"),
+        serde_json::to_string_pretty(&saved).expect("serialize saved state"),
+    )
+    .expect("seed session state");
+
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let tracer = Tracer::with_capture();
+    let owner = RunOwner::new();
+    let manager = forge::runtime::executor::resume_default_sessions_if_present(
+        Some(tracer.clone()),
+        Some(tracker.clone()),
+        owner.clone(),
+    )
+    .await
+    .expect("stored sessions directory exists");
+
+    let ready = root.join(".forge-data").join("script-ready");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scripted adapter did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let program = parse_program(
+        r#"fn main
+  result = session "next" agent "missing" prompt "p"
+  say result
+"#,
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), Some(tracer))
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(tracker.clone())
+        .with_run_owner(owner);
+    tracker.record_usage(0, 0, 1.0).unwrap_err();
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the run must end with the budget error");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        manager.status("resume-owner"),
+        Some(SessionStatus::Cancelled),
+        "the resumed session must be cancelled by the run's owner"
+    );
+    let count = fs::read_to_string(root.join(".forge-data").join("cancel-count"))
+        .expect("the scripted adapter records its cancellation");
+    assert_eq!(
+        count.lines().count(),
+        1,
+        "the session must be cancelled once"
     );
 }
 
