@@ -514,7 +514,7 @@ async fn main() -> anyhow::Result<()> {{
         other => anyhow::anyhow!("failed to open storage: {{}}", other),
     }})?;
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present_with_owner(
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
         None,
         Some(cost_tracker.clone()),
         run_owner.clone(),
@@ -1146,22 +1146,16 @@ async fn main() -> anyhow::Result<()> {{
         }});
 
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
-    let run_owner = forge::runtime::task_owner::RunOwner::new();
     let session_mgr = forge::runtime::session_manager::new_shared_default_session_manager(None);
     let _ = session_mgr
         .resume_all_with_context(
-            forge::runtime::session_manager::SessionRunContext::new(
-                None,
-                Some(cost_tracker.clone()),
-                None,
-                Some(run_owner.clone()),
-            ),
+            forge::runtime::session_manager::SessionRunContext::with_tracker(Some(cost_tracker.clone())),
         )
         .await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
     ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
-    .with_cost_tracker(cost_tracker).with_run_owner(run_owner);
+    .with_cost_tracker(cost_tracker);
 
     let event_bus = forge::runtime::event_bus::EventBus::new_shared_with_capacity(
         None,
@@ -1337,8 +1331,12 @@ mod tests {
     fn generated_runtimes_share_the_resume_run_owner() {
         let executable = generate_executable_main(&[], None);
         assert!(
-            executable.contains("resume_default_sessions_if_present_with_owner("),
+            executable.contains("resume_default_sessions_if_present("),
             "the generated executable must resume under the run owner"
+        );
+        assert!(
+            executable.contains("run_owner.clone()"),
+            "the generated executable must pass the owner to resume"
         );
         assert!(
             executable.contains(".with_run_owner(run_owner)"),
@@ -1347,12 +1345,12 @@ mod tests {
 
         let server = generate_server_main(&[], None);
         assert!(
-            server.contains("Some(run_owner.clone())"),
-            "the generated server must resume sessions under the run owner"
+            server.contains("SessionRunContext::with_tracker("),
+            "the generated server keeps session resume separate from a run owner"
         );
         assert!(
-            server.contains(".with_run_owner(run_owner)"),
-            "the generated server must give the same owner to the executor"
+            !server.contains("run_owner"),
+            "the generated server must not set a run owner"
         );
     }
 

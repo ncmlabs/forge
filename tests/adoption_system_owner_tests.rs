@@ -24,7 +24,7 @@ use forge::llm::{
 use forge::runtime::agent::{AgentProcess, AgentSignal};
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
-use forge::runtime::executor::RuntimeError;
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::task_owner::{Admission, RunOwner};
@@ -1717,6 +1717,45 @@ system cleanup
         !worktree.exists(),
         "start() returned before removing {}",
         worktree.display()
+    );
+}
+
+// ── Normal completion bounds the cleanup wait (#655) ─────────────────────────
+
+const OWNER_ISOLATION_SYSTEM: &str = r#"use
+  llm.reason
+
+agent worker
+  on start
+    retire
+
+system isolated
+  use
+    w: worker
+"#;
+
+/// Guards: `build_system_runtime` leaves the system run owner separate from
+/// the executor's owner. Fails without this change (#753): a server/system
+/// runtime built from an executor with an owner shared and then sealed that
+/// owner when stopping, refusing later endpoint work.
+#[test]
+fn build_system_runtime_does_not_share_the_executor_run_owner() {
+    let program = parse_program(OWNER_ISOLATION_SYSTEM);
+    let executor_owner = RunOwner::new();
+    let executor =
+        TaskExecutor::new(program, mock_providers(), None).with_run_owner(executor_owner.clone());
+    let runtime = executor
+        .build_system_runtime()
+        .expect("system builds")
+        .expect("system is declared");
+    let system_owner = runtime.run_owner().clone();
+
+    system_owner.seal();
+
+    assert!(system_owner.is_stopped());
+    assert!(
+        !executor_owner.is_stopped(),
+        "build_system_runtime shared the executor's run owner with the system"
     );
 }
 

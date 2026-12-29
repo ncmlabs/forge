@@ -271,16 +271,6 @@ pub struct RunRecord {
 pub async fn resume_default_sessions_if_present(
     tracer: Option<Tracer>,
     tracker: Option<crate::llm::cost_tracker::CostTracker>,
-) -> Option<SharedSessionManager> {
-    let run_owner = RunOwner::new();
-    resume_default_sessions_if_present_with_owner(tracer, tracker, run_owner).await
-}
-
-/// Resume stored sessions under the run's owner, so a budget-cancel guard is
-/// tied to the same run as the one that resumed them (#753).
-pub async fn resume_default_sessions_if_present_with_owner(
-    tracer: Option<Tracer>,
-    tracker: Option<crate::llm::cost_tracker::CostTracker>,
     run_owner: RunOwner,
 ) -> Option<SharedSessionManager> {
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -1249,14 +1239,12 @@ impl TaskExecutor {
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
-        let mut worktree_branch: Option<String> = None;
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
             let dir = crate::runtime::sandbox::create_worktree(&branch)
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
             config.working_dir = Some(dir.to_string_lossy().to_string());
-            worktree_branch = Some(branch.clone());
             context.worktree_branch = Some(branch);
         }
 
@@ -1310,18 +1298,7 @@ impl TaskExecutor {
                 }
             }
         };
-        let registered = hold.is_some();
         drop(hold);
-
-        // A refused or pre-registration failure never reached the manager, so
-        // remove its worktree as before (#194, #753). A registered session owns
-        // its worktree and the manager removes it at terminal state.
-        if let Some(branch) = worktree_branch {
-            if !registered && result.is_err() {
-                let _ = crate::runtime::sandbox::remove_worktree(&branch);
-            }
-        }
-
         result
     }
 
@@ -1927,9 +1904,6 @@ impl TaskExecutor {
                         self.stdout_echo,
                         self.cost_tracker.clone(),
                     );
-                }
-                if let Some(ref owner) = self.run_owner {
-                    runtime = runtime.with_run_owner(owner.clone());
                 }
                 Ok(Some(runtime))
             }

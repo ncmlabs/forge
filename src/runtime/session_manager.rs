@@ -89,11 +89,6 @@ impl SessionRunContext {
         }
     }
 
-    pub fn with_worktree_branch(mut self, branch: impl Into<String>) -> Self {
-        self.worktree_branch = Some(branch.into());
-        self
-    }
-
     fn cost_tracer(&self) -> Option<Tracer> {
         let tracer = self.tracer.clone()?;
         Some(match &self.owner {
@@ -669,7 +664,12 @@ impl SessionManager {
         local_listeners: Vec<SessionListener>,
         mut context: SessionRunContext,
     ) -> Result<(SessionId, Option<SessionWorktreeHold>), SessionRunError> {
-        Self::admit(&context)?;
+        if let Err(error) = Self::admit(&context) {
+            if let Some(branch) = context.worktree_branch.as_deref() {
+                let _ = crate::runtime::sandbox::remove_worktree(branch);
+            }
+            return Err(error);
+        }
         let session_id = Uuid::new_v4().to_string();
         let state = SessionState::new(session_id.clone(), config.clone());
         let worktree_branch = context.worktree_branch.take();
@@ -710,7 +710,10 @@ impl SessionManager {
             (driver, hold)
         };
 
-        self.persist_state(&state)?;
+        if let Err(error) = self.persist_state(&state) {
+            self.mark_failed(&session_id, error.clone()).await;
+            return Err(SessionRunError::Other(error));
+        }
         self.trace_spawned(&session_id);
         self.dispatch_event(SessionEvent::Spawned {
             session_id: session_id.clone(),

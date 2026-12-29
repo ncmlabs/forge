@@ -2310,7 +2310,7 @@ async fn run_program(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present_with_owner(
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
         Some(tracer.clone()),
         Some(cost_tracker.clone()),
         run_owner.clone(),
@@ -2510,7 +2510,7 @@ async fn run_manifest(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present_with_owner(
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
         Some(tracer.clone()),
         Some(cost_tracker.clone()),
         run_owner.clone(),

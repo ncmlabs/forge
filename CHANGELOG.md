@@ -417,21 +417,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- Resumed sessions share the run's owner (#753): startup resume in `forge run`,
-  `forge trace`, generated executables, generated servers and systems creates
-  the `RunOwner` before resuming and gives the same one to the session context
-  and the run. A run that ends right after the budget is used up cancels a
-  resumed session exactly once; a normal end of the run does not stop it.
-- Session worktrees are owned by the session manager and removed once when the
-  session reaches a terminal state (`done`, `failed`, `cancelled`) after its
-  external process has ended (#753). A failing `on complete` hook no longer
-  leaves its worktree behind, and a failing `on progress` hook or a dropped
-  session expression keeps the worktree only while the session still runs and
-  removes it when the session ends, so a later session can use the same
-  branch. `on complete` hooks still run before removal, worktree removal runs
-  outside the manager lock, and a session refused before registration removes
-  its worktree as before. A session resumed in a later process keeps today's
-  behavior and leaves its worktree.
+- Session cleanup at the end of a run (#753): an isolated worktree is removed
+  once the session is done, failed or cancelled, including after a failing hook
+  or a dropped expression; `on complete` hooks still run before removal. A
+  session resumed by a later process leaves its worktree. A run that ends
+  because its budget is used up cancels its resumed sessions, once; a normal
+  end of the run leaves them running.
 - A handler that ends with `retire` is a normal end in `forge send`, the
   `forge agent` REPL and generated agent binaries (#618): no
   `error: retire signal (internal)` line and exit 0 (`forge send --json` emits
