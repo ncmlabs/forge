@@ -1868,6 +1868,80 @@ fn main
         assert!(help.contains("--manifest forge.project.toml"), "{help}");
     }
 
+    #[test]
+    fn resolution_accepts_names_bound_only_at_runtime() {
+        let cases = [
+            (
+                "uppercase variant",
+                "fn main\n  say Continue\n",
+            ),
+            (
+                "type access variant",
+                "fn main\n  say AgentResult.default\n",
+            ),
+            (
+                "when subject",
+                "task t\n  needs ready: Bool\n  gives Text\n  do\n    when ready.sure -> give \"yes\"\n    else -> give \"no\"\n",
+            ),
+            (
+                "constructor pattern binding",
+                "type Box\n  value: Text\n\ntask t\n  gives Text\n  do\n    b = Box(\"x\")\n    match b\n      Box(v) -> give v\n      _ -> give \"none\"\n",
+            ),
+            (
+                "pure parameter",
+                "pure identity\n  needs value: Text\n  gives Text\n  do\n    give value\n",
+            ),
+            (
+                "flow parameters and stage record",
+                "flow f\n  needs input: Text\n  gives Text\n  stage first\n    give input\n  stage second\n    needs first.out\n    give first\n",
+            ),
+            (
+                "endpoint request and parameter",
+                "endpoint status(id: Text) -> Text\n  give \"{id} {request}\"\n",
+            ),
+            (
+                "handler parameter and positional args",
+                "event Ping\n  n: Number\n\nagent a\n  on Ping(n: Number)\n    say \"{n} {arg0}\"\n",
+            ),
+            (
+                "subscribe filter payload field and memory",
+                "event Order\n  id: Text\n\nagent a\n  memory\n    threshold: Number\n  subscribe Order where id == \"1\" and memory.threshold >= 0\n  on Order\n    say id\n",
+            ),
+            (
+                "timer handler context",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired\n    say context\n",
+            ),
+            (
+                "timer handler parameter",
+                "agent a\n  timer beat: 5s\n  on start\n    start beat\n  on beat.expired(value: Text)\n    say value\n",
+            ),
+            (
+                "stuck policy memory, lifecycle and state",
+                "states Phase\n  idle -> ready\n\nagent a\n  lifecycle: Phase\n  memory\n    note: Text\n  on start\n    say \"ok\"\n  if stuck for 3 turns\n    say \"{memory.note} {lifecycle} {idle}\"\n",
+            ),
+            (
+                "session hook it",
+                "agent a\n  on start\n    result = session \"helper\" agent \"claude\" prompt \"hi\" on complete -> emit Done(it)\n    say result\n",
+            ),
+            (
+                "system wiring aliases",
+                "agent a\n  on start\n    say \"a\"\n\nagent b\n  on start\n    say \"b\"\n\nsystem s\n  use\n    x: a\n    y: b\n  x >> y\n",
+            ),
+            (
+                "memory update",
+                "agent a\n  memory\n    note: Text\n  on start\n    memory.note = \"x\"\n    say memory.note\n",
+            ),
+            (
+                "skill namespace receiver",
+                "fn main\n  say skill.demo.run()\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let ds = diags(src);
+            assert!(ds.is_empty(), "{label}: {ds:?}");
+        }
+    }
+
     // ── E161/E162 — impossible and case-mismatched patterns ─────
 
     const CLASSIFY_TASK: &str = "task t\n  needs pick: Text\n  gives Text\n  do\n";
