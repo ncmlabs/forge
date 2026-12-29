@@ -230,8 +230,7 @@ are in §3 and §6. The open gaps that remain are:
     reports them, and health checks spend nothing (#617). A budget error from a detached
     descendant under `fn main` or from an agent re-created by a wake stops the
     run (#623, #624); not covered: an agent woken under `forge serve` after its
-    system finished, and agents spawned by pool workers. A `FORGE_CONFIG`
-    path that does not exist is ignored (#625).
+    system finished, and agents spawned by pool workers.
   - **Trace identity and attribution:** only `forge run`, `forge trace` and
     `forge test` emit run summaries (and traces when requested); `forge agent`,
     `forge send` and generated runtimes (`forge build`) produce neither.
