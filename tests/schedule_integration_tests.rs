@@ -685,6 +685,92 @@ async fn wake_without_lifecycle_traces_rehydrate_failure_and_counts_as_error() {
 }
 
 #[tokio::test]
+async fn wake_refuses_supervised_agent_without_live_instance_and_records_reason() {
+    let clock = MockClock::new(0);
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let (_dir, storage) = temp_storage();
+
+    let mut bps = std::collections::HashMap::new();
+    bps.insert(
+        "specialist".to_string(),
+        blueprint_for(decl_with_schedule(
+            "slack_specialist",
+            wake_schedule("check", 30, Some("CheckDue")),
+        )),
+    );
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let mut supervised = std::collections::HashSet::new();
+    supervised.insert("slack_specialist".to_string());
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(
+            Arc::new(bps),
+            registry.clone(),
+            bus.clone(),
+            Some(storage.clone()),
+            None,
+        )
+        .with_supervised_declarations(supervised),
+    );
+    let mut rx = subscribe(&bus, "CheckDue", "listener").await;
+
+    let regs = vec![ScheduleRegistration {
+        agent: "specialist".into(),
+        schedule: wake_schedule("check", 30, Some("CheckDue")),
+    }];
+    let service = WakeService::new(
+        regs.clone(),
+        bus.clone(),
+        storage.clone(),
+        Arc::new(clock.clone()) as SharedClock,
+        tracer.clone(),
+        noop_budget(),
+        fast_config(),
+    )
+    .with_lifecycle(lifecycle);
+    service.reconcile().unwrap();
+    clock.set(60_000);
+
+    let outcome = service.fire_once(&regs[0]).await.unwrap();
+    assert_eq!(outcome, FireOutcome::NoSubscribers);
+    assert!(
+        rx.try_recv().is_err(),
+        "a refused wake must publish nothing"
+    );
+    assert_eq!(
+        registry.read().await.len(),
+        0,
+        "a refused wake must not create an instance"
+    );
+
+    let state = storage
+        .get_schedule_state("specialist", "check")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.last_status, ScheduleStatus::Error);
+    assert_eq!(state.consecutive_errors, 1);
+
+    let log = tracer.captured_log();
+    assert!(
+        log.iter()
+            .any(|(name, _)| name == "session_rehydrate_failed"),
+        "expected session_rehydrate_failed in {:?}",
+        log.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+    let errored: Vec<_> = log
+        .iter()
+        .filter(|(name, _)| name == "schedule_errored")
+        .collect();
+    assert_eq!(errored.len(), 1);
+    let reason = errored[0].1["error"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("supervised by a warden"),
+        "schedule_errored must record the refusal reason, got {reason}"
+    );
+    assert_ne!(reason, "no subscribers");
+}
+
+#[tokio::test]
 async fn wake_fires_twice_reuses_same_rehydrated_instance() {
     let clock = MockClock::new(0);
     let tracer = Tracer::with_capture();

@@ -404,6 +404,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A warden-supervised agent with no live instance is no longer recreated
+  outside its warden (#692): `AgentLifecycle::rehydrate_or_spawn` returns
+  `AgentLifecycleError::Supervised` (`agent '<name>' is supervised by a warden
+  and has no running instance; it cannot be woken outside its warden.`) for a
+  supervised declaration, whether called by binding alias or declaration name,
+  while a live supervised instance is still reused; `mode: wake` schedules,
+  correlation routing and webhooks report the refusal instead of spawning an
+  unsupervised attempt, with wake and correlation refusals also printed to
+  stderr and the refusal recorded as the schedule's error.
 - A background `command` now publishes its terminal status (`completed`,
   `cancelled`, or `timed_out`) only after its output readers have drained
   within the 200 ms bound and stopped, so polling `command.status(handle)`

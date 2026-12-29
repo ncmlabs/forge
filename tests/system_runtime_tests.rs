@@ -1044,3 +1044,217 @@ async fn retiring_from_an_event_handler_leaves_no_stale_subscription() {
          delivery failures={disconnected:?}"
     );
 }
+
+// ── Supervised agents cannot be woken outside their warden (#692) ────────────
+
+const SUPERVISED_RETIRE_SYSTEM: &str = "\
+agent worker
+  on start
+    retire
+
+agent helper
+  on start
+    say \"helper\"
+
+warden supervisor
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system guarded
+  use
+    w: worker
+    h: helper
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervised_agent_is_refused_after_retire_while_unsupervised_is_recreated() {
+    let (system_decl, program) = parse_system(SUPERVISED_RETIRE_SYSTEM);
+    let providers = mock_providers();
+    let mut runtime = SystemRuntime::new(&system_decl, &program, providers, None, None).unwrap();
+    let lifecycle = runtime.ensure_lifecycle();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after the supervised agent retired");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    for name in ["w", "worker"] {
+        let err = lifecycle.rehydrate_or_spawn(name).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                forge::runtime::agent_lifecycle::AgentLifecycleError::Supervised(ref n)
+                    if n == "worker"
+            ),
+            "expected the retired supervised agent to be refused for {name}, got {err:?}"
+        );
+    }
+
+    let helper = lifecycle
+        .rehydrate_or_spawn("h")
+        .await
+        .expect("an unsupervised agent is still recreated");
+    assert!(!helper.was_already_live);
+    assert_eq!(helper.agent_name, "helper");
+}
+
+const SUPERVISED_ESCALATE_SYSTEM: &str = "\
+use
+  llm.reason
+
+agent worker
+  on start
+    result = reason \"crash\"
+    say result
+
+warden supervisor
+  manages [worker]
+  on crash: escalate, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system guarded
+  use
+    w: worker
+";
+
+struct PanicProvider {
+    name: String,
+    caps: ProviderCapabilities,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for PanicProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        panic!("provider panic for supervised escalation");
+    }
+}
+
+fn panic_providers() -> Arc<forge::llm::registry::ProviderRegistry> {
+    let mut registry = forge::llm::registry::ProviderRegistry::new("panicking");
+    registry.register(
+        "panicking",
+        Arc::new(PanicProvider {
+            name: "panicking".to_string(),
+            caps: ProviderCapabilities::default(),
+        }),
+    );
+    Arc::new(registry)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervised_agent_is_refused_after_escalation() {
+    let (system_decl, program) = parse_system(SUPERVISED_ESCALATE_SYSTEM);
+    let mut runtime =
+        SystemRuntime::new(&system_decl, &program, panic_providers(), None, None).unwrap();
+    let lifecycle = runtime.ensure_lifecycle();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
+        .await
+        .expect("system never exited after the warden escalated");
+    assert!(result.is_ok(), "system start failed: {:?}", result);
+
+    for name in ["w", "worker"] {
+        let err = lifecycle.rehydrate_or_spawn(name).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                forge::runtime::agent_lifecycle::AgentLifecycleError::Supervised(ref n)
+                    if n == "worker"
+            ),
+            "expected the escalated supervised agent to be refused for {name}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_run_reports_refused_supervised_wake_on_stderr_without_tracing() {
+    const SRC: &str = "\
+event CheckDue
+  n: Number
+
+event Hold
+  n: Number
+
+agent worker
+  schedule check
+    when: every 2s
+    mode: wake
+    emit: CheckDue
+    precision: high
+  on start
+    retire
+  on CheckDue(n: Number)
+    say \"woke\"
+
+agent keeper
+  timer wait: 8s
+  subscribe Hold
+  on start
+    start wait
+  on Hold(n: Number)
+    say \"hold\"
+  on wait.expired
+    retire
+
+warden supervisor
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on contradiction: escalate, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system guarded
+  use
+    w: worker
+    k: keeper
+";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("guarded.forge");
+    std::fs::write(&program, SRC).expect("write program");
+    let storage = dir.path().join("storage");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg("run")
+        .arg(&program)
+        .current_dir(dir.path())
+        .env("FORGE_MOCK", "1")
+        .env("FORGE_STORAGE_ROOT", &storage)
+        .env("HOME", dir.path())
+        .env_remove("FORGE_CONFIG")
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_OUTPUT")
+        .output()
+        .expect("run forge binary");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "wake for 'w' schedule 'check' failed: agent 'worker' is supervised by a warden"
+        ),
+        "refused wake was not reported on stderr: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("woke"),
+        "a refused wake must not run its handler: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
