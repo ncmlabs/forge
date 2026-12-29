@@ -15,7 +15,8 @@ use crate::runtime::instance_registry::{
     detached_terminal, InstanceInfo, InstanceStatus, SharedInstanceRegistry,
 };
 use crate::runtime::session_manager::{
-    SessionConfig, SessionEvent, SessionListener, SharedSessionManager,
+    SessionConfig, SessionEvent, SessionListener, SessionManager, SessionRunContext,
+    SessionRunError, SharedSessionManager,
 };
 use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::TimerEngine;
@@ -264,14 +265,17 @@ pub struct RunRecord {
 /// when the directory is absent.
 pub async fn resume_default_sessions_if_present(
     tracer: Option<Tracer>,
+    tracker: Option<crate::llm::cost_tracker::CostTracker>,
 ) -> Option<SharedSessionManager> {
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
     if !sessions_dir.exists() {
         return None;
     }
-    let manager = crate::runtime::session_manager::new_shared_default_session_manager(tracer);
-    let _ = manager.resume_all().await;
+    let manager =
+        crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
+    let context = SessionRunContext::new(None, tracker, tracer, None);
+    let _ = manager.resume_all_with_context(context).await;
     Some(manager)
 }
 
@@ -1206,13 +1210,25 @@ impl TaskExecutor {
             .as_ref()
             .map(|gives| Self::type_name_to_string(&gives.node));
 
+        // Admission before any worktree, stored session or driver start (#617).
+        let owner = self.tracer.as_ref().and_then(|t| t.identity()).cloned();
+        let context = SessionRunContext::new(
+            owner,
+            self.cost_tracker.clone(),
+            self.tracer.clone(),
+            self.run_owner.clone(),
+        );
+        SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
+
         // Evaluate isolate modifier — create worktree for session (issue #194)
+        let mut worktree_guard = WorktreeGuard::new(self.run_owner.as_ref());
         let mut worktree_branch: Option<String> = None;
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
             let dir = crate::runtime::sandbox::create_worktree(&branch)
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
+            worktree_guard.arm(branch.clone());
             config.working_dir = Some(dir.to_string_lossy().to_string());
             worktree_branch = Some(branch);
         }
@@ -1223,15 +1239,15 @@ impl TaskExecutor {
         });
 
         // The session runs on behalf of the agent whose scoped tracer reached
-        // this executor (#679); its warden signals name that instance as origin.
-        let owner = self.tracer.as_ref().and_then(|t| t.identity()).cloned();
-        let run_fut = manager.run_to_completion_owned(config, vec![listener], owner);
+        // this executor (#679); its warden signals name that instance as origin,
+        // and its reported cost counts against this run (#617).
+        let run_fut = manager.run_to_completion_owned(config, vec![listener], context);
         tokio::pin!(run_fut);
 
         let result = loop {
             tokio::select! {
                 state = &mut run_fut => {
-                    let state = state.map_err(RuntimeError::FlowError)?;
+                    let state = state.map_err(Self::session_run_error_to_runtime)?;
                     let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
                     while let Ok(event) = rx.try_recv() {
                         if let SessionEvent::Progress { payload, .. } = event {
@@ -1265,6 +1281,7 @@ impl TaskExecutor {
         // Cleanup worktree after session completes (issue #194)
         if let Some(branch) = worktree_branch {
             let _ = crate::runtime::sandbox::remove_worktree(&branch);
+            worktree_guard.disarm();
         }
 
         Ok(result)
@@ -1495,6 +1512,13 @@ impl TaskExecutor {
             crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget } => {
                 RuntimeError::BudgetExceeded { spent, budget }
             }
+        }
+    }
+
+    fn session_run_error_to_runtime(error: SessionRunError) -> RuntimeError {
+        match error {
+            SessionRunError::Budget(error) => Self::runtime_budget_error_from(error),
+            SessionRunError::Other(error) => RuntimeError::FlowError(error),
         }
     }
 
