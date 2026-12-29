@@ -370,3 +370,23 @@ fn manifest_check_sees_emits_in_sibling_sources() {
     assert_exit(&output, 0);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "OK\n");
 }
+
+#[test]
+fn manifest_cross_state_source_alone_does_not_report_lifecycle_names() {
+    let dir = cross_project();
+    let output = forge_in(&dir, &["check", "main.forge"], &[]);
+    assert_exit(&output, 1);
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("[E040]") && stderr.contains("unknown lifecycle `GreetingPhase`"),
+        "expected the unknown-lifecycle error: {stderr}"
+    );
+    assert!(
+        !stderr.contains("E168"),
+        "an undeclared lifecycle must not trigger E168: {stderr}"
+    );
+    assert!(
+        !stderr.contains("did you mean `file`?"),
+        "lifecycle names must not be suggested as missing names: {stderr}"
+    );
+}

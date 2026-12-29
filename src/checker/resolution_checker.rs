@@ -288,6 +288,10 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 }
             }
             TopLevel::Agent(d) => {
+                let unknown_lifecycle = d
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|lifecycle| !index.states.contains_key(&lifecycle.node));
                 let mut agent_names = HashSet::from(["memory".to_string()]);
                 if let Some(lifecycle) = &d.lifecycle {
                     if let Some(states) = index.states.get(&lifecycle.node) {
@@ -298,7 +302,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 let mut all_handler_names = agent_names.clone();
                 for handler in &d.handlers {
                     let event = &handler.node.event.node;
-                    let known = index.event_is_known(event);
+                    let known = !unknown_lifecycle && index.event_is_known(event);
                     let mut handler_names = agent_names.clone();
                     for param in &handler.node.params {
                         handler_names.insert(param.node.name.clone());
@@ -340,7 +344,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     index.run_body(
                         &stuck.node.body,
                         all_handler_names,
-                        true,
+                        !unknown_lifecycle,
                         file,
                         &mut diagnostics,
                     );
@@ -1831,6 +1835,13 @@ fn main
         let ds = diags(src);
         assert_eq!(codes(src), vec!["E168"], "{ds:?}");
         assert!(ds[0].message.contains("`bogus`"), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_skips_names_for_agent_with_undeclared_lifecycle() {
+        let src = "agent cross\n  lifecycle: MissingPhase\n  on start\n    requires lifecycle == idle on fail: silent\n    say lifecycle\n    say idle\n  if stuck for 3 turns\n    say idle\n";
+        let ds = diags(src);
+        assert!(ds.is_empty(), "{ds:?}");
     }
 
     // ── E161/E162 — impossible and case-mismatched patterns ─────
