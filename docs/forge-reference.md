@@ -307,6 +307,8 @@ Pure functions may use:
 - Local bindings and pure expressions
 - Arithmetic and logical operations
 - String manipulation
+- Value methods (`.trim()`, `.length`, `.contains(...)`, ...), which compute from their receiver and arguments
+- Pure built-in capabilities only: `text.to_number`, `text.replace`, `toml.parse` and `json.parse`
 - `give` — return a value
 - `say` — print to stdout
 - Control flow: `if/else`, `when`, `match`, `for`
@@ -321,6 +323,8 @@ The following cause **compiler errors** in pure function bodies:
 - `try ... or` (error recovery implies non-determinism)
 - Side-effecting statements: `emit`, `forward`, memory updates (`memory.field = ...`), `transition to`, timers (`start`, `cancel`, `reset`) and `retire` (`E034`)
 - `learn` and `spawn` (`E030`)
+- Calls to tasks, flows and pools — including `p.send(...)` (`E033`)
+- Every registered built-in capability that is not in the pure list above (`E034`); the diagnostic names the capability
 
 ### Confidence
 
@@ -422,7 +426,9 @@ The FORGE compiler enforces strict separation between tasks and pure functions:
 | `try ... or` | ✓ | ✗ | Compiler error in pure function |
 | `learn`, `spawn` | ✓ | ✗ | Compiler error in pure function (`E030`) |
 | `emit`, `forward`, memory updates, `transition`, timers, `retire` | ✓ | ✗ | Compiler error in pure function (`E034`) |
-| Call functions | ✓ | ✓ | Allowed (pure can call other pure functions) |
+| Call pure functions | ✓ | ✓ | Allowed |
+| Call tasks, flows, pools (`p(x)`, `p.send(...)`) | ✓ | ✗ | Compiler error in pure function (`E033`, names the kind) |
+| Built-in capabilities | ✓ | ✓ only pure list | Other registered capabilities are `E034`, naming the capability |
 | Arithmetic | ✓ | ✓ | Allowed |
 | `give` | ✓ | ✓ | Allowed |
 
@@ -3444,19 +3450,22 @@ use
 
 Built-in capability families:
 
-| Family | Examples |
-|--------|----------|
-| LLM | `llm.reason`, `llm.classify` |
-| Web | `web.fetch`, `web.post` |
-| Data | `data.store`, `data.get`, `data.list`, `data.delete`, `data.embed`, `data.search` |
-| Command | `command.status`, `command.output`, `command.cancel` |
-| Files | `file.read` (server-only) |
-| Structured Data | `toml.parse`, `json.parse` |
-| Text | `text.to_number`, `text.replace`, `text.short_id` |
-| Environment | `env.get` |
-| Process | `proc.exit` |
-| Knowledge | `knowledge.query(query:, max_tokens:)` |
-| Skills | `skill.<namespace>.<capability>(...)` |
+| Family | Examples | Allowed in `pure`? |
+|--------|----------|--------------------|
+| LLM | `llm.reason`, `llm.classify` | No (`E034`; language forms `reason`/`classify` are `E030`) |
+| Web | `web.search`, `web.fetch`, `web.post` | No (`E034`) |
+| Data | `data.store`, `data.get`, `data.list`, `data.delete`, `data.embed`, `data.search` | No (`E034`) |
+| Command | `command.status`, `command.output`, `command.cancel` | No (`E034`) |
+| Files | `file.read`, `file.write` (server-only) | No (`E034`) |
+| Structured Data | `toml.parse`, `json.parse` | Yes |
+| Text | `text.to_number`, `text.replace`, `text.short_id` | `text.to_number`, `text.replace` yes; `text.short_id` no (`E034`) |
+| Environment | `env.get` | No (`E034`) |
+| Process | `proc.exit` | No (`E034`) |
+| Knowledge | `knowledge.query(query:, max_tokens:)` | No (`E034`) |
+| Skills | `skill.<namespace>.<capability>(...)` | No (`E030`) |
+
+The pure allow list is an allow list: a new registered capability is refused in
+`pure` with `E034` until it is explicitly marked pure.
 
 Removed in v0.3 (#485): the HTML and Markdown families (`html.layout`, `html.escape`, `markdown.render`) are gone with the `Html` type — a `use` of any of them fails with E010 and a pointer to the CHANGELOG; return `Text` and build the markup yourself. In the same release the `asset()` helper and static file serving (`[server.static]`, `FORGE_STATIC_ROOT`) left core — serve assets from the app or a web server — and `forge serve --watch` hot reload went with them; run your own dev loop.
 
@@ -3514,9 +3523,9 @@ FORGE exposes three built-in capabilities for loading structured config from dis
 
 | Capability | Signature | Boundary | Notes |
 |---|---|---|---|
-| `file.read(path)` | `Text -> Text` | server-only | Reads a UTF-8 file and returns its contents. Errors surface as low-confidence text. |
-| `toml.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Parses TOML into a typed record using the named `type` declaration as the schema. |
-| `json.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Parses JSON into a typed record using the named `type` declaration as the schema. |
+| `file.read(path)` | `Text -> Text` | server-only | Not pure (`E034`). Reads a UTF-8 file and returns its contents. Errors surface as low-confidence text. |
+| `toml.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Pure. Parses TOML into a typed record using the named `type` declaration as the schema. |
+| `json.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Pure. Parses JSON into a typed record using the named `type` declaration as the schema. |
 
 ### Schema-Driven Parsing
 
@@ -3590,11 +3599,11 @@ Small leaf intrinsics for runtime-only operations that don't fit the LLM/skill/d
 
 | Capability | Signature | Boundary | Notes |
 |---|---|---|---|
-| `text.to_number(s)` | `Text -> Number` | any | Parses text to number; returns `0.0` on failure. |
-| `text.replace(s, find, replacement)` | `(Text, Text, Text) -> Text` | any | Substitutes every occurrence of `find` in `s` with `replacement`. Empty `find` is a no-op. |
-| `text.short_id()` | `() -> Text` | any | Returns an 8-char lowercase hex prefix of a v4 UUID. Not security-grade; useful for collision-resistant suffixes (~16M values). |
-| `env.get(name, default)` | `(Text, Text) -> Text` | any | Reads an env var at runtime; returns `default` if unset. |
-| `proc.exit(code)` | `Number -> Unit` | any (CLI only meaningful) | Signals process exit; runtime translates to `std::process::exit(code)` from the generated CLI dispatch. |
+| `text.to_number(s)` | `Text -> Number` | any | Pure. Parses text to number; returns `0.0` on failure. |
+| `text.replace(s, find, replacement)` | `(Text, Text, Text) -> Text` | any | Pure. Substitutes every occurrence of `find` in `s` with `replacement`. Empty `find` is a no-op. |
+| `text.short_id()` | `() -> Text` | any | Not pure (`E034`, random). Returns an 8-char lowercase hex prefix of a v4 UUID. Not security-grade; useful for collision-resistant suffixes (~16M values). |
+| `env.get(name, default)` | `(Text, Text) -> Text` | any | Not pure (`E034`). Reads an env var at runtime; returns `default` if unset. |
+| `proc.exit(code)` | `Number -> Unit` | any (CLI only meaningful) | Not pure (`E034`). Signals process exit; runtime translates to `std::process::exit(code)` from the generated CLI dispatch. |
 
 ### Why `text.replace` exists
 

@@ -417,6 +417,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A `pure` function now rejects non-pure built-in capabilities (#759): every
+  capability registered in `CapabilityRegistry::builtin` except
+  `text.to_number`, `text.replace`, `toml.parse` and `json.parse` fails
+  `forge check` with `E034` naming it. Calls to flows and pools (`p(x)`,
+  `p.send(...)`) are refused with `E033` like tasks, including nested positions.
 - A `pure` function now rejects every side-effecting statement, not just LLM
   operations (#593): `emit`, `forward`, memory updates, `transition to`,
   `start`/`cancel`/`reset` timer and `retire` fail `forge check` with the new
