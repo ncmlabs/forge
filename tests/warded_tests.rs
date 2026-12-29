@@ -4288,6 +4288,59 @@ async fn adopted_exit_then_signal_acts_once_and_drops_the_late_signal() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
 }
 
+/// Signal then exit with the name adopted again: both the signal and the later
+/// exit act on the supervised lineage.
+#[tokio::test]
+async fn adopted_signal_then_exit_acts_on_each_order() {
+    let program = parse_program(RELEASE_SOURCE);
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        mock_registry(),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let worker_id = current_instance_id(&registry, "worker").await;
+    runtime.release("worker");
+    runtime.adopt(
+        "worker",
+        AgentBlueprint {
+            decl: agent_decl(&program, "worker"),
+            states: None,
+            program: program.clone(),
+            registry: mock_registry(),
+            tracer: Some(tracer.clone()),
+            skill_executor: None,
+        },
+    );
+    let signals = runtime.signal_sender();
+    let supervisor = tokio::spawn(async move { runtime.run().await });
+    signals
+        .send(wrapped(
+            worker_id,
+            AgentSignal::Stuck {
+                agent_name: "worker".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    wait_for_started(&tracer, "worker", 2).await;
+    assert_eq!(ward_actions(&tracer, "Stuck"), 1);
+    publish_event(&bus, "Trigger").await;
+    wait_for_started(&tracer, "worker", 3).await;
+    assert_eq!(ward_actions(&tracer, "Crash"), 1);
+    assert_eq!(ward_actions(&tracer, "Stuck"), 1);
+    signals.send(AgentSignal::Shutdown).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+        .await
+        .expect("supervisor did not stop")
+        .expect("supervisor join");
+    assert!(result.is_ok(), "supervisor error: {result:?}");
+}
+
 /// A scope covering a released sibling leaves it running and unfollowed.
 #[tokio::test]
 async fn scope_over_a_released_sibling_leaves_it_running() {
