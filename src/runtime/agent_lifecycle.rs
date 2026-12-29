@@ -325,7 +325,6 @@ impl AgentLifecycle {
         // The bound covers the wait for an ending instance to leave the
         // registry; no admission lock is held while waiting (#768).
         let deadline = tokio::time::Instant::now() + WAKE_ENDING_WAIT;
-        let mut spawned: Option<AgentHandle> = None;
 
         loop {
             // Admission covers the live check through registration (#615):
@@ -337,20 +336,14 @@ impl AgentLifecycle {
             match self.inspect_live(alias, &agent_name).await {
                 LiveLookup::Live(handle, bus_guard) => {
                     drop(admission);
-                    let handle = match spawned.take() {
-                        Some(spawned) if spawned.instance_id == handle.instance_id => spawned,
-                        _ => handle,
-                    };
                     return Ok((handle, bus_guard));
                 }
                 LiveLookup::Ending(mut changes) => {
-                    spawned = None;
                     drop(admission);
                     self.wait_for_ending(alias, &mut changes, deadline).await?;
                     continue;
                 }
                 LiveLookup::Stale(ids) => {
-                    spawned = None;
                     let mut registry = self.instance_registry.write().await;
                     for id in ids {
                         registry.unregister(&id);
@@ -359,9 +352,7 @@ impl AgentLifecycle {
                     drop(admission);
                     continue;
                 }
-                LiveLookup::Absent => {
-                    spawned = None;
-                }
+                LiveLookup::Absent => {}
             }
 
             if self.supervised_declarations.contains(&agent_name) {
@@ -391,24 +382,14 @@ impl AgentLifecycle {
                             None => match self.inspect_live(alias, &agent_name).await {
                                 LiveLookup::Live(handle, bus_guard) => {
                                     drop(admission);
-                                    let handle = match spawned.take() {
-                                        Some(spawned)
-                                            if spawned.instance_id == handle.instance_id =>
-                                        {
-                                            spawned
-                                        }
-                                        _ => handle,
-                                    };
                                     return Ok((handle, bus_guard));
                                 }
                                 LiveLookup::Ending(mut changes) => {
-                                    spawned = None;
                                     drop(admission);
                                     self.wait_for_ending(alias, &mut changes, deadline).await?;
                                     continue;
                                 }
                                 LiveLookup::Stale(ids) => {
-                                    spawned = None;
                                     let mut registry = self.instance_registry.write().await;
                                     for id in ids {
                                         registry.unregister(&id);
@@ -482,13 +463,13 @@ impl AgentLifecycle {
             // blocking, so concurrent admissions cannot livelock re-trying.
             // The admission mutex serialises this loop (#650).
             let (mut registry, mut bus_guard) = loop {
-                let registry = self.instance_registry.write().await;
-                if let Ok(bus_guard) = self.event_bus.try_write() {
+                let registry = self.instance_registry.clone().write_owned().await;
+                if let Ok(bus_guard) = self.event_bus.clone().try_write_owned() {
                     break (registry, bus_guard);
                 }
                 drop(registry);
-                let bus_guard = self.event_bus.write().await;
-                if let Ok(registry) = self.instance_registry.try_write() {
+                let bus_guard = self.event_bus.clone().write_owned().await;
+                if let Ok(registry) = self.instance_registry.clone().try_write_owned() {
                     break (registry, bus_guard);
                 }
                 drop(bus_guard);
@@ -560,16 +541,18 @@ impl AgentLifecycle {
                     }
                 };
                 registry.track_detached(handle);
-                drop(bus_guard);
+                let bus_guard = bus_guard.downgrade();
                 drop(registry);
-                spawned = Some(AgentHandle {
-                    alias: alias.to_string(),
-                    agent_name: agent_name.clone(),
-                    instance_id,
-                    memory_keys_restored,
-                    was_already_live: false,
-                });
-                continue;
+                return Ok((
+                    AgentHandle {
+                        alias: alias.to_string(),
+                        agent_name: agent_name.clone(),
+                        instance_id,
+                        memory_keys_restored,
+                        was_already_live: false,
+                    },
+                    bus_guard,
+                ));
             }
 
             // Spawn-to-registry handoff (#624 decisions 5, 6, 7, 8): hold the
@@ -594,15 +577,18 @@ impl AgentLifecycle {
                 result
             });
             registry.track_detached(handle);
-            drop(bus_guard);
+            let bus_guard = bus_guard.downgrade();
             drop(registry);
-            spawned = Some(AgentHandle {
-                alias: alias.to_string(),
-                agent_name: agent_name.clone(),
-                instance_id,
-                memory_keys_restored,
-                was_already_live: false,
-            });
+            return Ok((
+                AgentHandle {
+                    alias: alias.to_string(),
+                    agent_name: agent_name.clone(),
+                    instance_id,
+                    memory_keys_restored,
+                    was_already_live: false,
+                },
+                bus_guard,
+            ));
         }
     }
 

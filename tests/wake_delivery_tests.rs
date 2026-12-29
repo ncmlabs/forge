@@ -229,6 +229,14 @@ fn say_texts(tracer: &Tracer) -> Vec<String> {
         .collect()
 }
 
+fn agent_started_count(tracer: &Tracer, agent: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, value)| name == "AgentStarted" && value["agent"] == agent)
+        .count()
+}
+
 fn dropped_events(tracer: &Tracer) -> Vec<(String, String, String)> {
     tracer
         .captured_log()
@@ -1142,6 +1150,98 @@ async fn correlated_emit_reaching_bound_returns_error_publishes_nothing_and_late
     .await;
     assert_eq!(say_texts(&tracer), vec!["handled:last".to_string()]);
     assert!(foreign_rx.try_recv().is_ok(), "the later emit is delivered");
+    abort_detached(&registry).await;
+}
+
+// ── A wake starts at most one instance when the new one retires in on start ─
+
+const RETIRE_ON_START_SRC: &str = r#"event Wake
+  n: Number
+
+agent worker
+  subscribe Wake
+  on start
+    say "start"
+    retire
+  on Wake(n: Number)
+    say "handled"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_wake_retire_on_start_starts_once_and_traces_dropped_event() {
+    let program = parse_program(RETIRE_ON_START_SRC);
+    let (_dir, storage) = temp_storage();
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+    let lifecycle = teardown_lifecycle(&program, providers, &tracer, &bus, &registry, &storage);
+    let regs = vec![ScheduleRegistration {
+        agent: "worker".into(),
+        schedule: schedule_every("check", "Wake"),
+    }];
+    let clock = MockClock::new(0);
+    let service = WakeService::new(
+        regs.clone(),
+        bus.clone(),
+        storage.clone(),
+        Arc::new(clock.clone()) as SharedClock,
+        tracer.clone(),
+        noop_budget(),
+        fast_config(),
+    )
+    .with_lifecycle(lifecycle);
+    service.reconcile().unwrap();
+    clock.set(30_000);
+
+    let outcome = service.fire_once(&regs[0]).await.expect("scheduled wake");
+    assert!(matches!(outcome, FireOutcome::Delivered { subscribers: 1 }));
+    yield_until("retire-on-start agent shutdown traced", || async {
+        dropped_events(&tracer)
+            .iter()
+            .any(|(event, target, reason)| {
+                event == "Wake" && target == "worker" && reason == "agent ended"
+            })
+    })
+    .await;
+    assert_eq!(say_texts(&tracer), vec!["start".to_string()]);
+    assert_eq!(
+        agent_started_count(&tracer, "worker"),
+        1,
+        "one wake must start at most one instance"
+    );
+    abort_detached(&registry).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_wake_retire_on_start_starts_once_and_traces_dropped_event() {
+    let program = parse_program(RETIRE_ON_START_SRC);
+    let (_dir, storage) = temp_storage();
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+    let (_lifecycle, addr, _webhook_entered) =
+        webhook_server(&program, providers, &tracer, &bus, &registry, &storage).await;
+
+    let status = post_webhook(addr).await;
+    assert_eq!(status, 202);
+    yield_until("retire-on-start agent shutdown traced", || async {
+        dropped_events(&tracer)
+            .iter()
+            .any(|(event, target, reason)| {
+                event == "Wake" && target == "worker" && reason == "agent ended"
+            })
+    })
+    .await;
+    assert_eq!(say_texts(&tracer), vec!["start".to_string()]);
+    assert_eq!(
+        agent_started_count(&tracer, "worker"),
+        1,
+        "one wake must start at most one instance"
+    );
     abort_detached(&registry).await;
 }
 
