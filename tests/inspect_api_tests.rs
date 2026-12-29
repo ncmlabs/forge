@@ -477,6 +477,9 @@ const SCHEDULE_SOURCE: &str = r#"#! boundary: server
 event SlackMessage
   thread_id: Text
 
+event SlackReply
+  thread_id: Text
+
 agent sensei
   memory persistent
     thread_id: Text
@@ -487,6 +490,8 @@ agent sensei
   correlate on SlackMessage.thread_id
     mode: wake
     emit: SlackReply
+  on SlackReply
+    say "replied"
   on start
     say "ready"
 

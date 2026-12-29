@@ -67,6 +67,30 @@ pub enum CheckError {
         span_start: usize,
         span_end: usize,
     },
+    /// `emit:` references an event name that is not declared.
+    CorrelateEmitUnknownEvent {
+        agent: String,
+        event: String,
+        span_start: usize,
+        span_end: usize,
+    },
+    /// The agent emits an event it does not handle.
+    CorrelateEmitUnhandled {
+        agent: String,
+        inbound_event: String,
+        field: String,
+        event: String,
+        span_start: usize,
+        span_end: usize,
+    },
+    /// An emitted event declares a field the inbound event lacks or types differently.
+    CorrelateEmitFieldMismatch {
+        agent: String,
+        emitted_event: String,
+        detail: String,
+        span_start: usize,
+        span_end: usize,
+    },
     /// Two correlate blocks in one agent share the same (event, field) pair.
     CorrelateDuplicate {
         agent: String,
@@ -220,6 +244,65 @@ impl CheckError {
                 "either add `emit: SomeEvent` (and an `on SomeEvent` handler) or add `on {}` to this agent",
                 event
             )),
+
+            CheckError::CorrelateEmitUnknownEvent {
+                agent,
+                event,
+                span_start,
+                span_end,
+            } => Diagnostic::error(
+                "E138",
+                file,
+                format!(
+                    "correlate block in agent `{}` emits unknown event `{}`",
+                    agent, event
+                ),
+                *span_start..*span_end,
+                "no `event` declaration with this name is in scope",
+            )
+            .with_help("declare the event first with `event <name>` at the top level"),
+
+            CheckError::CorrelateEmitUnhandled {
+                agent,
+                inbound_event,
+                field,
+                event,
+                span_start,
+                span_end,
+            } => Diagnostic::error(
+                "E135",
+                file,
+                format!(
+                    "correlate `{}.{}` in agent `{}` emits `{}` but the agent has no `on {}` handler",
+                    inbound_event, field, agent, event, event
+                ),
+                *span_start..*span_end,
+                "the emitted event must be handled by the agent it wakes or spawns",
+            )
+            .with_help(format!(
+                "add `on {}` to this agent so the emitted event has a handler",
+                event
+            )),
+
+            CheckError::CorrelateEmitFieldMismatch {
+                agent,
+                emitted_event,
+                detail,
+                span_start,
+                span_end,
+            } => Diagnostic::error(
+                "E139",
+                file,
+                format!(
+                    "correlate block in agent `{}` emits `{}`, but {}",
+                    agent, emitted_event, detail
+                ),
+                *span_start..*span_end,
+                "the emitted event receives the inbound event's fields",
+            )
+            .with_help(
+                "align the emitted event's fields with the inbound event's fields and types",
+            ),
 
             CheckError::CorrelateDuplicate {
                 agent,
@@ -444,6 +527,75 @@ fn check_agent(
                 }
             }
         }
+
+        // 6. Emitted event: declared, handled by this agent, and carrying only
+        // fields the inbound event also declares with the same type. Reserved
+        // names are reported as E166 by the emit checker and nothing else.
+        if let Some(emit_sp) = &correlate.emit {
+            let emit_name = emit_sp.node.as_str();
+            if reserved_event_fields(emit_name).is_none() {
+                match events.get(emit_name) {
+                    None => {
+                        errors.push(CheckError::CorrelateEmitUnknownEvent {
+                            agent: agent_name.clone(),
+                            event: emit_name.to_string(),
+                            span_start: emit_sp.span.start,
+                            span_end: emit_sp.span.end,
+                        });
+                    }
+                    Some(emit_ev) => {
+                        if correlate.mode.is_some() && !handler_events.contains(emit_name) {
+                            errors.push(CheckError::CorrelateEmitUnhandled {
+                                agent: agent_name.clone(),
+                                inbound_event: event_name.to_string(),
+                                field: field_name.to_string(),
+                                event: emit_name.to_string(),
+                                span_start: emit_sp.span.start,
+                                span_end: emit_sp.span.end,
+                            });
+                        }
+                        if let Some(inbound_ev) = events.get(event_name) {
+                            for field in &emit_ev.fields {
+                                let name = field.node.name.as_str();
+                                let detail = match inbound_ev
+                                    .fields
+                                    .iter()
+                                    .find(|f| f.node.name == name)
+                                {
+                                    None => Some(format!(
+                                        "inbound event `{}` has no field `{}`",
+                                        event_name, name
+                                    )),
+                                    Some(inbound_field)
+                                        if inbound_field.node.type_name.node
+                                            != field.node.type_name.node =>
+                                    {
+                                        Some(format!(
+                                            "inbound event `{}` has field `{}` of type `{}` but `{}` declares it as `{}`",
+                                            event_name,
+                                            name,
+                                            type_label(&inbound_field.node.type_name.node),
+                                            emit_name,
+                                            type_label(&field.node.type_name.node)
+                                        ))
+                                    }
+                                    Some(_) => None,
+                                };
+                                if let Some(detail) = detail {
+                                    errors.push(CheckError::CorrelateEmitFieldMismatch {
+                                        agent: agent_name.clone(),
+                                        emitted_event: emit_name.to_string(),
+                                        detail,
+                                        span_start: emit_sp.span.start,
+                                        span_end: emit_sp.span.end,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -487,7 +639,7 @@ mod tests {
 
     #[test]
     fn undeclared_ordinary_correlate_still_reports_e130() {
-        let src = "agent a\n  memory persistent\n    warden_name: Text\n  correlate on Missing.warden_name\n    mode: wake\n    emit: Next\n  on start\n    say \"hi\"\n";
+        let src = "event Next\n  warden_name: Text\n\nagent a\n  memory persistent\n    warden_name: Text\n  correlate on Missing.warden_name\n    mode: wake\n    emit: Next\n  on Next\n    say \"next\"\n  on start\n    say \"hi\"\n";
         let program = parse(src).expect("parse failed");
         let ds = crate::checker::check_all(&program, "test.forge");
         let codes: Vec<&str> = ds.iter().map(|d| d.code).collect();

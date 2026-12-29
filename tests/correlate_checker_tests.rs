@@ -1,13 +1,18 @@
 // FORGE correlate checker tests — issue #334
 // Covers each CheckError variant plus the canonical green path.
 
-use forge::checker::correlate_checker;
+use forge::checker::{check_all, correlate_checker};
 use forge::diagnostic::{Diagnostic, DiagnosticKind};
 use forge::parser::parse;
 
 fn check(source: &str) -> Vec<Diagnostic> {
     let program = parse(source).expect("parse must succeed");
     correlate_checker::check(&program, "test.forge")
+}
+
+fn check_all_diags(source: &str) -> Vec<Diagnostic> {
+    let program = parse(source).expect("parse must succeed");
+    check_all(&program, "test.forge")
 }
 
 fn errors(diags: &[Diagnostic]) -> Vec<&Diagnostic> {
@@ -68,12 +73,16 @@ agent slack_specialist
 #[test]
 fn correlate_on_unknown_event_is_flagged() {
     let source = "\
+event Out
+  thread_ts: Text
 agent a
   memory persistent
     thread_ts: Text
   correlate on NotDeclared.thread_ts
     mode: wake
     emit: Out
+  on Out
+    say \"ok\"
   on start
     say \"ok\"
 ";
@@ -224,6 +233,153 @@ agent a
         "expected wake-missing-pair error, got: {:#?}",
         diags
     );
+}
+
+// ── Emitted event checks (#781) ───────────────────────────────────────────────
+
+#[test]
+fn emitted_event_field_subset_of_inbound_event_is_clean() {
+    let source = "\
+event Inbound
+  id: Text
+  extra: Number
+event Reply
+  id: Text
+agent worker
+  memory persistent
+    id: Text
+  correlate on Inbound.id
+    mode: wake
+    emit: Reply
+  on Reply
+    say \"ok\"
+";
+    let diags = check_all_diags(source);
+    assert!(
+        errors(&diags).is_empty(),
+        "expected no errors, got: {:#?}",
+        diags
+    );
+}
+
+#[test]
+fn correlate_emits_unknown_event_is_e138_at_emit_name() {
+    let source = "\
+event Inbound
+  id: Text
+agent worker
+  memory persistent
+    id: Text
+  correlate on Inbound.id
+    mode: wake
+    emit: Missing
+  on start
+    say \"ok\"
+";
+    let diags = check_all_diags(source);
+    let errs = errors(&diags);
+    let codes: Vec<&str> = errs.iter().map(|d| d.code).collect();
+    assert_eq!(codes, vec!["E138"], "{diags:#?}");
+    assert_eq!(&source[errs[0].span.start..errs[0].span.end], "Missing");
+    assert!(errs[0].message.contains("Missing"), "{:?}", errs[0]);
+}
+
+#[test]
+fn correlate_emit_of_reserved_event_reports_only_e166() {
+    let source = "\
+event Inbound
+  id: Text
+agent worker
+  memory persistent
+    id: Text
+  correlate on Inbound.id
+    mode: wake
+    emit: WardenRestarted
+  on start
+    say \"ok\"
+";
+    let diags = check_all_diags(source);
+    let errs = errors(&diags);
+    let codes: Vec<&str> = errs.iter().map(|d| d.code).collect();
+    assert_eq!(codes, vec!["E166"], "{diags:#?}");
+    assert_eq!(
+        &source[errs[0].span.start..errs[0].span.end],
+        "WardenRestarted"
+    );
+}
+
+#[test]
+fn correlate_emitted_event_without_handler_is_e135_for_wake_and_spawn() {
+    for mode in ["wake", "spawn"] {
+        let source = format!(
+            "\
+event Inbound
+  id: Text
+event Reply
+  id: Text
+agent worker
+  memory persistent
+    id: Text
+  correlate on Inbound.id
+    mode: {mode}
+    emit: Reply
+  on start
+    say \"ok\"
+"
+        );
+        let diags = check_all_diags(&source);
+        let errs = errors(&diags);
+        let codes: Vec<&str> = errs.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["E135"], "{mode}: {diags:#?}");
+        assert_eq!(&source[errs[0].span.start..errs[0].span.end], "Reply");
+        assert!(
+            errs[0].message.contains("on Reply"),
+            "{mode}: {:?}",
+            errs[0]
+        );
+        assert!(
+            errs[0]
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("on Reply")),
+            "{mode}: {:?}",
+            errs[0]
+        );
+    }
+}
+
+#[test]
+fn correlate_emitted_event_fields_missing_or_wrong_type_are_e139_each() {
+    let source = "\
+event Inbound
+  id: Text
+  count: Number
+event Reply
+  id: Text
+  count: Text
+  extra: Text
+agent worker
+  memory persistent
+    id: Text
+  correlate on Inbound.id
+    mode: wake
+    emit: Reply
+  on Reply
+    say \"ok\"
+";
+    let diags = check_all_diags(source);
+    let errs = errors(&diags);
+    let codes: Vec<&str> = errs.iter().map(|d| d.code).collect();
+    assert_eq!(codes, vec!["E139", "E139"], "{diags:#?}");
+    for err in &errs {
+        assert_eq!(&source[err.span.start..err.span.end], "Reply");
+        assert!(err.message.contains("Inbound"), "{:?}", err);
+        assert!(err.message.contains("Reply"), "{:?}", err);
+    }
+    assert!(errs[0].message.contains("count"), "{:?}", errs[0]);
+    assert!(errs[0].message.contains("Number"), "{:?}", errs[0]);
+    assert!(errs[0].message.contains("Text"), "{:?}", errs[0]);
+    assert!(errs[1].message.contains("extra"), "{:?}", errs[1]);
 }
 
 // ── Duplicates ────────────────────────────────────────────────────────────────

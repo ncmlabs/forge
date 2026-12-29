@@ -1372,13 +1372,14 @@ agent a
     },
     CodeInfo {
         code: "E135",
-        title: "wake correlate delivers nothing",
-        explain: r#"`mode: wake` must deliver an event: add `emit:` with a matching handler, or an `on <event>` handler on the agent.
+        title: "correlate delivers no handled event",
+        explain: r#"A correlate block must deliver an event the agent handles: `mode: wake` needs `emit:` with a matching `on` handler or an `on <event>` handler on the agent, and an `emit:` event needs an `on <event>` handler for both `mode: wake` and `mode: spawn`.
 
 Wrong:
 agent a
   correlate on SlackMention.thread_ts
     mode: wake
+    emit: SlackReply
 
 Right:
 agent a
@@ -1419,6 +1420,66 @@ Right:
 agent a
   correlate on SlackMention.thread_ts
     mode: wake"#,
+    },
+    CodeInfo {
+        code: "E138",
+        title: "correlate emits an unknown event",
+        explain: r#"The event named in a correlate block's `emit:` has no top-level `event` declaration.
+
+Wrong:
+event SlackMention
+  thread_ts: Text
+
+agent a
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply
+
+Right:
+event SlackMention
+  thread_ts: Text
+
+event SlackReply
+  thread_ts: Text
+
+agent a
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply
+  on SlackReply
+    say "matched""#,
+    },
+    CodeInfo {
+        code: "E139",
+        title: "correlate emitted event field mismatch",
+        explain: r#"A correlated `emit:` event receives the inbound event's fields, so every field it declares must exist on the inbound event with the same type.
+
+Wrong:
+event SlackMention
+  thread_ts: Text
+
+event SlackReply
+  thread_ts: Text
+  channel: Text
+
+agent a
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply
+
+Right:
+event SlackMention
+  thread_ts: Text
+  channel: Text
+
+event SlackReply
+  thread_ts: Text
+  channel: Text
+
+agent a
+  correlate on SlackMention.thread_ts
+    mode: wake
+    emit: SlackReply"#,
     },
     CodeInfo {
         code: "E140",
