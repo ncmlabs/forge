@@ -1937,30 +1937,35 @@ async fn aborted_agent_with_two_queued_events_traces_two_failed_deliveries() {
     assert!(say_texts(&tracer).is_empty());
 }
 
-// ── 10. A correlated wake that delivers to nobody errors ────────────────────
+// ── 10. Correlated `emit:` publication and zero-delivery error ──────────────
 
-const CORRELATION_NO_DELIVERY_SRC: &str = r#"event Inbound
+const CORRELATION_EMIT_SRC: &str = r#"#! boundary: server
+
+event Inbound
   thread_ts: Text
+  text: Text
 
-event Woken
-  n: Number
+event Reply
+  thread_ts: Text
+  text: Text
 
 agent worker
   memory persistent
-    note: Text
+    thread_ts: Text
   correlate on Inbound.thread_ts
     mode: wake
-    emit: Woken
-  on Woken(n: Number)
-    say "woken"
+    emit: Reply
+  on Reply(thread_ts: Text, text: Text)
+    say "reply:{thread_ts}:{text}"
 
-fn main
-  emit Inbound(thread_ts: "T1")
+endpoint trigger() -> Text
+  emit Inbound(thread_ts: "T1", text: "hello")
+  give "ok"
 "#;
 
 #[tokio::test(flavor = "current_thread")]
-async fn correlated_wake_with_no_delivery_returns_error() {
-    let program = parse_program(CORRELATION_NO_DELIVERY_SRC);
+async fn correlated_wake_publishes_emit_event_and_inbound_event_once() {
+    let program = parse_program(CORRELATION_EMIT_SRC);
     let (_dir, storage) = temp_storage();
     storage
         .upsert_correlation("worker", "thread_ts", "T1", "worker")
@@ -1985,7 +1990,90 @@ async fn correlated_wake_with_no_delivery_returns_error() {
             event_type: "Inbound".into(),
             field_name: "thread_ts".into(),
             mode: ScheduleMode::Wake,
-            emit: Some("Woken".into()),
+            emit: Some("Reply".into()),
+        }],
+    );
+    let executor = TaskExecutor::new(program.clone(), providers, Some(tracer.clone()))
+        .with_stdout_echo(false)
+        .with_event_bus(bus.clone())
+        .with_storage(storage.clone())
+        .with_correlation(driver, lifecycle);
+    let mut inbound_rx = bus
+        .write()
+        .await
+        .subscribe("Inbound", "other_listener", None);
+
+    executor
+        .exec_endpoint("trigger", HashMap::new(), None)
+        .await
+        .expect("endpoint emit must succeed");
+
+    yield_until("reply handler ran once", || async {
+        say_texts(&tracer).iter().any(|t| t == "reply:T1:hello")
+    })
+    .await;
+    assert_eq!(say_texts(&tracer), vec!["reply:T1:hello".to_string()]);
+    let inbound = inbound_rx
+        .try_recv()
+        .expect("other subscriber gets the inbound event");
+    assert_eq!(inbound.event_name, "Inbound");
+    assert_eq!(format!("{}", inbound.fields["thread_ts"].value), "T1");
+    assert_eq!(format!("{}", inbound.fields["text"].value), "hello");
+    assert!(
+        inbound_rx.try_recv().is_err(),
+        "the inbound event is published once"
+    );
+    abort_detached(&registry).await;
+}
+
+const CORRELATION_NO_TARGET_SRC: &str = r#"#! boundary: server
+
+event Inbound
+  thread_ts: Text
+
+event Reply
+  thread_ts: Text
+
+agent worker
+  on start
+    say "ready"
+
+endpoint trigger() -> Text
+  emit Inbound(thread_ts: "T1")
+  give "ok"
+"#;
+
+#[tokio::test(flavor = "current_thread")]
+async fn correlated_wake_with_no_delivery_returns_error() {
+    // The program passes `forge check`; the correlation driver targets a
+    // hand-wired agent declaration that has no subscription for the wake's
+    // target event, so the wake must fail instead of reporting success.
+    let program = parse_program(CORRELATION_NO_TARGET_SRC);
+    let (_dir, storage) = temp_storage();
+    storage
+        .upsert_correlation("worker", "thread_ts", "T1", "worker")
+        .expect("seed correlation row");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+    let lifecycle = teardown_lifecycle(
+        &program,
+        providers.clone(),
+        &tracer,
+        &bus,
+        &registry,
+        &storage,
+    );
+    let driver = CorrelationDriver::new(
+        storage.clone(),
+        vec![CorrelationRegistration {
+            agent_alias: "worker".into(),
+            event_type: "Inbound".into(),
+            field_name: "thread_ts".into(),
+            mode: ScheduleMode::Wake,
+            emit: Some("Reply".into()),
         }],
     );
     let executor = TaskExecutor::new(program.clone(), providers, Some(tracer))
@@ -1995,11 +2083,15 @@ async fn correlated_wake_with_no_delivery_returns_error() {
         .with_correlation(driver, lifecycle);
 
     let err = executor
-        .run()
+        .exec_endpoint("trigger", HashMap::new(), None)
         .await
         .expect_err("a correlated wake that reaches no subscriber must fail");
     assert!(
-        matches!(err, RuntimeError::FlowError(ref message) if message.contains("reached no subscriber")),
+        matches!(
+            err,
+            RuntimeError::FlowError(ref message)
+                if message.contains("event 'Reply' reached no subscriber")
+        ),
         "unexpected error: {err:?}"
     );
     abort_detached(&registry).await;

@@ -1129,7 +1129,7 @@ impl TaskExecutor {
             // the rehydrated session is subscribed when the event fans out.
             // Principle I: handlers never see empty state.
             let mut wake_guard = None;
-            let mut correlation_wake: Option<String> = None;
+            let mut correlation_wake: Option<(String, Option<String>)> = None;
             if let (Some(driver), Some(lifecycle)) =
                 (&self.correlation_driver, &self.agent_lifecycle)
             {
@@ -1149,7 +1149,8 @@ impl TaskExecutor {
                         {
                             Ok((_handle, guard)) => {
                                 wake_guard = Some(guard);
-                                correlation_wake = Some(hit.target_alias.clone());
+                                correlation_wake =
+                                    Some((hit.target_alias.clone(), hit.emit.clone()));
                             }
                             Err(e) => {
                                 let message = e.to_string();
@@ -1219,17 +1220,44 @@ impl TaskExecutor {
             // EventBus::publish traces event_emit internally (#325); don't double-trace here.
             // No agent context (#607): an emit from an endpoint or `fn main`
             // reports a full inbox without recording a terminal overflow.
-            let outcome =
-                self.with_open_publish_gates(|| Ok(bus_guard.publish_unrecorded(&payload)))?;
+            let correlation_emit = correlation_wake
+                .as_ref()
+                .and_then(|(_, emit)| emit.as_ref())
+                .filter(|emit| *emit != &payload.event_name)
+                .map(|emit| {
+                    let mut emitted = payload.clone();
+                    emitted.event_name = emit.clone();
+                    emitted
+                });
+            let correlation_target = correlation_wake
+                .as_ref()
+                .map(|(_, emit)| emit.clone().unwrap_or_else(|| payload.event_name.clone()));
+            let (outcome, emit_outcome) = self.with_open_publish_gates(|| {
+                let outcome = bus_guard.publish_unrecorded(&payload);
+                if outcome.overflow.is_some() {
+                    return Ok((outcome, None));
+                }
+                let emitted = correlation_emit
+                    .as_ref()
+                    .map(|emitted| bus_guard.publish_unrecorded(emitted));
+                Ok((outcome, emitted))
+            })?;
+            let emit_delivered = emit_outcome.as_ref().map(|outcome| outcome.delivered);
             if let Some(err) = outcome.overflow {
                 latch_overflow(&err);
                 return Err(err);
             }
-            if outcome.delivered == 0 {
-                if let Some(alias) = correlation_wake {
+            if let Some(emitted) = emit_outcome {
+                if let Some(err) = emitted.overflow {
+                    latch_overflow(&err);
+                    return Err(err);
+                }
+            }
+            if let (Some(target_event), Some((alias, _))) = (correlation_target, correlation_wake) {
+                let delivered = emit_delivered.unwrap_or(outcome.delivered);
+                if delivered == 0 {
                     return Err(RuntimeError::FlowError(format!(
-                        "correlation wake for '{alias}' failed: event '{}' reached no subscriber",
-                        payload.event_name
+                        "correlation wake for '{alias}' failed: event '{target_event}' reached no subscriber"
                     )));
                 }
             }
