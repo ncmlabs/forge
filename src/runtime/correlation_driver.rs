@@ -44,7 +44,17 @@ pub struct CorrelationDriver {
 }
 
 impl CorrelationDriver {
-    pub fn new(storage: SharedStorage, registrations: Vec<CorrelationRegistration>) -> Self {
+    pub fn new(storage: SharedStorage, mut registrations: Vec<CorrelationRegistration>) -> Self {
+        // Sort before grouping so a value matching several agents wakes the
+        // same one every run: event, then agent name, then field. The stable
+        // sort keeps construction order when all three match (#781).
+        registrations.sort_by(|a, b| {
+            (&a.event_type, &a.agent_alias, &a.field_name).cmp(&(
+                &b.event_type,
+                &b.agent_alias,
+                &b.field_name,
+            ))
+        });
         let mut registry: HashMap<String, Vec<CorrelationRegistration>> = HashMap::new();
         for reg in registrations {
             registry
@@ -246,5 +256,40 @@ mod tests {
         let targets = driver.agent_field_targets("slack_specialist");
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].0, "thread_ts");
+    }
+
+    #[test]
+    fn match_event_wakes_the_same_agent_for_every_construction_order() {
+        let (_dir, storage) = mk_storage();
+        for agent in ["zebra", "alpha", "middle"] {
+            storage
+                .upsert_correlation(agent, "thread_ts", "T1", agent)
+                .unwrap();
+        }
+        let regs = [
+            reg("zebra", "SlackMention", "thread_ts"),
+            reg("alpha", "SlackMention", "thread_ts"),
+            reg("middle", "SlackMention", "thread_ts"),
+        ];
+        let orders: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let driver = CorrelationDriver::new(
+                storage.clone(),
+                order.iter().map(|&i| regs[i].clone()).collect(),
+            );
+            let p = payload("SlackMention", "thread_ts", "T1");
+            let hit = driver
+                .match_event(&p)
+                .unwrap()
+                .expect("expected a deterministic hit");
+            assert_eq!(hit.target_alias, "alpha", "order {order:?}");
+        }
     }
 }
