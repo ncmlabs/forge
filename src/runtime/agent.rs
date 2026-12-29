@@ -1137,6 +1137,16 @@ impl AgentProcess {
                         }
                         return Err(pe);
                     }
+                    if let Some(t) = self.executor.tracer() {
+                        t.handler_completed(
+                            &self.decl.name.node,
+                            event,
+                            "success",
+                            handler_started_at.elapsed().as_millis() as u64,
+                            None,
+                        );
+                    }
+                    return Err(e);
                 }
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
@@ -1942,9 +1952,109 @@ fn truthy(cv: &ConfidentValue) -> bool {
 mod tests {
     use super::*;
     use crate::ast::{Span, Spanned};
+    use crate::llm::providers::mock::MockProvider;
+    use crate::runtime::storage::ForgeStorage;
 
     fn spanned<T>(node: T) -> Spanned<T> {
         Spanned::new(node, Span { start: 0, end: 0 })
+    }
+
+    const RETIRING_HANDLER: &str = r#"event Ping
+  n: Number
+
+agent retirer
+  subscribe Ping
+  on Ping(n: Number)
+    retire
+"#;
+
+    fn mock_registry() -> Arc<ProviderRegistry> {
+        let mock = MockProvider::new("mock").with_default("mock response");
+        let mut registry = ProviderRegistry::new("mock");
+        registry.register("mock", Arc::new(mock));
+        Arc::new(registry)
+    }
+
+    async fn dispatch_retire(
+        storage: Option<Arc<ForgeStorage>>,
+    ) -> (
+        Result<Option<ConfidentValue>, RuntimeError>,
+        Vec<(String, serde_json::Value)>,
+    ) {
+        let program = crate::parser::parse(RETIRING_HANDLER).expect("parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+                _ => None,
+            })
+            .expect("agent declaration");
+        let tracer = Tracer::with_capture();
+        let agent = AgentProcess::new(
+            decl,
+            None,
+            mock_registry(),
+            Some(tracer.clone()),
+            program,
+            storage,
+            None,
+            None,
+        );
+        let mut params = HashMap::new();
+        params.insert(
+            "n".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        let result = agent.dispatch("Ping", params).await;
+        (result, tracer.captured_log())
+    }
+
+    fn completed_events(log: &[(String, serde_json::Value)]) -> Vec<&serde_json::Value> {
+        log.iter()
+            .filter(|(name, value)| {
+                name == "HandlerCompleted"
+                    && value["agent"] == "retirer"
+                    && value["handler"] == "Ping"
+            })
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn retire_handler_traces_one_success_handler_completed() {
+        let (result, log) = dispatch_retire(None).await;
+        assert!(
+            matches!(result, Err(RuntimeError::RetireSignal)),
+            "retire must still return RetireSignal, got {result:?}"
+        );
+        let completed = completed_events(&log);
+        assert_eq!(
+            completed.len(),
+            1,
+            "expected exactly one HandlerCompleted, got {completed:?}"
+        );
+        assert_eq!(completed[0]["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn retire_handler_failed_save_traces_one_error_handler_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+        storage.set_fail_writes(true);
+
+        let (result, log) = dispatch_retire(Some(storage)).await;
+        assert!(
+            matches!(result, Err(RuntimeError::Storage { .. })),
+            "failed save must surface the storage error, got {result:?}"
+        );
+        let completed = completed_events(&log);
+        assert_eq!(
+            completed.len(),
+            1,
+            "expected exactly one HandlerCompleted, got {completed:?}"
+        );
+        assert_eq!(completed[0]["status"], "error");
     }
 
     // ── StateMachine tests ───────────────────────────────────────

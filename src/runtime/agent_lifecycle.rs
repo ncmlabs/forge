@@ -383,7 +383,7 @@ impl AgentLifecycle {
 
         // Enforce max_agents (mirrors SystemRuntime::spawn_unsupervised).
         if let Some(max) = self.max_agents {
-            let current = self.instance_registry.read().await.len();
+            let current = self.instance_registry.read().await.active_count();
             if current >= max {
                 return Err(AgentLifecycleError::MaxAgents(max));
             }

@@ -5164,6 +5164,7 @@ fn instance_info_to_record(info: &InstanceInfo) -> ConfidentValue {
         ConfidentValue::deterministic(Value::Text(match info.status {
             InstanceStatus::Running => "running".to_string(),
             InstanceStatus::Stopping => "stopping".to_string(),
+            InstanceStatus::Ended => "ended".to_string(),
         })),
     );
     fields.insert(

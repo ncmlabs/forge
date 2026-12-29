@@ -3463,6 +3463,8 @@ existing = find "specialist_{topic}"
 ready_specialists = find all specialist where lifecycle == ready
 ```
 
+An instance's `status` is `running`, `stopping` or `ended`, both in `find` records and in `/__forge/inspect/agents`. An ended child keeps its registry entry so `fn main` can read its result: it is still found, reports `ended`, and does not count toward `max_agents` (a `stopping` instance still counts). `retire "alias"` removes the entry.
+
 Inside an agent handler, `spawn` starts a detached child and the parent
 continues; the system waits for detached children before it exits. A detached
 child's terminal budget, retry-limit, inbox-overflow or fatal state error
