@@ -1283,11 +1283,11 @@ up. The system's agents follow the same warden/unsupervised budget rules as a
 `forge run`. `forge agent` uses the same tracker for the REPL session.
 
 A detached child spawned from an agent handler shares the run's tracker. Its
-terminal error — budget exhaustion or a retry-limit error — fails the run:
+terminal error — budget exhaustion, a retry-limit error, an inbox overflow, or
+a fatal state error (`Storage`, `DuplicateAgentState`) — fails the run:
 remaining system work is stopped, descendants are cancelled, and the error is
 returned with exit code `1`. Under `forge serve` the system stops while the
-HTTP server stays up. Non-terminal detached child errors are discarded, and
-storage errors of detached children stay traced-only (see #615).
+HTTP server stays up. Ordinary detached child errors are discarded (#615).
 
 **Sessions** count against the run budget too, besides their own `budget`
 (#617):
@@ -1320,10 +1320,11 @@ providers are healthy without a request.
 
 Under `fn main`, `forge run` waits for every agent spawned from an agent
 handler, and for the agents those spawn, before it reports: with or without a
-budget, a run ends only when they have all ended, and a budget or retry-limit
-error from any of them fails the run with exit code `1` (#623). An agent
-re-created by a wake is tracked the same way by its system: the system waits
-for it, and its budget or retry-limit error stops the system (#624), and agents
+budget, a run ends only when they have all ended, and a budget, retry-limit,
+inbox-overflow, or fatal state error from any of them fails the run with exit
+code `1` (#623). An agent re-created by a wake is tracked the same way by its
+system: the system waits for it, and its budget, retry-limit, inbox-overflow,
+or fatal state error stops the system (#624), and agents
 spawned by pool workers are tracked too (#631). A terminal error — budget
 exhaustion, a retry-limit error, or any error raised by the run body itself
 (a storage error, a refused spawn, a failed stage), or by a supervised or
@@ -1507,9 +1508,14 @@ timers, and schedule lease state.
 With storage enabled, `forge run` validates stored state when the system
 starts and at each handler checkpoint; a corrupt value or a second live
 instance of a stateful declaration found there fails the run with an error
-naming the key. Errors on wake, correlation-routing and warden signal-race
-paths, and in detached children, are traced as `storage_error` but may not
-fail the run; see #615.
+naming the key. Storage errors on warden signal-race, startup and restart
+paths, and failures of detached children or of wake-created agent tasks
+fail the run; failures of stored memory and lifecycle state are also traced as
+`storage_error` (a failing `learn` fails the run without that trace event). A
+pool call returns such an error instead of using another worker's answer or the
+fallback. A wake refused before the agent starts is reported to its caller
+instead: a webhook returns 500, a schedule is marked failed, and a correlated
+`emit` returns the error (#615).
 
 State is keyed by declaration name. With storage enabled, starting a second
 live instance of the same declaration while the first is live is rejected
@@ -3424,8 +3430,8 @@ ready_specialists = find all specialist where lifecycle == ready
 
 Inside an agent handler, `spawn` starts a detached child and the parent
 continues; the system waits for detached children before it exits. A detached
-child's terminal budget, retry-limit or inbox-overflow error fails the run,
-while ordinary child errors are discarded and storage errors are traced only.
+child's terminal budget, retry-limit, inbox-overflow or fatal state error
+fails the run, while ordinary child errors are discarded.
 
 `retire` shuts down an agent instance and can export knowledge:
 

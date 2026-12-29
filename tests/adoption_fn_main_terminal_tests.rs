@@ -498,10 +498,10 @@ async fn detached_ordinary_error_does_not_fail_the_run() {
     );
 }
 
-/// Storage errors of detached children stay traced-only (#615): the run
-/// reports success even though the descendant failed.
+/// Storage errors of detached children are terminal (#615): the run reports
+/// the storage error even though the body finished first.
 #[tokio::test]
-async fn detached_storage_error_does_not_fail_the_run() {
+async fn detached_storage_error_fails_the_run() {
     let src = r#"fn main
   say "body-finished"
 "#;
@@ -513,14 +513,202 @@ async fn detached_storage_error_does_not_fail_the_run() {
         }),
     )
     .await;
+    let err = outcome.expect_err("a detached storage error must fail the run");
     assert!(
-        outcome.is_ok(),
-        "a detached storage error must not fail the run: {outcome:?}"
+        matches!(
+            &err,
+            RuntimeError::Storage { key, .. } if key == "agent:worker"
+        ),
+        "unexpected error: {err:?}"
     );
     assert!(
         lines.iter().any(|line| line == "body-finished"),
         "the body's output must be kept: {lines:?}"
     );
+}
+
+/// #615: a detached child that fails with a storage error while its inline
+/// parent is still alive ends the run.
+#[tokio::test]
+async fn detached_storage_error_while_the_inline_parent_lives_fails_the_run() {
+    let tracer = Tracer::with_capture();
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let child = tokio::spawn(async move {
+        let _ = release_rx.await;
+        Err::<(), RuntimeError>(RuntimeError::Storage {
+            key: "agent:worker:memory".to_string(),
+            message: "disk unavailable".to_string(),
+        })
+    });
+    registry.write().await.track_detached(child);
+    let executor = TaskExecutor::new(
+        parse_program(
+            r#"event Never
+  n: Number
+
+agent parent
+  subscribe Never
+  on start
+    say "parent-alive"
+
+fn main
+  spawn parent as "p"
+"#,
+        ),
+        pop_providers(),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry)
+    .with_event_bus(EventBus::new_shared(Some(tracer.clone())));
+    let gate = async {
+        while !said(&tracer, "parent-alive") {
+            tokio::task::yield_now().await;
+        }
+        release_tx.send(()).unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(executor.run(), gate)
+    })
+    .await
+    .expect("a child storage error must end the run while its parent is alive");
+    let err = outcome.expect_err("the child storage error must fail the run");
+    assert!(
+        matches!(
+            &err,
+            RuntimeError::Storage { key, .. } if key == "agent:worker:memory"
+        ),
+        "unexpected error: {err:?}"
+    );
+    let lines = executor.outputs();
+    assert!(
+        lines.iter().any(|line| line == "parent-alive"),
+        "the parent must have run: {lines:?}"
+    );
+}
+
+/// #615: a detached child that fails with a storage error after its parent
+/// and the body finished still ends the run.
+#[tokio::test]
+async fn detached_storage_error_after_the_parent_finished_fails_the_run() {
+    let tracer = Tracer::with_capture();
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let child = tokio::spawn(async move {
+        let _ = release_rx.await;
+        Err::<(), RuntimeError>(RuntimeError::Storage {
+            key: "agent:worker:memory".to_string(),
+            message: "disk unavailable".to_string(),
+        })
+    });
+    registry.write().await.track_detached(child);
+    let executor = TaskExecutor::new(
+        parse_program(
+            r#"agent parent
+  on start
+    say "parent-finished"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#,
+        ),
+        pop_providers(),
+        Some(tracer.clone()),
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry);
+    let gate = async {
+        while !said(&tracer, "main-finished") {
+            tokio::task::yield_now().await;
+        }
+        release_tx.send(()).unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(executor.run(), gate)
+    })
+    .await
+    .expect("the run must wait for the child that finishes after the parent");
+    let err = outcome.expect_err("the child storage error must fail the run");
+    assert!(
+        matches!(
+            &err,
+            RuntimeError::Storage { key, .. } if key == "agent:worker:memory"
+        ),
+        "unexpected error: {err:?}"
+    );
+    let lines = executor.outputs();
+    assert!(
+        lines.iter().any(|line| line == "parent-finished"),
+        "the parent must have run: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "main-finished"),
+        "the body must have finished: {lines:?}"
+    );
+}
+
+/// Control: a detached budget error is still terminal.
+#[tokio::test]
+async fn detached_budget_error_still_fails_the_run() {
+    let src = r#"fn main
+  say "body-finished"
+"#;
+    let (outcome, lines) = run_with_tracked_result(
+        src,
+        Err(RuntimeError::BudgetExceeded {
+            spent: 2.0,
+            budget: 1.0,
+        }),
+    )
+    .await;
+    let err = outcome.expect_err("a detached budget error must fail the run");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "body-finished"),
+        "the body's output must be kept: {lines:?}"
+    );
+}
+
+/// Control: an aborted detached task is not a terminal error.
+#[tokio::test]
+async fn detached_aborted_task_does_not_fail_the_run() {
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let handle = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+    handle.abort();
+    while !handle.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    registry.write().await.track_detached(handle);
+    let executor = TaskExecutor::new(
+        parse_program(
+            r#"fn main
+  say "body-finished"
+"#,
+        ),
+        pop_providers(),
+        None,
+    )
+    .with_stdout_echo(false)
+    .with_instance_registry(registry);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("an aborted detached task must not hang the run");
+    assert!(
+        outcome.is_ok(),
+        "an aborted detached task must not fail the run: {outcome:?}"
+    );
+    assert!(executor
+        .outputs()
+        .iter()
+        .any(|line| line == "body-finished"));
 }
 
 // ── (e) CLI: single file and manifest ───────────────────────────────────────
