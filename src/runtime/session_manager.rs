@@ -369,6 +369,9 @@ struct SessionEntry {
     /// Whether the stop escalated from graceful cancel to a kill attempt
     /// (#763). Once set, a reported success is no longer within grace.
     stop_escalated: bool,
+    /// Storage error from a failed attach whose kill also failed (#763).
+    /// Whatever ends the session later stays `Failed` with this error.
+    attach_error: Option<String>,
 }
 
 enum SessionCostUpdate {
@@ -662,6 +665,7 @@ impl SessionManager {
                     stop: None,
                     stop_task_active: false,
                     stop_escalated: false,
+                    attach_error: None,
                 },
             );
             driver
@@ -1071,6 +1075,7 @@ impl SessionManager {
                 stop: None,
                 stop_task_active: false,
                 stop_escalated: false,
+                attach_error: None,
             });
     }
 
@@ -1204,6 +1209,12 @@ impl SessionManager {
                 session_id: session_id.clone(),
                 error: storage_error.clone(),
             });
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(entry) = inner.sessions.get_mut(&session_id) {
+                entry.attach_error = Some(storage_error.clone());
+            }
         }
         match controller.force_kill().await {
             Ok(()) => {
@@ -1535,23 +1546,27 @@ impl SessionManager {
             if entry.state.status.is_terminal() {
                 return;
             }
-            match entry.stop {
-                Some(reason) if reason.is_forced() || entry.stop_escalated => {
-                    Some(CompletionDecision::Cancelled)
-                }
-                Some(_) => None,
-                None => {
-                    if let Some(error) = charge_budget_error {
-                        entry.budget_error = Some(error.clone());
-                        entry.state.budget_exceeded = true;
-                        entry.state.error = Some(error.to_string());
-                        entry.state.updated_at = Utc::now();
-                        Some(CompletionDecision::Failed(error.to_string()))
-                    } else {
-                        entry
-                            .budget_error
-                            .clone()
-                            .map(|error| CompletionDecision::Failed(error.to_string()))
+            if let Some(error) = entry.attach_error.clone() {
+                Some(CompletionDecision::Failed(error))
+            } else {
+                match entry.stop {
+                    Some(reason) if reason.is_forced() || entry.stop_escalated => {
+                        Some(CompletionDecision::Cancelled)
+                    }
+                    Some(_) => None,
+                    None => {
+                        if let Some(error) = charge_budget_error {
+                            entry.budget_error = Some(error.clone());
+                            entry.state.budget_exceeded = true;
+                            entry.state.error = Some(error.to_string());
+                            entry.state.updated_at = Utc::now();
+                            Some(CompletionDecision::Failed(error.to_string()))
+                        } else {
+                            entry
+                                .budget_error
+                                .clone()
+                                .map(|error| CompletionDecision::Failed(error.to_string()))
+                        }
                     }
                 }
             }
@@ -1602,30 +1617,34 @@ impl SessionManager {
             if entry.state.status.is_terminal() {
                 return;
             }
-            let budget_error = if entry.stop.is_none() {
-                entry.budget_error.as_ref().map(|error| error.to_string())
-            } else {
-                None
-            };
-            if entry
-                .stop
-                .is_some_and(|reason| reason.is_forced() || entry.stop_escalated)
-            {
-                (CompletionDecision::Cancelled, None)
-            } else if let Some(error) = budget_error {
+            if let Some(error) = entry.attach_error.clone() {
                 (CompletionDecision::Failed(error), None)
             } else {
-                entry.state.status = SessionStatus::Done;
-                entry.state.output = Some(result.clone());
-                entry.state.contradiction_summary = contradiction_summary.clone();
-                entry.state.updated_at = Utc::now();
-                let notify = entry.notify.clone();
-                let owner = entry.context.owner.clone();
-                entry.live = None;
-                (
-                    CompletionDecision::Done,
-                    Some((entry.state.clone(), notify, owner)),
-                )
+                let budget_error = if entry.stop.is_none() {
+                    entry.budget_error.as_ref().map(|error| error.to_string())
+                } else {
+                    None
+                };
+                if entry
+                    .stop
+                    .is_some_and(|reason| reason.is_forced() || entry.stop_escalated)
+                {
+                    (CompletionDecision::Cancelled, None)
+                } else if let Some(error) = budget_error {
+                    (CompletionDecision::Failed(error), None)
+                } else {
+                    entry.state.status = SessionStatus::Done;
+                    entry.state.output = Some(result.clone());
+                    entry.state.contradiction_summary = contradiction_summary.clone();
+                    entry.state.updated_at = Utc::now();
+                    let notify = entry.notify.clone();
+                    let owner = entry.context.owner.clone();
+                    entry.live = None;
+                    (
+                        CompletionDecision::Done,
+                        Some((entry.state.clone(), notify, owner)),
+                    )
+                }
             }
         };
 
@@ -1702,6 +1721,7 @@ impl SessionManager {
             if entry.state.status.is_terminal() {
                 return;
             }
+            let error = entry.attach_error.clone().unwrap_or(error);
             entry.state.status = SessionStatus::Failed;
             entry.state.error = Some(error.clone());
             entry.state.updated_at = Utc::now();
@@ -1732,7 +1752,7 @@ impl SessionManager {
     }
 
     async fn finish_driver_failed(&self, session_id: &str, error: String) {
-        let cancelled = {
+        let (cancelled, attach_error) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(session_id) else {
                 return;
@@ -1740,9 +1760,11 @@ impl SessionManager {
             if entry.state.status.is_terminal() {
                 return;
             }
-            entry.stop.is_some()
+            (entry.stop.is_some(), entry.attach_error.clone())
         };
-        if cancelled {
+        if let Some(error) = attach_error {
+            self.mark_failed(session_id, error).await;
+        } else if cancelled {
             self.finish_cancelled(session_id, Some(error)).await;
         } else {
             self.mark_failed(session_id, error).await;
@@ -1767,7 +1789,7 @@ impl SessionManager {
             self.record_kill_failure(session_id, format!("force kill failed: {}", err));
             return;
         }
-        let (stop, budget_error) = {
+        let (stop, budget_error, attach_error) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(session_id) else {
                 return;
@@ -1775,8 +1797,16 @@ impl SessionManager {
             if entry.state.status.is_terminal() {
                 return;
             }
-            (entry.stop, entry.budget_error.clone())
+            (
+                entry.stop,
+                entry.budget_error.clone(),
+                entry.attach_error.clone(),
+            )
         };
+        if let Some(error) = attach_error {
+            self.mark_failed(session_id, error).await;
+            return;
+        }
         match stop {
             Some(reason) if reason.is_forced() => {
                 self.finish_cancelled(session_id, None).await;
@@ -1841,6 +1871,17 @@ impl SessionManager {
     }
 
     async fn finish_cancelled(&self, session_id: &str, error: Option<String>) {
+        let attach_error = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .sessions
+                .get(session_id)
+                .and_then(|entry| entry.attach_error.clone())
+        };
+        if let Some(error) = attach_error {
+            self.mark_failed(session_id, error).await;
+            return;
+        }
         let (snapshot, notify) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {

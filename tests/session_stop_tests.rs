@@ -493,6 +493,66 @@ async fn cancel_then_success_within_grace_ends_done() {
     assert_eq!(terminal_counts(&events), (1, 0, 0), "{events:?}");
 }
 
+// ── Correction 1: failed attach stays failed ────────────────────────────────
+
+#[tokio::test]
+async fn attach_save_failure_kill_failure_then_reported_success_stays_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    controller.kill_failures.store(1, Ordering::SeqCst);
+    let hub = DriverHub::new(controller.clone());
+    let sessions_dir = default_session_dir(temp.path());
+    let backup = temp.path().join("sessions-backup");
+    let sessions_dir_hook = sessions_dir.clone();
+    let backup_hook = backup.clone();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub.clone())
+                .with_on_start(move || break_sessions_dir(&sessions_dir_hook, &backup_hook)),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let manager_spawn = manager.clone();
+    let spawn_task =
+        tokio::spawn(async move { manager_spawn.spawn(SessionConfig::new("s", "fake")).await });
+    let SessionEvent::Spawned { session_id: id } = wait_event(&mut events, |event| {
+        matches!(event, SessionEvent::Spawned { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let storage_error = tokio::time::timeout(Duration::from_secs(3), spawn_task)
+        .await
+        .expect("spawn timed out")
+        .unwrap()
+        .expect_err("attach save failure must fail spawn");
+    assert!(!storage_error.is_empty());
+    assert_eq!(controller.kill_count(), 1);
+    assert_eq!(controller.cancel_count(), 0);
+    let state = manager.session_state(&id).unwrap();
+    assert!(
+        !state.status.is_terminal(),
+        "failed kill must keep the session live: {state:?}"
+    );
+    assert!(state.output.is_none());
+
+    hub.send(SessionDriverEvent::Completed {
+        result: agent_result_with_cost(0.5),
+    });
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some(storage_error.as_str()));
+    assert!(state.output.is_none());
+    assert!((state.cost_usd - 0.5).abs() < 1e-6, "{}", state.cost_usd);
+    assert_eq!(controller.kill_count(), 1);
+    assert_eq!(controller.cancel_count(), 0);
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
+}
+
 #[tokio::test]
 async fn cancel_then_driver_failure_ends_cancelled() {
     let temp = tempfile::tempdir().unwrap();
