@@ -687,7 +687,7 @@ impl Index {
         if !ctx.reported.insert(name.to_string()) {
             return;
         }
-        let diag = undefined_name(name, span, &ctx.names, ctx.file);
+        let diag = undefined_name(name, span, &ctx.names, self.composed, ctx.file);
         ctx.diagnostics.push(diag);
     }
 
@@ -1323,7 +1323,13 @@ fn undefined_call(name: &Spanned<String>, index: &Index, file: &str) -> Diagnost
     .with_help(help)
 }
 
-fn undefined_name(name: &str, span: Span, names: &HashSet<String>, file: &str) -> Diagnostic {
+fn undefined_name(
+    name: &str,
+    span: Span,
+    names: &HashSet<String>,
+    composed: bool,
+    file: &str,
+) -> Diagnostic {
     let closest = names
         .iter()
         .map(|candidate| (edit_distance(name, candidate), 0u8, candidate.as_str()))
@@ -1336,10 +1342,14 @@ fn undefined_name(name: &str, span: Span, names: &HashSet<String>, file: &str) -
         .filter(|(distance, _, _)| *distance <= 2)
         .min_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)))
         .map(|(_, _, candidate)| candidate);
-    let help = match closest {
+    let mut help = match closest {
         Some(closest) => format!("did you mean `{closest}`?"),
         None => format!("bind `{name}` before reading it"),
     };
+    if composed {
+        help.push(' ');
+        help.push_str(PROJECT_HINT);
+    }
     Diagnostic::error(
         "E168",
         file,
@@ -1842,6 +1852,20 @@ fn main
         let src = "agent cross\n  lifecycle: MissingPhase\n  on start\n    requires lifecycle == idle on fail: silent\n    say lifecycle\n    say idle\n  if stuck for 3 turns\n    say idle\n";
         let ds = diags(src);
         assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_composed_help_points_at_merge() {
+        let src = "#! boundary: server\n\nfn main\n  r = workers.send(\"x\")\n  say r\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        let help = ds[0].help.as_deref().expect("help");
+        assert!(
+            help.starts_with("bind `workers` before reading it"),
+            "{help}"
+        );
+        assert!(help.contains("--merge"), "{help}");
+        assert!(help.contains("--manifest forge.project.toml"), "{help}");
     }
 
     // ── E161/E162 — impossible and case-mismatched patterns ─────
