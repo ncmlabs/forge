@@ -1,6 +1,7 @@
 use crate::llm::CompletionResponse;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct CostTracker {
@@ -12,8 +13,10 @@ pub struct CostTracker {
     total_cost_usd_bits: Arc<AtomicU64>,
     budget_usd: Option<f32>,
     alert_at_pct: u32,
-    /// Latched once a paid call crosses the limit or a zero limit refuses one.
-    exhausted: Arc<AtomicBool>,
+    /// Latched once a paid call crosses the limit or a broken charge fails
+    /// closed. `true` is also broadcast to live sessions of the same run so
+    /// they can cancel their drivers (#617).
+    exhausted: watch::Sender<bool>,
     /// The `budget_exceeded` trace is emitted once per tracker.
     reported: Arc<AtomicBool>,
     /// The `alert_at_pct` warning is printed once per tracker (latch).
@@ -24,13 +27,14 @@ pub struct CostTracker {
 
 impl CostTracker {
     pub fn new(budget_usd: Option<f32>, alert_at_pct: u32) -> Self {
+        let (exhausted, _) = watch::channel(false);
         Self {
             total_tokens_in: Arc::new(AtomicU32::new(0)),
             total_tokens_out: Arc::new(AtomicU32::new(0)),
             total_cost_usd_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
             budget_usd,
             alert_at_pct,
-            exhausted: Arc::new(AtomicBool::new(false)),
+            exhausted,
             reported: Arc::new(AtomicBool::new(false)),
             warned: Arc::new(AtomicBool::new(false)),
             tracer: Arc::new(OnceLock::new()),
@@ -72,7 +76,7 @@ impl CostTracker {
     /// every clone reports true for the rest of the run. A limit of `0` is
     /// exhausted from the start for paid calls.
     pub fn is_exhausted(&self) -> bool {
-        self.exhausted.load(Ordering::SeqCst) || self.zero_budget()
+        self.is_latched_exhausted() || self.zero_budget()
     }
 
     /// True when a limit was configured, including a zero limit.
@@ -84,7 +88,17 @@ impl CostTracker {
     /// the limit), without the zero-limit gate that `is_exhausted` applies.
     /// Used where free work must still run under a zero limit.
     pub fn is_latched_exhausted(&self) -> bool {
-        self.exhausted.load(Ordering::SeqCst)
+        *self.exhausted.borrow()
+    }
+
+    /// Subscribe to the run-budget latch so a live session can wait for any
+    /// call in the run to reach the limit (#617).
+    pub fn exhausted_watch(&self) -> watch::Receiver<bool> {
+        self.exhausted.subscribe()
+    }
+
+    fn latch_exhausted(&self) {
+        self.exhausted.send_replace(true);
     }
 
     fn report_trip(&self, spent: f32, budget: f32) {
@@ -156,7 +170,7 @@ impl CostTracker {
             let Some(budget) = self.budget_usd else {
                 return Ok(());
             };
-            self.exhausted.store(true, Ordering::SeqCst);
+            self.latch_exhausted();
             return Err(BudgetError::Exceeded {
                 spent: self.total_cost_f64() as f32,
                 budget,
@@ -169,7 +183,7 @@ impl CostTracker {
         if let Some(budget) = self.budget_usd {
             let budget_f64 = budget as f64;
             if budget_f64 <= 0.0 || new_total >= budget_f64 {
-                self.exhausted.store(true, Ordering::SeqCst);
+                self.latch_exhausted();
                 return Err(BudgetError::Exceeded {
                     spent: new_total_usd,
                     budget,

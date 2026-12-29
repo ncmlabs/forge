@@ -513,7 +513,7 @@ async fn main() -> anyhow::Result<()> {{
         forge::runtime::storage::StorageError::RootInUse {{ .. }} => anyhow::anyhow!("{{}}", e),
         other => anyhow::anyhow!("failed to open storage: {{}}", other),
     }})?;
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(None).await;
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(None, Some(cost_tracker.clone())).await;
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
@@ -1141,7 +1141,11 @@ async fn main() -> anyhow::Result<()> {{
 
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let session_mgr = forge::runtime::session_manager::new_shared_default_session_manager(None);
-    let _ = session_mgr.resume_all().await;
+    let _ = session_mgr
+        .resume_all_with_context(
+            forge::runtime::session_manager::SessionRunContext::with_tracker(Some(cost_tracker.clone())),
+        )
+        .await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
     ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
