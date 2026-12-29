@@ -1710,7 +1710,7 @@ agent supervisor
     CodeInfo {
         code: "E168",
         title: "undeclared name",
-        explain: r#"A plain name is read where no parameter, binding, loop variable, pattern binding, built-in or injected scope name can have bound it on any path first, so the read can only fail at runtime with `undefined variable`.
+        explain: r#"A plain name is read where no parameter, binding, loop variable, pattern binding, built-in or injected scope name can have bound it on any path first, so the read can only fail at runtime with `undefined variable`. The help suggests the closest name in scope or runtime namespace; a name bound on any path in the same body, or in an earlier loop pass, is accepted.
 
 Wrong:
 task show

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Checker (`E168`): `forge check` now rejects a plain name read before any path
+  can bind it, with the closest name in scope or a runtime namespace as a
+  suggestion. Assignment reads its right side first, so `x = x + 1` is
+  reported; names in event handlers and subscribe filters are checked only
+  when the event's fields are known.
 - Sessions count against the run budget (#617). With a zero or used-up
   `max_cost_usd` no session starts or resumes; a saved session stays as it is
   for a later run. A session's reported cost is charged once, as it is

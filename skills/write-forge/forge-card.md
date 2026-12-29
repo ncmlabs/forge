@@ -277,7 +277,6 @@ task load_host
 ```
 
 ## 6. Common errors
-
 - `expected statement` — bad indentation (3 spaces, a tab) or `when` without `->`; use exact 2-space levels and one-line `when x.sure -> ...`.
 - `expected eoi, top level` — a blank line inside `do`, a handler, or `fn main`; delete the blank line.
 - ``unhandled uncertain: ...`` — an oracle result reached `give` raw or inline; bind it, then dispatch with `when x.sure` / `.unsure` / `else`.
@@ -287,6 +286,7 @@ task load_host
 - ``unguarded transition to `<s>` in handler `<h>` `` — add `requires lifecycle == <from>` as the handler's first line.
 - ``unknown capability `<name>` `` — the `use` list names something that is not built in and not in the project manifest; fix the name.
 - ``call to undeclared function `<f>` `` — `f` is not a declared `task`/`pure`/`flow`/`pool` (`winning_lines` is the only builtin call, `main` is not callable, and uppercase names are type constructors); declare it, fix the name, or — if `f` lives in another file of the project — check the files together with `forge check --merge <files>` or `forge check --manifest forge.project.toml`.
+- ``undeclared name `<x>` `` — no parameter, binding, loop variable, pattern binding, memory/lifecycle/state name, event field, pool or namespace can bind `x` here; bind it first or fix the name (the help suggests the closest name in scope or runtime namespace).
 - ``pattern `<P>` never matches ...`` — the arm is dead code: `P` is not a declared or builtin type and not in the scrutinee's known values (`classify` labels, literal `give`s), or it differs only in case from a label — tags compare exact text, so `Positive` never matches `"positive"`.
 - `file.read() is not allowed in shared boundary` — add `#! boundary: server` as line 1 (`search`, `data.*`, and `endpoint` are server-only too).
 
