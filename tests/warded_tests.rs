@@ -3727,6 +3727,123 @@ warden boss
     );
 }
 
+/// Eight clean exits waiting for queued signals do not hide the one finished
+/// agent that ended with a budget error: the error is reported before the
+/// queued `Stuck` restart-all signal can discard it.
+#[tokio::test]
+async fn waiting_clean_exits_do_not_hide_another_agents_error() {
+    let program = parse_program(
+        r#"
+event Alpha
+  n: Number
+
+event Beta
+  n: Number
+
+agent worker
+  subscribe Alpha
+  subscribe Beta
+  on Alpha
+    say "working"
+  on Beta
+    result = reason "boom"
+    say result
+  if stuck
+    say "recovered"
+
+agent clean1
+  on start
+    say "clean1"
+
+agent clean2
+  on start
+    say "clean2"
+
+agent clean3
+  on start
+    say "clean3"
+
+agent clean4
+  on start
+    say "clean4"
+
+agent clean5
+  on start
+    say "clean5"
+
+agent clean6
+  on start
+    say "clean6"
+
+agent clean7
+  on start
+    say "clean7"
+
+agent clean8
+  on start
+    say "clean8"
+
+warden boss
+  manages [worker, clean1, clean2, clean3, clean4, clean5, clean6, clean7, clean8]
+  on stuck: restart, all
+"#,
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let mut runtime = WardedRuntime::new(
+        warden_decl(&program, "boss"),
+        &program,
+        immediate_registry(GateOutcome::Budget),
+        Some(tracer.clone()),
+    );
+    runtime.spawn_all().await.unwrap();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let context = context_of(&registry, "worker").await;
+    seed_stuck_context(&context, 0.9);
+    publish_event(&bus, "Alpha").await;
+    yield_until(
+        || said(&tracer, "recovered"),
+        "the worker did not complete its recovery",
+    )
+    .await;
+    publish_event(&bus, "Beta").await;
+    let names = [
+        "worker", "clean1", "clean2", "clean3", "clean4", "clean5", "clean6", "clean7", "clean8",
+    ];
+    yield_until(
+        || {
+            let log = tracer.captured_log();
+            names.iter().all(|name| {
+                log.iter().any(|(event, v)| {
+                    event == "AgentShutdown" && v["agent"].as_str() == Some(*name)
+                })
+            })
+        },
+        "all nine agents did not finish before the supervisor started",
+    )
+    .await;
+
+    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), runtime.run())
+        .await
+        .expect("the run did not return the budget error");
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck"),
+        0,
+        "the queued Stuck signal acted before the budget error"
+    );
+    for name in names {
+        assert_eq!(
+            started_count(&tracer, name),
+            1,
+            "{name} started more than once"
+        );
+    }
+}
+
 /// `spawn_all` called twice leaves one live instance per name.
 #[tokio::test]
 async fn spawn_all_twice_keeps_one_instance_per_name() {

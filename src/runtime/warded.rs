@@ -1355,26 +1355,38 @@ async fn poll_agents(
 ) {
     // A clean exit waits while the signal channel holds messages, so a
     // successful recovery's `Stuck` is still handled; an error exit is reported
-    // at once, before queued signals, which then become stale. The result is
-    // read without consuming the handle; a waiting clean exit gets a fresh
-    // handle carrying the same result. Staying in the map while it waits keeps
-    // `origin_checked` seeing the instance.
+    // at once, before queued signals, which then become stale. Every round
+    // scans all finished agents so an error is not hidden behind a waiting
+    // clean exit in map order. Reading a result does not consume the handle;
+    // a waiting clean exit gets a fresh handle with the same result, and stays
+    // in the map so `origin_checked` still sees the instance.
     loop {
-        let finished = agents
+        let finished: Vec<String> = agents
             .iter()
-            .find(|(_, agent)| agent.handle.is_finished())
-            .map(|(name, _)| name.clone());
-        if let Some(name) = finished {
+            .filter(|(_, agent)| agent.handle.is_finished())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut clean_waiting: Option<String> = None;
+        for name in finished {
             let result = {
                 let agent = agents.get_mut(&name).unwrap();
                 poll_fn(|cx| Pin::new(&mut agent.handle).poll(cx)).await
             };
-            if matches!(&result, Ok(Ok(()))) && signal_tx.capacity() < signal_tx.max_capacity() {
+            if matches!(&result, Ok(Ok(()))) {
                 agents.get_mut(&name).unwrap().handle =
                     tokio::spawn(async { Ok::<(), RuntimeError>(()) });
+                if clean_waiting.is_none() {
+                    clean_waiting = Some(name);
+                }
             } else {
                 let agent = agents.remove(&name).unwrap();
                 return (name, agent.instance_id, result);
+            }
+        }
+        if let Some(name) = clean_waiting {
+            if signal_tx.capacity() == signal_tx.max_capacity() {
+                let agent = agents.remove(&name).unwrap();
+                return (name, agent.instance_id, Ok(Ok(())));
             }
         }
         // None finished yet, yield and try again
