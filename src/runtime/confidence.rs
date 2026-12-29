@@ -1,7 +1,7 @@
 // FORGE confidence model — issue #7
 // Every runtime value carries confidence metadata.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -85,15 +85,10 @@ fn serialize_sorted_record<S>(
 where
     S: serde::Serializer,
 {
-    use serde::ser::SerializeMap;
-
-    let mut entries: Vec<(&String, &ConfidentValue)> = fields.iter().collect();
-    entries.sort_by_key(|(name, _)| name.as_str());
-    let mut map = serializer.serialize_map(Some(entries.len()))?;
-    for (name, value) in entries {
-        map.serialize_entry(name, value)?;
-    }
-    map.end()
+    fields
+        .iter()
+        .collect::<BTreeMap<_, _>>()
+        .serialize(serializer)
 }
 
 // ── ConfidentValue ──────────────────────────────────────────
