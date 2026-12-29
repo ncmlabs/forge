@@ -281,12 +281,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `correlate ... emit: E` is now checked by `forge check`: an undeclared `E`
   is `E138`, an emitted event without an `on E` handler in the agent is
-  `E135` for both `mode: wake` and `mode: spawn`, and each field declared by
-  `E` that the inbound event lacks or declares with another type is `E139`; a
-  reserved warden event name stays `E166` only. Correlation dispatch now checks
-  registrations sorted by event, agent name and field, so when several agents
-  have a stored row for the same value the same one is always woken. Programs
-  that passed the check before may now be refused (#781).
+  `E135` for both `mode: wake` and `mode: spawn`, a correlate without `emit:`
+  and without an `on <inbound event>` handler is also `E135` in either mode,
+  and each field declared by `E` that the inbound event lacks or declares with
+  another type is `E139`; a reserved warden event name stays `E166` only.
+  Correlation dispatch now checks registrations sorted by event, agent name
+  and field, so when several agents have a stored row for the same value the
+  same one is always woken. Programs that passed the check before may now be
+  refused (#781).
 - A supervised agent's `if stuck` recovery body now runs before the warden is
   told: no `Hallucination` or `Stuck` signal is sent until the body ends
   normally or with `give`, after state is persisted and emitted events are

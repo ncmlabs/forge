@@ -4,9 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{
-    reserved_event_fields, AgentDecl, EventDecl, Program, ScheduleMode, TopLevel, TypeName,
-};
+use crate::ast::{reserved_event_fields, AgentDecl, EventDecl, Program, TopLevel, TypeName};
 use crate::checker::emit_checker;
 use crate::diagnostic::Diagnostic;
 
@@ -59,7 +57,7 @@ pub enum CheckError {
         span_start: usize,
         span_end: usize,
     },
-    /// `mode: wake` with neither `emit:` nor a paired `on <Event>` handler.
+    /// Neither `emit:` nor a paired `on <Event>` handler, in either mode.
     CorrelateWakeMissingPair {
         agent: String,
         event: String,
@@ -234,11 +232,11 @@ impl CheckError {
                 "E135",
                 file,
                 format!(
-                    "correlate `{}.{}` in agent `{}` has `mode: wake` but no `emit:` and no `on {}` handler",
+                    "correlate `{}.{}` in agent `{}` has no `emit:` and no `on {}` handler",
                     event, field, agent, event
                 ),
                 *span_start..*span_end,
-                "`mode: wake` must deliver an event — declare one or handle the inbound event directly",
+                "each matched event must be delivered — declare one or handle the inbound event directly",
             )
             .with_help(format!(
                 "either add `emit: SomeEvent` (and an `on SomeEvent` handler) or add `on {}` to this agent",
@@ -382,6 +380,8 @@ fn type_label(t: &TypeName) -> String {
         TypeName::Number => "Number".into(),
         TypeName::Bool => "Bool".into(),
         TypeName::Custom(s) => s.clone(),
+        TypeName::Array(inner, Some(size)) => format!("{}[{}]", type_label(inner), size),
+        TypeName::Array(inner, None) => format!("{}[]", type_label(inner)),
         other => format!("{:?}", other),
     }
 }
@@ -513,10 +513,7 @@ fn check_agent(
                 });
             }
             Some(mode_sp) => {
-                if matches!(mode_sp.node, ScheduleMode::Wake)
-                    && correlate.emit.is_none()
-                    && !handler_events.contains(event_name)
-                {
+                if correlate.emit.is_none() && !handler_events.contains(event_name) {
                     errors.push(CheckError::CorrelateWakeMissingPair {
                         agent: agent_name.clone(),
                         event: event_name.to_string(),

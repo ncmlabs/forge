@@ -141,6 +141,39 @@ agent a
     );
 }
 
+#[test]
+fn correlate_non_text_array_types_are_reported_in_source_form() {
+    for (declared, shown) in [("Text[]", "Text[]"), ("Text[3]", "Text[3]")] {
+        let source = format!(
+            "\
+event E
+  n: {declared}
+agent a
+  memory persistent
+    n: Text
+  correlate on E.n
+    mode: wake
+  on E
+    say \"ok\"
+"
+        );
+        let diags = check_all_diags(&source);
+        let errs = errors(&diags);
+        let codes: Vec<&str> = errs.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["E132"], "{declared}: {diags:#?}");
+        assert!(
+            errs[0].message.contains(&format!("is `{shown}`")),
+            "{declared}: {:?}",
+            errs[0]
+        );
+        assert!(
+            !errs[0].message.contains("Array"),
+            "{declared}: {:?}",
+            errs[0]
+        );
+    }
+}
+
 // ── Memory-field requirement ───────────────────────────────────────────────────
 
 #[test]
@@ -233,6 +266,47 @@ agent a
         "expected wake-missing-pair error, got: {:#?}",
         diags
     );
+}
+
+#[test]
+fn correlate_without_emit_or_handler_is_e135_for_wake_and_spawn() {
+    for mode in ["wake", "spawn"] {
+        let source = format!(
+            "\
+event E
+  k: Text
+agent a
+  memory persistent
+    k: Text
+  correlate on E.k
+    mode: {mode}
+  on start
+    say \"ok\"
+"
+        );
+        let diags = check_all_diags(&source);
+        let errs = errors(&diags);
+        let codes: Vec<&str> = errs.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["E135"], "{mode}: {diags:#?}");
+        assert_eq!(
+            &source[errs[0].span.start..errs[0].span.end],
+            format!("mode: {mode}"),
+            "{mode}"
+        );
+        assert!(
+            errs[0].message.contains("no `emit:`") && errs[0].message.contains("no `on E` handler"),
+            "{mode}: {:?}",
+            errs[0]
+        );
+        assert!(
+            errs[0]
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("emit: SomeEvent") && h.contains("on E")),
+            "{mode}: {:?}",
+            errs[0]
+        );
+    }
 }
 
 // ── Emitted event checks (#781) ───────────────────────────────────────────────

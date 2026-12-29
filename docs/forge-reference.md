@@ -3727,7 +3727,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build` and `forge
 | `E167` | emit checker (invalid handler for a reserved warden event) |
 | `E168` | resolution checker (undeclared name read) |
 
-The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A reserved warden event name stays `E166` only.
+The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 
 Warnings reuse the same range with a `W` prefix (for example `W070` is the "requires clause uses an LLM operation" warning).
 

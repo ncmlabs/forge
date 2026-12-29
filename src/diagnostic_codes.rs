@@ -1373,16 +1373,27 @@ agent a
     CodeInfo {
         code: "E135",
         title: "correlate delivers no handled event",
-        explain: r#"A correlate block must deliver an event the agent handles: `mode: wake` needs `emit:` with a matching `on` handler or an `on <event>` handler on the agent, and an `emit:` event needs an `on <event>` handler for both `mode: wake` and `mode: spawn`.
+        explain: r#"Every correlate block must deliver an event the agent handles, in both `mode: wake` and `mode: spawn`: either provide `emit: SomeEvent` with an `on SomeEvent` handler in the same agent, or handle the inbound event with `on <inbound event>`.
 
 Wrong:
+event SlackMention
+  thread_ts: Text
+
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
-    emit: SlackReply
+  on start
+    say "ready"
 
 Right:
+event SlackMention
+  thread_ts: Text
+
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
   on SlackMention
@@ -1431,9 +1442,13 @@ event SlackMention
   thread_ts: Text
 
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
     emit: SlackReply
+  on start
+    say "ready"
 
 Right:
 event SlackMention
@@ -1443,6 +1458,8 @@ event SlackReply
   thread_ts: Text
 
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
     emit: SlackReply
@@ -1463,9 +1480,13 @@ event SlackReply
   channel: Text
 
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
     emit: SlackReply
+  on SlackReply
+    say "matched"
 
 Right:
 event SlackMention
@@ -1477,9 +1498,13 @@ event SlackReply
   channel: Text
 
 agent a
+  memory persistent
+    thread_ts: Text
   correlate on SlackMention.thread_ts
     mode: wake
-    emit: SlackReply"#,
+    emit: SlackReply
+  on SlackReply
+    say "matched""#,
     },
     CodeInfo {
         code: "E140",
