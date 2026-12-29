@@ -669,6 +669,7 @@ impl SystemRuntime {
         for warded in &mut self.warded_runtimes {
             warded.set_run_owner(self.run_owner.clone());
             warded.set_start_gate(start_gate_rx.clone());
+            warded.set_overflow_rx(overflow_rx.clone());
             if let Err(e) = warded.spawn_all().await {
                 // Stop the already-started agents while the gate is still held
                 // closed: dropping it first would read as open and let them run

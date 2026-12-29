@@ -106,6 +106,27 @@ fn assert_exit(output: &Output, expected: i32) {
     );
 }
 
+async fn prefilled_full_subscriber(
+    bus: &forge::runtime::event_bus::SharedEventBus,
+    event: &str,
+) -> (
+    tokio::sync::mpsc::Sender<EventPayload>,
+    tokio::sync::mpsc::Receiver<EventPayload>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    bus.write()
+        .await
+        .subscribe_into(event, "full", None, tx.clone());
+    tx.try_send(EventPayload {
+        event_name: event.to_string(),
+        args: Vec::new(),
+        source_agent: "prefill".to_string(),
+        fields: std::collections::HashMap::new(),
+    })
+    .expect("prefill full subscriber");
+    (tx, rx)
+}
+
 #[test]
 fn self_publisher_at_capacity_delivers_every_event_once_in_order() {
     let dir = TempDir::new("capacity-64");
@@ -206,7 +227,7 @@ agent filler
 agent full
   subscribe Item
   on start
-    exec "sleep 1"
+    exec "sleep 30"
 
 agent healthy
   subscribe Item
@@ -222,7 +243,13 @@ system one
     h: healthy
 "#;
     let program = dir.file("program.forge", source);
+    let started = std::time::Instant::now();
     let output = forge(&config, &["run", program.to_str().unwrap()], false);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the overflow must stop the run before the 30 s handler ends: {:?}",
+        started.elapsed()
+    );
     assert_exit(&output, 1);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -423,11 +450,11 @@ impl forge::llm::LLMProvider for FlowGateProvider {
         &self,
         req: forge::llm::CompletionRequest,
     ) -> Result<forge::llm::CompletionResponse, forge::llm::ProviderError> {
-        let label = if req.prompt.contains("overflow") {
-            "overflow"
-        } else {
-            "plain"
-        };
+        let label = ["overflow", "budget", "block"]
+            .iter()
+            .find(|label| req.prompt.contains(**label))
+            .copied()
+            .unwrap_or("plain");
         let _ = self.started.send(label.to_string());
         let release = self
             .releases
@@ -436,8 +463,8 @@ impl forge::llm::LLMProvider for FlowGateProvider {
             .remove(label)
             .expect("one release per stage");
         release.recv().expect("the test releases both stages");
-        if label == "overflow" {
-            Ok(forge::llm::CompletionResponse {
+        match label {
+            "overflow" | "block" => Ok(forge::llm::CompletionResponse {
                 content: "overflow answer".to_string(),
                 tool_calls: Vec::new(),
                 tokens_in: 1,
@@ -446,14 +473,340 @@ impl forge::llm::LLMProvider for FlowGateProvider {
                 model_used: "mock-model".to_string(),
                 provider_name: self.name.clone(),
                 cost_usd: 0.0,
-            })
-        } else {
-            Err(forge::llm::ProviderError::Rejected {
+            }),
+            "budget" => Err(forge::llm::ProviderError::Budget(
+                forge::llm::cost_tracker::BudgetError::Exceeded {
+                    spent: 0.01,
+                    budget: 0.0,
+                },
+            )),
+            _ => Err(forge::llm::ProviderError::Rejected {
                 provider: self.name.clone(),
                 reason: "plain failed".to_string(),
-            })
+            }),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_budget_stage_with_sibling_overflow_fails_fn_main_and_endpoint() {
+    use forge::runtime::executor::{RuntimeError, TaskExecutor};
+    use forge::runtime::http_server::ForgeServer;
+    use forge::runtime::task_owner::RunOwner;
+
+    let body = r#"use
+  llm.reason
+
+event Item
+  n: Number
+
+flow competing
+  gives Text
+
+  stage budget_stage
+    result = reason "budget probe"
+    give result
+
+  stage overflowing
+    result = reason "overflow probe"
+    emit Item(n: 1)
+    give result
+"#;
+    for endpoint in [false, true] {
+        let source = if endpoint {
+            format!(
+                "#! boundary: server\n\n{body}\nendpoint wait() -> Text\n  result = competing()\n  give result\n"
+            )
+        } else {
+            format!("{body}\nfn main\n  result = competing()\n  say result\n")
+        };
+        let program = forge::parser::parse(&source).expect("parse");
+        let (providers, mut started, senders) = flow_gate_provider_with(&["overflow", "budget"]);
+        let bus = EventBus::new_shared(None);
+        let _full = prefilled_full_subscriber(&bus, "Item").await;
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, providers, None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone())
+            .with_stdout_echo(false);
+
+        if endpoint {
+            let server = ForgeServer::new(executor, None).with_event_bus(bus.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, server.build_router()).await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("server did not start");
+
+            let client = reqwest::Client::new();
+            let request = client.get(format!("http://127.0.0.1:{port}/wait")).send();
+            let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(
+                    request,
+                    release_flow_in_order("overflow", "budget", &mut started, &senders, &owner)
+                )
+            })
+            .await
+            .expect("the endpoint must answer");
+            let response = response.expect("endpoint request");
+            assert_eq!(response.status().as_u16(), 503);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("InboxOverflow"), "{body}");
+            server_handle.abort();
+        } else {
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let (result, ()) = tokio::join!(
+                    executor.run(),
+                    release_flow_in_order("overflow", "budget", &mut started, &senders, &owner)
+                );
+                result
+            })
+            .await
+            .expect("the flow must end");
+            assert!(
+                matches!(outcome, Err(RuntimeError::InboxOverflow { .. })),
+                "fn main returned {outcome:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nested_flow_cancelled_overflow_inside_try_or_fails_fn_main_and_endpoint() {
+    use forge::runtime::executor::{RuntimeError, TaskExecutor};
+    use forge::runtime::http_server::ForgeServer;
+    use forge::runtime::task_owner::RunOwner;
+
+    let body = r#"use
+  llm.reason
+
+event Item
+  n: Number
+
+flow inner
+  gives Text
+
+  stage overflowing
+    result = reason "overflow probe"
+    emit Item(n: 1)
+    give result
+
+  stage blocked
+    result = reason "block probe"
+    give result
+
+flow outer
+  gives Text
+
+  stage plain
+    give reason "plain probe"
+
+  stage call_inner
+    give inner()
+"#;
+    for endpoint in [false, true] {
+        let source = if endpoint {
+            format!(
+                "#! boundary: server\n\n{body}\nendpoint wait() -> Text\n  result = try outer() or \"fallback\"\n  give result\n"
+            )
+        } else {
+            format!("{body}\nfn main\n  result = try outer() or \"fallback\"\n  say result\n")
+        };
+        let program = forge::parser::parse(&source).expect("parse");
+        let (providers, mut started, senders) =
+            flow_gate_provider_with(&["overflow", "plain", "block"]);
+        let bus = EventBus::new_shared(None);
+        let _full = prefilled_full_subscriber(&bus, "Item").await;
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, providers, None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone())
+            .with_stdout_echo(false);
+
+        let orchestrate = async {
+            let mut seen = std::collections::HashSet::new();
+            while seen.len() < 3 {
+                let label = started
+                    .recv()
+                    .await
+                    .expect("every stage must reach its provider");
+                seen.insert(label);
+            }
+            assert!(
+                seen.contains("overflow") && seen.contains("plain") && seen.contains("block"),
+                "unexpected stages: {seen:?}"
+            );
+            assert_eq!(
+                owner.running(),
+                4,
+                "two outer stages and two inner stages must be running"
+            );
+            senders["overflow"]
+                .send(())
+                .expect("release overflow stage");
+            // The overflowing stage task ends only after its emit returned the
+            // InboxOverflow and latched it; the inner flow then aborts its
+            // blocked sibling, leaving the two outer stages.
+            while owner.running() > 2 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(owner.running(), 2, "the inner stages must have ended");
+            senders["plain"].send(()).expect("release plain stage");
+        };
+
+        if endpoint {
+            let server = ForgeServer::new(executor, None).with_event_bus(bus.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, server.build_router()).await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("server did not start");
+
+            let client = reqwest::Client::new();
+            let request = client.get(format!("http://127.0.0.1:{port}/wait")).send();
+            let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(request, orchestrate)
+            })
+            .await
+            .expect("the endpoint must answer");
+            let response = response.expect("endpoint request");
+            assert_eq!(response.status().as_u16(), 503);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("InboxOverflow"), "{body}");
+            server_handle.abort();
+        } else {
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let (result, ()) = tokio::join!(executor.run(), orchestrate);
+                result
+            })
+            .await
+            .expect("the flow must end");
+            assert!(
+                matches!(outcome, Err(RuntimeError::InboxOverflow { .. })),
+                "fn main returned {outcome:?}"
+            );
+        }
+        senders["block"].send(()).expect("release blocked stage");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while owner.running() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the blocked stage must end after release");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_endpoint_requests_have_independent_overflow_latches() {
+    use forge::runtime::executor::TaskExecutor;
+    use forge::runtime::http_server::ForgeServer;
+    use forge::runtime::task_owner::RunOwner;
+
+    let source = r#"#! boundary: server
+
+use
+  llm.reason
+
+event Item
+  n: Number
+
+endpoint overflow_probe() -> Text
+  emit Item(n: 1)
+  give "ok"
+
+endpoint slow_probe() -> Text
+  result = reason "slow probe"
+  give "ok"
+"#;
+    let program = forge::parser::parse(source).expect("parse");
+    let (providers, mut started, releases) = async_gate_provider(&["slow"]);
+    let bus = EventBus::new_shared(None);
+    let _full = prefilled_full_subscriber(&bus, "Item").await;
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, providers, None)
+        .with_event_bus(bus.clone())
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+    let server = ForgeServer::new(executor, None).with_event_bus(bus.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, server.build_router()).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("server did not start");
+
+    let client = reqwest::Client::new();
+    let slow_client = client.clone();
+    let slow_base = base.clone();
+    let slow = tokio::spawn(async move {
+        slow_client
+            .get(format!("{slow_base}/slow_probe"))
+            .send()
+            .await
+            .expect("slow request")
+    });
+    let label = tokio::time::timeout(std::time::Duration::from_secs(2), started.recv())
+        .await
+        .expect("the slow request must reach its provider")
+        .expect("provider started channel");
+    assert_eq!(label, "slow");
+
+    let fast = client
+        .get(format!("{base}/overflow_probe"))
+        .send()
+        .await
+        .expect("overflowing request");
+    assert_eq!(fast.status().as_u16(), 503);
+    assert!(fast.text().await.unwrap().contains("InboxOverflow"));
+
+    releases["slow"].notify_one();
+    let slow = tokio::time::timeout(std::time::Duration::from_secs(2), slow)
+        .await
+        .expect("the slow request must finish")
+        .expect("slow request task");
+    assert_eq!(slow.status().as_u16(), 200);
+    assert_eq!(slow.text().await.unwrap(), "ok");
+    server_handle.abort();
 }
 
 fn flow_gate_provider() -> (
@@ -461,12 +814,22 @@ fn flow_gate_provider() -> (
     tokio::sync::mpsc::UnboundedReceiver<String>,
     std::collections::HashMap<String, std::sync::mpsc::Sender<()>>,
 ) {
+    flow_gate_provider_with(&["plain", "overflow"])
+}
+
+fn flow_gate_provider_with(
+    labels: &[&str],
+) -> (
+    std::sync::Arc<forge::llm::registry::ProviderRegistry>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    std::collections::HashMap<String, std::sync::mpsc::Sender<()>>,
+) {
     let mut releases = std::collections::HashMap::new();
     let mut senders = std::collections::HashMap::new();
-    for label in ["plain", "overflow"] {
+    for label in labels {
         let (tx, rx) = std::sync::mpsc::channel();
-        senders.insert(label.to_string(), tx);
-        releases.insert(label.to_string(), rx);
+        senders.insert((*label).to_string(), tx);
+        releases.insert((*label).to_string(), rx);
     }
     let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut registry = forge::llm::registry::ProviderRegistry::new("mock");
@@ -503,6 +866,95 @@ async fn release_flow_in_order(
         tokio::task::yield_now().await;
     }
     senders[second].send(()).expect("release second stage");
+}
+
+struct AsyncGateProvider {
+    name: String,
+    caps: forge::llm::ProviderCapabilities,
+    started: tokio::sync::mpsc::UnboundedSender<String>,
+    releases:
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>>,
+}
+
+#[async_trait::async_trait]
+impl forge::llm::LLMProvider for AsyncGateProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &forge::llm::ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(
+        &self,
+        req: forge::llm::CompletionRequest,
+    ) -> Result<forge::llm::CompletionResponse, forge::llm::ProviderError> {
+        let label = ["overflow", "budget", "slow", "wait"]
+            .iter()
+            .find(|label| req.prompt.contains(**label))
+            .copied()
+            .unwrap_or("plain");
+        let _ = self.started.send(label.to_string());
+        let release = self
+            .releases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .expect("one release per label")
+            .clone();
+        release.notified().await;
+        match label {
+            "overflow" | "slow" | "wait" => Ok(forge::llm::CompletionResponse {
+                content: format!("{label} answer"),
+                tool_calls: Vec::new(),
+                tokens_in: 1,
+                tokens_out: 1,
+                latency_ms: 1,
+                model_used: "mock-model".to_string(),
+                provider_name: self.name.clone(),
+                cost_usd: 0.0,
+            }),
+            "budget" => Err(forge::llm::ProviderError::Budget(
+                forge::llm::cost_tracker::BudgetError::Exceeded {
+                    spent: 0.01,
+                    budget: 0.0,
+                },
+            )),
+            _ => Err(forge::llm::ProviderError::Rejected {
+                provider: self.name.clone(),
+                reason: "plain failed".to_string(),
+            }),
+        }
+    }
+}
+
+fn async_gate_provider(
+    labels: &[&str],
+) -> (
+    std::sync::Arc<forge::llm::registry::ProviderRegistry>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>,
+) {
+    let mut releases = std::collections::HashMap::new();
+    for label in labels {
+        releases.insert(
+            (*label).to_string(),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        );
+    }
+    let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut registry = forge::llm::registry::ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        std::sync::Arc::new(AsyncGateProvider {
+            name: "mock".to_string(),
+            caps: forge::llm::ProviderCapabilities::default(),
+            started: started_tx,
+            releases: std::sync::Mutex::new(releases.clone()),
+        }),
+    );
+    (std::sync::Arc::new(registry), started_rx, releases)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -956,8 +1408,6 @@ agent keeper
   subscribe Item
   on Item(n: Number)
     result = reason "wait"
-    emit Item(n: 2)
-    emit Item(n: 3)
     retire
 
 system one
@@ -1002,6 +1452,19 @@ system one
     )
     .expect("runtime")
     .with_shared_infrastructure(bus.clone(), registry_handle);
+    let owner = runtime.run_owner().clone();
+    let (full_tx, _keep_full) = tokio::sync::mpsc::channel::<EventPayload>(1);
+    bus.write()
+        .await
+        .subscribe_into("Overflow", "full", None, full_tx.clone());
+    full_tx
+        .try_send(EventPayload {
+            event_name: "Overflow".to_string(),
+            args: Vec::new(),
+            source_agent: "prefill".to_string(),
+            fields: std::collections::HashMap::new(),
+        })
+        .expect("prefill full subscriber");
     let run = tokio::spawn(async move { runtime.start().await });
 
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -1035,26 +1498,30 @@ system one
         .expect("keeper never entered its handler")
         .expect("provider gate closed");
 
-    // Keeper is busy in the handler before the events that overflow are
-    // published; those publishes happen as it retires and drains its emits.
-    release.notify_one();
+    // Record the overflow only while holding the bus write guard: the full
+    // subscriber was prefilled directly, so nothing recorded it earlier.
+    let guard = bus.write().await;
+    guard.publish(&EventPayload {
+        event_name: "Overflow".to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields: std::collections::HashMap::new(),
+    });
+    assert!(
+        guard.overflow_error().is_some(),
+        "publishing to a full subscriber must record the overflow"
+    );
+    // The bounded stop needs the bus write lock, so the run cannot return
+    // while the guard is held; the synchronous seal must already have happened.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !tracer
-            .captured_log()
-            .iter()
-            .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "keeper")
-        {
+        while !owner.is_stopped() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("keeper never shut down");
-
-    // Take the guard after keeper's shutdown (which itself needs the bus write
-    // lock). The run's next monitor check must see the overflow without it.
-    let guard = bus.write().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    .expect("the overflow must seal the owner while the bus guard is held");
     drop(guard);
+    release.notify_one();
 
     let result = tokio::time::timeout(Duration::from_secs(5), run)
         .await

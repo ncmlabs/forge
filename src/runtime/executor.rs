@@ -302,6 +302,10 @@ pub struct TaskExecutor {
     /// Per-agent event inbox capacity (#607), inherited by spawned agents and
     /// pools even when this executor has no config (children of an agent).
     inbox_capacity: usize,
+    /// First `InboxOverflow` this executor tree returned from emit (#607).
+    /// Shared by clones so a flow or stage that drops the error still reports
+    /// it at `run` or `exec_endpoint`; endpoints start from a fresh latch.
+    emit_overflow: Arc<OnceLock<RuntimeError>>,
     /// Standalone knowledge store for endpoint/webhook context (no agent required).
     knowledge_store: Option<Arc<Mutex<crate::runtime::knowledge_store::KnowledgeStore>>>,
     /// Skill executor for LLM-mediated skill bridge (issue #40).
@@ -359,6 +363,7 @@ impl Clone for TaskExecutor {
             memory_persistent: self.memory_persistent,
             config: self.config.clone(),
             inbox_capacity: self.inbox_capacity,
+            emit_overflow: self.emit_overflow.clone(),
             knowledge_store: self.knowledge_store.clone(),
             skill_executor: self.skill_executor.clone(),
             embedding_provider: self.embedding_provider.clone(),
@@ -475,6 +480,7 @@ impl TaskExecutor {
             memory_persistent: false,
             config: None,
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
+            emit_overflow: Arc::new(OnceLock::new()),
             knowledge_store: None,
             skill_executor: None,
             embedding_provider: None,
@@ -908,6 +914,24 @@ impl TaskExecutor {
         self.event_bus.as_ref()
     }
 
+    fn pool_executor(
+        &self,
+        pool_decl: PoolDecl,
+    ) -> Result<crate::runtime::pool::PoolExecutor, RuntimeError> {
+        Ok(crate::runtime::pool::PoolExecutor::new(
+            pool_decl,
+            &self.program,
+            self.providers.clone(),
+            self.tracer.clone(),
+        )?
+        .with_shared_output(self.output.clone())
+        .with_stdout_echo(self.stdout_echo)
+        .with_cost_tracker_opt(self.cost_tracker.clone())
+        .with_instance_registry_opt(self.instance_registry.clone())
+        .with_run_owner_opt(self.run_owner().cloned())
+        .with_inbox_capacity(self.inbox_capacity()))
+    }
+
     fn inbox_capacity(&self) -> usize {
         self.inbox_capacity
     }
@@ -995,6 +1019,11 @@ impl TaskExecutor {
         arg_vals: Vec<ConfidentValue>,
         fields: HashMap<String, ConfidentValue>,
     ) -> Result<(), RuntimeError> {
+        let latch_overflow = |err: &RuntimeError| {
+            if matches!(err, RuntimeError::InboxOverflow { .. }) {
+                let _ = self.emit_overflow.set(err.clone());
+            }
+        };
         if reserved_event_fields(event_name).is_some() {
             return Err(RuntimeError::Unsupported(format!(
                 "`{event_name}` is a reserved warden event published by the runtime"
@@ -1072,6 +1101,7 @@ impl TaskExecutor {
             // A recorded overflow is reported before the lifecycle-stopped
             // drop (#607): an endpoint after a failed system must not answer 200.
             if let Some(err) = bus_guard.overflow_error() {
+                latch_overflow(&err);
                 return Err(err);
             }
             if self.run_owner().is_some_and(|owner| owner.is_stopped())
@@ -1087,6 +1117,7 @@ impl TaskExecutor {
             // reports a full inbox without recording a terminal overflow.
             let outcome = bus_guard.publish_unrecorded(&payload);
             if let Some(err) = outcome.overflow {
+                latch_overflow(&err);
                 return Err(err);
             }
         } else {
@@ -1427,7 +1458,11 @@ impl TaskExecutor {
             env.bind(&k, v);
         }
 
-        match self.exec_stmts(&endpoint.body, &mut env).await {
+        // Each request gets its own latch: concurrent endpoints must not see
+        // one another's overflow (#607).
+        let mut exec = self.clone();
+        exec.emit_overflow = Arc::new(OnceLock::new());
+        let result = match exec.exec_stmts(&endpoint.body, &mut env).await {
             Ok(val) => Ok(EndpointResult {
                 value: val,
                 status: None,
@@ -1441,7 +1476,24 @@ impl TaskExecutor {
                 default_content_type: default_ct,
             }),
             Err(e) => Err(e),
+        };
+        // Whatever the body returned, a latched overflow is the endpoint's
+        // result (#607).
+        if let Some(err) = exec.emit_overflow.get() {
+            return Err(err.clone());
         }
+        result
+    }
+
+    /// The terminal overflow observed by this executor tree: the bus watch or
+    /// an emit this tree latched (#607).
+    fn observed_overflow(
+        &self,
+        overflow_rx: Option<&tokio::sync::watch::Receiver<Option<RuntimeError>>>,
+    ) -> Option<RuntimeError> {
+        overflow_rx
+            .and_then(|rx| rx.borrow().clone())
+            .or_else(|| self.emit_overflow.get().cloned())
     }
 
     /// Run the program starting from `fn main`, or from a `system` declaration
@@ -1638,7 +1690,7 @@ impl TaskExecutor {
                     result = &mut body => break result,
                     _ = tokio::time::sleep(DETACHED_POLL_INTERVAL) => {}
                 }
-                if let Some(e) = overflow_rx.as_ref().and_then(|rx| rx.borrow().clone()) {
+                if let Some(e) = self.observed_overflow(overflow_rx.as_ref()) {
                     drop(body);
                     self.stop_run(&owner, &registry).await;
                     return Err(e);
@@ -1680,7 +1732,7 @@ impl TaskExecutor {
                 // until nothing is running and nothing finished is unconsumed.
                 let mut cleanup_deadline: Option<tokio::time::Instant> = None;
                 loop {
-                    if let Some(e) = overflow_rx.as_ref().and_then(|rx| rx.borrow().clone()) {
+                    if let Some(e) = self.observed_overflow(overflow_rx.as_ref()) {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
@@ -1731,7 +1783,7 @@ impl TaskExecutor {
                 }
             }
 
-            if let Some(e) = overflow_rx.as_ref().and_then(|rx| rx.borrow().clone()) {
+            if let Some(e) = self.observed_overflow(overflow_rx.as_ref()) {
                 self.stop_run(&owner, &registry).await;
                 return Err(e);
             }
@@ -3530,18 +3582,7 @@ impl TaskExecutor {
                                 let payload: Vec<ConfidentValue> =
                                     arg_vals.into_iter().skip(1).collect();
 
-                                let pool = crate::runtime::pool::PoolExecutor::new(
-                                    pool_decl,
-                                    &self.program,
-                                    self.providers.clone(),
-                                    self.tracer.clone(),
-                                )?
-                                .with_shared_output(self.output.clone())
-                                .with_stdout_echo(self.stdout_echo)
-                                .with_cost_tracker_opt(self.cost_tracker.clone())
-                                .with_instance_registry_opt(self.instance_registry.clone())
-                                .with_run_owner_opt(self.run_owner().cloned())
-                                .with_inbox_capacity(self.inbox_capacity());
+                                let pool = self.pool_executor(pool_decl)?;
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -3766,17 +3807,7 @@ impl TaskExecutor {
                     } else if let Some(flow_decl) = self.flow_map.get(name).cloned() {
                         self.call_flow(&flow_decl, arg_vals).await
                     } else if let Some(pool_decl) = self.pool_map.get(name).cloned() {
-                        let pool = crate::runtime::pool::PoolExecutor::new(
-                            pool_decl,
-                            &self.program,
-                            self.providers.clone(),
-                            self.tracer.clone(),
-                        )?
-                        .with_shared_output(self.output.clone())
-                        .with_stdout_echo(self.stdout_echo)
-                        .with_cost_tracker_opt(self.cost_tracker.clone())
-                        .with_instance_registry_opt(self.instance_registry.clone())
-                        .with_run_owner_opt(self.run_owner().cloned());
+                        let pool = self.pool_executor(pool_decl)?;
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))
@@ -4625,7 +4656,7 @@ impl TaskExecutor {
                             if let Some(done) = stage_joined.get_mut(index) {
                                 *done = true;
                             }
-                            if Self::flow_failure_wins(index, &e, failure.as_ref()) {
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
                                 failure = Some((index, e));
                             }
                             failed = true;
@@ -4652,10 +4683,11 @@ impl TaskExecutor {
                             if let Some(done) = stage_joined.get_mut(index) {
                                 *done = true;
                             }
-                            let join_error =
-                                RuntimeError::FlowError(format!("stage join error: {}", e));
-                            if Self::flow_failure_wins(index, &join_error, failure.as_ref()) {
-                                failure = Some((index, join_error));
+                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                                failure = Some((
+                                    index,
+                                    RuntimeError::FlowError(format!("stage join error: {}", e)),
+                                ));
                             }
                             failed = true;
                         }
@@ -4730,27 +4762,6 @@ impl TaskExecutor {
         }
 
         Ok(last_result)
-    }
-
-    /// Pick the wave error: an `InboxOverflow` wins over any other stage
-    /// failure regardless of declaration or completion order; otherwise the
-    /// lowest-declared failure wins (#607).
-    fn flow_failure_wins(
-        index: usize,
-        error: &RuntimeError,
-        current: Option<&(usize, RuntimeError)>,
-    ) -> bool {
-        let Some((first_index, first_error)) = current else {
-            return true;
-        };
-        match (
-            matches!(error, RuntimeError::InboxOverflow { .. }),
-            matches!(first_error, RuntimeError::InboxOverflow { .. }),
-        ) {
-            (true, false) => true,
-            (false, true) => false,
-            _ => index < *first_index,
-        }
     }
 
     /// Abort a wave's remaining stages and wait for the ones that can still
@@ -5054,6 +5065,36 @@ mod tests {
         let result = executor.run().await;
         let outputs = executor.outputs();
         (result, outputs)
+    }
+
+    #[tokio::test]
+    async fn both_pool_call_forms_inherit_the_executor_inbox_capacity() {
+        let program = parser::parse(
+            r#"agent Worker
+  on run
+    give "ok"
+
+pool workers
+  workers: Worker * 1
+  strategy: fastest
+
+fn main
+  say workers.send("run")
+"#,
+        )
+        .expect("parse failed");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register("mock", Arc::new(MockProvider::new("mock")));
+        let executor = TaskExecutor::new(program, Arc::new(providers), None).with_inbox_capacity(7);
+        let pool_decl = executor
+            .pool_map
+            .get("workers")
+            .cloned()
+            .expect("pool declaration");
+        // Both `workers(...)` and `workers.send(...)` construct their pool
+        // through `pool_executor`.
+        let pool = executor.pool_executor(pool_decl).expect("pool executor");
+        assert_eq!(pool.inbox_capacity_for_test(), 7);
     }
 
     #[tokio::test]

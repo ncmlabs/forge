@@ -108,6 +108,9 @@ pub struct WardedRuntime {
     /// Event inbox capacity handed to every agent this warden spawns,
     /// including restarts (#607).
     inbox_capacity: usize,
+    /// Overflow watch receiver taken by `SystemRuntime` before the start gate
+    /// opens (#607); `None` reads the bus at the start of `run`.
+    overflow_rx: Option<tokio::sync::watch::Receiver<Option<RuntimeError>>>,
 }
 
 impl WardedRuntime {
@@ -185,6 +188,7 @@ impl WardedRuntime {
             terminal_circuit_breaker: false,
             run_owner: None,
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
+            overflow_rx: None,
         }
     }
 
@@ -259,6 +263,7 @@ impl WardedRuntime {
             terminal_circuit_breaker: false,
             run_owner: None,
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
+            overflow_rx: None,
         }
     }
 
@@ -326,6 +331,13 @@ impl WardedRuntime {
     /// Call before `spawn_all`.
     pub fn set_start_gate(&mut self, gate: tokio::sync::watch::Receiver<bool>) {
         self.start_gate = Some(gate);
+    }
+
+    /// Hand the system's overflow watch receiver to this warden so `run` does
+    /// not need a bus read lock before supervising (#607). Call before the
+    /// start gate opens.
+    pub fn set_overflow_rx(&mut self, rx: tokio::sync::watch::Receiver<Option<RuntimeError>>) {
+        self.overflow_rx = Some(rx);
     }
 
     /// Build a read-only snapshot of current warden state.
@@ -797,7 +809,10 @@ impl WardedRuntime {
     /// Watches for agent crashes (JoinHandle completion) and stuck signals.
     /// Returns when all agents have exited normally or escalation is triggered.
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
-        let mut overflow_rx = self.event_bus.read().await.overflow_watch();
+        let mut overflow_rx = match self.overflow_rx.clone() {
+            Some(rx) => rx,
+            None => self.event_bus.read().await.overflow_watch(),
+        };
         loop {
             let overflow = overflow_rx.borrow().clone();
             if let Some(err) = overflow {

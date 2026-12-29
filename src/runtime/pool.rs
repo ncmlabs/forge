@@ -166,6 +166,11 @@ impl PoolExecutor {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn inbox_capacity_for_test(&self) -> usize {
+        self.inbox_capacity
+    }
+
     /// Dispatch work to the pool and resolve via the declared strategy.
     pub async fn send(
         &self,
