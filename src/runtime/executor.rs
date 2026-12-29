@@ -3,6 +3,7 @@
 // calls LLM providers. See issue #9.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
@@ -203,6 +204,59 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Closes a flow wave's publishing (#741): a stage executor carries the gates
+/// of every wave that encloses it. The lock orders a publish that has begun
+/// with the close, so a close waits for it and nothing publishes after.
+struct PublishGate {
+    closed: AtomicBool,
+    lock: Mutex<()>,
+}
+
+impl PublishGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            closed: AtomicBool::new(false),
+            lock: Mutex::new(()),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn lock_open(&self) -> Result<std::sync::MutexGuard<'_, ()>, RuntimeError> {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            return Err(RuntimeError::FlowError(
+                "publish refused: the flow stage has ended".to_string(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// Closes a wave's publish gate on every exit: success, error, an early
+/// terminal return, cancellation or panic.
+struct PublishGateGuard(Arc<PublishGate>);
+
+impl Drop for PublishGateGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+tokio::task_local! {
+    /// Gates of the wave whose stage is running in this task (#741). It also
+    /// covers work a stage starts inline in its own task; a detached agent
+    /// runs in a new task and inherits neither the gates nor this scope.
+    static ACTIVE_PUBLISH_GATES: Vec<Arc<PublishGate>>;
+}
+
 /// Removes the worktree of a spawn that never handed it to a child process
 /// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
 /// whose `Drop` then owns the removal.
@@ -315,6 +369,8 @@ pub struct TaskExecutor {
     /// Shared by clones so a flow or stage that drops the error still reports
     /// it at `run` or `exec_endpoint`; endpoints start from a fresh latch.
     emit_overflow: Arc<OnceLock<RuntimeError>>,
+    /// Publish gates of the flow waves enclosing this executor (#741).
+    publish_gates: Vec<Arc<PublishGate>>,
     /// Standalone knowledge store for endpoint/webhook context (no agent required).
     knowledge_store: Option<Arc<Mutex<crate::runtime::knowledge_store::KnowledgeStore>>>,
     /// Skill executor for LLM-mediated skill bridge (issue #40).
@@ -377,6 +433,7 @@ impl Clone for TaskExecutor {
             config: self.config.clone(),
             inbox_capacity: self.inbox_capacity,
             emit_overflow: self.emit_overflow.clone(),
+            publish_gates: self.publish_gates.clone(),
             knowledge_store: self.knowledge_store.clone(),
             skill_executor: self.skill_executor.clone(),
             embedding_provider: self.embedding_provider.clone(),
@@ -496,6 +553,7 @@ impl TaskExecutor {
             config: None,
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             emit_overflow: Arc::new(OnceLock::new()),
+            publish_gates: Vec::new(),
             knowledge_store: None,
             skill_executor: None,
             embedding_provider: None,
@@ -1029,16 +1087,19 @@ impl TaskExecutor {
             )));
         }
         if let Some(ref ctx_arc) = self.agent_context {
-            ctx_arc
-                .lock()
-                .unwrap()
-                .event_sink
-                .emitted
-                .push(EmittedEvent {
-                    name: event_name.to_string(),
-                    args: arg_vals,
-                    fields,
-                });
+            self.with_open_publish_gates(|| {
+                ctx_arc
+                    .lock()
+                    .unwrap()
+                    .event_sink
+                    .emitted
+                    .push(EmittedEvent {
+                        name: event_name.to_string(),
+                        args: arg_vals,
+                        fields,
+                    });
+                Ok(())
+            })?;
         } else if let Some(ref bus) = self.event_bus {
             let source = self
                 .agent_name
@@ -1126,7 +1187,8 @@ impl TaskExecutor {
             // EventBus::publish traces event_emit internally (#325); don't double-trace here.
             // No agent context (#607): an emit from an endpoint or `fn main`
             // reports a full inbox without recording a terminal overflow.
-            let outcome = bus_guard.publish_unrecorded(&payload);
+            let outcome =
+                self.with_open_publish_gates(|| Ok(bus_guard.publish_unrecorded(&payload)))?;
             if let Some(err) = outcome.overflow {
                 latch_overflow(&err);
                 return Err(err);
@@ -1526,6 +1588,43 @@ impl TaskExecutor {
         let mut exec = self.clone();
         exec.emit_overflow = Arc::new(OnceLock::new());
         exec
+    }
+
+    /// A clone that carries one more wave's publish gate (#741).
+    fn with_publish_gate(&self, gate: Arc<PublishGate>) -> Self {
+        let mut exec = self.clone();
+        exec.publish_gates.push(gate);
+        exec
+    }
+
+    /// Run a synchronous publish step with every enclosing gate open (#741):
+    /// the gates stay locked until the closure returns, so closing a gate
+    /// waits for a publish that has begun and refuses one that comes after.
+    fn with_open_publish_gates<T>(
+        &self,
+        publish: impl FnOnce() -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let mut gates = self.publish_gates.clone();
+        if let Ok(active) = ACTIVE_PUBLISH_GATES.try_with(|gates| gates.clone()) {
+            for gate in active {
+                if !gates.iter().any(|seen| Arc::ptr_eq(seen, &gate)) {
+                    gates.push(gate);
+                }
+            }
+        }
+        if gates.is_empty() {
+            return publish();
+        }
+        // Lock in one global order: a close takes one gate only, and emits
+        // carrying nested waves share the same order.
+        gates.sort_by_key(|gate| Arc::as_ptr(gate) as usize);
+        let mut guards = Vec::with_capacity(gates.len());
+        for gate in &gates {
+            guards.push(gate.lock_open()?);
+        }
+        let result = publish();
+        drop(guards);
+        result
     }
 
     /// Run the program starting from `fn main`, or from a `system` declaration
@@ -2168,7 +2267,10 @@ impl TaskExecutor {
                     if let Some(ref ctx_arc) = self.agent_context {
                         let val = self.eval_expr(expr, env).await?;
                         let tgt = self.eval_expr(target, env).await?;
-                        ctx_arc.lock().unwrap().event_sink.forwards.push((val, tgt));
+                        self.with_open_publish_gates(|| {
+                            ctx_arc.lock().unwrap().event_sink.forwards.push((val, tgt));
+                            Ok(())
+                        })?;
                     } else {
                         return Err(RuntimeError::Unsupported("forward outside agent".into()));
                     }
@@ -4653,6 +4755,8 @@ impl TaskExecutor {
                 type StageBindings = (HashMap<String, ConfidentValue>, Option<ConfidentValue>);
                 type StageResult = (usize, Result<StageBindings, RuntimeError>);
                 let mut set: tokio::task::JoinSet<StageResult> = tokio::task::JoinSet::new();
+                let gate = PublishGate::new();
+                let _close_gate = PublishGateGuard(gate.clone());
                 // A stage's declared index travels in its result, and a panic
                 // ends the task before it can return one: the id of the task
                 // each stage was spawned as is recorded here at spawn time, so
@@ -4662,19 +4766,24 @@ impl TaskExecutor {
                     let stage_decl = stage_map[stage_name].clone();
                     let flow_args_clone = flow_args.clone();
                     let stage_outputs_clone = stage_outputs.clone();
-                    let executor_clone = self.clone();
+                    let executor_clone = self.with_publish_gate(gate.clone());
+                    let stage_gates = executor_clone.publish_gates.clone();
                     let name = stage_name.clone();
 
                     let stage = async move {
-                        let result = executor_clone
-                            .execute_stage(
-                                &name,
-                                &stage_decl,
-                                &flow_args_clone,
-                                &stage_outputs_clone,
-                            )
-                            .await;
-                        (index, result)
+                        ACTIVE_PUBLISH_GATES
+                            .scope(stage_gates, async move {
+                                let result = executor_clone
+                                    .execute_stage(
+                                        &name,
+                                        &stage_decl,
+                                        &flow_args_clone,
+                                        &stage_outputs_clone,
+                                    )
+                                    .await;
+                                (index, result)
+                            })
+                            .await
                     };
                     let task_id = match self.run_owner() {
                         Some(owner) => owner.try_spawn_in_set(&mut set, stage),
@@ -5671,6 +5780,107 @@ fn main
             "{err:?}"
         );
         assert!(rx.try_recv().is_err(), "a reserved event was published");
+    }
+
+    // ── flow wave publish gates (#741) ───────────────────────────────
+
+    /// A publish that has begun when the wave ends keeps the gate lock, so the
+    /// wave's close waits for it and the event is delivered once.
+    #[test]
+    fn publish_that_began_when_the_wave_ends_is_delivered_once() {
+        use std::sync::mpsc;
+
+        let gate = PublishGate::new();
+        let close_guard = PublishGateGuard(gate.clone());
+        let (begun_tx, begun_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let publisher_gate = gate.clone();
+        let publisher = std::thread::spawn(move || {
+            let _open = publisher_gate.lock_open().expect("gate starts open");
+            begun_tx.send(()).expect("signal publish begun");
+            release_rx.recv().expect("test releases publish");
+            1usize
+        });
+        begun_rx.recv().expect("publish must begin");
+
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            drop(close_guard);
+            let _ = closed_tx.send(());
+        });
+        assert!(
+            closed_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "closing the gate returned while a publish was in progress"
+        );
+
+        release_tx.send(()).expect("release publish");
+        assert_eq!(
+            publisher.join().expect("publisher thread"),
+            1,
+            "the in-progress publish is delivered once"
+        );
+        closed_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the close must finish after the publish");
+        closer.join().expect("closer thread");
+        assert!(gate.is_closed());
+    }
+
+    /// An emit behind a closed gate ends with an error, records no overflow and
+    /// delivers and traces nothing, even with a full inbox.
+    #[tokio::test]
+    async fn emit_behind_a_closed_gate_records_no_overflow_and_no_delivery() {
+        use crate::runtime::event_bus::{EventBus, EventPayload};
+        use tokio::sync::mpsc;
+
+        let tracer = Tracer::with_capture();
+        let bus = EventBus::new_shared(Some(tracer.clone()));
+        let (tx, mut rx) = mpsc::channel(1);
+        bus.write()
+            .await
+            .subscribe_into("Item", "full", None, tx.clone());
+        tx.try_send(EventPayload {
+            event_name: "Item".to_string(),
+            args: Vec::new(),
+            source_agent: "prefill".to_string(),
+            fields: HashMap::new(),
+        })
+        .expect("prefill full inbox");
+
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register("mock", Arc::new(MockProvider::new("mock")));
+        let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
+        let gate = PublishGate::new();
+        let mut executor = TaskExecutor::new(program, Arc::new(providers), Some(tracer.clone()))
+            .with_event_bus(bus.clone());
+        executor.publish_gates.push(gate.clone());
+        gate.close();
+
+        let err = executor
+            .emit_precomputed("Item", Vec::new(), HashMap::new())
+            .await
+            .expect_err("a closed gate must refuse the emit");
+        assert!(matches!(err, RuntimeError::FlowError(_)), "{err:?}");
+        assert!(
+            executor.emit_overflow.get().is_none(),
+            "a closed gate recorded an overflow"
+        );
+        assert!(
+            bus.read().await.overflow_error().is_none(),
+            "a closed gate recorded a bus overflow"
+        );
+        assert!(
+            tracer.captured_log().iter().all(|(name, value)| {
+                !(name == "event_emit" && value["event_name"] == "Item")
+                    && !(name == "event_delivery_failed" && value["event_name"] == "Item")
+            }),
+            "a closed gate traced a publish"
+        );
+        let prefill = rx.try_recv().expect("prefill stays in the inbox");
+        assert_eq!(prefill.source_agent, "prefill");
+        assert!(rx.try_recv().is_err(), "a closed gate delivered an event");
     }
 
     // ── split / join tests ──────────────────────────────────────────
