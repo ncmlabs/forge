@@ -411,6 +411,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A pool agent worker whose handler ends with `retire` now ends normally with
+  `Unit` instead of ending the caller silently (#751).
 - Provider health checks no longer send a paid completion (#617). A generated
   server now asks OpenAI-compatible and Anthropic providers for their model
   list. A server without that route (`404`, `405`) counts as reachable; other

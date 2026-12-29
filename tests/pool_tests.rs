@@ -578,3 +578,70 @@ async fn fact_check_unanimous() {
         result.source
     );
 }
+
+// ── Retiring agent workers (#751) ────────────────────────────────────────────
+
+async fn run_retiring_agent_pool(
+    strategy: &str,
+) -> (
+    Result<ConfidentValue, forge::runtime::executor::RuntimeError>,
+    Vec<String>,
+) {
+    use forge::runtime::executor::TaskExecutor;
+
+    let source = format!(
+        r#"agent w
+  on ask
+    say "worker done"
+    retire
+
+pool team
+  workers: w * 2
+  strategy: {strategy}
+
+fn main
+  r = team.send("ask", "x")
+  say "after pool"
+"#
+    );
+    let program = forge::parser::parse(&source).expect("retiring pool program must parse");
+    let executor =
+        TaskExecutor::new(program, mock_registry_default("unused"), None).with_stdout_echo(false);
+    let result = executor.run().await;
+    let outputs = executor.outputs();
+    (result, outputs)
+}
+
+#[tokio::test]
+async fn all_agent_pool_retire_finishes_workers_and_continues_caller() {
+    let (result, outputs) = run_retiring_agent_pool("all").await;
+    assert!(
+        result.is_ok(),
+        "a retiring worker must not fail the pool: {result:?}"
+    );
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|line| line.as_str() == "worker done")
+            .count(),
+        2,
+        "both workers must run before the pool returns: {outputs:?}"
+    );
+    assert!(
+        outputs.iter().any(|line| line == "after pool"),
+        "caller must continue after the retiring workers: {outputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn fastest_agent_pool_retire_continues_caller() {
+    let (result, outputs) = run_retiring_agent_pool("fastest").await;
+    assert!(
+        result.is_ok(),
+        "a retiring worker must not fail the pool: {result:?}"
+    );
+    assert!(
+        outputs.iter().any(|line| line == "after pool"),
+        "caller must continue after the retiring worker: {outputs:?}"
+    );
+}

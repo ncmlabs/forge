@@ -365,10 +365,13 @@ impl PoolExecutor {
                         for (i, arg) in args.into_iter().enumerate() {
                             params.insert(format!("arg_{}", i), arg);
                         }
-                        process
-                            .dispatch(&event, params)
-                            .await
-                            .map(|opt| opt.unwrap_or(ConfidentValue::deterministic(Value::Unit)))
+                        match process.dispatch(&event, params).await {
+                            Ok(Some(val)) => Ok(val),
+                            Ok(None) | Err(RuntimeError::RetireSignal) => {
+                                Ok(ConfidentValue::deterministic(Value::Unit))
+                            }
+                            Err(e) => Err(e),
+                        }
                     };
                     if !self.spawn_worker(join_set, fut) {
                         return Err(self.worker_refused(join_set));
