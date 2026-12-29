@@ -977,6 +977,10 @@ impl WardedRuntime {
                                     FailureType::Timeout,
                                     "handler execution timed out".to_string(),
                                 ),
+                                RuntimeError::StuckRecoveryFailed { .. } => (
+                                    FailureType::Stuck,
+                                    runtime_err.to_string(),
+                                ),
                                 _ => (FailureType::Crash, format!("{:?}", runtime_err)),
                             };
                             let fs = FailureSignal {
