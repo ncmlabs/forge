@@ -19,9 +19,18 @@ const RESERVED_HELP: &str =
 const HELP: &str = "emit from an agent's `on` handler or from an endpoint; an `on start` handler starts a chain when the program runs";
 
 /// Run the emit checker over the program: `emit` in `fn main` is E165,
-/// reserved warden event declarations/emits are E166, and handlers for those
-/// events must match their schema (E167).
+/// reserved warden event declarations/emits are E166, handlers for those events
+/// must match their schema (E167), and handler parameters for a declared event
+/// must name its fields with matching types (E169).
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
+    let declared_events: std::collections::HashMap<&str, &EventDecl> = program
+        .items
+        .iter()
+        .filter_map(|item| match &item.node {
+            TopLevel::Event(event) => Some((event.name.node.as_str(), event)),
+            _ => None,
+        })
+        .collect();
     let mut diagnostics = Vec::new();
     for item in &program.items {
         match &item.node {
@@ -33,7 +42,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
             }
             TopLevel::Agent(agent) => {
                 for handler in &agent.handlers {
-                    check_handler_schema(&handler.node, file, &mut diagnostics);
+                    check_handler_schema(&handler.node, &declared_events, file, &mut diagnostics);
                 }
             }
             _ => {}
@@ -66,11 +75,14 @@ fn type_label(type_name: &TypeName) -> String {
         TypeName::Text => "Text".to_string(),
         TypeName::Number => "Number".to_string(),
         TypeName::Bool => "Bool".to_string(),
+        TypeName::Custom(name) => name.clone(),
+        TypeName::Array(inner, Some(size)) => format!("{}[{}]", type_label(inner), size),
+        TypeName::Array(inner, None) => format!("{}[]", type_label(inner)),
         other => format!("{other:?}"),
     }
 }
 
-fn schema_help(schema: &[(&str, TypeName)]) -> String {
+fn schema_help(schema: &[(&str, &TypeName)]) -> String {
     let fields = schema
         .iter()
         .map(|(name, type_name)| format!("{name}: {}", type_label(type_name)))
@@ -79,15 +91,47 @@ fn schema_help(schema: &[(&str, TypeName)]) -> String {
     format!("valid fields: {fields}")
 }
 
-/// E167 — a handler for a reserved warden event must use a subset of the
-/// event schema's fields with exact types and no repeated names. A return type
-/// annotation is allowed.
-fn check_handler_schema(handler: &OnHandler, file: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let Some(schema) = reserved_event_fields(&handler.event.node) else {
+/// E167/E169 — a handler's parameters must name fields of its event with the
+/// field's type. Reserved warden events additionally reject repeated names.
+/// A return type annotation is allowed.
+fn check_handler_schema(
+    handler: &OnHandler,
+    declared_events: &std::collections::HashMap<&str, &EventDecl>,
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let event = &handler.event.node;
+    if let Some(schema) = reserved_event_fields(event) {
+        let schema: Vec<(&str, &TypeName)> = schema.iter().map(|(name, ty)| (*name, ty)).collect();
+        check_handler_params(handler, &schema, "E167", true, file, diagnostics);
+        return;
+    }
+    let Some(event_decl) = declared_events.get(event.as_str()) else {
         return;
     };
+    let schema: Vec<(&str, &TypeName)> = event_decl
+        .fields
+        .iter()
+        .map(|field| (field.node.name.as_str(), &field.node.type_name.node))
+        .collect();
+    check_handler_params(handler, &schema, "E169", false, file, diagnostics);
+}
+
+fn check_handler_params(
+    handler: &OnHandler,
+    schema: &[(&str, &TypeName)],
+    code: &'static str,
+    check_duplicates: bool,
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let help = schema_help(schema);
     let event = &handler.event.node;
+    let field_list = schema
+        .iter()
+        .map(|(name, ty)| format!("{name}: {}", type_label(ty)))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for param in &handler.params {
@@ -98,28 +142,23 @@ fn check_handler_schema(handler: &OnHandler, file: &str, diagnostics: &mut Vec<D
         match expected {
             None => diagnostics.push(
                 Diagnostic::error(
-                    "E167",
+                    code,
                     file,
                     format!(
-                        "handler `on {event}` parameter `{}` is not a field of the event schema; expected one of: {}",
+                        "handler `on {event}` parameter `{}` is not a field of the event schema; expected one of: {field_list}",
                         param.node.name,
-                        schema
-                            .iter()
-                            .map(|(name, ty)| format!("{name}: {}", type_label(ty)))
-                            .collect::<Vec<_>>()
-                            .join(", ")
                     ),
-                    span.clone(),
+                    span,
                     "unknown parameter",
                 )
                 .with_help(help.clone()),
             ),
             Some((_, expected_type)) => {
                 let expected_label = type_label(expected_type);
-                if param.node.type_name.node != *expected_type {
+                if param.node.type_name.node != **expected_type {
                     diagnostics.push(
                         Diagnostic::error(
-                            "E167",
+                            code,
                             file,
                             format!(
                                 "handler `on {event}` parameter `{}` has type {} but the event schema requires {expected_label}",
@@ -132,10 +171,10 @@ fn check_handler_schema(handler: &OnHandler, file: &str, diagnostics: &mut Vec<D
                         .with_help(help.clone()),
                     );
                 }
-                if !seen.insert(param.node.name.as_str()) {
+                if check_duplicates && !seen.insert(param.node.name.as_str()) {
                     diagnostics.push(
                         Diagnostic::error(
-                            "E167",
+                            code,
                             file,
                             format!(
                                 "handler `on {event}` repeats parameter `{}`; the schema field `{}` has type {expected_label}",
@@ -710,7 +749,8 @@ mod tests {
 
     #[test]
     fn ordinary_event_and_handler_are_not_flagged() {
-        let src = "event Kickoff\n  topic: Text\n\nagent a\n  on Kickoff(topic: Text, arbitrary: Number)\n    say \"x\"\n";
+        let src =
+            "event Kickoff\n  topic: Text\n\nagent a\n  on Kickoff(topic: Text)\n    say \"x\"\n";
         assert_eq!(codes(src), Vec::<&str>::new());
     }
 
@@ -720,5 +760,143 @@ mod tests {
         let program = parse(src).expect("parse failed");
         let ds = crate::checker::check_all(&program, "test.forge");
         assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    // ── E169 — handler parameters against a declared event ─────────
+
+    #[test]
+    fn declared_event_handler_rejects_unknown_parameter() {
+        let src = "event Ping\n  n: Number\n\nagent worker\n  subscribe Ping\n  on Ping(other: Text)\n    say \"got {other}\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "E169");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "other: Text");
+        assert!(ds[0].message.contains("Ping"), "{:?}", ds[0].message);
+        assert!(ds[0].message.contains("other"), "{:?}", ds[0].message);
+        assert!(
+            ds[0].help.as_deref().unwrap().contains("n: Number"),
+            "{:?}",
+            ds[0].help
+        );
+    }
+
+    #[test]
+    fn declared_event_handler_rejects_wrong_parameter_type() {
+        let src = "event Ping\n  n: Number\n\nagent worker\n  on Ping(n: Text)\n    say n\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "E169");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "n: Text");
+        assert!(ds[0].message.contains("Ping"), "{:?}", ds[0].message);
+        assert!(ds[0].message.contains('n'), "{:?}", ds[0].message);
+        assert!(ds[0].message.contains("Number"), "{:?}", ds[0].message);
+        assert!(
+            ds[0].help.as_deref().unwrap().contains("n: Number"),
+            "{:?}",
+            ds[0].help
+        );
+    }
+
+    #[test]
+    fn declared_event_handler_reports_one_error_per_parameter() {
+        let src = "event Ping\n  n: Number\n\nagent a\n  on Ping(unknown: Text, n: Text, extra: Bool)\n    say \"x\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 3, "{ds:?}");
+        assert!(ds.iter().all(|d| d.code == "E169"), "{ds:?}");
+        let spans: Vec<&str> = ds.iter().map(|d| &src[d.span.start..d.span.end]).collect();
+        assert_eq!(spans, vec!["unknown: Text", "n: Text", "extra: Bool"]);
+    }
+
+    #[test]
+    fn declared_event_handler_accepts_subset_in_any_order_and_return_types() {
+        let src = "event Ping\n  n: Number\n  label: Text\n  ok: Bool\n\nagent a\n  on Ping(ok: Bool, n: Number): Text\n    give \"x\"\n\nagent b\n  on Ping\n    say \"x\"\n";
+        assert_eq!(codes(src), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn declared_event_handler_checks_custom_and_array_types() {
+        let src = "type Item\n  id: Text\n\nevent Box\n  items: Item[]\n  one: Item\n\nagent a\n  on Box(items: Item[], one: Item)\n    say \"ok\"\n\nagent b\n  on Box(items: Text)\n    say \"bad\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(codes(src), vec!["E169"], "{ds:?}");
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "items: Text");
+        let help = ds[0].help.as_deref().unwrap();
+        assert!(help.contains("items: Item[]"), "{help:?}");
+        assert!(help.contains("one: Item"), "{help:?}");
+    }
+
+    #[test]
+    fn undeclared_event_handlers_with_parameters_are_not_checked() {
+        let cases = [
+            (
+                "start",
+                "agent a\n  on start(who: Text)\n    say who\n",
+            ),
+            (
+                "timer",
+                "agent a\n  timer beat: 5s\n  on beat.expired(item: Text)\n    say item\n",
+            ),
+            (
+                "pool handler",
+                "agent worker\n  on run(input: Text)\n    say input\n\npool p\n  workers: worker * 1\n  strategy: all\n",
+            ),
+            (
+                "dispatch handler",
+                "agent a\n  on greet(who: Text)\n    say who\n",
+            ),
+            (
+                "undeclared name beside a declared event",
+                "event Ping\n  n: Number\n\nagent a\n  on send(x: Text)\n    say x\n",
+            ),
+        ];
+        for (label, src) in cases {
+            assert_eq!(codes(src), Vec::<&str>::new(), "{label}: {src}");
+        }
+    }
+
+    #[test]
+    fn declared_event_handler_is_checked_however_the_event_arrives() {
+        let cases = [
+            (
+                "subscribe",
+                "event Ping\n  n: Number\n\nagent a\n  subscribe Ping\n  on Ping(bad: Text)\n    say bad\n",
+            ),
+            (
+                "schedule",
+                "event Ping\n  n: Number\n\nagent a\n  schedule s\n    when: every 1h\n    mode: spawn\n    emit: Ping\n  on Ping(bad: Text)\n    say bad\n",
+            ),
+            (
+                "webhook",
+                "event Ping\n  n: Number\n\nagent a\n  webhook hook\n    mode: wake\n    emit: Ping\n  on Ping(bad: Text)\n    say bad\n",
+            ),
+            (
+                "correlate",
+                "event Ping\n  n: Number\n\nagent a\n  memory persistent\n    n: Number\n  correlate on Ping.n\n    mode: wake\n    emit: Ping\n  on Ping(bad: Text)\n    say bad\n",
+            ),
+        ];
+        for (label, src) in cases {
+            assert_eq!(codes(src), vec!["E169"], "{label}: {src}");
+        }
+    }
+
+    #[test]
+    fn reserved_event_handler_stays_e167_when_the_name_is_declared() {
+        let src = "event WardenRestarted\n  warden_name: Text\n\nagent a\n  on WardenRestarted(bogus: Text)\n    say \"x\"\n";
+        let program = parse(src).expect("parse failed");
+        let ds = check(&program, "test.forge");
+        let codes: Vec<&str> = ds.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["E166", "E167"], "{ds:?}");
+        assert!(ds.iter().all(|d| d.code != "E169"), "{ds:?}");
     }
 }

@@ -279,6 +279,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Handler parameters are now checked against the fields of their declared
+  event (`E169`): `forge check` reports one error per parameter that the event
+  does not declare or that has another type, on the parameter's span, naming
+  the event and the parameter, with the event's fields in the help. A subset in
+  any order stays valid; `start`, timer `.expired`, pool and dispatch handlers
+  whose event name is not declared are not checked. Works across files with a
+  manifest, and reserved warden events stay `E167` only. Programs that passed
+  the check before may now be refused (#787).
 - `correlate ... emit: E` is now checked by `forge check`: an undeclared `E`
   is `E138`, an emitted event without an `on E` handler in the agent is
   `E135` for both `mode: wake` and `mode: spawn`, a correlate without `emit:`

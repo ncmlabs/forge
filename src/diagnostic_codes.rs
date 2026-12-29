@@ -23,6 +23,7 @@
 //! | E160–E164   | resolution checker    |
 //! | E165–E167   | emit checker          |
 //! | E168        | resolution checker    |
+//! | E169        | emit checker          |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -1810,6 +1811,29 @@ task show
   do
     nothing = "value"
     give nothing"#,
+    },
+    CodeInfo {
+        code: "E169",
+        title: "handler parameter does not match its event",
+        explain: r#"A handler for a declared event may take only parameters that name fields of that event, each with the field's type. A subset, in any order, is allowed, and so are no parameters and a return type. Handlers whose event name is not a declared `event` (`start`, timer `.expired`, pool and dispatch events) are not checked. Reserved warden events stay `E167`.
+
+Wrong:
+event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on Ping(other: Text)
+    say "got {other}"
+
+Right:
+event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on Ping(n: Number)
+    say "got {n}""#,
     },
 ];
 
