@@ -513,6 +513,11 @@ The compiler builds a directed acyclic graph (DAG) of stage dependencies and com
 - **Wave N**: Stages whose dependencies are satisfied after Wave N-1 completes
 - All stages in the same wave execute concurrently as independent tokio tasks
 
+Every multi-stage wave carries a publish gate that closes when the wave ends by
+success, error, early return or cancellation: a publish that has already begun
+is delivered once, and a late `emit` or `forward` in a stage fails without
+delivering an event (#741).
+
 ### Dependency Declaration
 
 Access stage outputs using dot notation:
