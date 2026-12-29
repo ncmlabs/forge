@@ -2501,7 +2501,7 @@ impl TaskExecutor {
                                     _ => {
                                         return Err(RuntimeError::TypeError {
                                             expected: "Text".to_string(),
-                                            got: format!("{:?}", val.value),
+                                            got: format!("{}", val.value),
                                         });
                                     }
                                 }
@@ -2515,7 +2515,7 @@ impl TaskExecutor {
                                     _ => {
                                         return Err(RuntimeError::TypeError {
                                             expected: "Number".to_string(),
-                                            got: format!("{:?}", val.value),
+                                            got: format!("{}", val.value),
                                         });
                                     }
                                 }
@@ -3795,7 +3795,7 @@ impl TaskExecutor {
                                 _ => {
                                     return Err(RuntimeError::TypeError {
                                         expected: "Text delimiter".to_string(),
-                                        got: format!("{:?}", delim_val.value),
+                                        got: format!("{}", delim_val.value),
                                     })
                                 }
                             };
@@ -3829,7 +3829,7 @@ impl TaskExecutor {
                                 _ => {
                                     return Err(RuntimeError::TypeError {
                                         expected: "Text delimiter".to_string(),
-                                        got: format!("{:?}", delim_val.value),
+                                        got: format!("{}", delim_val.value),
                                     })
                                 }
                             };
@@ -5777,6 +5777,36 @@ fn main
         .await;
         assert!(result.is_ok(), "roundtrip failed: {:?}", result.err());
         assert_eq!(outputs, vec!["hello world foo"]);
+    }
+
+    #[tokio::test]
+    async fn split_delimiter_type_error_prints_record_with_display() {
+        let (result, _) = run_forge(
+            r#"type Rec
+  a: Text
+  b: Text
+  c: Text
+  d: Text
+  e: Text
+  f: Text
+  g: Text
+  h: Text
+
+fn main
+  text = "a,b"
+  r = Rec(a: "A", b: "B", c: "C", d: "D", e: "E", f: "F", g: "G", h: "H")
+  parts = text.split(r)
+  say parts.length
+"#,
+        )
+        .await;
+        match result {
+            Err(RuntimeError::TypeError { expected, got }) => {
+                assert_eq!(expected, "Text delimiter");
+                assert_eq!(got, "Rec\nA\nB\nC\nD\nE\nF\nG\nH");
+            }
+            other => panic!("expected TypeError, got {other:?}"),
+        }
     }
 
     // ── #479: run-summary counters ───────────────────────────────────────────

@@ -196,12 +196,7 @@ impl SkillExecutor {
             skill.instructions
         );
 
-        let args_text: Vec<String> = args
-            .iter()
-            .map(|(k, v)| format!("  {}: {}", k, v.value))
-            .collect();
-
-        let user_prompt = format!("Execute: {}\nArguments:\n{}", method, args_text.join("\n"));
+        let user_prompt = skill_user_prompt(method, args);
 
         // Build tool definitions based on skill's allowed tools
         let tools = self.build_tool_definitions(&skill.manifest.allowed_tools);
@@ -579,6 +574,34 @@ fn expand_argv(
     argv.iter()
         .map(|arg| expand_template(arg, params, args))
         .collect()
+}
+
+fn skill_user_prompt(method: &str, args: &HashMap<String, ConfidentValue>) -> String {
+    let mut entries: Vec<(&String, &ConfidentValue)> = args.iter().collect();
+    entries.sort_by(|(a, _), (b, _)| compare_arg_names(a, b));
+    let args_text = entries
+        .into_iter()
+        .map(|(k, v)| format!("  {}: {}", k, v.value))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Execute: {method}\nArguments:\n{args_text}")
+}
+
+fn compare_arg_names(a: &str, b: &str) -> std::cmp::Ordering {
+    match (positional_arg_index(a), positional_arg_index(b)) {
+        (Some(ai), Some(bi)) => ai.cmp(&bi).then_with(|| a.cmp(b)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
+fn positional_arg_index(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix('_')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn expand_template(
@@ -962,6 +985,56 @@ mod tests {
             .simple_completion("system prompt", "user prompt", &1.0, None)
             .await
             .expect("mock completion should succeed");
+    }
+
+    fn text_args(entries: &[(&str, &str)]) -> HashMap<String, ConfidentValue> {
+        entries
+            .iter()
+            .map(|(name, value)| {
+                (
+                    (*name).to_string(),
+                    ConfidentValue::deterministic(Value::Text((*value).to_string())),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skill_prompt_orders_eight_named_arguments_by_name() {
+        let args = text_args(&[
+            ("hotel", "H"),
+            ("alpha", "A"),
+            ("golf", "G"),
+            ("bravo", "B"),
+            ("foxtrot", "F"),
+            ("charlie", "C"),
+            ("echo", "E"),
+            ("delta", "D"),
+        ]);
+        assert_eq!(
+            skill_user_prompt("merge", &args),
+            "Execute: merge\nArguments:\n  alpha: A\n  bravo: B\n  charlie: C\n  delta: D\n  echo: E\n  foxtrot: F\n  golf: G\n  hotel: H"
+        );
+    }
+
+    #[test]
+    fn skill_prompt_orders_twelve_positional_arguments_numerically() {
+        let entries: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("_{i}"), format!("v{i}")))
+            .collect();
+        let borrowed: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let args = text_args(&borrowed);
+        let expected_args = (0..12)
+            .map(|i| format!("  _{i}: v{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            skill_user_prompt("run", &args),
+            format!("Execute: run\nArguments:\n{expected_args}")
+        );
     }
 
     // #354: template expansion must preserve CSV labels as a single argv

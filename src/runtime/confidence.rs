@@ -1,7 +1,7 @@
 // FORGE confidence model — issue #7
 // Every runtime value carries confidence metadata.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ pub enum Value {
     Bool(bool),
     Unit,
     List(Vec<ConfidentValue>),
-    Record(HashMap<String, ConfidentValue>),
+    Record(#[serde(serialize_with = "serialize_sorted_record")] HashMap<String, ConfidentValue>),
     Array(Vec<ConfidentValue>),
 }
 
@@ -48,10 +48,14 @@ impl fmt::Display for Value {
                     let val = fields.values().next().unwrap();
                     return write!(f, "{}", val.value);
                 }
-                // Multi-field Records: join values with newlines for readable
-                // text output (e.g., stage with multiple bindings).
+                // Multi-field Records: join values with newlines in field-name
+                // order so the same record always renders the same text. The
+                // _type tag sorts before _value, so a constructor's type name
+                // comes first.
+                let mut entries: Vec<(&String, &ConfidentValue)> = fields.iter().collect();
+                entries.sort_by_key(|(name, _)| name.as_str());
                 let mut first = true;
-                for v in fields.values() {
+                for (_, v) in entries {
                     if !first {
                         writeln!(f)?;
                     }
@@ -72,6 +76,19 @@ impl fmt::Display for Value {
             }
         }
     }
+}
+
+fn serialize_sorted_record<S>(
+    fields: &HashMap<String, ConfidentValue>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    fields
+        .iter()
+        .collect::<BTreeMap<_, _>>()
+        .serialize(serializer)
 }
 
 // ── ConfidentValue ──────────────────────────────────────────
