@@ -666,6 +666,59 @@ async fn failing_on_complete_hook_removes_worktree() {
 }
 
 #[tokio::test]
+async fn on_complete_hook_reads_worktree_before_removal() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-hook-read";
+    let slug = forge::runtime::sandbox::branch_slug(branch);
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}" on complete -> emit SessionDone(file.read(".forge-data/worktrees/{slug}/seed.txt"))
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start(vec![SessionDriverEvent::Completed {
+                result: text_value("done"),
+            }]),
+        ),
+    );
+    let bus = EventBus::new_shared(None);
+    let mut hook_rx = bus
+        .write()
+        .await
+        .subscribe("SessionDone", "hook-listener", None);
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_event_bus(bus)
+        .with_session_manager(manager);
+
+    executor.run().await.expect("the hook reads the worktree");
+
+    let event = tokio::time::timeout(Duration::from_secs(2), hook_rx.recv())
+        .await
+        .expect("completion hook event")
+        .expect("hook event channel");
+    assert!(
+        event.args[0].value.to_string().contains("seed"),
+        "the on complete hook could not read the worktree: {:?}",
+        event.args
+    );
+    assert!(
+        !worktree.exists(),
+        "the worktree stayed after the hooks finished: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
 async fn failing_on_progress_hook_keeps_worktree_until_session_ends() {
     let repo = TempRepo::new();
     let branch = "feature/753-progress-hook";
@@ -1770,6 +1823,101 @@ async fn resumed_session_charges_only_new_cost_under_outside_agent() {
     assert_eq!(
         frames[0]["cost_delta_usd"].as_f64().unwrap() as f32,
         0.25_f32
+    );
+}
+
+#[tokio::test]
+async fn run_end_after_budget_used_up_cancels_resumed_session_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-stop", "fake", SessionStatus::Running, 0.0);
+    saved.config.cancel_timeout_secs = 0;
+    write_saved_state(&temp, &saved);
+    let controller = TestController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_resume(Vec::new())),
+    );
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let owner = RunOwner::new();
+    let resumed = manager
+        .resume_all_with_context(SessionRunContext::new(
+            None,
+            Some(tracker.clone()),
+            Some(Tracer::with_capture()),
+            Some(owner.clone()),
+        ))
+        .await;
+    assert_eq!(resumed, vec!["resume-stop".to_string()]);
+
+    let program = parse_program(
+        r#"fn main
+  result = session "next" agent "fake" prompt "p"
+  say result
+"#,
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(tracker.clone())
+        .with_run_owner(owner.clone());
+    tracker.record_usage(0, 0, 1.0).unwrap_err();
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the next session admission must fail after the budget is used up");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    tokio::task::yield_now().await;
+
+    assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        manager.status("resume-stop"),
+        Some(SessionStatus::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn normal_run_end_leaves_resumed_session_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-normal", "fake", SessionStatus::Running, 0.0);
+    saved.config.cancel_timeout_secs = 0;
+    write_saved_state(&temp, &saved);
+    let controller = TestController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_resume(Vec::new())),
+    );
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let owner = RunOwner::new();
+    let resumed = manager
+        .resume_all_with_context(SessionRunContext::new(
+            None,
+            Some(tracker.clone()),
+            Some(Tracer::with_capture()),
+            Some(owner.clone()),
+        ))
+        .await;
+    assert_eq!(resumed, vec!["resume-normal".to_string()]);
+
+    let program = parse_program("fn main\n  say \"ok\"\n");
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(tracker)
+        .with_run_owner(owner.clone());
+    executor.run().await.expect("normal run end succeeds");
+    tokio::task::yield_now().await;
+
+    assert!(!owner.is_stopped());
+    assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        manager.status("resume-normal"),
+        Some(SessionStatus::Running)
     );
 }
 

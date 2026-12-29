@@ -417,6 +417,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Resumed sessions share the run's owner (#753): startup resume in `forge run`,
+  `forge trace`, generated executables, generated servers and systems creates
+  the `RunOwner` before resuming and gives the same one to the session context
+  and the run. A run that ends right after the budget is used up cancels a
+  resumed session exactly once; a normal end of the run does not stop it.
 - Session worktrees are owned by the session manager and removed once when the
   session reaches a terminal state (`done`, `failed`, `cancelled`) after its
   external process has ended (#753). A failing `on complete` hook no longer

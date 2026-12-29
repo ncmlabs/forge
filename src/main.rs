@@ -2309,9 +2309,11 @@ async fn run_program(
             out.done(&env);
         }
     };
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
+    let run_owner = forge::runtime::task_owner::RunOwner::new();
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present_with_owner(
         Some(tracer.clone()),
         Some(cost_tracker.clone()),
+        run_owner.clone(),
     )
     .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
@@ -2323,7 +2325,8 @@ async fn run_program(
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
     .with_stdout_echo(!out.json)
-    .with_cost_tracker(cost_tracker.clone());
+    .with_cost_tracker(cost_tracker.clone())
+    .with_run_owner(run_owner);
     if let Some(storage) = run_storage {
         executor = executor.with_storage(storage);
     }
@@ -2506,9 +2509,11 @@ async fn run_manifest(
             out.done(&env);
         }
     };
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
+    let run_owner = forge::runtime::task_owner::RunOwner::new();
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present_with_owner(
         Some(tracer.clone()),
         Some(cost_tracker.clone()),
+        run_owner.clone(),
     )
     .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
@@ -2520,7 +2525,8 @@ async fn run_manifest(
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
     .with_stdout_echo(!out.json)
-    .with_cost_tracker(cost_tracker.clone());
+    .with_cost_tracker(cost_tracker.clone())
+    .with_run_owner(run_owner);
     if let Some(storage) = run_storage {
         executor = executor.with_storage(storage);
     }

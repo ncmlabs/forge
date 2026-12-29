@@ -3251,6 +3251,8 @@ Supported modifiers:
 
 With `isolate worktree`, the session manager owns the worktree removal and removes it once when the session reaches a terminal state (`done`, `failed` or `cancelled`) and its external process has ended, without holding the manager lock. A failing `on progress` hook or a waiting expression that is dropped while the session still runs leaves the worktree in place until the session ends, then removes it so a later session can use the same branch. On the normal path removal happens after `on complete` hooks, so hooks can still read files in the worktree. A session refused or failed before it is registered removes its worktree immediately. A session resumed in a later process does not persist its worktree branch and keeps today's behavior: its worktree stays.
 
+Startup session resume and generated runtimes create the run owner before resuming and give the same owner to the resumed sessions and to the run, so a run that ends right after the budget is used up cancels its resumed sessions once; a normal end of the run leaves them running as before.
+
 ### Hooks
 
 ```forge

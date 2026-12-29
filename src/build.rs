@@ -513,13 +513,19 @@ async fn main() -> anyhow::Result<()> {{
         forge::runtime::storage::StorageError::RootInUse {{ .. }} => anyhow::anyhow!("{{}}", e),
         other => anyhow::anyhow!("failed to open storage: {{}}", other),
     }})?;
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(None, Some(cost_tracker.clone())).await;
+    let run_owner = forge::runtime::task_owner::RunOwner::new();
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present_with_owner(
+        None,
+        Some(cost_tracker.clone()),
+        run_owner.clone(),
+    )
+    .await;
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker);
+    ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker).with_run_owner(run_owner);
     if let Some(storage) = storage {{
         executor = executor.with_storage(Arc::new(storage));
     }}
@@ -1140,16 +1146,22 @@ async fn main() -> anyhow::Result<()> {{
         }});
 
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
+    let run_owner = forge::runtime::task_owner::RunOwner::new();
     let session_mgr = forge::runtime::session_manager::new_shared_default_session_manager(None);
     let _ = session_mgr
         .resume_all_with_context(
-            forge::runtime::session_manager::SessionRunContext::with_tracker(Some(cost_tracker.clone())),
+            forge::runtime::session_manager::SessionRunContext::new(
+                None,
+                Some(cost_tracker.clone()),
+                None,
+                Some(run_owner.clone()),
+            ),
         )
         .await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
     ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
-    .with_cost_tracker(cost_tracker);
+    .with_cost_tracker(cost_tracker).with_run_owner(run_owner);
 
     let event_bus = forge::runtime::event_bus::EventBus::new_shared_with_capacity(
         None,
@@ -1319,6 +1331,29 @@ mod tests {
         assert!(main_rs.contains("executor.with_shared_knowledge_store_arc(first_store.clone())"));
         assert!(main_rs.contains("ForgeStorage::resolve_root"));
         assert!(main_rs.contains("knowledge_store_path.as_deref()"));
+    }
+
+    #[test]
+    fn generated_runtimes_share_the_resume_run_owner() {
+        let executable = generate_executable_main(&[], None);
+        assert!(
+            executable.contains("resume_default_sessions_if_present_with_owner("),
+            "the generated executable must resume under the run owner"
+        );
+        assert!(
+            executable.contains(".with_run_owner(run_owner)"),
+            "the generated executable must give the same owner to the run"
+        );
+
+        let server = generate_server_main(&[], None);
+        assert!(
+            server.contains("Some(run_owner.clone())"),
+            "the generated server must resume sessions under the run owner"
+        );
+        assert!(
+            server.contains(".with_run_owner(run_owner)"),
+            "the generated server must give the same owner to the executor"
+        );
     }
 
     #[test]

@@ -272,6 +272,17 @@ pub async fn resume_default_sessions_if_present(
     tracer: Option<Tracer>,
     tracker: Option<crate::llm::cost_tracker::CostTracker>,
 ) -> Option<SharedSessionManager> {
+    let run_owner = RunOwner::new();
+    resume_default_sessions_if_present_with_owner(tracer, tracker, run_owner).await
+}
+
+/// Resume stored sessions under the run's owner, so a budget-cancel guard is
+/// tied to the same run as the one that resumed them (#753).
+pub async fn resume_default_sessions_if_present_with_owner(
+    tracer: Option<Tracer>,
+    tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    run_owner: RunOwner,
+) -> Option<SharedSessionManager> {
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
     if !sessions_dir.exists() {
@@ -279,7 +290,7 @@ pub async fn resume_default_sessions_if_present(
     }
     let manager =
         crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
-    let context = SessionRunContext::new(None, tracker, tracer, None);
+    let context = SessionRunContext::new(None, tracker, tracer, Some(run_owner));
     let _ = manager.resume_all_with_context(context).await;
     Some(manager)
 }
@@ -1865,6 +1876,9 @@ impl TaskExecutor {
                 self.stdout_echo,
                 self.cost_tracker.clone(),
             );
+            if let Some(ref owner) = self.run_owner {
+                system_runtime = system_runtime.with_run_owner(owner.clone());
+            }
             if let Some(ref storage) = self.storage {
                 system_runtime = system_runtime.with_shared_storage(storage.clone());
             }
@@ -1913,6 +1927,9 @@ impl TaskExecutor {
                         self.stdout_echo,
                         self.cost_tracker.clone(),
                     );
+                }
+                if let Some(ref owner) = self.run_owner {
+                    runtime = runtime.with_run_owner(owner.clone());
                 }
                 Ok(Some(runtime))
             }

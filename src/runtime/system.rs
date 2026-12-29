@@ -448,6 +448,13 @@ impl SystemRuntime {
         self
     }
 
+    /// Share the run owner created before startup session resume (#753), so
+    /// resumed sessions and the system run are stopped together.
+    pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        self.run_owner = owner;
+        self
+    }
+
     /// Parse wiring compose expressions into alias chains.
     /// `a >> b >> c` becomes `["a", "b", "c"]`.
     fn parse_wiring(exprs: &[Spanned<Expr>]) -> Result<Vec<Vec<String>>, RuntimeError> {
