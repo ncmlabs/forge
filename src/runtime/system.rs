@@ -75,6 +75,7 @@ pub struct SystemRuntime {
     blueprints: HashMap<String, AgentBlueprint>,
     warded_runtimes: Vec<WardedRuntime>,
     unsupervised_blueprints: Vec<String>, // aliases not covered by any warden
+    supervised_declarations: HashSet<String>, // declaration names covered by a warden
     unsupervised_agents: HashMap<String, UnsupervisedAgent>,
     max_agents: Option<usize>,
     tracer: Option<Tracer>,
@@ -203,6 +204,7 @@ impl SystemRuntime {
             .collect();
 
         let mut supervised_aliases: HashSet<String> = HashSet::new();
+        let mut supervised_declarations: HashSet<String> = HashSet::new();
         let mut warded_runtimes = Vec::new();
 
         for warden_decl in warden_decls {
@@ -216,6 +218,7 @@ impl SystemRuntime {
                 for managed in &warden_decl.manages {
                     if let Some(alias) = binding_targets.get(managed.node.as_str()) {
                         supervised_aliases.insert(alias.to_string());
+                        supervised_declarations.insert(managed.node.clone());
                     }
                 }
 
@@ -252,6 +255,7 @@ impl SystemRuntime {
             blueprints,
             warded_runtimes,
             unsupervised_blueprints,
+            supervised_declarations,
             unsupervised_agents: HashMap::new(),
             max_agents,
             tracer,
@@ -277,7 +281,8 @@ impl SystemRuntime {
             self.storage.clone(),
             self.max_agents,
         )
-        .with_run_owner(self.run_owner.clone());
+        .with_run_owner(self.run_owner.clone())
+        .with_supervised_declarations(self.supervised_declarations.clone());
         if let Some(tracker) = self
             .run_record
             .as_ref()

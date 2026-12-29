@@ -383,6 +383,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A warden-supervised agent with no live instance is no longer recreated
+  outside its warden (#692): `AgentLifecycle::rehydrate_or_spawn` returns
+  `AgentLifecycleError::Supervised` (`agent '<name>' is supervised by a warden
+  and has no running instance; it cannot be woken outside its warden.`) for a
+  supervised declaration, whether called by binding alias or declaration name,
+  while a live supervised instance is still reused; `mode: wake` schedules,
+  correlation routing and webhooks report the refusal instead of spawning an
+  unsupervised attempt.
 - A failed vector-index write or a damaged index file is now an error (#708):
   `data.embed` reports a failed write as a storage error naming the index path
   and rolls back the in-memory change (including an upsert of an existing id),

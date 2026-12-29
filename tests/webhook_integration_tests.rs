@@ -13,12 +13,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use forge::ast::{Program, ScheduleMode};
+use forge::ast::{Program, ScheduleMode, TopLevel};
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::runtime::agent_lifecycle::AgentLifecycle;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::http_server::ForgeServer;
 use forge::runtime::storage::ForgeStorage;
+use forge::runtime::system::SystemRuntime;
 use forge::runtime::webhook_driver::{WebhookDriver, WebhookRegistration};
 use forge::runtime::webhook_rate_limiter::WebhookRateLimiter;
 
@@ -49,6 +51,15 @@ async fn start_test_server(
     storage: Arc<ForgeStorage>,
     rate_limiter: Arc<WebhookRateLimiter>,
 ) -> (String, broadcast::Receiver<String>) {
+    start_test_server_with_lifecycle(driver, storage, rate_limiter, None).await
+}
+
+async fn start_test_server_with_lifecycle(
+    driver: WebhookDriver,
+    storage: Arc<ForgeStorage>,
+    rate_limiter: Arc<WebhookRateLimiter>,
+    lifecycle: Option<Arc<AgentLifecycle>>,
+) -> (String, broadcast::Receiver<String>) {
     // Executor is required to construct ForgeServer; a minimal mock executor
     // works because the wake handler never hits the executor path.
     let mut reg = ProviderRegistry::new("mock");
@@ -60,11 +71,14 @@ async fn start_test_server(
     let executor = TaskExecutor::new(program, Arc::new(reg), None);
     let (events_tx, events_rx) = broadcast::channel::<String>(64);
 
-    let server = ForgeServer::new(executor, None)
+    let mut server = ForgeServer::new(executor, None)
         .with_events_tx(events_tx)
         .with_webhook_driver(Arc::new(driver))
         .with_wake_storage(storage)
         .with_webhook_rate_limiter(rate_limiter);
+    if let Some(lifecycle) = lifecycle {
+        server = server.with_agent_lifecycle(lifecycle);
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -75,8 +89,6 @@ async fn start_test_server(
         let _ = axum::serve(listener, router).await;
     });
 
-    // Give the server a moment to accept.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     (base, events_rx)
 }
 
@@ -312,4 +324,87 @@ async fn missing_signature_header_returns_401() {
         .await
         .unwrap();
     assert_eq!(res.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn wake_webhook_refuses_supervised_agent_and_reports_it() {
+    let src = "\
+event Ping
+  k: Text
+
+agent worker
+  webhook ping
+    mode: wake
+    emit: Ping
+  on Ping(k: Text)
+    say \"pong\"
+
+warden supervisor
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system guarded
+  use
+    w: worker
+";
+    let program = forge::parser::parse(src).expect("program must parse");
+    let system_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::System(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("source must contain a system declaration");
+    let mut runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        Arc::new(ProviderRegistry::new("mock")),
+        None,
+        None,
+    )
+    .unwrap();
+    let lifecycle = runtime.ensure_lifecycle();
+    let driver = runtime
+        .build_webhook_driver()
+        .expect("the agent declares a webhook");
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("db.redb")).unwrap());
+    storage
+        .upsert_wake_secret("worker", "ping", "secret")
+        .unwrap();
+    let rl = Arc::new(WebhookRateLimiter::default_for_webhooks());
+    let (base, mut events) =
+        start_test_server_with_lifecycle(driver, storage, rl, Some(lifecycle)).await;
+
+    let body = b"{}";
+    let sig = format!("sha256={}", hmac_hex("secret", body));
+    let res = reqwest::Client::new()
+        .post(format!("{base}/wake/worker/ping"))
+        .header("Content-Type", "application/json")
+        .header("X-Hub-Signature-256", sig)
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 500);
+
+    let evt = next_event(
+        &mut events,
+        "webhook_rehydrate_failed",
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("expected webhook_rehydrate_failed");
+    let payload: serde_json::Value = serde_json::from_str(&evt).unwrap();
+    let reason = payload["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("Supervised") && reason.contains("worker"),
+        "refusal reason was lost: {reason}"
+    );
 }
