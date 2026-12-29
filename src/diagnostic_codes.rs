@@ -707,13 +707,18 @@ agent a
     },
     CodeInfo {
         code: "W073",
-        title: "requires clause uses the knowledge operation `recall`",
-        explain: r#"Knowledge retrieval is non-deterministic; preconditions should be deterministic.
+        title: "requires clause uses a knowledge operation (`recall` or `knowledge.query`)",
+        explain: r#"Knowledge retrieval (`recall` or `knowledge.query`) is non-deterministic; preconditions should be deterministic.
 
 Wrong:
 agent a
   on verify(msg: Text)
     requires recall "{msg}"
+
+Wrong:
+agent a
+  on verify(msg: Text)
+    requires knowledge.query(query: "{msg}", max_tokens: 100)
 
 Right:
 agent a

@@ -542,7 +542,7 @@ impl TaskExecutor {
         call_span: Span,
         env: &mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let parsed = parse_knowledge_query_args(args, call_span).map_err(|errors| {
+        parse_knowledge_query_args(args, call_span).map_err(|errors| {
             RuntimeError::FlowError(
                 errors
                     .into_iter()
@@ -552,7 +552,20 @@ impl TaskExecutor {
             )
         })?;
 
-        let query_val = self.eval_expr(&parsed.query.node.value, env).await?;
+        // Evaluate both arguments in source order, like every other call.
+        let mut query_val = None;
+        let mut max_tokens_val = None;
+        for arg in args {
+            let value = self.eval_expr(&arg.node.value, env).await?;
+            match arg.node.label.as_ref().map(|label| label.node.as_str()) {
+                Some("query") => query_val = Some(value),
+                Some("max_tokens") => max_tokens_val = Some(value),
+                _ => {}
+            }
+        }
+        let query_val = query_val.expect("validated query argument");
+        let max_tokens_val = max_tokens_val.expect("validated max_tokens argument");
+
         let query_text = match query_val.value {
             Value::Text(s) => s,
             other => {
@@ -563,7 +576,6 @@ impl TaskExecutor {
             }
         };
 
-        let max_tokens_val = self.eval_expr(&parsed.max_tokens.node.value, env).await?;
         let max_tokens = match max_tokens_val.value {
             Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => n as usize,
             Value::Number(n) => {
@@ -867,7 +879,7 @@ impl TaskExecutor {
                 Ok(ks.recall(query, token_budget))
             } else {
                 Err(RuntimeError::Unsupported(
-                    "recall requires agent with knowledge store".into(),
+                    "recall and knowledge.query require an agent with a knowledge store".into(),
                 ))
             }
         } else if let Some(ref ks_arc) = self.knowledge_store {

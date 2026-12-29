@@ -280,6 +280,46 @@ fn main
     assert_eq!(line_starting(&lines, "QUERY:"), "QUERY:");
 }
 
+#[test]
+fn knowledge_query_evaluates_arguments_in_source_order() {
+    let dir = TempDir::new().unwrap();
+    let tasks = "\
+task query_arg
+  gives Text
+  do
+    say \"arg-query\"
+    give \"q\"
+
+task tokens_arg
+  gives Number
+  do
+    say \"arg-max\"
+    give 10
+
+";
+    let cases = [
+        (
+            "query-first.forge",
+            "  r = knowledge.query(query: query_arg(), max_tokens: tokens_arg())\n",
+            ["arg-query", "arg-max"],
+        ),
+        (
+            "max-first.forge",
+            "  r = knowledge.query(max_tokens: tokens_arg(), query: query_arg())\n",
+            ["arg-max", "arg-query"],
+        ),
+    ];
+    for (name, call, expected) in cases {
+        let source = format!("{tasks}fn main\n{call}  say r\n");
+        let lines = run_ok(dir.path(), name, &source);
+        assert_eq!(
+            lines.iter().take(2).map(String::as_str).collect::<Vec<_>>(),
+            expected,
+            "{name}: arguments must evaluate in source order: {lines:?}"
+        );
+    }
+}
+
 // ── Identifier compatibility ────────────────────────────────────────────────
 
 #[test]
@@ -348,6 +388,16 @@ fn check_reports_knowledge_query_argument_errors_naming_the_argument() {
         (
             "non-number max_tokens",
             "fn main\n  r = knowledge.query(query: \"q\", max_tokens: \"10\")\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "infinite max_tokens",
+            "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 1 / 0)\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "NaN max_tokens",
+            "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 0 / 0)\n  give r\n",
             "max_tokens",
         ),
     ];

@@ -635,7 +635,7 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
                 BinOp::Add => Some(left + right),
                 BinOp::Sub => Some(left - right),
                 BinOp::Mul => Some(left * right),
-                BinOp::Div if right != 0.0 => Some(left / right),
+                BinOp::Div => Some(left / right),
                 _ => None,
             }
         }
@@ -1591,6 +1591,16 @@ fn main
             (
                 "computed fractional max_tokens",
                 "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 1 + 1.5)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "infinite max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 1 / 0)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "NaN max_tokens",
+                "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 0 / 0)\n  give r\n",
                 "`max_tokens`",
             ),
         ];
