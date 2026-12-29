@@ -1371,9 +1371,9 @@ impl AgentProcess {
         }
         // Correlate blocks imply a subscription on the source event — the
         // whole point is routing that event into this agent (#334). When
-        // `emit:` is declared, WakeService/CorrelationDriver publishes the
-        // emit event after rehydration; otherwise the inbound event is
-        // delivered directly, so the agent needs to be on the bus for it.
+        // `emit:` is declared, the executor publishes that event after
+        // rehydration; otherwise the inbound event is delivered directly, so
+        // the agent needs to be on the bus for it.
         for correlate in &self.decl.correlates {
             let event_name = correlate
                 .node

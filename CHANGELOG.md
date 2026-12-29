@@ -422,13 +422,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Wakes are no longer lost when their target agent is ending or has ended
-  (#768): an ended child is replaced by a new instance restoring stored
-  state, and an ending instance is waited for up to 5 s (webhook `503` at the
-  bound). A `mode: wake` webhook implies the subscription on its `emit` event
-  (an explicit `subscribe` still delivers once), and a wake that reaches no
-  subscriber fails instead of reporting success: webhook `503` with no
-  `webhook_received`, correlated `emit` error; unread events dropped when an
-  agent ends are traced with reason `agent ended`.
+  (#768): an ended child is replaced with stored state, an ending instance is
+  waited for up to 5 s, and a wake reaching no subscriber fails (webhook `503`
+  with no `webhook_received`, correlated `emit` error). A `mode: wake` webhook
+  implies the subscription on its `emit` event unless one is already declared
+  (filters still apply; explicit `subscribe` delivers once), and a
+  `correlate ... emit: E` publishes `E` after the inbound event for the woken
+  agent; unread events dropped when an agent ends trace `agent ended`.
 - Fatal state errors (`Storage`, `DuplicateAgentState`) now end the run in the
   remaining #615 paths: a warden signal race joins with the error and takes the
   terminal stop, warden startup and restart reject damaged state before

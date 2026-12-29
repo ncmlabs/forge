@@ -1284,7 +1284,7 @@ fn api_endpoint_name(endpoint_name: &str) -> String {
 /// 3. Look up the registered HMAC secret → `404` if absent.
 /// 4. Verify `X-Hub-Signature-256` against the raw body → `401` on mismatch.
 /// 5. Resolve the declared webhook block in the driver → `404` if absent.
-/// 6. For `mode: wake`, await `AgentLifecycle::rehydrate_or_spawn(agent)`
+/// 6. For `mode: wake`, await `AgentLifecycle::rehydrate_or_spawn_for_publish(agent)`
 ///    *before* publishing so the rehydrated specialist is subscribed.
 /// 7. Publish the declared event on the bus with body-derived fields.
 /// 8. Return `202 Accepted`.
