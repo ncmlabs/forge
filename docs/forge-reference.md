@@ -2021,6 +2021,8 @@ FORGE cron is strict 5-field. Seconds-first (6-field) cron strings are a compile
 
 `mode: wake` never recreates a warden-supervised agent that has no live instance: the wake is refused, the refusal is reported on stderr, and nothing is published.
 
+All wakes — schedules, correlation routing and webhooks — follow the same admission rule: if the target instance is stopping, the wake waits up to 5 seconds for it to leave the registry and starts a new instance that restores the last stored state. Reaching that bound fails the wake and publishes nothing (the webhook answers `503`), and events accepted into an inbox but dropped when the agent ends are traced as `event_delivery_failed` with reason `agent ended`.
+
 The pairing requirement for `mode: wake` is compile-time enforced:
 
 - Provide `emit: SomeEvent` and a matching `on SomeEvent` handler in the same agent, **or**

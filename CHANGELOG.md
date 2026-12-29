@@ -417,6 +417,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Wake admission through agent teardown (#768): a wake that finds its target
+  stopping waits (bounded to 5 s) for it to leave the registry and starts a new
+  instance, failing without publishing at the bound (webhook 503); unread
+  events dropped when an agent ends are traced with reason `agent ended`.
 - Concurrent wakes of a dormant stateful declaration take the live-state claim
   before restoring state, then register one instance and return its handle to
   every caller; a held claim fails with `DuplicateAgentState`. A correlated emit
