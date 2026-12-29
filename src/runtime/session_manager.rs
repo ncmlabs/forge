@@ -53,6 +53,10 @@ pub struct SessionRunContext {
     pub tracker: Option<CostTracker>,
     pub tracer: Option<Tracer>,
     pub run_owner: Option<RunOwner>,
+    /// Worktree branch created for this session (#753). Stored on the session
+    /// entry, never persisted, so a session resumed in a later process keeps
+    /// today's behavior and leaves its worktree.
+    pub worktree_branch: Option<String>,
 }
 
 impl SessionRunContext {
@@ -67,6 +71,7 @@ impl SessionRunContext {
             tracker,
             tracer,
             run_owner,
+            worktree_branch: None,
         }
     }
 
@@ -82,6 +87,11 @@ impl SessionRunContext {
             tracker,
             ..Self::default()
         }
+    }
+
+    pub fn with_worktree_branch(mut self, branch: impl Into<String>) -> Self {
+        self.worktree_branch = Some(branch.into());
+        self
     }
 
     fn cost_tracer(&self) -> Option<Tracer> {
@@ -347,6 +357,36 @@ struct SessionEntry {
     /// The run-budget error this session hit, if any (#617). Remembered on the
     /// entry (not `SessionState`) so completion and cancellation agree.
     budget_error: Option<BudgetError>,
+    /// Worktree branch owned by this session (#753), removed once at terminal
+    /// state. Not persisted.
+    worktree_branch: Option<String>,
+    /// Active holds keeping completion hooks able to read the worktree.
+    worktree_holds: usize,
+}
+
+/// Keeps a session's worktree alive while its expression runs completion hooks
+/// (#753). Dropping it releases the hold; the manager removes the worktree if
+/// the session is already terminal. Dropping while the session still runs
+/// removes nothing.
+pub struct SessionWorktreeHold {
+    manager: SessionManager,
+    session_id: SessionId,
+}
+
+impl Drop for SessionWorktreeHold {
+    fn drop(&mut self) {
+        self.manager.release_worktree_hold(&self.session_id);
+    }
+}
+
+/// Take a terminal session's worktree branch once no hold remains.
+fn take_terminal_worktree(inner: &mut SessionManagerInner, session_id: &str) -> Option<String> {
+    let entry = inner.sessions.get_mut(session_id)?;
+    if entry.state.status.is_terminal() && entry.worktree_holds == 0 {
+        entry.worktree_branch.take()
+    } else {
+        None
+    }
 }
 
 enum SessionCostUpdate {
@@ -571,16 +611,39 @@ impl SessionManager {
         local_listeners: Vec<SessionListener>,
         context: SessionRunContext,
     ) -> Result<SessionState, SessionRunError> {
-        let id = self
-            .spawn_with_listeners(config, local_listeners, context)
-            .await?;
-        let state = self.wait(&id).await?;
+        let (result, _hold) = self
+            .run_to_completion_owned_with_hold(config, local_listeners, context)
+            .await;
+        result
+    }
+
+    /// Like `run_to_completion_owned`, but returns the session's worktree hold
+    /// so the caller can run `on complete` hooks before the manager removes the
+    /// worktree (#753).
+    pub async fn run_to_completion_owned_with_hold(
+        &self,
+        config: SessionConfig,
+        local_listeners: Vec<SessionListener>,
+        context: SessionRunContext,
+    ) -> (
+        Result<SessionState, SessionRunError>,
+        Option<SessionWorktreeHold>,
+    ) {
+        let (id, hold) = match self.spawn_with_hold(config, local_listeners, context).await {
+            Ok(spawned) => spawned,
+            Err(error) => return (Err(error), None),
+        };
+        (self.finish_owned_run(&id).await, hold)
+    }
+
+    async fn finish_owned_run(&self, id: &str) -> Result<SessionState, SessionRunError> {
+        let state = self.wait(id).await.map_err(SessionRunError::Other)?;
         let budget_error = self
             .inner
             .lock()
             .unwrap()
             .sessions
-            .get(&id)
+            .get(id)
             .and_then(|entry| entry.budget_error.clone());
         match budget_error {
             Some(error) => Err(SessionRunError::Budget(error)),
@@ -594,10 +657,24 @@ impl SessionManager {
         local_listeners: Vec<SessionListener>,
         context: SessionRunContext,
     ) -> Result<SessionId, SessionRunError> {
+        let (id, _hold) = self
+            .spawn_with_hold(config, local_listeners, context)
+            .await?;
+        Ok(id)
+    }
+
+    async fn spawn_with_hold(
+        &self,
+        config: SessionConfig,
+        local_listeners: Vec<SessionListener>,
+        mut context: SessionRunContext,
+    ) -> Result<(SessionId, Option<SessionWorktreeHold>), SessionRunError> {
         Self::admit(&context)?;
         let session_id = Uuid::new_v4().to_string();
         let state = SessionState::new(session_id.clone(), config.clone());
-        let driver = {
+        let worktree_branch = context.worktree_branch.take();
+        let uses_worktree = worktree_branch.is_some();
+        let (driver, hold) = {
             let mut inner = self.inner.lock().unwrap();
             let driver = match inner.drivers.get(&config.agent).cloned() {
                 Some(d) => d,
@@ -622,9 +699,15 @@ impl SessionManager {
                     live: None,
                     context,
                     budget_error: None,
+                    worktree_branch,
+                    worktree_holds: usize::from(uses_worktree),
                 },
             );
-            driver
+            let hold = uses_worktree.then(|| SessionWorktreeHold {
+                manager: self.clone(),
+                session_id: session_id.clone(),
+            });
+            (driver, hold)
         };
 
         self.persist_state(&state)?;
@@ -641,7 +724,7 @@ impl SessionManager {
             Ok(handle) => {
                 self.attach_runtime(session_id.clone(), handle, false)
                     .await?;
-                Ok(session_id)
+                Ok((session_id, hold))
             }
             Err(err) => {
                 self.mark_failed(&session_id, err.clone()).await;
@@ -891,6 +974,8 @@ impl SessionManager {
                 live: None,
                 context,
                 budget_error: None,
+                worktree_branch: None,
+                worktree_holds: 0,
             });
     }
 
@@ -1390,6 +1475,7 @@ impl SessionManager {
         });
 
         let mut budget_error = None;
+        let mut worktree = None;
         let done = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
@@ -1410,9 +1496,14 @@ impl SessionManager {
                 let notify = entry.live.as_ref().map(|live| live.notify.clone());
                 let owner = entry.context.owner.clone();
                 entry.live = None;
-                Some((entry.state.clone(), notify, owner))
+                let done = Some((entry.state.clone(), notify, owner));
+                worktree = take_terminal_worktree(&mut inner, session_id);
+                done
             }
         };
+        if let Some(branch) = worktree {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
 
         let Some((snapshot, notify, owner)) = done else {
             if let Some(error) = budget_error {
@@ -1479,7 +1570,7 @@ impl SessionManager {
     }
 
     async fn mark_failed(&self, session_id: &str, error: String) {
-        let (snapshot, notify) = {
+        let (snapshot, notify, worktree) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -1497,8 +1588,13 @@ impl SessionManager {
             entry.state.updated_at = Utc::now();
             let notify = entry.live.as_ref().map(|live| live.notify.clone());
             entry.live = None;
-            (entry.state.clone(), notify)
+            let snapshot = entry.state.clone();
+            let worktree = take_terminal_worktree(&mut inner, session_id);
+            (snapshot, notify, worktree)
         };
+        if let Some(branch) = worktree {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
 
         let _ = self.persist_state(&snapshot);
         let error = snapshot
@@ -1520,7 +1616,7 @@ impl SessionManager {
     }
 
     async fn mark_cancelled(&self, session_id: &str) {
-        let (snapshot, notify) = {
+        let (snapshot, notify, worktree) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
@@ -1532,8 +1628,13 @@ impl SessionManager {
             entry.state.updated_at = Utc::now();
             let notify = entry.live.as_ref().map(|live| live.notify.clone());
             entry.live = None;
-            (entry.state.clone(), notify)
+            let snapshot = entry.state.clone();
+            let worktree = take_terminal_worktree(&mut inner, session_id);
+            (snapshot, notify, worktree)
         };
+        if let Some(branch) = worktree {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
 
         let _ = self.persist_state(&snapshot);
         self.trace_cancelled(session_id);
@@ -1546,6 +1647,24 @@ impl SessionManager {
         });
         if let Some(notify) = notify {
             notify.notify_waiters();
+        }
+    }
+
+    fn release_worktree_hold(&self, session_id: &str) {
+        let worktree = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            entry.worktree_holds = entry.worktree_holds.saturating_sub(1);
+            if entry.worktree_holds == 0 && entry.state.status.is_terminal() {
+                entry.worktree_branch.take()
+            } else {
+                None
+            }
+        };
+        if let Some(branch) = worktree {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
         }
     }
 

@@ -1229,7 +1229,7 @@ impl TaskExecutor {
             .map(|gives| Self::type_name_to_string(&gives.node));
 
         // Admission before any worktree, stored session or driver start (#617).
-        let context = SessionRunContext::new(
+        let mut context = SessionRunContext::new(
             self.identity.clone(),
             self.cost_tracker.clone(),
             self.tracer.clone(),
@@ -1245,7 +1245,8 @@ impl TaskExecutor {
             let dir = crate::runtime::sandbox::create_worktree(&branch)
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
             config.working_dir = Some(dir.to_string_lossy().to_string());
-            worktree_branch = Some(branch);
+            worktree_branch = Some(branch.clone());
+            context.worktree_branch = Some(branch);
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
@@ -1256,15 +1257,18 @@ impl TaskExecutor {
         // The session runs on behalf of this executor's agent (#692): its warden
         // signals name that instance as origin even without tracing, and its
         // reported cost counts against this run (#617).
-        let run_fut = manager.run_to_completion_owned(config, vec![listener], context);
+        let run_fut = manager.run_to_completion_owned_with_hold(config, vec![listener], context);
         tokio::pin!(run_fut);
 
-        let result = loop {
+        let (hold, result) = loop {
             tokio::select! {
-                state = &mut run_fut => {
+                outcome = &mut run_fut => {
+                    let (state, hold) = outcome;
                     let state = match state {
                         Ok(state) => state,
-                        Err(error) => break Err(Self::session_run_error_to_runtime(error)),
+                        Err(error) => {
+                            break (hold, Err(Self::session_run_error_to_runtime(error)))
+                        }
                     };
                     let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
                     while let Ok(event) = rx.try_recv() {
@@ -1277,11 +1281,11 @@ impl TaskExecutor {
                     if let Some(ref hook) = session.on_complete {
                         self.emit_session_hook(&hook.node, output.clone(), env).await?;
                     }
-                    break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
+                    break (hold, Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
                         self.coerce_session_result_to_agent_result(output, state.cost_usd)
                     } else {
                         self.coerce_session_result_to_text(output)
-                    });
+                    }));
                 }
                 event = rx.recv() => {
                     let Some(event) = event else {
@@ -1295,12 +1299,16 @@ impl TaskExecutor {
                 }
             }
         };
+        let registered = hold.is_some();
+        drop(hold);
 
-        // Cleanup worktree once the session is over: completed, or
-        // `run_to_completion_owned` returned an error. A dropped future or a
-        // failing hook while the session still runs leaves it alone (issue #194).
+        // A refused or pre-registration failure never reached the manager, so
+        // remove its worktree as before (#194, #753). A registered session owns
+        // its worktree and the manager removes it at terminal state.
         if let Some(branch) = worktree_branch {
-            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+            if !registered && result.is_err() {
+                let _ = crate::runtime::sandbox::remove_worktree(&branch);
+            }
         }
 
         result

@@ -417,6 +417,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Session worktrees are owned by the session manager and removed once when the
+  session reaches a terminal state (`done`, `failed`, `cancelled`) after its
+  external process has ended (#753). A failing `on complete` hook no longer
+  leaves its worktree behind, and a failing `on progress` hook or a dropped
+  session expression keeps the worktree only while the session still runs and
+  removes it when the session ends, so a later session can use the same
+  branch. `on complete` hooks still run before removal, worktree removal runs
+  outside the manager lock, and a session refused before registration removes
+  its worktree as before. A session resumed in a later process keeps today's
+  behavior and leaves its worktree.
 - A handler that ends with `retire` is a normal end in `forge send`, the
   `forge agent` REPL and generated agent binaries (#618): no
   `error: retire signal (internal)` line and exit 0 (`forge send --json` emits

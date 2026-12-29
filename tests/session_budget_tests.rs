@@ -625,6 +625,199 @@ async fn dropped_session_expression_leaves_worktree_while_session_runs() {
 }
 
 #[tokio::test]
+async fn failing_on_complete_hook_removes_worktree() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-complete-hook";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}" on complete -> emit SessionDone(it)
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start(vec![SessionDriverEvent::Completed {
+                result: text_value("done"),
+            }]),
+        ),
+    );
+    // No event bus: the completion hook's emit fails.
+    let executor = TaskExecutor::new(program, mock_registry(), None).with_session_manager(manager);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a failing on complete hook must fail the run");
+
+    assert!(matches!(err, RuntimeError::Unsupported(_)), "{err:?}");
+    assert!(
+        !worktree.exists(),
+        "a failing on complete hook left its worktree behind: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
+async fn failing_on_progress_hook_keeps_worktree_until_session_ends() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-progress-hook";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}" on progress -> emit SessionProgress(it)
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut events = capture_events(&manager);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub.clone()).with_start(vec![SessionDriverEvent::Progress {
+                payload: text_value("working"),
+                cost_delta_usd: 0.0,
+            }]),
+        ),
+    );
+    // No event bus: the progress hook's emit fails while the session runs.
+    let executor =
+        TaskExecutor::new(program, mock_registry(), None).with_session_manager(manager.clone());
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a failing on progress hook must fail the run");
+    assert!(matches!(err, RuntimeError::Unsupported(_)), "{err:?}");
+
+    let id = spawned_session_id(&mut events).await;
+    assert_eq!(manager.status(&id), Some(SessionStatus::Running));
+    assert!(
+        worktree.exists(),
+        "a failing progress hook deleted the live session's worktree: {}",
+        worktree.display()
+    );
+
+    hub.send_start(
+        0,
+        SessionDriverEvent::Completed {
+            result: text_value("done"),
+        },
+    );
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            SessionEvent::StateChanged {
+                session_id,
+                status: SessionStatus::Done,
+            } if session_id == &id
+        )
+    })
+    .await;
+    assert!(
+        !worktree.exists(),
+        "the worktree stayed after the session ended: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_expression_removes_worktree_after_session_ends_and_frees_branch() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-dropped-session";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}"
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut events = capture_events(&manager);
+    let hub = DriverHub::default_hub();
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program.clone(), mock_registry(), None)
+        .with_session_manager(manager.clone())
+        .with_run_owner(owner.clone());
+
+    let outcome = tokio::time::timeout(Duration::from_millis(1), executor.run()).await;
+    assert!(
+        outcome.is_err(),
+        "the session wait must be dropped by timeout"
+    );
+    while owner.cleanup_running() > 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(hub.start_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        worktree.exists(),
+        "worktree must stay while the session runs"
+    );
+
+    let id = spawned_session_id(&mut events).await;
+    hub.send_start(
+        0,
+        SessionDriverEvent::Completed {
+            result: text_value("done"),
+        },
+    );
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            SessionEvent::StateChanged {
+                session_id,
+                status: SessionStatus::Done,
+            } if session_id == &id
+        )
+    })
+    .await;
+    assert!(
+        !worktree.exists(),
+        "the worktree stayed after the dropped expression's session ended: {}",
+        worktree.display()
+    );
+
+    let second_hub = DriverHub::default_hub();
+    let second_manager = new_manager(&temp);
+    second_manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(second_hub).with_start(vec![SessionDriverEvent::Completed {
+                result: text_value("again"),
+            }]),
+        ),
+    );
+    let second_executor =
+        TaskExecutor::new(program, mock_registry(), None).with_session_manager(second_manager);
+    second_executor
+        .run()
+        .await
+        .expect("a second session with the same branch must start");
+    assert!(
+        !worktree.exists(),
+        "the second session left its worktree behind: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
 async fn session_budget_error_removes_worktree() {
     let repo = TempRepo::new();
     let branch = "feature/617-budget-worktree";
