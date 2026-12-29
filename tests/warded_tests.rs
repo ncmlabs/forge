@@ -4338,10 +4338,11 @@ async fn adopted_exit_then_signal_acts_once_and_drops_the_late_signal() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor).await;
 }
 
-/// Signal then exit with the name adopted again: both the signal and the later
-/// exit act on the supervised lineage.
+/// Signal then a finished crash on the adopted instance: the queued `Stuck`
+/// signal is handled before the exit, giving one `Stuck` action, no `Crash`,
+/// and one replacement.
 #[tokio::test]
-async fn adopted_signal_then_exit_acts_on_each_order() {
+async fn adopted_signal_then_finished_crash_acts_once_as_stuck() {
     let program = parse_program(RELEASE_SOURCE);
     let tracer = forge::tracer::Tracer::with_capture();
     let mut runtime = WardedRuntime::new(
@@ -4367,7 +4368,6 @@ async fn adopted_signal_then_exit_acts_on_each_order() {
         },
     );
     let signals = runtime.signal_sender();
-    let supervisor = tokio::spawn(async move { runtime.run().await });
     signals
         .send(wrapped(
             worker_id,
@@ -4377,12 +4377,26 @@ async fn adopted_signal_then_exit_acts_on_each_order() {
         ))
         .await
         .unwrap();
+    publish_event(&bus, "Trigger").await;
+    yield_until(
+        || {
+            tracer
+                .captured_log()
+                .iter()
+                .any(|(name, v)| name == "AgentShutdown" && v["agent"] == "worker")
+        },
+        "the adopted instance did not crash and finish before the supervisor started",
+    )
+    .await;
+    let supervisor = tokio::spawn(async move { runtime.run().await });
     wait_for_started(&tracer, "worker", 2).await;
     assert_eq!(ward_actions(&tracer, "Stuck"), 1);
-    publish_event(&bus, "Trigger").await;
-    wait_for_started(&tracer, "worker", 3).await;
-    assert_eq!(ward_actions(&tracer, "Crash"), 1);
-    assert_eq!(ward_actions(&tracer, "Stuck"), 1);
+    assert_eq!(ward_actions(&tracer, "Crash"), 0);
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        2,
+        "expected exactly one replacement"
+    );
     signals.send(AgentSignal::Shutdown).await.unwrap();
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
         .await
