@@ -752,57 +752,38 @@ impl WardedRuntime {
         }
     }
 
-    /// Remove agents from supervision: unregister, unsubscribe and forget them
-    /// from the owner, then abort their tasks. Returns the aborted handles so
-    /// the caller chooses whether to wait for them.
+    /// Remove agents from supervision, unregister, unsubscribe and forget them
+    /// from the owner, and abort their tasks. Without a system owner every
+    /// task is aborted before the cleanup locks are taken (#692). Returns the
+    /// aborted handles so the caller chooses whether to wait for them.
     async fn remove_agents(
         &mut self,
         names: &[String],
     ) -> Vec<(String, JoinHandle<Result<(), RuntimeError>>)> {
+        let removed: Vec<(String, ManagedAgent)> = names
+            .iter()
+            .filter_map(|name| self.agents.remove(name).map(|agent| (name.clone(), agent)))
+            .collect();
         if self.run_owner.is_none() {
-            let mut stopped: Vec<(String, ManagedAgent)> = Vec::new();
-            for name in names {
-                if let Some(agent) = self.agents.remove(name) {
-                    agent.handle.abort();
-                    stopped.push((name.clone(), agent));
-                }
-            }
-            if !stopped.is_empty() {
-                {
-                    let mut registry = self.instance_registry.write().await;
-                    for (_, agent) in &stopped {
-                        registry.unregister(&agent.instance_id);
-                    }
-                }
-                {
-                    let mut bus = self.event_bus.write().await;
-                    for (_, agent) in &stopped {
-                        bus.unsubscribe_instance(&agent.instance_id);
-                    }
-                }
-            }
-            return stopped
-                .into_iter()
-                .map(|(name, agent)| (name, agent.handle))
-                .collect();
-        }
-        let mut stopped: Vec<(String, JoinHandle<Result<(), RuntimeError>>)> = Vec::new();
-        for name in names {
-            if let Some(agent) = self.agents.remove(name) {
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&agent.instance_id);
-                self.event_bus
-                    .write()
-                    .await
-                    .unsubscribe_instance(&agent.instance_id);
-                if let Some(owner) = &self.run_owner {
-                    owner.forget_instance(&agent.instance_id);
-                }
+            for (_, agent) in &removed {
                 agent.handle.abort();
-                stopped.push((name.clone(), agent.handle));
             }
+        }
+        let mut stopped = Vec::with_capacity(removed.len());
+        for (name, agent) in removed {
+            self.instance_registry
+                .write()
+                .await
+                .unregister(&agent.instance_id);
+            self.event_bus
+                .write()
+                .await
+                .unsubscribe_instance(&agent.instance_id);
+            if let Some(owner) = &self.run_owner {
+                owner.forget_instance(&agent.instance_id);
+            }
+            agent.handle.abort();
+            stopped.push((name, agent.handle));
         }
         stopped
     }
