@@ -2270,13 +2270,10 @@ async fn timeout_round() -> TimeoutOutcome {
 
 /// A handler timeout reaches the timeout policy in either delivery order: the
 /// supervisor may read the queued `Timeout` signal first, or the agent's exit
-/// first (and then the queued signal is stale). That order is a scheduler coin
-/// flip, so the scenario is repeated: every round must end the same way —
+/// first (and then the queued signal is stale). Every round must end the same way:
 /// exactly one timeout action, no crash action, the worker running again.
 #[tokio::test(start_paused = true)]
 async fn handler_timeout_acts_once_in_either_delivery_order() {
-    let mut signal_first = 0;
-    let mut exit_first = 0;
     for round in 0..20 {
         let outcome = timeout_round().await;
         assert!(
@@ -2284,11 +2281,6 @@ async fn handler_timeout_acts_once_in_either_delivery_order() {
             "round {round}: {} stale signals for one dispatch",
             outcome.stale_drops
         );
-        if outcome.stale_drops == 1 {
-            exit_first += 1;
-        } else {
-            signal_first += 1;
-        }
         assert_eq!(
             outcome.timeout_actions, 1,
             "round {round}: the timeout was acted on {} times, not once",
@@ -2307,7 +2299,6 @@ async fn handler_timeout_acts_once_in_either_delivery_order() {
             "round {round}: the worker is not running after its restart"
         );
     }
-    let _ = (signal_first, exit_first);
 }
 
 // ── One dispatch that trips both detectors signals once (#679) ──────────────
