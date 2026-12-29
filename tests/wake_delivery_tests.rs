@@ -398,6 +398,7 @@ async fn webhook_server(
     Arc<AgentLifecycle>,
     std::net::SocketAddr,
     mpsc::UnboundedReceiver<()>,
+    tokio::sync::broadcast::Receiver<String>,
 ) {
     storage
         .upsert_wake_secret("worker", "trigger", "test-secret")
@@ -421,7 +422,9 @@ async fn webhook_server(
         items: Vec::new(),
     };
     let executor = TaskExecutor::new(empty, providers, Some(tracer.clone()));
+    let (events_tx, events_rx) = tokio::sync::broadcast::channel::<String>(64);
     let server = ForgeServer::new(executor, None)
+        .with_events_tx(events_tx)
         .with_event_bus(bus.clone())
         .with_webhook_driver(Arc::new(driver))
         .with_wake_storage(storage.clone())
@@ -444,10 +447,10 @@ async fn webhook_server(
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    (lifecycle, addr, entered_rx)
+    (lifecycle, addr, entered_rx, events_rx)
 }
 
-async fn post_webhook(addr: std::net::SocketAddr) -> u16 {
+async fn post_webhook_response(addr: std::net::SocketAddr) -> (u16, String) {
     let body = b"{}";
     let signature = format!("sha256={}", hmac_hex("test-secret", body));
     let url = format!("http://{addr}/wake/worker/trigger");
@@ -462,7 +465,13 @@ async fn post_webhook(addr: std::net::SocketAddr) -> u16 {
         .send()
         .await
         .expect("webhook request");
-    response.status().as_u16()
+    let status = response.status().as_u16();
+    let text = response.text().await.expect("webhook response body");
+    (status, text)
+}
+
+async fn post_webhook(addr: std::net::SocketAddr) -> u16 {
+    post_webhook_response(addr).await.0
 }
 
 // ── 1. Wake during teardown: scheduled, webhook and correlated ──────────────
@@ -566,7 +575,7 @@ async fn webhook_wake_during_teardown_uses_new_instance_with_last_state() {
     let registry: SharedInstanceRegistry =
         Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let (providers, mut entered, gate) = gated_providers();
-    let (_lifecycle, addr, mut webhook_entered) = webhook_server(
+    let (_lifecycle, addr, mut webhook_entered, _events_rx) = webhook_server(
         &program,
         providers.clone(),
         &tracer,
@@ -961,17 +970,26 @@ async fn webhook_wake_reaching_bound_answers_503_publishes_nothing_and_later_wak
         ProviderRegistry::from_config(forge::config::ForgeConfig::default_mock_config())
             .expect("mock providers"),
     );
-    let (_lifecycle, addr, _webhook_entered) =
+    let (_lifecycle, addr, _webhook_entered, mut events_rx) =
         webhook_server(&program, providers, &tracer, &bus, &registry, &storage).await;
     let mut foreign_rx = bus.write().await.subscribe("Wake", "foreign", None);
     let dummy = stopped_dummy(&registry);
 
-    let first = tokio::time::timeout(StdDuration::from_secs(10), async {
-        post_webhook(addr).await
+    let (first_status, first_body) = tokio::time::timeout(StdDuration::from_secs(10), async {
+        post_webhook_response(addr).await
     })
     .await
     .expect("first webhook must finish within the bound");
-    assert_eq!(first, 503);
+    assert_eq!(first_status, 503);
+    assert!(
+        first_body.contains("did not stop within the wake bound"),
+        "webhook must report the wake error text, got {first_body:?}"
+    );
+    let failed = events_rx
+        .try_recv()
+        .expect("webhook_rehydrate_failed must be emitted");
+    let failed: serde_json::Value = serde_json::from_str(&failed).expect("event json");
+    assert_eq!(failed["event"], "webhook_rehydrate_failed");
     assert!(
         foreign_rx.try_recv().is_err(),
         "a bound-reached wake must publish nothing"
@@ -1223,7 +1241,7 @@ async fn webhook_wake_retire_on_start_starts_once_and_traces_dropped_event() {
     let registry: SharedInstanceRegistry =
         Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let providers = Arc::new(ProviderRegistry::new("test"));
-    let (_lifecycle, addr, _webhook_entered) =
+    let (_lifecycle, addr, _webhook_entered, _events_rx) =
         webhook_server(&program, providers, &tracer, &bus, &registry, &storage).await;
 
     let status = post_webhook(addr).await;

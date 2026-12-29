@@ -1417,11 +1417,21 @@ async fn handle_wake_webhook(
                     rehydrated = !handle.was_already_live;
                     wake_guard = Some(guard);
                 }
-                Err(
-                    crate::runtime::agent_lifecycle::AgentLifecycleError::Terminated(_)
-                    | crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(_),
-                ) => {
+                Err(crate::runtime::agent_lifecycle::AgentLifecycleError::Terminated(_)) => {
                     return (StatusCode::SERVICE_UNAVAILABLE, "run is stopping").into_response();
+                }
+                Err(e @ crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(_)) => {
+                    let message = e.to_string();
+                    emit_wake_event(
+                        &state,
+                        "webhook_rehydrate_failed",
+                        serde_json::json!({
+                            "agent": agent_name,
+                            "trigger": trigger_name,
+                            "reason": format!("{e:?}"),
+                        }),
+                    );
+                    return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
                 }
                 Err(e) => {
                     emit_wake_event(
