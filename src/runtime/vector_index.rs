@@ -60,7 +60,12 @@ impl VectorIndex {
                     })?;
                     index.entries = entries;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     if fs::symlink_metadata(path).is_ok() {
                         return Err(index.storage_error(format!(
                             "failed to read vector index '{}': dangling symlink",
@@ -68,7 +73,6 @@ impl VectorIndex {
                         )));
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {}
                 Err(e) => {
                     return Err(index.storage_error(format!(
                         "failed to read vector index '{}': {}",
@@ -96,6 +100,11 @@ impl VectorIndex {
                 embedding.len()
             )));
         }
+        if embedding.iter().any(|x| !x.is_finite()) {
+            return Err(RuntimeError::FlowError(format!(
+                "embedding for entry '{id}' contains a non-finite value"
+            )));
+        }
 
         // Normalize to unit vector (pre-compute for fast dot-product search)
         let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -105,13 +114,9 @@ impl VectorIndex {
             }
         }
 
-        // Remove existing entry with same ID (upsert), remembering it so a
+        // Remove all entries with the same ID (upsert), remembering them so a
         // failed write restores the previous in-memory state exactly.
-        let previous = self
-            .entries
-            .iter()
-            .position(|e| e.id == id)
-            .map(|pos| (pos, self.entries.remove(pos)));
+        let removed = self.remove_all_with_id(id);
         self.entries.push(VectorEntry {
             id: id.to_string(),
             content: content.to_string(),
@@ -123,9 +128,7 @@ impl VectorIndex {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.entries.pop();
-                if let Some((pos, old)) = previous {
-                    self.entries.insert(pos, old);
-                }
+                self.restore_removed(removed);
                 Err(e)
             }
         }
@@ -181,28 +184,38 @@ impl VectorIndex {
     }
 
     pub fn delete(&mut self, id: &str) -> Result<bool, RuntimeError> {
+        let removed = self.remove_all_with_id(id);
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        match self.persist() {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                self.restore_removed(removed);
+                Err(e)
+            }
+        }
+    }
+
+    /// Remove every entry with `id`, returning them with their original
+    /// positions in descending order so `restore_removed` can put them back.
+    fn remove_all_with_id(&mut self, id: &str) -> Vec<(usize, VectorEntry)> {
         let positions: Vec<usize> = self
             .entries
             .iter()
             .enumerate()
             .filter_map(|(i, e)| (e.id == id).then_some(i))
             .collect();
-        if positions.is_empty() {
-            return Ok(false);
-        }
-        let mut removed: Vec<(usize, VectorEntry)> = positions
+        positions
             .into_iter()
             .rev()
             .map(|i| (i, self.entries.remove(i)))
-            .collect();
-        match self.persist() {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                for (i, entry) in removed.drain(..).rev() {
-                    self.entries.insert(i, entry);
-                }
-                Err(e)
-            }
+            .collect()
+    }
+
+    fn restore_removed(&mut self, mut removed: Vec<(usize, VectorEntry)>) {
+        for (i, entry) in removed.drain(..).rev() {
+            self.entries.insert(i, entry);
         }
     }
 
@@ -308,6 +321,103 @@ mod tests {
 
         let results = index.search(&[0.0, 1.0, 0.0], 1);
         assert_eq!(results[0].content, "v2");
+    }
+
+    #[test]
+    fn upsert_removes_every_duplicate_and_failed_upsert_restores_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors.json");
+        let entry = |id: &str, content: &str, embedding: Vec<f32>| VectorEntry {
+            id: id.to_string(),
+            content: content.to_string(),
+            embedding,
+            metadata: HashMap::new(),
+        };
+        let initial = vec![
+            entry("x", "old first x", vec![1.0, 0.0, 0.0]),
+            entry("y", "keep y", vec![0.0, 1.0, 0.0]),
+            entry("x", "old last x", vec![0.0, 0.0, 1.0]),
+        ];
+        fs::write(&path, serde_json::to_string(&initial).unwrap()).unwrap();
+
+        let mut index = VectorIndex::new(3, Some(&path)).unwrap();
+        index
+            .insert("x", "new x", vec![1.0, 0.0, 0.0], HashMap::new())
+            .unwrap();
+        let ids = |entries: &[VectorEntry]| {
+            entries
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(ids(&index.entries), vec!["y", "x"]);
+        assert_eq!(index.entries[1].content, "new x");
+        let on_disk: Vec<VectorEntry> =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(ids(&on_disk), vec!["y", "x"]);
+        assert_eq!(on_disk[1].content, "new x");
+
+        // A failed upsert restores every duplicate at its old position.
+        fs::write(&path, serde_json::to_string(&initial).unwrap()).unwrap();
+        let mut index = VectorIndex::new(3, Some(&path)).unwrap();
+        let before = fs::read(&path).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+
+        let err = index
+            .insert("x", "new x", vec![1.0, 0.0, 0.0], HashMap::new())
+            .expect_err("a read-only target must reject the upsert");
+        let after = fs::read(&path).unwrap();
+        fs::set_permissions(&path, permissions).unwrap();
+
+        assert!(matches!(err, RuntimeError::Storage { .. }));
+        assert_eq!(after, before, "failed write must leave the file intact");
+        assert_eq!(ids(&index.entries), vec!["x", "y", "x"]);
+        assert_eq!(
+            index
+                .entries
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["old first x", "keep y", "old last x"]
+        );
+    }
+
+    #[test]
+    fn non_finite_embedding_is_rejected_before_any_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors.json");
+        let mut index = VectorIndex::new(3, Some(&path)).unwrap();
+        index
+            .insert("a", "existing", vec![1.0, 0.0, 0.0], HashMap::new())
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+
+        for (id, bad) in [
+            ("nan-entry", vec![f32::NAN, 0.0, 0.0]),
+            ("inf-entry", vec![f32::INFINITY, 0.0, 0.0]),
+        ] {
+            let err = index
+                .insert(id, "content", bad, HashMap::new())
+                .expect_err("a non-finite embedding must be rejected");
+            match err {
+                RuntimeError::FlowError(message) => {
+                    assert!(
+                        message.contains(id),
+                        "error must name the entry id '{id}', got: {message}"
+                    );
+                }
+                other => panic!("expected FlowError, got: {other:?}"),
+            }
+            assert_eq!(index.entry_count(), 1);
+            assert_eq!(index.entries[0].id, "a");
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let reopened = VectorIndex::new(3, Some(&path))
+                .expect("the index must still open after a rejected embedding");
+            assert_eq!(reopened.entry_count(), 1);
+        }
     }
 
     #[test]
@@ -488,6 +598,28 @@ mod tests {
             matches!(&err, RuntimeError::Storage { key, message }
                 if key == &path_str && message.contains("dangling symlink")),
             "expected dangling-symlink Storage error naming the path, got: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_not_a_directory_target_is_damaged_not_empty() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+        let target = blocker.join("vectors.json");
+        let path = dir.path().join("vectors.json");
+        symlink(&target, &path).unwrap();
+        let path_str = path.display().to_string();
+
+        let err = VectorIndex::new(3, Some(&path))
+            .expect_err("a link to a not-a-directory target is damaged, not empty");
+        assert!(
+            matches!(&err, RuntimeError::Storage { key, message }
+                if key == &path_str && message.contains("dangling symlink")),
+            "expected damaged-link Storage error naming the path, got: {err:?}"
         );
     }
 

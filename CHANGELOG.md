@@ -372,9 +372,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed vector-index write or a damaged index file is now an error (#708):
   `data.embed` reports a failed write as a storage error naming the index path
   and rolls back the in-memory change (including an upsert of an existing id),
-  the paid embedding call is still accounted, writes go through a temporary
-  file and rename so the existing index survives, and a symlinked index file
-  keeps its link. A damaged, unreadable or dangling index file fails
+  non-finite embeddings are refused before any change, the paid embedding call
+  is still accounted, writes go through a temporary file and rename so the
+  existing index survives, and a symlinked index file keeps its link. A
+  damaged, unreadable or dangling index file fails
   `VectorIndex::new` with a storage error naming the path, leaves the file
   untouched, and makes `forge serve` exit non-zero before storing or seeding
   content and before listening.
