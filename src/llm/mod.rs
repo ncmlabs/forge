@@ -230,9 +230,9 @@ pub trait LLMProvider: Send + Sync {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError>;
 
+    /// Default: no check is made. A provider that can check connectivity
+    /// without spending money overrides this.
     async fn health_check(&self) -> Result<(), ProviderError> {
-        self.complete(CompletionRequest::simple("ping").with_max_tokens(1))
-            .await?;
         Ok(())
     }
 

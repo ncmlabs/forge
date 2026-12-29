@@ -404,6 +404,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Provider health checks no longer send a paid completion (#617). A generated
+  server now asks OpenAI-compatible and Anthropic providers for their model
+  list. A server without that route (`404`, `405`) counts as reachable; other
+  errors do not. The check no longer proves that the configured model answers.
+  The API key is removed from provider error messages.
 - A warden-supervised agent with no live instance is no longer recreated
   outside its warden (#692): `AgentLifecycle::rehydrate_or_spawn` returns
   `AgentLifecycleError::Supervised` (`agent '<name>' is supervised by a warden

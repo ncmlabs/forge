@@ -101,6 +101,68 @@ impl OpenAICompatProvider {
 
         caps
     }
+
+    /// Never let the configured API key leak through a provider error.
+    fn redact_key(&self, text: String) -> String {
+        if self.api_key.is_empty() {
+            text
+        } else {
+            text.replace(&self.api_key, "[redacted]")
+        }
+    }
+
+    fn send_error(&self, e: reqwest::Error) -> ProviderError {
+        if e.is_timeout() {
+            ProviderError::Timeout {
+                secs: self.timeout.as_secs(),
+            }
+        } else if e.is_connect() {
+            ProviderError::Unavailable {
+                provider: self.name.clone(),
+                reason: self.redact_key(format!("cannot connect to {}: {}", self.base_url, e)),
+            }
+        } else {
+            ProviderError::Network(self.redact_key(e.to_string()))
+        }
+    }
+
+    async fn http_error(
+        &self,
+        status: reqwest::StatusCode,
+        http_resp: reqwest::Response,
+    ) -> ProviderError {
+        if status == 429 {
+            let retry_after = http_resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30);
+            return ProviderError::RateLimited {
+                provider: self.name.clone(),
+                retry_after_secs: retry_after,
+            };
+        }
+
+        let err: OAIError = http_resp.json().await.unwrap_or(OAIError {
+            error: OAIErrorBody {
+                message: format!("HTTP {}", status),
+                code: None,
+            },
+        });
+
+        if err.error.code.as_deref() == Some("context_length_exceeded") {
+            return ProviderError::ContextTooLong {
+                tokens: 0,
+                max: self.caps.max_context_tokens,
+            };
+        }
+
+        ProviderError::Rejected {
+            provider: self.name.clone(),
+            reason: self.redact_key(err.error.message),
+        }
+    }
 }
 
 // ── OpenAI wire types ─────────────────────────────────────────────────────────
@@ -250,56 +312,13 @@ impl LLMProvider for OpenAICompatProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    ProviderError::Timeout {
-                        secs: self.timeout.as_secs(),
-                    }
-                } else if e.is_connect() {
-                    ProviderError::Unavailable {
-                        provider: self.name.clone(),
-                        reason: format!("cannot connect to {}: {}", self.base_url, e),
-                    }
-                } else {
-                    ProviderError::Network(e.to_string())
-                }
-            })?;
+            .map_err(|e| self.send_error(e))?;
 
         let status = http_resp.status();
         let latency_ms = start.elapsed().as_millis() as u64;
 
-        if status == 429 {
-            let retry_after = http_resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(30);
-            return Err(ProviderError::RateLimited {
-                provider: self.name.clone(),
-                retry_after_secs: retry_after,
-            });
-        }
-
         if !status.is_success() {
-            let err: OAIError = http_resp.json().await.unwrap_or(OAIError {
-                error: OAIErrorBody {
-                    message: format!("HTTP {}", status),
-                    code: None,
-                },
-            });
-
-            if err.error.code.as_deref() == Some("context_length_exceeded") {
-                return Err(ProviderError::ContextTooLong {
-                    tokens: 0,
-                    max: self.caps.max_context_tokens,
-                });
-            }
-
-            return Err(ProviderError::Rejected {
-                provider: self.name.clone(),
-                reason: err.error.message,
-            });
+            return Err(self.http_error(status, http_resp).await);
         }
 
         let resp: OAIResponse =
@@ -351,6 +370,25 @@ impl LLMProvider for OpenAICompatProvider {
             provider_name: self.name.clone(),
             cost_usd,
         })
+    }
+
+    async fn health_check(&self) -> Result<(), ProviderError> {
+        let url = format!("{}/models", self.base_url);
+        let http_resp = self
+            .client
+            .get(&url)
+            .header("authorization", format!("Bearer {}", self.api_key))
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(|e| self.send_error(e))?;
+
+        let status = http_resp.status();
+        if status.is_success() || status == 404 || status == 405 {
+            Ok(())
+        } else {
+            Err(self.http_error(status, http_resp).await)
+        }
     }
 }
 

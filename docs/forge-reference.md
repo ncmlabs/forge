@@ -1279,7 +1279,12 @@ HTTP server stays up. Non-terminal detached child errors are discarded, and
 storage errors of detached children stay traced-only (see #615).
 
 Sessions are limited by their own per-session budget and are not part of the
-shared limit; provider health checks are not counted. See #617.
+shared limit. Provider health checks ask for the model list instead of sending
+a completion, so they spend nothing. A model list proves that the provider
+answers, and that it accepts the key if it asks for one. A `404` or `405` also
+counts as healthy and proves only that a server answered. Neither proves that
+the configured model exists or that a completion succeeds. Mock and replay
+providers are healthy without a request. See #617.
 
 Under `fn main`, `forge run` waits for every agent spawned from an agent
 handler, and for the agents those spawn, before it reports: with or without a
