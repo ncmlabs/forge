@@ -512,6 +512,10 @@ impl PoolExecutor {
         while let Some(result) = join_set.join_next().await {
             match result {
                 Ok(Ok(cv)) => results.push(cv),
+                // A retired worker gave no answer: `all` records `Unit` (#751).
+                Ok(Err(RuntimeError::RetireSignal)) => {
+                    results.push(ConfidentValue::deterministic(Value::Unit))
+                }
                 Ok(Err(e)) => return Err(e),
                 Err(e) => return Err(RuntimeError::PoolError(format!("worker panicked: {}", e))),
             }

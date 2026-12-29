@@ -2657,6 +2657,7 @@ The warden checker produces **errors** for:
 | Unknown managed name | A name in the `manages` list does not match any declared agent, warden, flow, or pool |
 | Non-increasing `after` count | An `after` clause has a count less than or equal to the previous one |
 | Non-increasing severity | An `after` clause has a response that is not more severe than the previous one |
+| Duplicate supervised binding (`E093`) | A system binds the same agent more than once and a warden manages it; a warden supervises one instance per name, so bind the agent once or declare a second agent |
 
 The warden checker produces **warnings** for:
 

@@ -919,6 +919,36 @@ warden supervisor
     after 3: restart"#,
     },
     CodeInfo {
+        code: "E093",
+        title: "system binds a supervised agent more than once",
+        explain: r#"A warden supervises one instance per name, so a system may bind a managed agent only once; otherwise only one of the instances would be supervised.
+
+Wrong:
+warden supervisor
+  manages [worker]
+
+agent worker
+  on start
+    say "working"
+
+system s
+  use
+    a: worker
+    b: worker
+
+Right:
+warden supervisor
+  manages [worker]
+
+agent worker
+  on start
+    say "working"
+
+system s
+  use
+    a: worker"#,
+    },
+    CodeInfo {
         code: "W090",
         title: "warden does not cover every failure type",
         explain: r#"A warden without policies for all six failure types leaves those failures unsupervised.

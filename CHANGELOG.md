@@ -417,6 +417,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge check` now rejects a system that binds the same agent more than once
+  when a warden manages that agent (#739). A warden supervises one instance
+  per name, so all but one instance would have started unsupervised; the new
+  `E093` error, reported at the second binding, names the agent, all its
+  bindings and the warden, and suggests binding it once or declaring a second
+  agent. Two bindings of an unmanaged agent, and one binding per system, are
+  unchanged.
+- A pool worker (agent or task) that ends with `retire` now gives no answer:
+  `all` records `Unit` and continues, while `fastest`, `first`, `majority` and
+  `quorum` leave it out and run their fallback or fail with the pool error
+  instead of ending the caller silently (#751).
 - Session cleanup at the end of a run (#753): an isolated worktree is removed
   once the session is done, failed or cancelled, including after a failing hook
   or a dropped expression; `on complete` hooks still run before removal. A
