@@ -1847,3 +1847,104 @@ async fn resume_attach_save_failure_charges_reported_costs() {
     assert_eq!(state.error.as_deref(), Some(storage_error.as_str()));
     assert!((tracker.summary().total_cost_usd - 0.75).abs() < 1e-6);
 }
+
+// ── R6: failures that are not stops keep their meaning ──────────────────────
+
+#[tokio::test]
+async fn driver_failure_without_stop_stays_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let config = SessionConfig::new("s", "fake");
+    let id = manager.spawn(config).await.unwrap();
+
+    hub.send(SessionDriverEvent::Failed {
+        error: "driver failed".to_string(),
+    });
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some("driver failed"));
+    assert!(state.output.is_none());
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
+}
+
+struct FatalValidator;
+
+#[async_trait]
+impl Validator for FatalValidator {
+    fn name(&self) -> &str {
+        "fatal"
+    }
+
+    async fn validate(&self, _ctx: &VerificationContext) -> StageResult {
+        StageResult {
+            evidence: Vec::new(),
+            contradictions: Vec::new(),
+            fatal: true,
+        }
+    }
+}
+
+#[tokio::test]
+async fn verification_failure_keeps_done_result_with_error_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut engine = VerificationEngine::new();
+    engine.add(Box::new(FatalValidator));
+    let manager = Arc::new(
+        SessionManager::new(default_session_dir(temp.path())).with_verification_engine(engine),
+    );
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start_events(vec![SessionDriverEvent::Completed {
+                result: agent_result_with_cost(0.0),
+            }]),
+        ),
+    );
+    let mut events = capture_events(&manager);
+    let id = manager
+        .spawn(SessionConfig::new("s", "fake"))
+        .await
+        .unwrap();
+
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Done);
+    assert_eq!(state.error, None);
+    let output = state.output.expect("verification failure must keep output");
+    let Value::Record(fields) = output.value else {
+        panic!("expected record output");
+    };
+    let Some(metadata) = fields.get("metadata") else {
+        panic!("expected metadata in output");
+    };
+    let Value::Record(meta) = &metadata.value else {
+        panic!("expected record metadata");
+    };
+    let Some(verification) = meta.get("verification") else {
+        panic!("expected verification in metadata");
+    };
+    let Value::Record(verification) = &verification.value else {
+        panic!("expected record verification");
+    };
+    let Some(status) = verification.get("status") else {
+        panic!("expected verification status");
+    };
+    match &status.value {
+        Value::Text(text) => assert_eq!(text, "error", "verification status must stay error"),
+        other => panic!("expected text verification status, got {other:?}"),
+    }
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (1, 0, 0), "{events:?}");
+}
