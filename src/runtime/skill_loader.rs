@@ -208,8 +208,12 @@ fn split_frontmatter(content: &str) -> Result<(SkillFrontmatter, String), String
 }
 
 fn parse_frontmatter(yaml: &str) -> Result<SkillFrontmatter, String> {
-    let frontmatter: SkillFrontmatter =
-        serde_yaml::from_str(yaml).map_err(|e| format!("invalid SKILL.md frontmatter: {e}"))?;
+    let options = serde_saphyr::options! { null_as_string: true };
+    let frontmatter: Option<SkillFrontmatter> = serde_saphyr::from_str_with_options(yaml, options)
+        .map_err(|e| format!("invalid SKILL.md frontmatter: {e}"))?;
+    let Some(frontmatter) = frontmatter else {
+        return Err("SKILL.md frontmatter must have a 'name' field".to_string());
+    };
     if frontmatter.name.trim().is_empty() {
         return Err("SKILL.md frontmatter must have a 'name' field".to_string());
     }
@@ -361,6 +365,307 @@ Body.
         assert_eq!(
             executor.result.as_ref().unwrap().json_path.as_deref(),
             Some("output")
+        );
+    }
+
+    // Characterization tests for #524: expected values recorded from
+    // serde_yaml before the switch to serde-saphyr.
+
+    #[test]
+    fn parse_all_repository_skill_md_files() {
+        type Case = (
+            &'static str,
+            &'static str,
+            u64,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: &[Case] = &[
+            (
+                "skills/claude-code/SKILL.md",
+                "claude",
+                1800,
+                &["Bash(claude:*)"],
+                &["explore", "implement", "review", "resume_session"],
+            ),
+            (
+                "skills/codex/SKILL.md",
+                "codex",
+                1800,
+                &["Bash(codex:*)"],
+                &["explore", "implement", "review", "resume_session"],
+            ),
+            (
+                "skills/github/SKILL.md",
+                "github",
+                120,
+                &["Bash(gh:*)"],
+                &[
+                    "create_issue",
+                    "list_issues",
+                    "create_branch",
+                    "create_pr",
+                    "update_pr",
+                    "get_pr_for_branch",
+                    "create_labeled_issue",
+                    "check_ci",
+                    "list_prs",
+                    "get_pr",
+                    "get_pr_reviews",
+                    "get_pr_diff",
+                    "merge_pr",
+                    "delete_branch",
+                    "close_issue",
+                ],
+            ),
+            (
+                "skills/ollama/SKILL.md",
+                "ollama",
+                120,
+                &["Bash(ollama:*)"],
+                &["generate", "classify", "analyze"],
+            ),
+            (
+                "skills/slack/SKILL.md",
+                "slack",
+                120,
+                &["Bash(curl:*)"],
+                &[
+                    "send_message",
+                    "send_rich_message",
+                    "reply_thread",
+                    "add_reaction",
+                    "list_channels",
+                    "read_history",
+                    "read_thread",
+                    "detect_mentions",
+                    "send_approval",
+                    "edit_message",
+                    "delete_message",
+                    "pin_message",
+                    "member_info",
+                ],
+            ),
+            ("skills/write-forge/SKILL.md", "write-forge", 30, &[], &[]),
+            (
+                "tests/fixtures/sentinel/skills/git-analysis/SKILL.md",
+                "git_analysis",
+                60,
+                &["Bash"],
+                &[],
+            ),
+            (
+                "tests/fixtures/skill-project/skills/greeter/SKILL.md",
+                "greeter",
+                30,
+                &[],
+                &["hello"],
+            ),
+        ];
+        for (path, name, timeout_secs, allowed_tools, capabilities) in cases {
+            let skill = SkillLoader::parse_skill_md(Path::new(path))
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(skill.manifest.name, *name, "{path}");
+            assert_eq!(skill.manifest.timeout_secs, *timeout_secs, "{path}");
+            assert_eq!(
+                skill.manifest.allowed_tools,
+                allowed_tools
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+                "{path}"
+            );
+            let cap_names: Vec<&str> = skill
+                .manifest
+                .capabilities
+                .iter()
+                .map(|cap| cap.name.as_str())
+                .collect();
+            assert_eq!(cap_names, *capabilities, "{path}");
+            assert!(!skill.instructions.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn parse_allowed_tools_as_text() {
+        for (yaml, expected) in [
+            ("allowed-tools: Bash", vec!["Bash".to_string()]),
+            (
+                "allowed-tools: Bash WebFetch",
+                vec!["Bash".to_string(), "WebFetch".to_string()],
+            ),
+            (
+                "allowed-tools: \"Bash  WebFetch\"",
+                vec!["Bash".to_string(), "WebFetch".to_string()],
+            ),
+        ] {
+            let content = format!("---\nname: demo\n{yaml}\n---\nBody.\n");
+            let (fm, _) = split_frontmatter(&content).unwrap();
+            assert_eq!(fm.allowed_tools, expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn parse_block_scalar_descriptions() {
+        let literal = "---\nname: demo\ndescription: |\n  first line\n  second line\n---\nBody.\n";
+        // Trailing newline kept: serde-saphyr clips block scalars at
+        // end of input, unlike serde_yaml (which dropped it); no
+        // repository SKILL.md uses block scalars.
+        let (fm, _) = split_frontmatter(literal).unwrap();
+        assert_eq!(fm.description.as_deref(), Some("first line\nsecond line\n"));
+
+        let folded = "---\nname: demo\ndescription: >\n  first line\n  second line\n---\nBody.\n";
+        let (fm, _) = split_frontmatter(folded).unwrap();
+        assert_eq!(fm.description.as_deref(), Some("first line second line\n"));
+    }
+
+    #[test]
+    fn parse_numbers_and_booleans_in_text_fields() {
+        // Unquoted scalars keep their spelling in String fields.
+        for (yaml, field, expected) in [
+            ("name: 123", "name", "123"),
+            ("name: true", "name", "true"),
+            ("description: 42", "description", "42"),
+            ("description: false", "description", "false"),
+            ("description: 1.5", "description", "1.5"),
+            ("name: '123'", "name", "123"),
+            ("name: \"true\"", "name", "true"),
+            ("description: '42'", "description", "42"),
+            ("description: \"false\"", "description", "false"),
+        ] {
+            let mut content = "---\nname: demo\n".to_string();
+            if !yaml.starts_with("name:") {
+                content.push_str(&format!("{yaml}\n"));
+            } else {
+                content = format!("---\n{yaml}\n");
+            }
+            content.push_str("---\nBody.\n");
+            let (fm, _) = split_frontmatter(&content).unwrap();
+            let actual = if field == "name" {
+                fm.name.clone()
+            } else {
+                fm.description.clone().unwrap_or_default()
+            };
+            assert_eq!(actual, expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn parse_comments_and_unknown_keys() {
+        let content = r#"---
+# leading comment
+name: demo # trailing comment
+description: Has a comment # after the value
+unknown_key: ignored
+another: [1, 2, 3]
+# final comment
+---
+Body.
+"#;
+        let (fm, _) = split_frontmatter(content).unwrap();
+        assert_eq!(fm.name, "demo");
+        assert_eq!(fm.description.as_deref(), Some("Has a comment"));
+    }
+
+    #[test]
+    fn reject_empty_frontmatter_with_prefix() {
+        for content in ["---\n---\nBody.\n", "---\n# only a comment\n---\nBody.\n"] {
+            let err = split_frontmatter(content).unwrap_err();
+            assert_eq!(
+                err, "SKILL.md frontmatter must have a 'name' field",
+                "unexpected error for {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_empty_name_value() {
+        let err = split_frontmatter("---\nname:\n---\nBody.\n").unwrap_err();
+        assert_eq!(err, "SKILL.md frontmatter must have a 'name' field");
+    }
+
+    #[test]
+    fn parse_null_like_names_as_text() {
+        for (yaml, expected) in [("name: ~", "~"), ("name: null", "null")] {
+            let (fm, _) = split_frontmatter(&format!("---\n{yaml}\n---\nBody.\n")).unwrap();
+            assert_eq!(fm.name, expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn parse_valueless_optional_fields_as_unset() {
+        let content =
+            "---\nname: demo\ndescription:\ntimeout:\nallowed-tools:\ncapabilities:\n---\nBody.\n";
+        let (fm, _) = split_frontmatter(content).unwrap();
+        assert_eq!(fm.name, "demo");
+        assert!(fm.description.is_none());
+        assert_eq!(fm.timeout, None);
+        assert!(fm.allowed_tools.is_empty());
+        assert!(fm.capabilities.is_none());
+    }
+
+    #[test]
+    fn parse_unknown_capability_type_as_named() {
+        let content = r#"---
+name: demo
+capabilities:
+  - name: frobnicate
+    inputs: [Frobnicate]
+    output: Frobnicate
+---
+Body.
+"#;
+        let (fm, _) = split_frontmatter(content).unwrap();
+        let caps = fm.parse_capabilities().unwrap();
+        assert_eq!(
+            caps[0].signature.inputs,
+            vec![ForgeType::Named("Frobnicate".to_string())]
+        );
+        assert_eq!(
+            caps[0].signature.output,
+            ForgeType::Named("Frobnicate".to_string())
+        );
+    }
+
+    #[test]
+    fn reject_malformed_frontmatter_with_prefix() {
+        for content in [
+            "---\nname: [unclosed\n---\nBody.\n",
+            "---\nname: demo\ntimeout: not-a-number\n---\nBody.\n",
+            "---\nname: demo\ncapabilities: not-a-list\n---\nBody.\n",
+            "---\n- just\n- a\n- list\n---\nBody.\n",
+        ] {
+            let err = split_frontmatter(content).unwrap_err();
+            assert!(
+                err.starts_with("invalid SKILL.md frontmatter: "),
+                "unexpected error for {content:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_deeply_nested_frontmatter() {
+        // 100 nested mappings under an unknown key: beyond serde-saphyr's
+        // default max_depth of 64, and must be an error, never a panic.
+        let mut content = String::from("---\nname: demo\n");
+        for i in 0..100 {
+            content.push_str(&format!("{}key{i}:\n", "  ".repeat(i)));
+        }
+        content.push_str(&format!("{}leaf: value\n---\nBody.\n", "  ".repeat(100)));
+        let err = split_frontmatter(&content).unwrap_err();
+        assert!(
+            err.starts_with("invalid SKILL.md frontmatter: "),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn reject_self_referencing_alias_frontmatter() {
+        let content = "---\nname: demo\nunknown: &node\n  child: *node\n---\nBody.\n";
+        let err = split_frontmatter(content).unwrap_err();
+        assert!(
+            err.starts_with("invalid SKILL.md frontmatter: "),
+            "unexpected error: {err}"
         );
     }
 
