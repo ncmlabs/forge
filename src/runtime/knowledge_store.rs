@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::ast::{DurationUnit, Expr, KnowledgeDecl, Program, TemplatePart, TopLevel};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::executor::RuntimeError;
+use crate::runtime::persistence::{write_file_atomic, WriteFileError};
 use crate::types::ConfidenceSource;
 
 /// Resolve the declared store path and project scope the same way the runtime
@@ -787,84 +788,35 @@ impl KnowledgeStore {
                 self.store_path, e
             ))
         })?;
-        if let Some(parent) = json_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                let display_directory = display_json
-                    .parent()
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                self.storage_error(format!(
-                    "failed to create knowledge store directory '{}': {}",
-                    display_directory.display(),
-                    e
-                ))
-            })?;
-        }
-
-        // Resolve an existing symlink so rename replaces its target file and
-        // the symlink itself survives.
-        let target = match fs::symlink_metadata(&json_path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                fs::canonicalize(&json_path).map_err(|e| {
-                    self.storage_error(format!(
-                        "failed to resolve knowledge store symlink '{}': {}",
-                        display_json.display(),
-                        e
-                    ))
-                })?
-            }
-            _ => json_path.clone(),
-        };
-
-        // Rename can replace a read-only file on Unix, unlike fs::write today.
-        let existing_permissions = match fs::metadata(&target) {
-            Ok(meta) => {
-                if meta.permissions().readonly() {
-                    return Err(self.storage_error(format!(
-                        "failed to write knowledge store '{}' at '{}': permission denied (file is read-only)",
-                        self.store_path,
-                        display_json.display()
-                    )));
-                }
-                Some(meta.permissions())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(self.storage_error(format!(
-                    "failed to inspect knowledge store '{}' at '{}': {}",
-                    self.store_path,
-                    display_json.display(),
-                    e
-                )));
-            }
-        };
-
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = target
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "knowledge.json".to_string());
-        let temp_path = parent.join(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
-
-        let write_result = (|| -> std::io::Result<()> {
-            fs::write(&temp_path, json)?;
-            if let Some(permissions) = existing_permissions {
-                fs::set_permissions(&temp_path, permissions)?;
-            }
-            fs::rename(&temp_path, &target)
-        })();
-
-        if let Err(e) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(self.storage_error(format!(
+        write_file_atomic(&json_path, &display_json, json.as_bytes()).map_err(|e| match e {
+            WriteFileError::CreateDirectory { directory, source } => self.storage_error(format!(
+                "failed to create knowledge store directory '{}': {}",
+                directory.display(),
+                source
+            )),
+            WriteFileError::ResolveSymlink { path, source } => self.storage_error(format!(
+                "failed to resolve knowledge store symlink '{}': {}",
+                path.display(),
+                source
+            )),
+            WriteFileError::ReadOnly { path } => self.storage_error(format!(
+                "failed to write knowledge store '{}' at '{}': permission denied (file is read-only)",
+                self.store_path,
+                path.display()
+            )),
+            WriteFileError::Inspect { path, source } => self.storage_error(format!(
+                "failed to inspect knowledge store '{}' at '{}': {}",
+                self.store_path,
+                path.display(),
+                source
+            )),
+            WriteFileError::Write { path, source } => self.storage_error(format!(
                 "failed to write knowledge store '{}' at '{}': {}",
                 self.store_path,
-                display_json.display(),
-                e
-            )));
-        }
-
-        Ok(())
+                path.display(),
+                source
+            )),
+        })
     }
 
     fn load(&mut self) -> Result<(), RuntimeError> {

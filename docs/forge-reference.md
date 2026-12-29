@@ -1218,6 +1218,11 @@ admission, so a zero-price mock embedding call is not refused by a zero or
 exhausted budget. Generated binaries resolve the disk config first, else the
 embedded config, apply the environment overrides once to that choice, and fail
 at startup on an invalid config instead of silently falling back to mock.
+`data.embed` persists the vector index to `.forge-data/vectors.json` next to
+the served file. A failed write is a storage error naming the path and rolls
+back the in-memory change; a damaged, unreadable or dangling index file fails
+`forge serve` at startup, naming the path, before storage is opened or content
+is seeded and before the server listens.
 
 Enforcement is a **post-call stop**, not an exact ceiling:
 

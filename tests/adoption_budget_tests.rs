@@ -959,7 +959,7 @@ fn main
         calls: embed_calls.clone(),
         cost_usd: 0.01,
     });
-    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
     let executor = TaskExecutor::new(program, providers, None)
         .with_cost_tracker(tracker.clone())
         .with_embeddings(embed_provider, vector_index.clone())
@@ -1000,7 +1000,7 @@ fn main
     let embed_provider: forge::llm::BoxedEmbeddingProvider = Arc::new(
         forge::llm::providers::mock::MockEmbeddingProvider::new("mock-embed", 4),
     );
-    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
     let executor = TaskExecutor::new(program, providers, None)
         .with_cost_tracker(tracker.clone())
         .with_embeddings(embed_provider, vector_index.clone())
@@ -1034,7 +1034,7 @@ fn main
         calls: embed_calls.clone(),
         cost_usd: 0.01,
     });
-    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
     let executor = TaskExecutor::new(program, providers, None)
         .with_cost_tracker(tracker.clone())
         .with_embeddings(embed_provider, vector_index)
@@ -1065,7 +1065,7 @@ fn main
         calls: Arc::new(AtomicUsize::new(0)),
         cost_usd: 0.0,
     });
-    let mut index = VectorIndex::new(4, None);
+    let mut index = VectorIndex::new(4, None).unwrap();
     index
         .insert("doc-1", "content", vec![0.5, 0.5, 0.5, 0.5], HashMap::new())
         .unwrap();
@@ -1107,7 +1107,7 @@ fn main
         calls: embed_calls.clone(),
         cost_usd: 0.01,
     });
-    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None)));
+    let vector_index = Arc::new(tokio::sync::Mutex::new(VectorIndex::new(4, None).unwrap()));
     let tracer = Tracer::with_capture();
     let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
         .with_cost_tracker(tracker.clone())
