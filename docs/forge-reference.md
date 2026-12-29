@@ -3107,6 +3107,8 @@ task watch_once
 
 Background `status()` and `output()` confidence follow the process outcome, like foreground `command`, at both record and field level: 0.9 when the process completed successfully, 0.3 when it failed, was cancelled or timed out, and 0.5 while it is still running. A background `command` still running when `fn main` completes is ended with the run, which waits for its cleanup (worktree removal, command reaping) inside the one bounded wait described in section 6.
 
+A background command's terminal status (`completed`, `cancelled` or `timed_out`) is published only after its output readers have drained within the 200 ms bound and stopped, so once `command.status(handle)` leaves `running`, `command.output(handle)` is final; on a natural exit a grandchild that keeps the pipes open cannot keep the readers alive past the bound, and what it writes later is not captured.
+
 When a run stops, only the direct child process of `command` and `exec` is killed; see the run-ownership notes under Run Budget in §6 for the shell-grandchildren limit.
 
 ### Deterministic Gate (E150)
