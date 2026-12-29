@@ -3291,6 +3291,12 @@ Supported modifiers:
 | `on complete -> emit Event(...)` | Emits completion events |
 | `isolate worktree "branch-name"` | Runs the session in an isolated git worktree |
 
+Without `gives AgentResult`, a `session` expression is `Text`: its text is the
+result's `plan` field, or `patch_summary` when `plan` is missing or empty; when
+both are missing or empty, an `AgentResult` record yields empty text and any
+other record yields its formatted fields. The confidence of the whole result is
+kept, and `gives AgentResult` keeps returning the typed `AgentResult`.
+
 ### Hooks
 
 ```forge
