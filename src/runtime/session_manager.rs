@@ -4,7 +4,7 @@
 // persisted state, resumable startup recovery, budget tracking,
 // progress listeners, and graceful cancellation escalation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -486,6 +486,10 @@ struct SessionManagerInner {
     sessions: HashMap<SessionId, SessionEntry>,
     listeners: HashMap<ListenerId, SessionListener>,
     drivers: HashMap<String, Arc<dyn SessionDriver>>,
+    /// Set by `stop_for_exit` (#763): new sessions are refused, entries are
+    /// removed so state and file writes stop, and late handles are killed.
+    /// Traces and events published after the stop are harmless.
+    stopping_for_exit: bool,
 }
 
 #[derive(Clone)]
@@ -514,6 +518,7 @@ impl SessionManager {
                 sessions: HashMap::new(),
                 listeners: HashMap::new(),
                 drivers: HashMap::new(),
+                stopping_for_exit: false,
             })),
             verification_engine: None,
         }
@@ -640,6 +645,77 @@ impl SessionManager {
         self.inner.lock().unwrap().listeners.remove(id);
     }
 
+    fn stopping_for_exit(&self) -> bool {
+        self.inner.lock().unwrap().stopping_for_exit
+    }
+
+    /// Stop live agent processes before the process exits (#763).
+    ///
+    /// From here on new sessions are refused, entries are gone so driver
+    /// events change neither state nor file, and a handle arriving for a
+    /// session still in `start`/`resume` is killed. Terminal entries are
+    /// persisted, and a session with an accepted stop records `cancelled`
+    /// unless its process could not be killed; other stored state stays as it
+    /// was and worktrees stay.
+    pub async fn stop_for_exit(&self) {
+        let mut entries = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.stopping_for_exit = true;
+            std::mem::take(&mut inner.sessions)
+        };
+
+        let mut kills = tokio::task::JoinSet::new();
+        let mut failed_kills: HashSet<SessionId> = HashSet::new();
+        for (session_id, entry) in entries.iter_mut() {
+            if let Some(live) = entry.live.take() {
+                let session_id = session_id.clone();
+                failed_kills.insert(session_id.clone());
+                kills.spawn(async move {
+                    let result = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        live.controller.force_kill(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err("timed out after 5s".to_string()),
+                    };
+                    (session_id, result)
+                });
+            }
+        }
+
+        while let Some(joined) = kills.join_next().await {
+            match joined {
+                Ok((session_id, result)) => match result {
+                    Ok(()) => {
+                        failed_kills.remove(&session_id);
+                    }
+                    Err(error) => {
+                        eprintln!("session {}: force kill failed: {}", session_id, error);
+                    }
+                },
+                Err(error) => {
+                    eprintln!("session force kill failed: {}", error);
+                }
+            }
+        }
+
+        let _inner = self.inner.lock().unwrap();
+        for (session_id, mut entry) in entries {
+            if entry.state.status.is_terminal()
+                || (entry.stop.is_some() && !failed_kills.contains(&session_id))
+            {
+                let snapshot = if entry.state.status.is_terminal() {
+                    entry.state
+                } else {
+                    entry.finish_ending(Ending::Cancelled(None)).1
+                };
+                let _ = self.write_state(&snapshot);
+            }
+        }
+    }
+
     pub async fn spawn(&self, config: SessionConfig) -> Result<SessionId, String> {
         self.spawn_with_listeners(config, Vec::new(), SessionRunContext::default())
             .await
@@ -726,6 +802,11 @@ impl SessionManager {
         let budget_tracker = context.tracker.clone();
         let driver = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.stopping_for_exit {
+                return Err(SessionRunError::Other(
+                    "session manager is stopping for exit".to_string(),
+                ));
+            }
             let driver = match inner.drivers.get(&config.agent).cloned() {
                 Some(d) => d,
                 None => {
@@ -880,6 +961,16 @@ impl SessionManager {
             .map(|entry| entry.state.clone())
     }
 
+    /// Whether any non-terminal session uses this working directory (#763).
+    pub fn has_non_terminal_session_using(&self, working_dir: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.stopping_for_exit
+            || inner.sessions.values().any(|entry| {
+                !entry.state.status.is_terminal()
+                    && entry.state.config.working_dir.as_deref() == Some(working_dir)
+            })
+    }
+
     pub fn cancel(&self, id: &str) -> Result<(), String> {
         let session_id = id.to_string();
         let run_owner = {
@@ -1003,16 +1094,21 @@ impl SessionManager {
         loop {
             let waiter = {
                 let inner = self.inner.lock().unwrap();
-                let entry = inner
-                    .sessions
-                    .get(id)
-                    .ok_or_else(|| format!("unknown session id: {}", id))?;
-                if entry.state.status.is_terminal() {
-                    return Ok(entry.state.clone());
+                if let Some(entry) = inner.sessions.get(id) {
+                    if entry.state.status.is_terminal() {
+                        return Ok(entry.state.clone());
+                    }
+                    Some(entry.notify.clone().notified_owned())
+                } else if inner.stopping_for_exit {
+                    None
+                } else {
+                    return Err(format!("unknown session id: {}", id));
                 }
-                entry.notify.clone().notified_owned()
             };
-            waiter.await;
+            match waiter {
+                Some(waiter) => waiter.await,
+                None => std::future::pending::<()>().await,
+            }
         }
     }
 
@@ -1026,11 +1122,17 @@ impl SessionManager {
     /// driver and never marks the session failed.
     pub async fn resume_all_with_context(&self, context: SessionRunContext) -> Vec<SessionId> {
         let mut resumed = Vec::new();
+        if self.stopping_for_exit() {
+            return resumed;
+        }
         let Ok(entries) = fs::read_dir(&self.base_dir) else {
             return resumed;
         };
 
         for dir_entry in entries.flatten() {
+            if self.stopping_for_exit() {
+                break;
+            }
             let path = dir_entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
@@ -1162,25 +1264,36 @@ impl SessionManager {
             controller,
         } = handle;
 
-        let (snapshot, tracker, tracker_watch, run_owner) = {
+        let attached = {
             let mut inner = self.inner.lock().unwrap();
-            let entry = inner
-                .sessions
-                .get_mut(&session_id)
-                .ok_or_else(|| format!("unknown session id: {}", session_id))?;
-            entry.state.external_session_id = external_session_id;
-            entry.state.process_id = process_id;
-            entry.state.updated_at = Utc::now();
-            if !entry.state.status.is_terminal() {
-                entry.state.status = SessionStatus::Running;
+            if inner.stopping_for_exit {
+                Err("session manager is stopping for exit".to_string())
+            } else if let Some(entry) = inner.sessions.get_mut(&session_id) {
+                entry.state.external_session_id = external_session_id;
+                entry.state.process_id = process_id;
+                entry.state.updated_at = Utc::now();
+                if !entry.state.status.is_terminal() {
+                    entry.state.status = SessionStatus::Running;
+                }
+                entry.live = Some(LiveSession {
+                    controller: controller.clone(),
+                });
+                let tracker = entry.context.tracker.clone();
+                let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
+                let run_owner = entry.context.run_owner.clone();
+                Ok((entry.state.clone(), tracker, tracker_watch, run_owner))
+            } else {
+                Err(format!("unknown session id: {}", session_id))
             }
-            entry.live = Some(LiveSession {
-                controller: controller.clone(),
-            });
-            let tracker = entry.context.tracker.clone();
-            let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
-            let run_owner = entry.context.run_owner.clone();
-            (entry.state.clone(), tracker, tracker_watch, run_owner)
+        };
+        let (snapshot, tracker, tracker_watch, run_owner) = match attached {
+            Ok(attached) => attached,
+            Err(error) => {
+                if let Err(kill_error) = controller.force_kill().await {
+                    eprintln!("session {}: force kill failed: {}", session_id, kill_error);
+                }
+                return Err(error);
+            }
         };
 
         if let Err(storage_error) = self.persist_state(&snapshot) {
@@ -2015,6 +2128,14 @@ impl SessionManager {
     }
 
     fn persist_state(&self, state: &SessionState) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap();
+        if inner.stopping_for_exit {
+            return Ok(());
+        }
+        self.write_state(state)
+    }
+
+    fn write_state(&self, state: &SessionState) -> Result<(), String> {
         fs::create_dir_all(&self.base_dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
         fs::write(self.state_path(&state.id), json).map_err(|e| e.to_string())
@@ -2776,5 +2897,81 @@ mod tests {
         assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
         assert_eq!(controller.kill_requests.load(Ordering::SeqCst), 0);
         assert_eq!(tokio::time::Instant::now(), start);
+    }
+
+    #[tokio::test]
+    async fn persist_after_stop_for_exit_does_not_overwrite_cancelled_state() {
+        let (_dir, manager) = temp_manager();
+        let controller = Arc::new(TestController::default());
+        let driver_controller = controller.clone();
+        manager.register_driver(
+            "fake",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(move || runtime_keepalive(driver_controller.clone())),
+                resume_factory: None,
+            }),
+        );
+        let mut config = SessionConfig::new("review", "fake");
+        config.cancel_timeout_secs = 30;
+        let id = manager.spawn(config).await.unwrap();
+        let snapshot_before_stop = manager.session_state(&id).unwrap();
+        manager.cancel(&id).unwrap();
+        manager.stop_for_exit().await;
+
+        let path = manager.state_path(&id);
+        let cancelled: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cancelled.status, SessionStatus::Cancelled);
+        assert_eq!(controller.kill_requests.load(Ordering::SeqCst), 1);
+
+        manager.persist_state(&snapshot_before_stop).unwrap();
+        let after: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after.status, SessionStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn stop_for_exit_persists_terminal_entry_written_after_take() {
+        let (_dir, manager) = temp_manager();
+        let controller = Arc::new(TestController::default());
+        let driver_controller = controller.clone();
+        manager.register_driver(
+            "fake",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(move || runtime_keepalive(driver_controller.clone())),
+                resume_factory: None,
+            }),
+        );
+        let id = manager
+            .spawn(SessionConfig::new("review", "fake"))
+            .await
+            .unwrap();
+        let output = text("finished");
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(&id).unwrap();
+            entry.state.status = SessionStatus::Done;
+            entry.state.output = Some(output.clone());
+            entry.live = None;
+        }
+        let path = manager.state_path(&id);
+        let before: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(before.status, SessionStatus::Running);
+        assert!(before.output.is_none());
+
+        manager.stop_for_exit().await;
+
+        let after: SessionState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after.status, SessionStatus::Done);
+        assert_eq!(
+            after
+                .output
+                .expect("done state keeps its output")
+                .value
+                .to_string(),
+            output.value.to_string()
+        );
     }
 }

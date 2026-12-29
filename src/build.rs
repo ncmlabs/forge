@@ -527,9 +527,13 @@ async fn main() -> anyhow::Result<()> {{
         executor = executor.with_session_manager(session_mgr);
     }}
     match executor.run().await {{
-        Ok(_) => Ok(()),
+        Ok(_) => {{
+            forge::runtime::executor::stop_sessions_for_exit(executor.session_manager_for_exit()).await;
+            Ok(())
+        }}
         Err(e) => {{
             eprintln!("runtime error: {{}}", e);
+            forge::runtime::executor::stop_sessions_for_exit(executor.session_manager_for_exit()).await;
             std::process::exit(1);
         }}
     }}
@@ -728,12 +732,17 @@ async fn dispatch(
         // Raised by the `exit(code)` capability (issue #258). Bypass the
         // error-formatting path — the handler has already emitted any
         // user-facing message via `say`.
-        Err(forge::runtime::executor::RuntimeError::Exit(code)) => std::process::exit(code),
+        Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
+            forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
+            std::process::exit(code);
+        }}
         Err(e) => {{
             eprintln!("error: {{}}", e);
+            forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
             std::process::exit(1);
         }}
     }}
+    forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
     Ok(())
 }}
 
@@ -858,6 +867,7 @@ async fn run_repl(
             Err(e) => eprintln!("error: {{}}", e),
         }}
     }}
+    forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
     Ok(())
 }}
 
@@ -1234,6 +1244,7 @@ async fn main() -> anyhow::Result<()> {{
     )
     .await;
 
+    let session_manager_for_exit = executor.session_manager_for_exit();
     let mut server = forge::runtime::http_server::ForgeServer::new(executor, config.server.as_ref())
         .with_event_bus(event_bus)
         .with_events_tx(events_tx)
@@ -1271,6 +1282,7 @@ async fn main() -> anyhow::Result<()> {{
     eprintln!("  Listening on http://{{}}:{{}}", listen_host, listen_port);
 
     let result = server.run().await;
+    forge::runtime::executor::stop_sessions_for_exit(session_manager_for_exit).await;
     drop(declared_stores);
     result
 }}
