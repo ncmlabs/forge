@@ -44,6 +44,9 @@ pub struct Subscriber {
     pub filter: Option<Spanned<Expr>>,
     pub sender: mpsc::Sender<EventPayload>,
     pub capacity: usize,
+    /// Internal listeners (task history, statistics) are not inboxes: a full
+    /// channel is traced, never recorded and not counted as not delivered.
+    pub internal: bool,
 }
 
 /// The first event that did not fit a full inbox (#607). Kept in the bus until
@@ -114,6 +117,9 @@ pub type SharedEventBus = Arc<RwLock<EventBus>>;
 /// inbox (#575) with this too, so one inbox holds as much as one subscription
 /// used to.
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 64;
+
+/// Fixed channel size for internal statistics listeners (#607).
+pub const INTERNAL_CHANNEL_CAPACITY: usize = 64;
 
 impl EventBus {
     pub fn new(tracer: Option<Tracer>) -> Self {
@@ -190,6 +196,30 @@ impl EventBus {
         self.push_subscriber(event_name, agent_id, None, filter, sender, capacity);
     }
 
+    /// Register an internal listener (#607) with a fixed 64-event channel.
+    /// Internal listeners are statistics, not agent inboxes: a full channel is
+    /// traced as today but never recorded as a terminal overflow and not
+    /// counted as an event that did not reach a subscriber.
+    pub fn subscribe_internal(
+        &mut self,
+        event_name: &str,
+        agent_id: &str,
+    ) -> mpsc::Receiver<EventPayload> {
+        let (tx, rx) = mpsc::channel(INTERNAL_CHANNEL_CAPACITY);
+        self.subscribers
+            .entry(event_name.to_string())
+            .or_default()
+            .push(Subscriber {
+                agent_id: agent_id.to_string(),
+                instance_id: None,
+                filter: None,
+                sender: tx,
+                capacity: INTERNAL_CHANNEL_CAPACITY,
+                internal: true,
+            });
+        rx
+    }
+
     /// Register a subscription identified by a concrete agent instance.
     ///
     /// The declaration name in `agent_id` stays what routing and traces use;
@@ -249,6 +279,7 @@ impl EventBus {
                 filter,
                 sender,
                 capacity: capacity.max(1),
+                internal: false,
             });
     }
 
@@ -350,13 +381,15 @@ impl EventBus {
                     delivered += 1;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    not_delivered += 1;
-                    if first_full.is_none() {
-                        first_full = Some(FullTarget {
-                            target: sub.agent_id.clone(),
-                            instance: sub.instance_id,
-                            capacity: sub.capacity,
-                        });
+                    if !sub.internal {
+                        not_delivered += 1;
+                        if first_full.is_none() {
+                            first_full = Some(FullTarget {
+                                target: sub.agent_id.clone(),
+                                instance: sub.instance_id,
+                                capacity: sub.capacity,
+                            });
+                        }
                     }
                     if let Some(ref t) = self.tracer {
                         t.event_delivery_failed(&payload.event_name, &sub.agent_id, "channel full");
@@ -460,7 +493,7 @@ impl EventBus {
                         }
                         return ForwardResult {
                             delivered: false,
-                            full: Some(FullTarget {
+                            full: (!sub.internal).then(|| FullTarget {
                                 target: sub.agent_id.clone(),
                                 instance: sub.instance_id,
                                 capacity: sub.capacity,
@@ -617,6 +650,7 @@ mod tests {
                 filter: None,
                 sender: tx,
                 capacity: 2,
+                internal: false,
             });
 
         // Fill channel

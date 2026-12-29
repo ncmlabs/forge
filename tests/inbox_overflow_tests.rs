@@ -731,6 +731,67 @@ fn main
 }
 
 #[tokio::test]
+async fn task_history_listener_never_records_an_overflow_with_capacity_one() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use forge::runtime::confidence::{ConfidentValue, Value};
+    use forge::runtime::task_history_aggregator::{
+        spawn_task_listener, TaskHistoryAggregator,
+    };
+
+    let bus = EventBus::new_shared_with_capacity(None, 1);
+    let aggregator = Arc::new(tokio::sync::RwLock::new(TaskHistoryAggregator::new(100)));
+    let listener = spawn_task_listener(bus.clone(), aggregator.clone()).await;
+
+    let mut fields = HashMap::new();
+    for (name, value) in [
+        ("task_id", Value::Text("task".to_string())),
+        ("repo", Value::Text("repo".to_string())),
+        ("outcome", Value::Text("merged".to_string())),
+        ("review_rounds", Value::Number(1.0)),
+        ("time_to_merge", Value::Number(1.0)),
+        ("ci_passed_first_try", Value::Bool(true)),
+        ("reverted_within_7d", Value::Bool(false)),
+    ] {
+        fields.insert(name.to_string(), ConfidentValue::deterministic(value));
+    }
+    let payload = EventPayload {
+        event_name: "TaskCompleted".to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields,
+    };
+
+    // 80 back-to-back publishes overflow the fixed 64-slot internal channel
+    // while the capacity-one configured inbox is irrelevant to statistics.
+    let outcome = {
+        let guard = bus.read().await;
+        let mut outcome = guard.publish_unrecorded(&payload);
+        for _ in 1..80 {
+            outcome = guard.publish_unrecorded(&payload);
+        }
+        outcome
+    };
+    assert_eq!(
+        outcome.not_delivered, 0,
+        "internal listener must not count as did not receive"
+    );
+    assert!(
+        outcome.overflow.is_none(),
+        "internal listener full must not be an overflow: {:?}",
+        outcome.overflow
+    );
+    assert!(
+        bus.read().await.overflow_record().is_none(),
+        "internal listener must never record a terminal overflow"
+    );
+
+    listener.abort();
+    let _ = aggregator;
+}
+
+#[tokio::test]
 async fn http_overflow_returns_503_and_server_still_answers_next_request() {
     use std::sync::Arc;
 
