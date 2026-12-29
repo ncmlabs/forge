@@ -696,7 +696,7 @@ impl SessionManager {
     }
 
     async fn cancel_impl(&self, session_id: SessionId) {
-        let (controller, cancel_timeout, notify, terminal) = {
+        let (controller, cancel_timeout, waiter, terminal) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(&session_id) else {
                 return;
@@ -706,12 +706,12 @@ impl SessionManager {
                 (
                     live.controller.clone(),
                     Duration::from_secs(entry.state.config.cancel_timeout_secs),
-                    live.notify.clone(),
+                    live.notify.clone().notified_owned(),
                 )
             });
             match live {
-                Some((controller, timeout, notify)) => {
-                    (Some(controller), timeout, Some(notify), terminal)
+                Some((controller, timeout, waiter)) => {
+                    (Some(controller), timeout, Some(waiter), terminal)
                 }
                 None => (None, Duration::from_secs(0), None, terminal),
             }
@@ -732,7 +732,7 @@ impl SessionManager {
             return;
         }
 
-        let Some(notify) = notify else {
+        let Some(waiter) = waiter else {
             self.mark_cancelled(&session_id).await;
             return;
         };
@@ -744,7 +744,7 @@ impl SessionManager {
         }
 
         tokio::select! {
-            _ = notify.notified() => {}
+            _ = waiter => {}
             _ = tokio::time::sleep(cancel_timeout) => {
                 let _ = controller.force_kill().await;
                 self.mark_cancelled(&session_id).await;
@@ -754,7 +754,7 @@ impl SessionManager {
 
     pub async fn wait(&self, id: &str) -> Result<SessionState, String> {
         loop {
-            let notify = {
+            let waiter = {
                 let inner = self.inner.lock().unwrap();
                 let entry = inner
                     .sessions
@@ -763,11 +763,14 @@ impl SessionManager {
                 if entry.state.status.is_terminal() {
                     return Ok(entry.state.clone());
                 }
-                entry.live.as_ref().map(|live| live.notify.clone())
+                entry
+                    .live
+                    .as_ref()
+                    .map(|live| live.notify.clone().notified_owned())
             };
 
-            match notify {
-                Some(notify) => notify.notified().await,
+            match waiter {
+                Some(waiter) => waiter.await,
                 None => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -2353,5 +2356,95 @@ mod tests {
         assert_eq!(state.status, SessionStatus::Cancelled);
         assert_eq!(state.error.as_deref(), Some("session timed out after 0s"));
         assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Default)]
+    struct EndingController {
+        manager: Mutex<Option<SessionManager>>,
+        session_id: Mutex<Option<String>>,
+        cancel_requests: AtomicUsize,
+        kill_requests: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SessionController for EndingController {
+        async fn request_cancel(&self) -> Result<(), String> {
+            self.cancel_requests.fetch_add(1, Ordering::SeqCst);
+            let manager = self
+                .manager
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("manager installed");
+            let id = self
+                .session_id
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("session id recorded");
+            manager.mark_cancelled(&id).await;
+            Ok(())
+        }
+
+        async fn force_kill(&self) -> Result<(), String> {
+            self.kill_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct EndingDriver {
+        controller: Arc<EndingController>,
+    }
+
+    #[async_trait]
+    impl SessionDriver for EndingDriver {
+        async fn start(
+            &self,
+            session_id: &str,
+            _config: &SessionConfig,
+        ) -> Result<SessionRuntimeHandle, String> {
+            *self.controller.session_id.lock().unwrap() = Some(session_id.to_string());
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let _tx = tx;
+                std::future::pending::<()>().await;
+            });
+            Ok(SessionRuntimeHandle {
+                external_session_id: None,
+                process_id: None,
+                events: rx,
+                controller: self.controller.clone(),
+            })
+        }
+
+        async fn resume(
+            &self,
+            _state: &SessionState,
+        ) -> Result<Option<SessionRuntimeHandle>, String> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_impl_ends_without_force_kill_when_request_cancel_completes_session() {
+        let (_dir, manager) = temp_manager();
+        let controller = Arc::new(EndingController::default());
+        *controller.manager.lock().unwrap() = Some(manager.clone());
+        manager.register_driver(
+            "ending",
+            Arc::new(EndingDriver {
+                controller: controller.clone(),
+            }),
+        );
+        let mut config = SessionConfig::new("review", "ending");
+        config.cancel_timeout_secs = 30;
+        let session_id = manager.spawn(config).await.unwrap();
+
+        let start = tokio::time::Instant::now();
+        manager.cancel_impl(session_id).await;
+
+        assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(controller.kill_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(tokio::time::Instant::now(), start);
     }
 }
