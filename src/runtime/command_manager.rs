@@ -9,10 +9,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::sync::{oneshot, Notify};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::sync::{oneshot, watch, Notify};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::runtime::confidence::{ConfidentValue, Value};
@@ -71,33 +71,100 @@ pub struct CommandManager {
     processes: HashMap<HandleId, Arc<Mutex<ProcessState>>>,
     /// Senders to request kill from the watcher task.
     kill_senders: HashMap<HandleId, oneshot::Sender<()>>,
-    reader_aborts: HashMap<HandleId, Arc<Mutex<Vec<AbortHandle>>>>,
     watchers: HashMap<HandleId, JoinHandle<()>>,
     owner: Option<RunOwner>,
 }
 
-fn abort_readers(handles: &Mutex<Vec<AbortHandle>>) {
-    for handle in handles.lock().unwrap().drain(..) {
-        handle.abort();
-    }
-}
-
-/// Upper bound on how long a killed process's readers may take to drain output
-/// the process wrote before the kill (issue #659).
+/// Upper bound on how long a terminal process's readers may take to drain
+/// output the process wrote (issues #659, #661).
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Wait for the output readers to reach EOF, so bytes the child wrote before
-/// the kill still land in the buffers, but never longer than
-/// `READER_DRAIN_TIMEOUT`: a grandchild holding a pipe open must not stall the
-/// watcher. The caller aborts whatever is left.
-async fn drain_readers(readers: &Mutex<Vec<JoinHandle<()>>>) {
-    let pending: Vec<JoinHandle<()>> = readers.lock().unwrap().drain(..).collect();
-    let drained = async {
+/// Wait for the output readers to reach EOF, so bytes the process wrote still
+/// land in the buffers, but never longer than `READER_DRAIN_TIMEOUT`: a
+/// grandchild holding a pipe open must not stall the watcher. Remaining readers
+/// are stopped and awaited.
+async fn drain_readers(readers: &mut Vec<JoinHandle<()>>, stop: &watch::Sender<bool>) {
+    let deadline = tokio::time::Instant::now() + READER_DRAIN_TIMEOUT;
+    let mut pending = Vec::new();
+    while let Some(mut reader) = readers.pop() {
+        if tokio::time::timeout_at(deadline, &mut reader)
+            .await
+            .is_err()
+        {
+            pending.push(reader);
+            pending.extend(readers.drain(..));
+            break;
+        }
+    }
+    if !pending.is_empty() {
+        let _ = stop.send(true);
         for reader in pending {
             let _ = reader.await;
         }
+    }
+}
+
+/// Push one line, preserving the `lines()` format: a trailing `\n` and an
+/// optional `\r` before it are stripped, and invalid UTF-8 stops the reader as
+/// before.
+fn deliver_line(buf: &mut Vec<u8>, state: &Arc<Mutex<ProcessState>>, stderr: bool) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    let mut end = buf.len();
+    if buf.ends_with(b"\n") {
+        end -= 1;
+        if end > 0 && buf[end - 1] == b'\r' {
+            end -= 1;
+        }
+    }
+    let Ok(line) = std::str::from_utf8(&buf[..end]) else {
+        return false;
     };
-    let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, drained).await;
+    let line = line.to_string();
+    buf.clear();
+    if stderr {
+        state.lock().unwrap().stderr_buf.push(line);
+    } else {
+        let notify = {
+            let mut s = state.lock().unwrap();
+            s.stdout_buf.push(line);
+            Arc::clone(&s.stdout_notify)
+        };
+        notify.notify_one();
+    }
+    true
+}
+
+/// Read one stream into lines. The buffer lives across a stop signal, so a
+/// trailing line without a newline is delivered when the watcher stops the
+/// reader at the drain bound (issues #661, #665).
+async fn read_output<R: AsyncRead + Unpin>(
+    stream: R,
+    state: Arc<Mutex<ProcessState>>,
+    mut stop: watch::Receiver<bool>,
+    stderr: bool,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        let result = tokio::select! {
+            _ = stop.changed() => None,
+            res = reader.read_until(b'\n', &mut buf) => Some(res),
+        };
+        match result {
+            None => {
+                break;
+            }
+            Some(Ok(0)) => break,
+            Some(Ok(_)) => {
+                if !deliver_line(&mut buf, &state, stderr) {
+                    break;
+                }
+            }
+            Some(Err(_)) => break,
+        }
+    }
 }
 
 impl Default for CommandManager {
@@ -111,7 +178,6 @@ impl CommandManager {
         Self {
             processes: HashMap::new(),
             kill_senders: HashMap::new(),
-            reader_aborts: HashMap::new(),
             watchers: HashMap::new(),
             owner: None,
         }
@@ -141,16 +207,6 @@ impl CommandManager {
             owner.spawn_cleanup(fut)
         } else {
             Some(tokio::spawn(fut))
-        }
-    }
-
-    fn spawn_abortable_task(
-        &self,
-        fut: impl Future<Output = ()> + Send + 'static,
-    ) -> Option<JoinHandle<()>> {
-        match self.owner {
-            Some(ref owner) => owner.try_spawn(fut),
-            None => Some(tokio::spawn(fut)),
         }
     }
 
@@ -202,50 +258,30 @@ impl CommandManager {
 
         self.processes.insert(handle_id.clone(), Arc::clone(&state));
         self.kill_senders.insert(handle_id.clone(), kill_tx);
-        let reader_aborts = Arc::new(Mutex::new(Vec::new()));
-        self.reader_aborts
-            .insert(handle_id.clone(), Arc::clone(&reader_aborts));
-        // The watcher awaits these after a kill, so output written before the
-        // kill still gets delivered (issue #659).
-        let reader_joins: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut reader_joins = Vec::new();
 
-        // Spawn stdout reader task (ordinary abortable task)
-        let state_for_stdout = Arc::clone(&state);
-        if let Some(reader) = self.spawn_abortable_task(async move {
-            let reader = BufReader::new(child_stdout);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let notify = {
-                    let mut s = state_for_stdout.lock().unwrap();
-                    s.stdout_buf.push(line);
-                    Arc::clone(&s.stdout_notify)
-                };
-                notify.notify_one();
-            }
-        }) {
-            reader_aborts.lock().unwrap().push(reader.abort_handle());
-            reader_joins.lock().unwrap().push(reader);
+        // Spawn stdout reader task
+        if let Some(reader) = self.spawn_task(read_output(
+            child_stdout,
+            Arc::clone(&state),
+            stop_rx.clone(),
+            false,
+        )) {
+            reader_joins.push(reader);
         }
 
-        // Spawn stderr reader task (ordinary abortable task)
-        let state_for_stderr = Arc::clone(&state);
-        if let Some(reader) = self.spawn_abortable_task(async move {
-            let reader = BufReader::new(child_stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                state_for_stderr.lock().unwrap().stderr_buf.push(line);
-            }
-        }) {
-            reader_aborts.lock().unwrap().push(reader.abort_handle());
-            reader_joins.lock().unwrap().push(reader);
+        // Spawn stderr reader task
+        if let Some(reader) =
+            self.spawn_task(read_output(child_stderr, Arc::clone(&state), stop_rx, true))
+        {
+            reader_joins.push(reader);
         }
 
         // Spawn watcher task — handles: natural exit, cancel, and timeout
         let state_for_wait = Arc::clone(&state);
         let timeout_dur = timeout;
         let handle_for_trace = handle_id.clone();
-        let reader_aborts_for_wait = Arc::clone(&reader_aborts);
-        let reader_joins_for_wait = Arc::clone(&reader_joins);
         if let Some(watcher) = self.spawn_task(async move {
             let start = std::time::Instant::now();
 
@@ -258,60 +294,26 @@ impl CommandManager {
                 }
             };
 
-            let success = tokio::select! {
-                exit = child.wait() => {
-                    let mut s = state_for_wait.lock().unwrap();
-                    if s.status == ProcessStatus::Running {
-                        match exit {
-                            Ok(status) => {
-                                let ok = status.success();
-                                s.status = ProcessStatus::Completed {
-                                    exit_code: status.code().unwrap_or(-1),
-                                    success: ok,
-                                };
-                                ok
-                            }
-                            Err(_) => {
-                                s.status = ProcessStatus::Completed {
-                                    exit_code: -1,
-                                    success: false,
-                                };
-                                false
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                }
-                _ = kill_rx => {
-                    // Cancel requested
-                    {
-                        let mut s = state_for_wait.lock().unwrap();
-                        if s.status != ProcessStatus::Running {
-                            return;
-                        }
-                        s.status = ProcessStatus::Cancelled;
-                    }
-                    let _ = child.kill().await;
-                    drain_readers(&reader_joins_for_wait).await;
-                    abort_readers(&reader_aborts_for_wait);
-                    false
-                }
-                _ = timeout_fut => {
-                    // Timeout expired
-                    {
-                        let mut s = state_for_wait.lock().unwrap();
-                        if s.status != ProcessStatus::Running {
-                            return;
-                        }
-                        s.status = ProcessStatus::TimedOut;
-                    }
-                    let _ = child.kill().await;
-                    drain_readers(&reader_joins_for_wait).await;
-                    abort_readers(&reader_aborts_for_wait);
-                    false
-                }
+            let outcome = tokio::select! {
+                exit = child.wait() => match exit {
+                    Ok(status) => ProcessStatus::Completed {
+                        exit_code: status.code().unwrap_or(-1),
+                        success: status.success(),
+                    },
+                    Err(_) => ProcessStatus::Completed {
+                        exit_code: -1,
+                        success: false,
+                    },
+                },
+                _ = kill_rx => ProcessStatus::Cancelled,
+                _ = timeout_fut => ProcessStatus::TimedOut,
             };
+            let success = matches!(&outcome, ProcessStatus::Completed { success: true, .. });
+            if matches!(&outcome, ProcessStatus::Cancelled | ProcessStatus::TimedOut) {
+                let _ = child.kill().await;
+            }
+            drain_readers(&mut reader_joins, &stop_tx).await;
+            state_for_wait.lock().unwrap().status = outcome;
 
             // Trace completion (Principle VIII — Accountability)
             if let Some(ref t) = tracer {
@@ -754,6 +756,19 @@ mod tests {
         );
     }
 
+    /// Wait until the process has exited and been reaped (bounded).
+    #[cfg(unix)]
+    fn wait_process_gone(pid: i32) {
+        let deadline = Instant::now() + TEST_WAIT_LIMIT;
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "child process {pid} never exited"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[cfg(unix)]
     struct KillPid(i32);
 
@@ -940,11 +955,9 @@ mod tests {
         drop(mgr);
     }
 
-    /// How long after the status turns `Cancelled`/`TimedOut` the test releases
-    /// the grandchild's newline. The status is set before the kill and the
-    /// pre-fix watcher aborts the readers microseconds later, so this delay
-    /// decides which code path delivers `ready`; with the drain it leaves 180 ms
-    /// of `READER_DRAIN_TIMEOUT` unused.
+    /// How long after the child is gone the test releases the grandchild's
+    /// newline. This leaves most of `READER_DRAIN_TIMEOUT` unused for the
+    /// reader to deliver `ready` before the drain bound.
     #[cfg(unix)]
     const LATE_NEWLINE_DELAY: Duration = Duration::from_millis(20);
 
@@ -969,15 +982,17 @@ mod tests {
     fn spawn_partial_line(
         mgr: &mut CommandManager,
         go: &std::path::Path,
+        pid_file: &std::path::Path,
         timeout: Option<Duration>,
     ) -> (HandleId, Arc<Mutex<ProcessState>>) {
         let mut command = tokio::process::Command::new("sh");
         command.kill_on_drop(true);
         command
             .arg("-c")
-            .arg(r#"{ read _ < "$1"; echo; } & printf 'first\nready' | cat; exec sleep 600"#)
+            .arg(r#"{ read _ < "$1"; echo; } & echo "$$ $!" > "$2"; printf 'first\nready' | cat; exec sleep 600"#)
             .arg("sh")
-            .arg(go);
+            .arg(go)
+            .arg(pid_file);
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
         let handle = mgr
@@ -985,6 +1000,17 @@ mod tests {
             .unwrap();
         let state = Arc::clone(&mgr.processes[&handle]);
         (handle, state)
+    }
+
+    /// Read the direct child and grandchild pids written by a fixture.
+    #[cfg(unix)]
+    fn read_pids(path: &std::path::Path) -> (i32, i32) {
+        let text = std::fs::read_to_string(path).expect("read pid file");
+        let mut pids = text.split_whitespace().map(|s| s.parse::<i32>().unwrap());
+        (
+            pids.next().expect("direct child pid"),
+            pids.next().expect("grandchild pid"),
+        )
     }
 
     /// `first` in the buffer is the rendezvous: it proves the process wrote its
@@ -998,28 +1024,38 @@ mod tests {
         }
     }
 
-    /// Poll the process state until the watcher marks it `status`, wait
-    /// `LATE_NEWLINE_DELAY`, then release the grandchild's newline. Keying on
-    /// the status makes the ordering explicit: the newline lands a fixed delay
-    /// after the kill took effect, not after a time measured from process start.
+    /// Wait until the direct child is gone, wait `LATE_NEWLINE_DELAY`, then
+    /// release the grandchild's newline. The terminal status now comes after
+    /// the drain, so the child's exit is the trigger that the newline arrives
+    /// while the reader is still draining.
     #[cfg(unix)]
-    fn release_newline_when(
-        state: Arc<Mutex<ProcessState>>,
-        status: ProcessStatus,
+    fn release_newline_when_child_gone(
+        pid: i32,
         go: std::path::PathBuf,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            let deadline = Instant::now() + TEST_WAIT_LIMIT;
-            while state.lock().unwrap().status != status {
-                assert!(
-                    Instant::now() < deadline,
-                    "process status never reached {status:?}"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            wait_process_gone(pid);
             std::thread::sleep(LATE_NEWLINE_DELAY);
             write_fifo_line(&go);
         })
+    }
+
+    /// Poll a process state until it leaves `Running`. Bounded so a hang fails
+    /// the test instead of hanging it.
+    #[cfg(unix)]
+    async fn poll_terminal(state: &Arc<Mutex<ProcessState>>) -> ProcessStatus {
+        let deadline = Instant::now() + TEST_WAIT_LIMIT;
+        loop {
+            let status = state.lock().unwrap().status.clone();
+            if status != ProcessStatus::Running {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "process status never left Running"
+            );
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Open the FIFO write end without blocking (`O_NONBLOCK`, retried while no
@@ -1077,13 +1113,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let go = tmp.path().join("go.fifo");
         mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
         let mut mgr = CommandManager::new();
-        let (handle, state) = spawn_partial_line(&mut mgr, &go, None);
+        let (handle, state) = spawn_partial_line(&mut mgr, &go, &pid_file, None);
 
         assert_eq!(first_stdout_line_bounded(&state).await, "first");
         assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
 
-        let release = release_newline_when(Arc::clone(&state), ProcessStatus::Cancelled, go);
+        let (direct_pid, _) = read_pids(&pid_file);
+        let release = release_newline_when_child_gone(direct_pid, go);
         mgr.cancel(&handle).unwrap();
         let watchers = mgr.take_watchers();
         for watcher in watchers {
@@ -1111,13 +1149,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let go = tmp.path().join("go.fifo");
         mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
         let mut mgr = CommandManager::new();
-        let (handle, state) = spawn_partial_line(&mut mgr, &go, Some(Duration::from_millis(300)));
+        let (handle, state) =
+            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_millis(300)));
 
         assert_eq!(first_stdout_line_bounded(&state).await, "first");
         assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
 
-        let release = release_newline_when(Arc::clone(&state), ProcessStatus::TimedOut, go);
+        let (direct_pid, _) = read_pids(&pid_file);
+        let release = release_newline_when_child_gone(direct_pid, go);
         let watchers = mgr.take_watchers();
         for watcher in watchers {
             watcher.await.expect("watcher should finish cleanly");
@@ -1129,6 +1170,175 @@ mod tests {
         assert!(
             stdout.contains("first") && stdout.contains("ready"),
             "timed out command lost output written before the kill: {stdout:?}"
+        );
+        drop(mgr);
+    }
+
+    /// Status polled until terminal, then one `output()` call, must contain the
+    /// whole tail for a natural exit. The grandchild withholds `tail` until the
+    /// direct child is gone, so the base watcher publishes `completed` before
+    /// the reader can deliver it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_poll_then_output_has_exit_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let go = tmp.path().join("go.fifo");
+        mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(r#"{ read _ < "$1"; printf 'tail\n'; } & echo "$$ $!" > "$2"; echo early; exit 0"#)
+            .arg("sh")
+            .arg(&go)
+            .arg(&pid_file);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        let mut mgr = CommandManager::new();
+        let handle = mgr
+            .spawn_background(command, "early; tail".to_string(), None, None)
+            .unwrap();
+        let state = Arc::clone(&mgr.processes[&handle]);
+        assert_eq!(first_stdout_line_bounded(&state).await, "early");
+
+        let (direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+        let release = release_newline_when_child_gone(direct_pid, go);
+
+        let status = poll_terminal(&state).await;
+        let output = output_stdout(&mgr, &handle);
+        release.join().expect("release thread");
+
+        assert_eq!(
+            status,
+            ProcessStatus::Completed {
+                exit_code: 0,
+                success: true
+            }
+        );
+        assert!(
+            output.lines().any(|line| line == "early") && output.lines().any(|line| line == "tail"),
+            "terminal exit status lost the tail: {output:?}"
+        );
+        drop(mgr);
+    }
+
+    /// Status polled until terminal, then one `output()` call, must contain the
+    /// whole tail for a cancel. The newline arrives only after the child is
+    /// gone, so the base watcher publishes `cancelled` before the reader can
+    /// deliver `ready`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_poll_then_output_has_cancel_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let go = tmp.path().join("go.fifo");
+        mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
+        let mut mgr = CommandManager::new();
+        let (handle, state) = spawn_partial_line(&mut mgr, &go, &pid_file, None);
+        assert_eq!(first_stdout_line_bounded(&state).await, "first");
+
+        let (direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+        let release = release_newline_when_child_gone(direct_pid, go);
+        mgr.cancel(&handle).unwrap();
+
+        let status = poll_terminal(&state).await;
+        let output = output_stdout(&mgr, &handle);
+        release.join().expect("release thread");
+
+        assert_eq!(status, ProcessStatus::Cancelled);
+        assert!(
+            output.lines().any(|line| line == "first")
+                && output.lines().any(|line| line == "ready"),
+            "terminal cancel status lost the tail: {output:?}"
+        );
+        drop(mgr);
+    }
+
+    /// The timeout outcome owes the same terminal-status ordering: poll until
+    /// terminal, then one `output()` call must contain `ready`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_poll_then_output_has_timeout_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let go = tmp.path().join("go.fifo");
+        mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
+        let mut mgr = CommandManager::new();
+        let (handle, state) =
+            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_millis(300)));
+        assert_eq!(first_stdout_line_bounded(&state).await, "first");
+
+        let (direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+        let release = release_newline_when_child_gone(direct_pid, go);
+
+        let status = poll_terminal(&state).await;
+        let output = output_stdout(&mgr, &handle);
+        release.join().expect("release thread");
+
+        assert_eq!(status, ProcessStatus::TimedOut);
+        assert!(
+            output.lines().any(|line| line == "first")
+                && output.lines().any(|line| line == "ready"),
+            "terminal timeout status lost the tail: {output:?}"
+        );
+        drop(mgr);
+    }
+
+    /// A cancel that arrives while a naturally finished command is still
+    /// draining its readers must not change the outcome chosen by the watcher.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_during_drain_keeps_completed_outcome() {
+        let tmp = tempfile::tempdir().unwrap();
+        let go = tmp.path().join("go.fifo");
+        mkfifo(&go);
+        let pid_file = tmp.path().join("pids");
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(r#"{ read _ < "$1"; printf 'tail\n'; } & echo "$$ $!" > "$2"; echo early; exit 0"#)
+            .arg("sh")
+            .arg(&go)
+            .arg(&pid_file);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        let mut mgr = CommandManager::new();
+        let handle = mgr
+            .spawn_background(command, "early; tail".to_string(), None, None)
+            .unwrap();
+        let state = Arc::clone(&mgr.processes[&handle]);
+        assert_eq!(first_stdout_line_bounded(&state).await, "early");
+
+        let (direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
+        wait_process_gone(direct_pid);
+        assert_eq!(
+            state.lock().unwrap().status,
+            ProcessStatus::Running,
+            "the drain window closed before cancel"
+        );
+
+        mgr.cancel(&handle).unwrap();
+        write_fifo_line(&go);
+        let status = poll_terminal(&state).await;
+        let output = output_stdout(&mgr, &handle);
+        assert_eq!(
+            status,
+            ProcessStatus::Completed {
+                exit_code: 0,
+                success: true
+            }
+        );
+        assert!(
+            output.lines().any(|line| line == "early") && output.lines().any(|line| line == "tail"),
+            "cancel during drain lost the finished command's tail: {output:?}"
         );
         drop(mgr);
     }
@@ -1376,18 +1586,20 @@ mod tests {
             .parse::<i32>()
             .unwrap();
         let _leftover = KillPid(leftover_pid);
-        let reader_handles: Vec<AbortHandle> = mgr.reader_aborts[&handle].lock().unwrap().clone();
-        assert_eq!(reader_handles.len(), 2);
         let watchers = mgr.take_watchers();
         assert_eq!(watchers.len(), 1);
         drop(mgr);
 
         for watcher in watchers {
-            watcher.await.expect("watcher should finish cleanly");
+            tokio::time::timeout(TEST_WAIT_LIMIT, watcher)
+                .await
+                .expect("watcher did not finish")
+                .expect("watcher should finish cleanly");
         }
-        assert!(
-            yield_until(|| reader_handles.iter().all(|handle| handle.is_finished())).await,
-            "reader tasks did not end after manager drop"
+        assert_eq!(
+            state.lock().unwrap().status,
+            ProcessStatus::Cancelled,
+            "watcher did not finish the process after manager drop"
         );
         assert_process_gone(direct_pid);
     }
