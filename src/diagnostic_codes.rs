@@ -1815,7 +1815,7 @@ task show
     CodeInfo {
         code: "E169",
         title: "handler parameter does not match its event",
-        explain: r#"A handler for a declared event may take only parameters that name fields of that event, each with the field's type. A subset, in any order, is allowed, and so are no parameters and a return type. Handlers whose event name is not a declared `event` (`start`, timer `.expired`, pool and dispatch events) are not checked. Reserved warden events stay `E167`.
+        explain: r#"A handler for a declared event may take only parameters that name fields of that event, each with the field's type; repeated parameters are reported. A subset, in any order, is allowed, and so are no parameters and a return type. The `event` declaration is the contract: fields that only happen to arrive (webhook body, undeclared `emit` label, extra inbound `correlate` fields, `forge send`) must be declared before a handler can take them, while runtime-added `prompt: Text` for a spawn schedule, `request_id: Text`/`approved: Bool`/`comment: Text` for a declared `ApprovalResponse`, and `argN`/`arg_N` are allowed. A pool or dispatch handler is checked when its name is a declared event; handlers whose event name is not declared (`start`, timer `.expired`, undeclared pool and dispatch names) are not checked. Reserved warden events stay `E167`.
 
 Wrong:
 event Ping

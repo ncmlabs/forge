@@ -2098,7 +2098,7 @@ Use `schedule` when the cadence is **orthogonal to any session**: "every morning
 
 ### Handlers
 
-Handlers are the core of agent behavior. Each handler responds to a named event and may declare parameters and a return type. A handler for a declared event may take only that event's fields as parameters, with matching types and in any order (`E169`); `on start`, timer, pool and dispatch handlers whose event is not declared are not checked.
+Handlers are the core of agent behavior. Each handler responds to a named event and may declare parameters and a return type. A handler for a declared event may take only that event's fields as parameters in any order with matching types (`E169`); a pool or dispatch handler is checked when its name is a declared event, and handlers whose event name is not declared (`start`, timer `.expired`, undeclared pool and dispatch names) are not checked. The `event` declaration is the contract: fields that only happen to arrive (webhook body, an undeclared `emit` label, extra inbound `correlate` fields, a `forge send` argument) must be declared before a handler can take them as parameters, while runtime-added `prompt: Text` for a spawn schedule, `request_id: Text`/`approved: Bool`/`comment: Text` for a declared `ApprovalResponse`, and `argN`/`arg_N` are allowed without a declaration.
 
 ```forge
 on <event>(<param>: <Type>, <param>: <Type>): <ReturnType>
@@ -3147,7 +3147,7 @@ Renaming `Buy` to `BUY` here is an `E162` (``pattern `BUY` never matches `"Buy"`
 | `E165` | `emit` in `fn main`: there is no event bus there. Emit from an agent's `on` handler or from an endpoint. A `task` or `flow` is never flagged — a task called from an agent handler emits correctly at runtime |
 | `E166` | A reserved warden event name, `WardenRestarted` or `WardenEscalated`, declared or emitted by the program. The runtime publishes them; subscribe to them and handle them with `on` |
 | `E167` | A handler for a reserved warden event uses an unknown field, the wrong field type or a repeated field. Fields must be a subset of the event schema with exact types and no duplicates |
-| `E169` | A handler for a declared `event` has a parameter that the event does not declare, or that has another type. One error per parameter, on the parameter's span; the help lists the event's fields. A subset in any order stays valid, and handlers whose event name is not declared (`start`, timer `.expired`, pool and dispatch handlers) are not checked. Reserved warden events stay `E167` only |
+| `E169` | A handler for a declared `event` has a parameter that the event does not declare, or that has another type; repeated parameters are also reported. One error per parameter, on the parameter's span; the help lists the event's fields and says to declare the field in `event X` or remove the parameter. A subset in any order stays valid. The `event` declaration is the contract: fields that only arrive (webhook body, an undeclared `emit` label, extra inbound `correlate` fields, `forge send`) stay errors unless declared, while runtime-added `prompt: Text` for a spawn schedule, `request_id: Text`/`approved: Bool`/`comment: Text` for a declared `ApprovalResponse`, and `argN`/`arg_N` are allowed. A pool or dispatch handler is checked when its name is a declared event; handlers whose event name is not declared (`start`, timer `.expired`, undeclared pool and dispatch names) are not checked. Reserved warden events stay `E167` only |
 
 ```forge
 event Kickoff

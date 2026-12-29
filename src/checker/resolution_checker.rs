@@ -100,7 +100,14 @@ struct Index {
 
 impl Index {
     fn build(program: &Program) -> Self {
+        let spawn_schedules = spawn_schedule_names(program);
         let mut event_fields: HashMap<String, HashSet<String>> = HashMap::new();
+        for name in &spawn_schedules {
+            let fields = event_fields.entry((*name).to_string()).or_default();
+            for (field, _) in runtime_event_fields(name, &spawn_schedules) {
+                fields.insert(field.to_string());
+            }
+        }
         let mut webhook_emits: HashSet<String> = HashSet::new();
         let mut index = Self {
             callable: HashSet::new(),
@@ -140,19 +147,6 @@ impl Index {
                     index.types.insert(d.name.node.clone());
                 }
                 TopLevel::Agent(d) => {
-                    for schedule in &d.schedules {
-                        if schedule
-                            .node
-                            .mode
-                            .as_ref()
-                            .is_none_or(|m| m.node == ScheduleMode::Spawn)
-                        {
-                            event_fields
-                                .entry(schedule.node.name.node.clone())
-                                .or_default()
-                                .insert("prompt".to_string());
-                        }
-                    }
                     for webhook in &d.webhooks {
                         if let Some(emit) = &webhook.node.emit {
                             webhook_emits.insert(emit.node.clone());
@@ -164,10 +158,8 @@ impl Index {
                     for field in &d.fields {
                         fields.insert(field.node.name.clone());
                     }
-                    if d.name.node == "ApprovalResponse" {
-                        for field in ["request_id", "approved", "comment"] {
-                            fields.insert(field.to_string());
-                        }
+                    for (field, _) in runtime_event_fields(&d.name.node, &spawn_schedules) {
+                        fields.insert(field.to_string());
                     }
                 }
                 TopLevel::States(d) => {
@@ -670,8 +662,8 @@ impl Index {
         if !ctx.check_names
             || ctx.names.contains(name)
             || name.starts_with(|c: char| c.is_uppercase())
-            || (ctx.event_args && is_event_arg(name))
-            || (ctx.pool_args && is_pool_arg(name))
+            || (ctx.event_args && is_event_arg_name(name))
+            || (ctx.pool_args && is_pool_arg_name(name))
         {
             return;
         }
@@ -890,16 +882,6 @@ fn param_names(params: &[Spanned<Param>]) -> HashSet<String> {
 
 fn is_runtime_namespace(name: &str) -> bool {
     runtime_namespaces().contains(name)
-}
-
-fn is_event_arg(name: &str) -> bool {
-    name.strip_prefix("arg")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn is_pool_arg(name: &str) -> bool {
-    name.strip_prefix("arg_")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn collect_pattern_bindings(pattern: &Spanned<Pattern>, names: &mut HashSet<String>) {

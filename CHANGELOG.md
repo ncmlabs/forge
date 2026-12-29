@@ -281,10 +281,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Handler parameters are now checked against the fields of their declared
   event (`E169`): `forge check` reports one error per parameter that the event
-  does not declare or that has another type, on the parameter's span, naming
-  the event and the parameter, with the event's fields in the help. A subset in
-  any order stays valid; `start`, timer `.expired`, pool and dispatch handlers
-  whose event name is not declared are not checked. Works across files with a
+  does not declare or that has another type, plus repeated parameters, on the
+  parameter's span, naming the event and the parameter; the help lists the
+  event's fields and says to declare the field in `event X` or remove the
+  parameter. A subset in any order stays valid. The `event` declaration is the
+  contract: fields that only arrive from a webhook body, an undeclared `emit`
+  label, extra inbound `correlate` fields or `forge send` must be declared,
+  while runtime-added `prompt: Text` for a spawn schedule,
+  `request_id: Text`/`approved: Bool`/`comment: Text` for a declared
+  `ApprovalResponse`, and `argN`/`arg_N` are allowed without a declaration. A
+  pool or dispatch handler is checked when its name is a declared event;
+  handlers whose event name is not declared (`start`, timer `.expired`,
+  undeclared pool and dispatch names) are not checked. Works across files with a
   manifest, and reserved warden events stay `E167` only. Programs that passed
   the check before may now be refused (#787).
 - `correlate ... emit: E` is now checked by `forge check`: an undeclared `E`
