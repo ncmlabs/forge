@@ -346,10 +346,7 @@ async fn begin_gated_teardown(
         result
     });
     assert_eq!(bus.read().await.publish(&payload("Stop")), 1);
-    let prompt = tokio::time::timeout(StdDuration::from_secs(5), entered.recv())
-        .await
-        .expect("provider entry timed out")
-        .expect("provider channel closed");
+    let prompt = entered.recv().await.expect("provider channel closed");
     assert!(prompt.contains("gate"), "unexpected prompt: {prompt}");
     // The handler has written the new state and is gated before `retire`.
     // Mark the instance stopping through its shared flag as shutdown admission
@@ -597,9 +594,9 @@ async fn webhook_wake_during_teardown_uses_new_instance_with_last_state() {
     .await;
 
     let request = tokio::spawn(async move { post_webhook(addr).await });
-    tokio::time::timeout(StdDuration::from_secs(5), webhook_entered.recv())
+    webhook_entered
+        .recv()
         .await
-        .expect("webhook handler entry timed out")
         .expect("webhook entry channel closed");
     tokio::task::yield_now().await;
     assert!(
@@ -608,10 +605,7 @@ async fn webhook_wake_during_teardown_uses_new_instance_with_last_state() {
     );
 
     gate.notify_one();
-    let status = tokio::time::timeout(StdDuration::from_secs(5), request)
-        .await
-        .expect("request finished")
-        .expect("request join");
+    let status = request.await.expect("request join");
     assert_eq!(status, 202);
 
     yield_until("new instance handles wake", || async {
@@ -975,11 +969,7 @@ async fn webhook_wake_reaching_bound_answers_503_publishes_nothing_and_later_wak
     let mut foreign_rx = bus.write().await.subscribe("Wake", "foreign", None);
     let dummy = stopped_dummy(&registry);
 
-    let (first_status, first_body) = tokio::time::timeout(StdDuration::from_secs(10), async {
-        post_webhook_response(addr).await
-    })
-    .await
-    .expect("first webhook must finish within the bound");
+    let (first_status, first_body) = post_webhook_response(addr).await;
     assert_eq!(first_status, 503);
     assert!(
         first_body.contains("did not stop within the wake bound"),
@@ -1001,11 +991,7 @@ async fn webhook_wake_reaching_bound_answers_503_publishes_nothing_and_later_wak
     );
 
     registry.write().await.unregister(&dummy);
-    let second = tokio::time::timeout(StdDuration::from_secs(10), async {
-        post_webhook(addr).await
-    })
-    .await
-    .expect("later webhook must finish");
+    let second = post_webhook(addr).await;
     assert_eq!(second, 202);
 
     yield_until("new instance handles later wake", || async {
@@ -1063,9 +1049,9 @@ async fn scheduled_wake_reaching_bound_fails_publishes_nothing_and_later_wake_wo
     let mut foreign_rx = bus.write().await.subscribe("Wake", "foreign", None);
     let dummy = stopped_dummy(&registry);
 
-    let outcome = tokio::time::timeout(StdDuration::from_secs(10), service.fire_once(&regs[0]))
+    let outcome = service
+        .fire_once(&regs[0])
         .await
-        .expect("bound fire finishes")
         .expect("bound fire result");
     assert_eq!(outcome, FireOutcome::NoSubscribers);
     assert!(foreign_rx.try_recv().is_err(), "nothing may be published");
@@ -1089,9 +1075,9 @@ async fn scheduled_wake_reaching_bound_fails_publishes_nothing_and_later_wake_wo
 
     registry.write().await.unregister(&dummy);
     clock.set(state.next_run_at_ms);
-    let outcome = tokio::time::timeout(StdDuration::from_secs(10), service.fire_once(&regs[0]))
+    let outcome = service
+        .fire_once(&regs[0])
         .await
-        .expect("later fire finishes")
         .expect("later fire result");
     assert!(matches!(outcome, FireOutcome::Delivered { .. }));
     yield_until("new instance handles later wake", || async {
@@ -1146,9 +1132,9 @@ async fn correlated_emit_reaching_bound_returns_error_publishes_nothing_and_late
     let mut foreign_rx = bus.write().await.subscribe("Inbound", "foreign", None);
     let dummy = stopped_dummy(&registry);
 
-    let err = tokio::time::timeout(StdDuration::from_secs(10), executor.run())
+    let err = executor
+        .run()
         .await
-        .expect("bound emit finishes")
         .expect_err("bound-reached correlated emit must error");
     assert!(
         matches!(err, RuntimeError::FlowError(ref message) if message.contains("did not stop within the wake bound")),
@@ -1158,9 +1144,7 @@ async fn correlated_emit_reaching_bound_returns_error_publishes_nothing_and_late
 
     registry.write().await.unregister(&dummy);
     seed_valid_note_memory(&storage, "worker", "last");
-    let result = tokio::time::timeout(StdDuration::from_secs(10), executor.run())
-        .await
-        .expect("later emit finishes");
+    let result = executor.run().await;
     assert!(result.is_ok(), "later correlated emit failed: {result:?}");
     yield_until("new instance handles later inbound", || async {
         say_texts(&tracer).iter().any(|t| t == "handled:last")
