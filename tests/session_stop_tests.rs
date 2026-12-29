@@ -488,6 +488,8 @@ async fn cancel_then_success_within_grace_ends_done() {
     assert_eq!(state.error, None);
     assert_eq!(controller.cancel_count(), 1);
     assert_eq!(controller.kill_count(), 0);
+    cancel_gate.release();
+    tokio::task::yield_now().await;
 
     let events = drain_events(&mut events);
     assert_eq!(terminal_counts(&events), (1, 0, 0), "{events:?}");
@@ -609,6 +611,37 @@ async fn cancel_then_driver_failure_ends_cancelled() {
 
     let events = drain_events(&mut events);
     assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+}
+
+#[tokio::test]
+async fn driver_failure_then_cancel_stays_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let mut config = SessionConfig::new("s", "fake");
+    config.cancel_timeout_secs = 30;
+    let id = manager.spawn(config).await.unwrap();
+
+    hub.send(SessionDriverEvent::Failed {
+        error: "driver died".to_string(),
+    });
+    let state = wait_terminal(&manager, &id).await;
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some("driver died"));
+    assert!(state.output.is_none());
+
+    manager.cancel(&id).unwrap();
+    let state = manager.session_state(&id).unwrap();
+    assert_eq!(state.status, SessionStatus::Failed);
+    assert_eq!(state.error.as_deref(), Some("driver died"));
+    assert_eq!(controller.cancel_count(), 0);
+    assert_eq!(controller.kill_count(), 0);
+
+    let events = drain_events(&mut events);
+    assert_eq!(terminal_counts(&events), (0, 0, 1), "{events:?}");
 }
 
 #[tokio::test]
