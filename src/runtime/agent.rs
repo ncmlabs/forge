@@ -1384,15 +1384,17 @@ impl AgentProcess {
             filters.entry(event_name).or_default().push(None);
         }
         // A `mode: wake` webhook publishes its `emit:` event after rehydrating
-        // this agent, so it implies the subscription exactly like a wake
-        // schedule (#768).
+        // this agent, so it implies the subscription when the event has none
+        // yet; an explicit subscription keeps its filter (#768).
         for webhook in &self.decl.webhooks {
             if matches!(
                 webhook.node.mode.as_ref().map(|m| m.node),
                 Some(crate::ast::ScheduleMode::Wake)
             ) {
                 if let Some(emit) = &webhook.node.emit {
-                    filters.entry(emit.node.clone()).or_default().push(None);
+                    filters
+                        .entry(emit.node.clone())
+                        .or_insert_with(|| vec![None]);
                 }
             }
         }

@@ -472,6 +472,23 @@ async fn post_webhook(addr: std::net::SocketAddr) -> u16 {
     post_webhook_response(addr).await.0
 }
 
+async fn post_webhook_body(addr: std::net::SocketAddr, body: &[u8]) -> u16 {
+    let signature = format!("sha256={}", hmac_hex("test-secret", body));
+    let url = format!("http://{addr}/wake/worker/trigger");
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(url)
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", signature)
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("webhook request");
+    response.status().as_u16()
+}
+
 // ── 1. Wake during teardown: scheduled, webhook and correlated ──────────────
 
 #[tokio::test(flavor = "current_thread")]
@@ -1831,6 +1848,40 @@ agent worker
 "#,
     )
     .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn webhook_wake_keeps_existing_subscribe_filter() {
+    let program = parse_program(
+        r#"event Wake
+  n: Number
+
+agent worker
+  webhook trigger
+    mode: wake
+    emit: Wake
+  subscribe Wake where n > 5
+  on Wake(n: Number)
+    say "handled:{n}"
+"#,
+    );
+    let (_dir, storage) = temp_storage();
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let providers = Arc::new(ProviderRegistry::new("test"));
+    let (_lifecycle, addr, _webhook_entered, _events_rx) =
+        webhook_server(&program, providers, &tracer, &bus, &registry, &storage).await;
+
+    assert_eq!(post_webhook_body(addr, br#"{"n":1}"#).await, 202);
+    assert_eq!(post_webhook_body(addr, br#"{"n":9}"#).await, 202);
+    yield_until("handler ran for n=9", || async {
+        say_texts(&tracer).iter().any(|t| t == "handled:9")
+    })
+    .await;
+    assert_eq!(say_texts(&tracer), vec!["handled:9".to_string()]);
+    abort_detached(&registry).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
