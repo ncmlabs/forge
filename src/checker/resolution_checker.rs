@@ -592,6 +592,7 @@ impl Index {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_body(
         &self,
         stmts: &[Spanned<Stmt>],
