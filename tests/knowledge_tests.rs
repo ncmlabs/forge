@@ -633,7 +633,9 @@ agent keeper
     assert!(
         recall_err
             .to_string()
-            .contains("recall and knowledge.query require an agent with a knowledge store"),
+            .contains(
+                "recall, knowledge.query, knowledge.list and knowledge.open require an agent with a knowledge store"
+            ),
         "unexpected error: {recall_err}"
     );
 }

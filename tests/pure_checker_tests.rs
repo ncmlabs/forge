@@ -69,6 +69,32 @@ fn pure_rejects_knowledge_query() {
 }
 
 #[test]
+fn pure_rejects_knowledge_list_and_open() {
+    let cases = [
+        (
+            "pure bad\n  needs q: Text\n  gives Text\n  do\n    result = knowledge.list(query: q, limit: 5)\n    give result\n",
+            "knowledge.list",
+        ),
+        (
+            "pure bad\n  needs q: Text\n  gives Text\n  do\n    result = knowledge.open(id: q, max_tokens: 10)\n    give result\n",
+            "knowledge.open",
+        ),
+    ];
+    for (source, capability) in cases {
+        let program = parse(source).unwrap();
+        let errors = check(&program);
+        assert_eq!(errors.len(), 1, "{capability}: {errors:?}");
+        assert!(
+            matches!(&errors[0], CheckError::PureCallsImpureCapability { name, capability: c, .. } if name == "bad" && c == capability),
+            "{capability}: {errors:?}"
+        );
+        let diag = errors[0].to_diagnostic("<test>");
+        assert_eq!(diag.code, "E034");
+        assert!(diag.message.contains(capability));
+    }
+}
+
+#[test]
 fn pure_rejects_try_or() {
     let source = "pure bad\n  needs x: Text\n  gives Text\n  do\n    result = try x or \"fallback\"\n    give result\n";
     let program = parse(source).unwrap();

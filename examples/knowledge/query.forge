@@ -1,5 +1,6 @@
-# Caller-chosen knowledge retrieval (#604): `knowledge.query` shares the
-# retrieval path with `recall`; plain `recall` keeps the 2000-token default.
+# Knowledge retrieval and references (#604): `knowledge.query` shares the
+# retrieval path with `recall`, `knowledge.list` returns references, and
+# `knowledge.open` opens one by id.
 task retrieve
   needs question: Text, max_tokens: Number
   gives Text
@@ -16,6 +17,14 @@ agent librarian
     bounded = knowledge.query(query: "oracle primitives", max_tokens: 512)
     when bounded.sure -> say bounded
     else -> say retrieve("oracle primitives", 512)
+    refs = knowledge.list(query: "oracle primitives", limit: 5)
+    say "references: {refs.length}"
+    for ref in refs
+      entry = knowledge.open(id: ref.id, max_tokens: 512)
+      when entry.sure -> say entry
+      else -> say "unreadable {ref.id}"
+    missing = try knowledge.open(id: "missing", max_tokens: 10) or "not found"
+    say "missing: {missing}"
     retire
 
 fn main

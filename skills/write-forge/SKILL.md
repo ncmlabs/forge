@@ -147,12 +147,12 @@ total_tokens_in, total_tokens_out, estimated_cost_usd}`; `explain` → `{code, t
    body sits at i1 with no `needs`/`gives`/`do`. Keep it thin — put branching in a `task` or `pure`.
 3. **Indentation is exact: 2 spaces per level** (i1–i4, nesting stops at i4), never a tab, and a
    blank line inside a body ends the block — the next indented line then fails to parse.
-4. **`pure` cannot call LLMs or effects.** No `reason`, `classify`, `search`, `recall`, `knowledge.query`,
+4. **`pure` cannot call LLMs or effects.** No `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`,
    `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`; no call to a `task`,
    `flow` or `pool`; and no built-in capability except `text.to_number`, `text.replace`, `toml.parse`
    and `json.parse`. Move the line into a `task`; `pure` is deterministic and always confidence `1.0`.
 5. **`uncertain<T>` is handled by binding, then dispatching.** `reason`, `classify`, `search`,
-   `recall`, `knowledge.query`, `exec`, `command`, `session`, `file.read`, `toml.parse`, `json.parse` and every
+   `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `exec`, `command`, `session`, `file.read`, `toml.parse`, `json.parse` and every
    `skill.*` call return an uncertain value, and taint survives assignment and field access.
    `give recall "{q}"` fails with **E021** (oracle result given without confidence dispatch);
    `prior = recall "{q}"` then `give prior` fails with **E020** (`prior` may be uncertain and must

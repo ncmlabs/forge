@@ -229,3 +229,23 @@ agent room
     assert!(warns[0].message.contains("knowledge.query"));
     assert!(warns[0].message.contains("knowledge"));
 }
+
+#[test]
+fn knowledge_list_and_open_in_requires_are_warnings() {
+    for (call, name) in [
+        ("knowledge.list(query: \"\", limit: 5)", "knowledge.list"),
+        (
+            "knowledge.open(id: \"x\", max_tokens: 10)",
+            "knowledge.open",
+        ),
+    ] {
+        let source = format!(
+            "agent room\n  on move(player: Text, cell: Number)\n    requires {call} == \"\"\n    say \"ok\"\n"
+        );
+        let diags = check(&source);
+        let warns = warnings(&diags);
+        assert_eq!(warns.len(), 1, "{name}: {diags:?}");
+        assert!(warns[0].message.contains(name), "{name}: {diags:?}");
+        assert!(warns[0].message.contains("knowledge"));
+    }
+}
