@@ -23,8 +23,9 @@ use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{AgentIdentity, LLMResponseInfo, Tracer};
 
-/// Default token estimate for `recall "query"`; `knowledge.query` takes the
-/// caller's `max_tokens` instead. Both share `KnowledgeStore::recall`.
+/// Default token estimate for `recall "query"`; `knowledge.query` and
+/// `knowledge.open` take the caller's `max_tokens` instead. All share
+/// `KnowledgeStore` retrieval.
 const DEFAULT_RECALL_TOKEN_BUDGET: usize = 2000;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -213,6 +214,9 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The refusal returned by a closed flow-wave publish gate (#741, #777).
+const PUBLISH_REFUSED: &str = "publish refused: the flow stage has ended";
+
 /// Closes a flow wave's publishing (#741): the gates live in the stage task's
 /// `ACTIVE_PUBLISH_GATES` scope. The lock orders a publish that has begun with
 /// the close, so a close waits for it and nothing publishes after.
@@ -230,9 +234,7 @@ impl PublishGate {
     fn lock_open(&self) -> Result<std::sync::MutexGuard<'_, bool>, RuntimeError> {
         let guard = self.closed.lock().unwrap_or_else(|e| e.into_inner());
         if *guard {
-            return Err(RuntimeError::FlowError(
-                "publish refused: the flow stage has ended".to_string(),
-            ));
+            return Err(RuntimeError::FlowError(PUBLISH_REFUSED.to_string()));
         }
         Ok(guard)
     }
@@ -694,67 +696,50 @@ impl TaskExecutor {
         })
     }
 
-    /// `knowledge.query(query:, max_tokens:)` — validate named arguments,
-    /// evaluate both, and retrieve through the same path as `recall`. Kept
-    /// out of line and heap-pinned from `eval_expr` for the same Windows
+    /// `knowledge.query`, `knowledge.list`, `knowledge.open` — validate named
+    /// arguments, evaluate them in source order, and run the store operation.
+    /// Kept out of line and heap-pinned from `eval_expr` for the same Windows
     /// stack-size reason as `dispatch_structured_intrinsic`.
     #[inline(never)]
-    async fn dispatch_knowledge_query(
+    async fn dispatch_knowledge_call(
         &self,
+        spec: &'static KnowledgeCallSpec,
         args: &[Spanned<CallArg>],
         call_span: Span,
         env: &mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
-        parse_knowledge_query_args(args, call_span).map_err(|errors| {
+        parse_knowledge_call_args(spec, args, call_span).map_err(|errors| {
             RuntimeError::FlowError(
                 errors
                     .into_iter()
                     .next()
                     .map(|e| e.message)
-                    .unwrap_or_else(|| "knowledge.query: invalid arguments".to_string()),
+                    .unwrap_or_else(|| format!("{}: invalid arguments", spec.name)),
             )
         })?;
 
-        // Evaluate both arguments in source order, like every other call.
-        let mut query_val = None;
-        let mut max_tokens_val = None;
+        // Evaluate arguments in source order, like every other call.
+        let mut values: HashMap<&str, ConfidentValue> = HashMap::new();
         for arg in args {
             let value = self.eval_expr(&arg.node.value, env).await?;
-            match arg.node.label.as_ref().map(|label| label.node.as_str()) {
-                Some("query") => query_val = Some(value),
-                Some("max_tokens") => max_tokens_val = Some(value),
-                _ => {}
+            if let Some(label) = &arg.node.label {
+                values.insert(label.node.as_str(), value);
             }
         }
-        let query_val = query_val.expect("validated query argument");
-        let max_tokens_val = max_tokens_val.expect("validated max_tokens argument");
 
-        let query_text = match query_val.value {
-            Value::Text(s) => s,
-            other => {
-                return Err(RuntimeError::FlowError(format!(
-                    "knowledge.query: argument `query` must be Text, got {}",
-                    executor_value_kind(&other)
-                )))
-            }
-        };
-
-        let max_tokens = match max_tokens_val.value {
-            Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => n as usize,
-            Value::Number(n) => {
-                return Err(RuntimeError::FlowError(format!(
-                    "knowledge.query: argument `max_tokens` must be a non-negative integer, got {n}"
-                )))
-            }
-            other => {
-                return Err(RuntimeError::FlowError(format!(
-                    "knowledge.query: argument `max_tokens` must be a Number, got {}",
-                    executor_value_kind(&other)
-                )))
-            }
-        };
-
-        self.knowledge_recall(&query_text, max_tokens)
+        if spec.name == "knowledge.query" {
+            let query = knowledge_text_arg(&mut values, spec, "query")?;
+            let max_tokens = knowledge_whole_number_arg(&mut values, spec, "max_tokens")?;
+            self.knowledge_recall(&query, max_tokens)
+        } else if spec.name == "knowledge.list" {
+            let query = knowledge_text_arg(&mut values, spec, "query")?;
+            let limit = knowledge_whole_number_arg(&mut values, spec, "limit")?;
+            self.knowledge_list(&query, limit)
+        } else {
+            let id = knowledge_text_arg(&mut values, spec, "id")?;
+            let max_tokens = knowledge_whole_number_arg(&mut values, spec, "max_tokens")?;
+            self.knowledge_open(&id, max_tokens)
+        }
     }
 
     /// Wire the correlation driver + lifecycle helper for inbound event
@@ -1048,6 +1033,26 @@ impl TaskExecutor {
         self.knowledge_store.clone()
     }
 
+    /// Shared store path for `recall`, `knowledge.query`, `knowledge.list` and
+    /// `knowledge.open`: agent store first, then a standalone endpoint/webhook
+    /// store. `Ok(None)` means no store is attached; an agent without a store
+    /// is an error for all knowledge operations.
+    fn resolve_knowledge_store(
+        &self,
+    ) -> Result<Option<crate::runtime::knowledge_store::SharedKnowledgeStore>, RuntimeError> {
+        if let Some(ref ctx_arc) = self.agent_context {
+            let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
+            match ks_arc {
+                Some(ks_arc) => Ok(Some(ks_arc)),
+                None => Err(RuntimeError::Unsupported(
+                    "recall, knowledge.query, knowledge.list and knowledge.open require an agent with a knowledge store".into(),
+                )),
+            }
+        } else {
+            Ok(self.knowledge_store.clone())
+        }
+    }
+
     /// Shared retrieval path for `recall` and `knowledge.query`: agent store
     /// first, then a standalone endpoint/webhook store, else empty with
     /// confidence 0 (or an error when an agent exists without a store).
@@ -1056,27 +1061,39 @@ impl TaskExecutor {
         query: &str,
         token_budget: usize,
     ) -> Result<ConfidentValue, RuntimeError> {
-        if let Some(ref ctx_arc) = self.agent_context {
-            let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
-            if let Some(ref ks_arc) = ks_arc {
-                let mut ks = ks_arc.lock().unwrap();
-                Ok(ks.recall(query, token_budget))
-            } else {
-                Err(RuntimeError::Unsupported(
-                    "recall and knowledge.query require an agent with a knowledge store".into(),
-                ))
-            }
-        } else if let Some(ref ks_arc) = self.knowledge_store {
-            // Standalone knowledge store (endpoint/webhook context)
+        if let Some(ks_arc) = self.resolve_knowledge_store()? {
             let mut ks = ks_arc.lock().unwrap();
             Ok(ks.recall(query, token_budget))
         } else {
-            // No knowledge store — return empty with low confidence
             Ok(ConfidentValue {
                 value: Value::Text(String::new()),
                 confidence: 0.0,
                 source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
             })
+        }
+    }
+
+    fn knowledge_list(&self, query: &str, limit: usize) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ks_arc) = self.resolve_knowledge_store()? {
+            let ks = ks_arc.lock().unwrap();
+            Ok(ks.list(query, limit))
+        } else {
+            Ok(ConfidentValue {
+                value: Value::List(Vec::new()),
+                confidence: 0.0,
+                source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
+            })
+        }
+    }
+
+    fn knowledge_open(&self, id: &str, max_tokens: usize) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ks_arc) = self.resolve_knowledge_store()? {
+            let mut ks = ks_arc.lock().unwrap();
+            ks.open(id, max_tokens)
+        } else {
+            Err(RuntimeError::FlowError(format!(
+                "knowledge.open: unknown id `{id}`"
+            )))
         }
     }
 
@@ -1297,6 +1314,41 @@ impl TaskExecutor {
             .await
     }
 
+    fn run_budget_latched(&self) -> bool {
+        self.cost_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.is_latched_exhausted())
+    }
+
+    async fn emit_session_progress_hook(
+        &self,
+        hook: Option<&Spanned<SessionHook>>,
+        payload: ConfidentValue,
+        env: &Env,
+    ) -> Result<(), RuntimeError> {
+        let Some(hook) = hook else {
+            return Ok(());
+        };
+        if self.run_budget_latched() {
+            return Ok(());
+        }
+        self.emit_session_hook(&hook.node, payload, env).await
+    }
+
+    async fn deliver_queued_session_progress(
+        &self,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+        hook: Option<&Spanned<SessionHook>>,
+        env: &Env,
+    ) -> Result<(), RuntimeError> {
+        while let Ok(event) = rx.try_recv() {
+            if let SessionEvent::Progress { payload, .. } = event {
+                self.emit_session_progress_hook(hook, payload, env).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn type_name_to_string(type_name: &TypeName) -> String {
         match type_name {
             TypeName::Text => "Text".to_string(),
@@ -1418,45 +1470,79 @@ impl TaskExecutor {
 
         let result = loop {
             tokio::select! {
+                biased;
                 state = &mut run_fut => {
-                    let state = match state {
-                        Ok(state) => state,
-                        Err(error) => break Err(Self::session_run_error_to_runtime(error)),
-                    };
-                    let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
-                    while let Ok(event) = rx.try_recv() {
-                        if let SessionEvent::Progress { payload, .. } = event {
-                            if let Some(ref hook) = session.on_progress {
-                                self.emit_session_hook(&hook.node, payload, env).await?;
+                    match state {
+                        Err(error) => {
+                            let session_error = Self::session_run_error_to_runtime(error);
+                            // Deliver progress that arrived before the ending;
+                            // the session's own error wins over a catchable
+                            // hook failure, but an uncatchable one wins (#775).
+                            match self
+                                .deliver_queued_session_progress(
+                                    &mut rx,
+                                    session.on_progress.as_ref(),
+                                    env,
+                                )
+                                .await
+                            {
+                                Err(hook_error)
+                                    if Self::is_uncatchable_runtime_error(&hook_error) =>
+                                {
+                                    break Err(hook_error);
+                                }
+                                _ => break Err(session_error),
                             }
                         }
+                        Ok(state) => {
+                            if let Err(error) = self
+                                .deliver_queued_session_progress(
+                                    &mut rx,
+                                    session.on_progress.as_ref(),
+                                    env,
+                                )
+                                .await
+                            {
+                                break Err(error);
+                            }
+                            let output =
+                                state.output.unwrap_or_else(ConfidentValue::default_agent_result);
+                            if let Some(ref hook) = session.on_complete {
+                                if let Err(error) =
+                                    self.emit_session_hook(&hook.node, output.clone(), env).await
+                                {
+                                    break Err(error);
+                                }
+                            }
+                            break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
+                                self.coerce_session_result_to_agent_result(output, state.cost_usd)
+                            } else {
+                                self.coerce_session_result_to_text(output)
+                            });
+                        }
                     }
-                    if let Some(ref hook) = session.on_complete {
-                        self.emit_session_hook(&hook.node, output.clone(), env).await?;
-                    }
-                    break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
-                        self.coerce_session_result_to_agent_result(output, state.cost_usd)
-                    } else {
-                        self.coerce_session_result_to_text(output)
-                    });
                 }
                 event = rx.recv() => {
                     let Some(event) = event else {
                         continue;
                     };
                     if let SessionEvent::Progress { payload, .. } = event {
-                        if let Some(ref hook) = session.on_progress {
-                            self.emit_session_hook(&hook.node, payload, env).await?;
-                        }
+                        self.emit_session_progress_hook(
+                            session.on_progress.as_ref(),
+                            payload,
+                            env,
+                        )
+                        .await?;
                     }
                 }
             }
         };
 
-        // Cleanup worktree once the session is over: completed, or
-        // `run_to_completion_owned` returned an error. A dropped future or a
-        // failing hook while the session still runs leaves it alone (issue #194),
-        // and a failed kill keeps the worktree while a session is still live (#763).
+        // Cleanup worktree once the session is over: completed, failed, or a
+        // hook failed after it ended (#775). A dropped future or a failing hook
+        // while the session still runs (`rx.recv()` arm, #753) leaves it alone
+        // (issue #194), and a failed kill keeps the worktree while a session is
+        // still live (#763).
         if let Some((branch, working_dir)) = worktree {
             if !cleanup_manager.has_non_terminal_session_using(&working_dir) {
                 let _ = crate::runtime::sandbox::remove_worktree(&branch);
@@ -1760,6 +1846,13 @@ impl TaskExecutor {
             SessionRunError::Budget(error) => Self::runtime_budget_error_from(error),
             SessionRunError::Other(error) => RuntimeError::FlowError(error),
         }
+    }
+
+    fn is_uncatchable_runtime_error(error: &RuntimeError) -> bool {
+        matches!(
+            error,
+            RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. }
+        ) || matches!(error, RuntimeError::FlowError(message) if message == PUBLISH_REFUSED)
     }
 
     /// Consume the detached registry while a `fn main` body runs (#623
@@ -3098,6 +3191,30 @@ impl TaskExecutor {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
     > {
+        let gated = ACTIVE_PUBLISH_GATES
+            .try_with(|gates| !gates.is_empty())
+            .unwrap_or(false);
+        if !gated {
+            return self.eval_expr_inner(expr, env);
+        }
+        Box::pin(async move {
+            match self.eval_expr_inner(expr, env).await {
+                Err(error) if Self::is_uncatchable_runtime_error(&error) => Err(error),
+                result => {
+                    check_publish_gates()?;
+                    result
+                }
+            }
+        })
+    }
+
+    fn eval_expr_inner<'a>(
+        &'a self,
+        expr: &'a Spanned<Expr>,
+        env: &'a mut Env,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
+    > {
         Box::pin(async move {
             match &expr.node {
                 Expr::NumberLit(n) => Ok(ConfidentValue::deterministic(Value::Number(*n))),
@@ -3263,13 +3380,14 @@ impl TaskExecutor {
                 }
 
                 Expr::MethodCall(obj_expr, method, args) => {
-                    // knowledge.query(query:, max_tokens:) — capability call
-                    // parsed as a method call on the contextual namespace.
-                    if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "knowledge" && method.node == "query" {
-                            return Box::pin(self.dispatch_knowledge_query(args, expr.span, env))
-                                .await;
-                        }
+                    // knowledge.query / knowledge.list / knowledge.open —
+                    // capability calls parsed as method calls on the
+                    // contextual namespace.
+                    if let Some((spec, call_args)) = expr.node.knowledge_call() {
+                        return Box::pin(
+                            self.dispatch_knowledge_call(spec, call_args, expr.span, env),
+                        )
+                        .await;
                     }
 
                     // env.get(name, default) — read an environment variable with fallback.
@@ -4722,14 +4840,7 @@ impl TaskExecutor {
                     Ok(val) => Ok(val),
                     Err(e) => match self.emit_overflow.get() {
                         Some(overflow) => Err(overflow.clone()),
-                        None if matches!(
-                            e,
-                            RuntimeError::BudgetExceeded { .. }
-                                | RuntimeError::InboxOverflow { .. }
-                        ) =>
-                        {
-                            Err(e)
-                        }
+                        None if Self::is_uncatchable_runtime_error(&e) => Err(e),
                         None => self.eval_expr(fallback, env).await,
                     },
                 },
@@ -5223,6 +5334,48 @@ fn executor_value_kind(value: &Value) -> &'static str {
         Value::List(_) => "List",
         Value::Record(_) => "Record",
         Value::Array(_) => "Array",
+    }
+}
+
+fn knowledge_text_arg(
+    values: &mut HashMap<&str, ConfidentValue>,
+    spec: &KnowledgeCallSpec,
+    name: &str,
+) -> Result<String, RuntimeError> {
+    match values
+        .remove(name)
+        .expect("validated argument was evaluated")
+        .value
+    {
+        Value::Text(s) => Ok(s),
+        other => Err(RuntimeError::FlowError(format!(
+            "{}: argument `{name}` must be Text, got {}",
+            spec.name,
+            executor_value_kind(&other)
+        ))),
+    }
+}
+
+fn knowledge_whole_number_arg(
+    values: &mut HashMap<&str, ConfidentValue>,
+    spec: &KnowledgeCallSpec,
+    name: &str,
+) -> Result<usize, RuntimeError> {
+    match values
+        .remove(name)
+        .expect("validated argument was evaluated")
+        .value
+    {
+        Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => Ok(n as usize),
+        Value::Number(n) => Err(RuntimeError::FlowError(format!(
+            "{}: argument `{name}` must be a non-negative integer, got {n}",
+            spec.name
+        ))),
+        other => Err(RuntimeError::FlowError(format!(
+            "{}: argument `{name}` must be a Number, got {}",
+            spec.name,
+            executor_value_kind(&other)
+        ))),
     }
 }
 

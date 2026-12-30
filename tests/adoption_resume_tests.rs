@@ -1447,10 +1447,12 @@ warden boss
     runtime.spawn_all().await.unwrap();
     let bus = runtime.event_bus().clone();
     let registry = runtime.instance_registry().clone();
-    for _ in 0..200 {
-        if !registry.read().await.find_by_name("worker").is_empty() {
-            break;
-        }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while registry.read().await.find_by_name("worker").is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker must start before the crash"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(

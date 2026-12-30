@@ -241,7 +241,7 @@ impl std::error::Error for TimerError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration as StdDuration;
+    use std::time::{Duration as StdDuration, Instant};
 
     use crate::ast::Span;
 
@@ -288,10 +288,9 @@ mod tests {
         assert_eq!(owner.running(), 1);
 
         drop(engine);
-        for _ in 0..16 {
-            if owner.running() == 0 {
-                break;
-            }
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while owner.running() != 0 {
+            assert!(Instant::now() < deadline, "timer task did not finish");
             tokio::task::yield_now().await;
         }
         assert_eq!(owner.running(), 0);
@@ -348,10 +347,9 @@ mod tests {
         assert_eq!(owner.running(), 1);
 
         drop(engine);
-        for _ in 0..16 {
-            if owner.running() == 0 {
-                break;
-            }
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while owner.running() != 0 {
+            assert!(Instant::now() < deadline, "timer task did not finish");
             tokio::task::yield_now().await;
         }
         assert_eq!(owner.running(), 0);

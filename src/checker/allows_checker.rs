@@ -566,4 +566,27 @@ agent code_inv
         assert_eq!(errs.len(), 1, "expected denied skill in query args: {ds:?}");
         assert!(errs[0].message.contains("skill.slack.send_approval"));
     }
+
+    #[test]
+    fn allows_walks_skill_calls_inside_knowledge_list_and_open_args() {
+        for call in [
+            "knowledge.list(query: \"{skill.slack.send_approval(1, 2, 3, 4)}\", limit: 5)",
+            "knowledge.open(id: \"{skill.slack.send_approval(1, 2, 3, 4)}\", max_tokens: 10)",
+        ] {
+            let src = format!(
+                "agent code_inv\n  allows skill.github.*\n  on Ping(thread_ts: Text)\n    r = {call}\n    say r\n"
+            );
+            let ds = diags(&src);
+            let errs: Vec<&Diagnostic> = ds
+                .iter()
+                .filter(|d| matches!(d.kind, DiagnosticKind::Error))
+                .collect();
+            assert_eq!(
+                errs.len(),
+                1,
+                "{call}: expected denied skill in args: {ds:?}"
+            );
+            assert!(errs[0].message.contains("skill.slack.send_approval"));
+        }
+    }
 }

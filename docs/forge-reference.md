@@ -517,9 +517,16 @@ Every multi-stage wave carries a publish gate that closes when the wave ends by
 success, error, early return or cancellation: once a flow call has returned, a
 stage of it that is still running (held in a synchronous call) starts no
 further statement and publishes nothing, and a publish that has already begun
-is delivered once (#741). The statement that was held may still finish its own
-work, for example a `say`, or a `spawn` whose alias was being evaluated. A child
-that a stage runs inline is part of the stage and stops with it.
+is delivered once (#741). A held statement ends at the held expression: when
+that expression returns after the wave has ended, the refusal replaces its
+result, so the statement does not apply it — a `say` is not printed, a `retire`
+is not carried out, `learn`, `data.store` and persistent-memory writes do not
+happen, a `spawn`, `session` or pool call creates, stores, registers or starts
+nothing, remaining `emit` arguments start no model calls, and a `try ... or`
+fallback is not evaluated after that refusal (#777). A child that a stage runs
+inline is part of the stage and stops with it. A correlated `emit` that passed
+its first gate check can still wake its target if the wave ends before the
+publish, because the wake runs before the publish (#777).
 
 ### Dependency Declaration
 
@@ -1310,15 +1317,16 @@ HTTP server stays up. Ordinary detached child errors are discarded (#615).
 - When any call uses up the budget, all running sessions of that run are
   stopped and end `cancelled` with the budget error, even if the agent reports
   success: their `session` expressions fail with the budget error, which
-  `try ... or` does not catch, with no result and no `on complete`. A session
-  whose final cost reaches the run budget, or exceeds its own budget, ends
-  `failed` (not `cancelled`) with the budget error and fails its `session`
-  expression with it, unless a `cancel` was accepted before (see §19). A
-  session's own timeout or own budget stop also fails its
-  `session` expression with that error and no `on complete`; `try ... or`
-  catches these two but not the run budget. A stop accepted while the session
-  still starts or resumes is carried to its handle, and a failed kill keeps the
-  session live for a later `cancel` (see §19).
+  `try ... or` does not catch, with no result, no `on complete` and no further
+  progress delivered to hooks. A session whose final cost reaches the run
+  budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the
+  budget error and fails its `session` expression with it, unless a `cancel`
+  was accepted before (see §19). A session's own timeout, own budget stop,
+  failed end or cancelled end also fails its `session` expression with that
+  error and no `on complete`; `try ... or` catches all of those but not the run
+  budget. A stop accepted while the session still starts or resumes is carried
+  to its handle, and a failed kill keeps the session live for a later `cancel`
+  (see §19).
 - A negative or non-finite cost counts as a used-up budget when a limit is set
   and is ignored without one.
 
@@ -2953,7 +2961,7 @@ FORGE enforces **taint tracking** on LLM oracle outputs to guarantee that uncert
 
 | Rule | Description |
 |------|-------------|
-| Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
+| Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
 | Taint blocks `give` | A tainted value **cannot** be passed directly to `give` -- this is a compile error |
 | Clearing taint | The value must be dispatched through `when` or `match` before it can be used in `give` |
 | Taint propagates through assignment | Assigning a tainted value to a new variable with a plain name (also parenthesised) keeps it tainted and puts both names in one group of names known to hold the same value; confidence dispatch on any name in the group clears the whole group |
@@ -2998,7 +3006,7 @@ A gate evaluates its condition (checking nested sinks), then removes the gated t
 
 A `for` loop evaluates its iterable once and assigns the loop variable the iterable's `pending` with `direct = None`. The loop head is the join of the state before the loop and the back-edge state. Before joining a back-edge, every `Current(site)` whose site lies inside the loop body becomes `Historical(site)` in every `pending`, and `direct` is cleared wherever it was that token; `Historical` tokens are never removed by any gate. The loop runs to a stable head, suppresses diagnostics during the fixed-point walks, and emits diagnostics only from the walk over the stable head; after the loop the state is the join of the zero-iteration state and the promoted back-edge state.
 
-A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `knowledge.query`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
+A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
 
 The roots checked are tasks (`do`, `is` and `if_fails`), pure functions, `fn main`, endpoints, flow stages, agent handlers and `if stuck` bodies. Parameters start with empty values. At the end of a flow stage, the names the stage binds at its top level (including inside `if`/`when`, but not inside `for` bodies or `match` arms) are sinks if their flat-map value has non-empty pending, because stages export those bindings. For a handler, each `requires` condition is evaluated in order for nested sinks with no gate credit, its `on fail: give <expr>` policy is a sink, and then the body is checked.
 
@@ -3015,12 +3023,12 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` of the direct foreground `command` binding (the field itself, also parenthesised) clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding, a background handle, or an alias is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` of the direct foreground `command` binding (the field itself, also parenthesised) clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding, a background handle, or an alias is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `session` prompt or argument text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 
 - Propagation is coarse: field-sensitive collection analysis, callee summaries and memory provenance are not tracked, so passing an unchecked value into a task flags the call site but the task's own body is not analysed against that caller's origin.
-- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `knowledge.query` / `session` prompts are not.
+- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `session` prompts and arguments are not.
 - `transition` statements take no value, so they are never flagged.
 - `command ... background true` handles are exempt from E150 (they are inspected through `command.status`); `when h.sure` on that status is now equivalent to a success check, because background confidence follows the process outcome (#507).
 - A name newly introduced inside a loop iteration, match arm or pipe stage is kept by the checker after that scope even though the runtime removes it; reading it there is only flagged if the runtime would already fail with an undefined variable.
@@ -3271,7 +3279,7 @@ See §17 for the full domain, gate table, sink list and limitations of the stati
 task review_patch
   gives AgentResult
   do
-    result = session "code-review" agent "claude" prompt "Review this patch for bugs" tools ["Read", "Grep"] timeout 5m budget 0.50 gives AgentResult
+    result = try session "code-review" agent "claude" prompt "Review this patch for bugs" tools ["Read", "Grep"] timeout 5m budget 0.50 gives AgentResult or AgentResult(plan: "review failed", confidence: 0.0)
     when result.sure -> give result
     when result.unsure -> give result
     else -> give AgentResult(plan: "review failed", confidence: 0.0)
@@ -3309,7 +3317,7 @@ event ReviewDone
 task run_review
   gives Text
   do
-    result = session "code-review" agent "codex" prompt "Review src/runtime for bugs" on progress -> emit ReviewUpdate(it) on complete -> emit ReviewDone(it)
+    result = try session "code-review" agent "codex" prompt "Review src/runtime for bugs" on progress -> emit ReviewUpdate(it) on complete -> emit ReviewDone(it) or "review failed"
     when result.sure -> give result
     else -> give "review failed"
 ```
@@ -3328,7 +3336,9 @@ A stop is accepted once per session and the first reason wins:
 - A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. A session whose final cost reaches the run budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the budget error; after an accepted `cancel` the cancel rule above applies instead, and the cost still counts. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
 - A cancel, timeout or budget accepted while the session is starting or resuming is carried to the handle once it arrives; the timeout and run budget are watched from the start of the attempt. The prompt is written in the background while the timeout already runs, so a large prompt to an agent that never reads stdin does not block the start.
 
-Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
+A `session` expression succeeds only if the session ends `done`. Any other ending fails the expression with the session's stored error, or `session cancelled` when it has none; `try ... or` catches that error, and there is no default result and no `on complete`. Progress events that arrived before a failed or cancelled ending are still delivered to `on progress` until the first failing hook, which ends delivery: a catchable hook error does not replace the session's error, an uncatchable one (`BudgetExceeded`, `InboxOverflow`) does, and after the run budget is used up no further progress is delivered. A `done` session without an output keeps the default result, and a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session. The run-budget error stays uncatchable (see the Run Budget section above).
+
+Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
 When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills the session processes it started, including a handle that arrives from a driver still in `start`/`resume`; the stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
 
@@ -3388,6 +3398,49 @@ task bounded_memory
     prior = knowledge.query(query: "FORGE {question}", max_tokens: 512)
     when prior.sure -> give prior
     else -> give "no matching memory"
+```
+
+`knowledge.list(query: "...", limit: 5)` returns at most `limit` matching
+references, best match first, as an uncertain list of records. Each record has
+`id`, `source` (`direct`, `interaction`, `document`, or `transfer`),
+`created_at` (RFC 3339 text), `confidence` (the entry's stored confidence), and
+`tokens` (the entry's estimated size, `ceil(UTF-8 bytes / 4)`). The text of an
+entry and the question of an interaction are never in a reference. `knowledge.list`
+uses the same scope filter and match confidence as `knowledge.query`, returns an
+empty list with confidence 0 when `limit: 0` or nothing matches, changes no
+access counter, and writes nothing to the store. Each reference record carries
+the list's match confidence and `KnowledgeRecall` source, while its
+`confidence` field is the entry's stored confidence. Stored confidence is
+normalized to a finite value in 0..1 (non-finite values become 0) when learned
+from an interaction and when `knowledge.list` or `knowledge.open` reads an
+older store.
+
+`knowledge.open(id: "...", max_tokens: 512)` returns the whole text of one
+entry in the agent's scope with its stored confidence as an uncertain value. It
+updates the entry's access metadata and saves the store like `recall`. It fails
+with an error that `try ... or` catches when the id is unknown in the agent's
+scope (including an id from another project scope), or when the whole entry is
+larger than `max_tokens` estimated tokens; the size error names both sizes.
+Both calls require their named arguments exactly once: `knowledge.list` takes
+`query: Text` and `limit: Number`, and `knowledge.open` takes `id: Text` and
+`max_tokens: Number`; number arguments must be non-negative whole numbers.
+Literal argument errors surface at `forge check` when visible there and at
+runtime otherwise, naming the argument. Both calls are oracles everywhere
+`knowledge.query` is: rejected in `pure`, requiring confidence dispatch, and
+reporting the `KnowledgeRecall` source and information-flow behavior.
+
+```forge
+task show_references
+  needs topic: Text
+  gives Text
+  do
+    refs = knowledge.list(query: "FORGE {topic}", limit: 5)
+    say "references: {refs.length}"
+    for ref in refs
+      entry = knowledge.open(id: ref.id, max_tokens: 512)
+      when entry.sure -> say entry
+      else -> say "unreadable {ref.id}"
+    give "done"
 ```
 
 A knowledge store with `project_id: "<id>"` persists and recalls under
@@ -3517,7 +3570,7 @@ Built-in capability families:
 | Text | `text.to_number`, `text.replace`, `text.short_id` | `text.to_number`, `text.replace` yes; `text.short_id` no (`E034`) |
 | Environment | `env.get` | No (`E034`) |
 | Process | `proc.exit` | No (`E034`) |
-| Knowledge | `knowledge.query(query:, max_tokens:)` | No (`E034`) |
+| Knowledge | `knowledge.query(query:, max_tokens:)`, `knowledge.list(query:, limit:)`, `knowledge.open(id:, max_tokens:)` | No (`E034`) |
 | Skills | `skill.<namespace>.<capability>(...)` | No (`E030`) |
 
 The pure allow list is an allow list: a new registered capability is refused in

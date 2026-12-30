@@ -95,17 +95,24 @@ fn check_requires_expr(
                 .with_help("use a `pure` function instead"),
             );
         }
-        Expr::MethodCall(_, _, _) if expr.node.knowledge_query_args().is_some() => {
-            diagnostics.push(
-                Diagnostic::warning(
-                    "W073",
-                    file,
-                    "requires clause uses knowledge operation `knowledge.query`",
-                    expr.span.start..expr.span.end,
-                    "knowledge retrieval is non-deterministic — preconditions should be deterministic",
-                )
-                .with_help("use a `pure` function instead"),
-            );
+        Expr::MethodCall(inner, _, args) => {
+            if let Some((spec, _)) = expr.node.knowledge_call() {
+                diagnostics.push(
+                    Diagnostic::warning(
+                        "W073",
+                        file,
+                        format!("requires clause uses knowledge operation `{}`", spec.name),
+                        expr.span.start..expr.span.end,
+                        "knowledge retrieval is non-deterministic — preconditions should be deterministic",
+                    )
+                    .with_help("use a `pure` function instead"),
+                );
+            } else {
+                check_requires_expr(inner, task_names, file, diagnostics);
+                for arg in args {
+                    check_requires_expr(&arg.node.value, task_names, file, diagnostics);
+                }
+            }
         }
         Expr::TryOr(a, b) => {
             diagnostics.push(
@@ -152,12 +159,6 @@ fn check_requires_expr(
         }
         Expr::UnaryOp(_, a) | Expr::Paren(a) | Expr::FieldAccess(a, _) | Expr::GlobAccess(a) => {
             check_requires_expr(a, task_names, file, diagnostics);
-        }
-        Expr::MethodCall(inner, _, args) => {
-            check_requires_expr(inner, task_names, file, diagnostics);
-            for arg in args {
-                check_requires_expr(&arg.node.value, task_names, file, diagnostics);
-            }
         }
         Expr::Constructor(c) => {
             for arg in &c.args {
