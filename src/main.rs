@@ -1910,6 +1910,8 @@ fn end_run_with_exit(
     out.done_with_code(&env.with_warnings(warnings), code)
 }
 
+type DispatchSlot = Arc<Mutex<Option<Result<Option<ConfidentValue>, RuntimeError>>>>;
+
 /// Race `work` against the first signal (#643 slice 2). On the signal,
 /// `stop_program_work` ends the work within `STOP_LIMIT` (dropped for
 /// `fn main`, awaited for a system) and the signal kind is returned with
@@ -3883,7 +3885,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
 
         let mut dispatch_stop = agent.stop_handle();
         dispatch_stop.sessions = true;
-        let dispatch_slot: Arc<Mutex<Option<Result<Option<ConfidentValue>, RuntimeError>>>> =
+        let dispatch_slot: DispatchSlot =
             Arc::new(Mutex::new(None));
         if let Err(kind) = guarded(
             agent.dispatch(event_name, params),
@@ -4234,7 +4236,7 @@ async fn send_to_agent(
 
     let mut stop = agent.stop_handle();
     stop.sessions = true;
-    let dispatch_slot: Arc<Mutex<Option<Result<Option<ConfidentValue>, RuntimeError>>>> =
+    let dispatch_slot: DispatchSlot =
         Arc::new(Mutex::new(None));
     if let Err(kind) = guarded(agent.dispatch(event, params), &stop, dispatch_slot.clone()).await
     {

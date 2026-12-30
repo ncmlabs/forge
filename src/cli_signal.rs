@@ -185,7 +185,7 @@ fn install_unix() {
     std::thread::Builder::new()
         .name("forge-signals".to_string())
         .spawn(move || loop {
-            let mut byte = 0 as u8;
+            let mut byte = 0u8;
             let read = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
             if read <= 0 {
                 if read < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
