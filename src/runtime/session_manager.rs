@@ -763,14 +763,7 @@ impl SessionManager {
         let id = self
             .spawn_with_listeners(config, local_listeners, context)
             .await?;
-        let state = self.wait(&id).await?;
-        let budget_error = self
-            .inner
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&id)
-            .and_then(|entry| entry.budget_error.clone());
+        let (state, budget_error) = self.wait_with_budget_error(&id).await?;
         if let Some(error) = budget_error {
             return Err(SessionRunError::Budget(error));
         }
@@ -1085,13 +1078,19 @@ impl SessionManager {
         tokio::spawn(async move { manager.cancel_impl(sid).await });
     }
 
-    pub async fn wait(&self, id: &str) -> Result<SessionState, String> {
+    /// Wait for a terminal state and capture its run-budget error under the
+    /// same lock, so `stop_for_exit` taking the entry cannot turn a budget
+    /// failure into a catchable one (#775).
+    async fn wait_with_budget_error(
+        &self,
+        id: &str,
+    ) -> Result<(SessionState, Option<BudgetError>), String> {
         loop {
             let waiter = {
                 let inner = self.inner.lock().unwrap();
                 if let Some(entry) = inner.sessions.get(id) {
                     if entry.state.status.is_terminal() {
-                        return Ok(entry.state.clone());
+                        return Ok((entry.state.clone(), entry.budget_error.clone()));
                     }
                     Some(entry.notify.clone().notified_owned())
                 } else if inner.stopping_for_exit {
@@ -1105,6 +1104,12 @@ impl SessionManager {
                 None => std::future::pending::<()>().await,
             }
         }
+    }
+
+    pub async fn wait(&self, id: &str) -> Result<SessionState, String> {
+        self.wait_with_budget_error(id)
+            .await
+            .map(|(state, _)| state)
     }
 
     pub async fn resume_all(&self) -> Vec<SessionId> {

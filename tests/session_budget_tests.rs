@@ -782,6 +782,166 @@ async fn failed_kill_keeps_worktree_of_live_session() {
     );
 }
 
+#[tokio::test]
+async fn failed_session_with_failing_progress_hook_returns_session_error_and_removes_worktree() {
+    let repo = TempRepo::new();
+    let branch = "feature/775-failed-progress-worktree";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"task probe
+  gives Number
+  do
+    say "HOOK EVALUATED"
+    give 1 / 0
+
+task review
+  gives Text
+  do
+    result = session "s" agent "fake" prompt "p" isolate worktree "{branch}" on progress -> emit SessionProgress(probe())
+    give result
+
+fn main
+  say review()
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start(vec![
+            SessionDriverEvent::Progress {
+                payload: text_value("working"),
+                cost_delta_usd: 0.0,
+            },
+            SessionDriverEvent::Failed {
+                error: "adapter failed".to_string(),
+            },
+        ])),
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_session_manager(manager);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a failed session must fail its expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message == "adapter failed"),
+        "{err:?}"
+    );
+    assert!(
+        executor
+            .outputs()
+            .iter()
+            .any(|line| line.contains("HOOK EVALUATED")),
+        "the progress hook must have run and failed: {:?}",
+        executor.outputs()
+    );
+    assert!(
+        !worktree.exists(),
+        "a failed session with a failing hook left its worktree behind: {}",
+        worktree.display()
+    );
+}
+
+#[tokio::test]
+async fn run_budget_with_queued_progress_skips_hook_and_is_not_caught_by_try_or() {
+    let program = parse_program(
+        r#"task probe
+  gives Number
+  do
+    say "HOOK EVALUATED"
+    give 1 / 0
+
+task review
+  gives Text
+  do
+    result = try session "s" agent "fake" prompt "p" on progress -> emit SessionProgress(probe()) or "fallback"
+    give result
+
+fn main
+  say review()
+"#,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start(vec![
+            SessionDriverEvent::Progress {
+                payload: text_value("working"),
+                cost_delta_usd: 0.25,
+            },
+            SessionDriverEvent::Completed {
+                result: text_value("done"),
+            },
+        ])),
+    );
+    let tracker = CostTracker::new(Some(0.25), 100);
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_session_manager(manager)
+        .with_cost_tracker(tracker);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("try ... or must not catch a run budget error");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert!(
+        executor.outputs().is_empty(),
+        "the hook must not be evaluated after the run budget: {:?}",
+        executor.outputs()
+    );
+}
+
+#[tokio::test]
+async fn done_session_with_failing_complete_hook_returns_hook_error_and_removes_worktree() {
+    let repo = TempRepo::new();
+    let branch = "feature/775-complete-hook-worktree";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}" on complete -> emit SessionDone(1 / 0)
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start(vec![SessionDriverEvent::Completed {
+                result: text_value("done"),
+            }]),
+        ),
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_session_manager(manager);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a failing completion hook must fail the expression");
+    assert!(matches!(err, RuntimeError::DivisionByZero), "{err:?}");
+    assert!(
+        !worktree.exists(),
+        "a done session with a failing hook left its worktree behind: {}",
+        worktree.display()
+    );
+}
+
 // ── Cost accounting ─────────────────────────────────────────────────────────
 
 #[tokio::test]

@@ -284,9 +284,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session's stored error (`session cancelled` when it has none) instead of
   returning the empty default `AgentResult` and running `on complete`;
   `try session ... or ...` catches it, while the run budget stays uncatchable.
-  Progress events that arrived before the failure are still delivered to
-  `on progress`; a `done` session without output keeps the default result and
-  a done session with verification contradictions is unchanged. Programs that
+  Progress events that arrived before a failed or cancelled ending are still
+  delivered to `on progress` (a failing hook does not replace the session's
+  error), while after the run budget is used up no further progress is
+  delivered; a `done` session without output keeps the default result and a
+  done session with verification contradictions is unchanged. Programs that
   relied on the empty result now get an error; use `try session ... or ...`
   as the remedy.
 - Handler parameters are now checked against the fields of their declared

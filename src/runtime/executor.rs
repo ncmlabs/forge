@@ -1297,6 +1297,22 @@ impl TaskExecutor {
             .await
     }
 
+    async fn deliver_queued_session_progress(
+        &self,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+        hook: Option<&Spanned<SessionHook>>,
+        env: &Env,
+    ) -> Result<(), RuntimeError> {
+        while let Ok(event) = rx.try_recv() {
+            if let SessionEvent::Progress { payload, .. } = event {
+                if let Some(hook) = hook {
+                    self.emit_session_hook(&hook.node, payload, env).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn type_name_to_string(type_name: &TypeName) -> String {
         match type_name {
             TypeName::Text => "Text".to_string(),
@@ -1418,29 +1434,54 @@ impl TaskExecutor {
 
         let result = loop {
             tokio::select! {
+                biased;
                 state = &mut run_fut => {
-                    // Deliver progress that arrived before the session ended,
-                    // also when it failed or was cancelled (#775).
-                    while let Ok(event) = rx.try_recv() {
-                        if let SessionEvent::Progress { payload, .. } = event {
-                            if let Some(ref hook) = session.on_progress {
-                                self.emit_session_hook(&hook.node, payload, env).await?;
+                    match state {
+                        Err(error @ SessionRunError::Budget(_)) => {
+                            // The run budget is uncatchable: deliver nothing
+                            // more, since hook arguments can start work (#775).
+                            break Err(Self::session_run_error_to_runtime(error));
+                        }
+                        Err(error) => {
+                            let session_error = Self::session_run_error_to_runtime(error);
+                            // Deliver progress that arrived before the ending;
+                            // the session's own error wins over a hook failure.
+                            let _ = self
+                                .deliver_queued_session_progress(
+                                    &mut rx,
+                                    session.on_progress.as_ref(),
+                                    env,
+                                )
+                                .await;
+                            break Err(session_error);
+                        }
+                        Ok(state) => {
+                            if let Err(error) = self
+                                .deliver_queued_session_progress(
+                                    &mut rx,
+                                    session.on_progress.as_ref(),
+                                    env,
+                                )
+                                .await
+                            {
+                                break Err(error);
                             }
+                            let output =
+                                state.output.unwrap_or_else(ConfidentValue::default_agent_result);
+                            if let Some(ref hook) = session.on_complete {
+                                if let Err(error) =
+                                    self.emit_session_hook(&hook.node, output.clone(), env).await
+                                {
+                                    break Err(error);
+                                }
+                            }
+                            break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
+                                self.coerce_session_result_to_agent_result(output, state.cost_usd)
+                            } else {
+                                self.coerce_session_result_to_text(output)
+                            });
                         }
                     }
-                    let state = match state {
-                        Ok(state) => state,
-                        Err(error) => break Err(Self::session_run_error_to_runtime(error)),
-                    };
-                    let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
-                    if let Some(ref hook) = session.on_complete {
-                        self.emit_session_hook(&hook.node, output.clone(), env).await?;
-                    }
-                    break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
-                        self.coerce_session_result_to_agent_result(output, state.cost_usd)
-                    } else {
-                        self.coerce_session_result_to_text(output)
-                    });
                 }
                 event = rx.recv() => {
                     let Some(event) = event else {
@@ -1455,10 +1496,11 @@ impl TaskExecutor {
             }
         };
 
-        // Cleanup worktree once the session is over: completed, or
-        // `run_to_completion_owned` returned an error. A dropped future or a
-        // failing hook while the session still runs leaves it alone (issue #194),
-        // and a failed kill keeps the worktree while a session is still live (#763).
+        // Cleanup worktree once the session is over: completed, failed, or a
+        // hook failed after it ended (#775). A dropped future or a failing hook
+        // while the session still runs (`rx.recv()` arm, #753) leaves it alone
+        // (issue #194), and a failed kill keeps the worktree while a session is
+        // still live (#763).
         if let Some((branch, working_dir)) = worktree {
             if !cleanup_manager.has_non_terminal_session_using(&working_dir) {
                 let _ = crate::runtime::sandbox::remove_worktree(&branch);
