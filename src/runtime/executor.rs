@@ -726,36 +726,18 @@ impl TaskExecutor {
             }
         }
 
-        let mut parsed: HashMap<&'static str, KnowledgeArgValue> = HashMap::new();
-        for &(arg_name, kind) in spec.args {
-            let value = values
-                .remove(arg_name)
-                .expect("validated argument was evaluated");
-            parsed.insert(
-                arg_name,
-                parse_knowledge_arg_value(spec, arg_name, kind, value)?,
-            );
-        }
-
-        match spec.name {
-            "knowledge.query" => {
-                let query = expect_knowledge_text(parsed.remove("query"));
-                let max_tokens = expect_knowledge_number(parsed.remove("max_tokens"));
-                self.knowledge_recall(&query, max_tokens)
-            }
-            "knowledge.list" => {
-                let query = expect_knowledge_text(parsed.remove("query"));
-                let limit = expect_knowledge_number(parsed.remove("limit"));
-                self.knowledge_list(&query, limit)
-            }
-            "knowledge.open" => {
-                let id = expect_knowledge_text(parsed.remove("id"));
-                let max_tokens = expect_knowledge_number(parsed.remove("max_tokens"));
-                self.knowledge_open(&id, max_tokens)
-            }
-            other => Err(RuntimeError::Unsupported(format!(
-                "unsupported knowledge call `{other}`"
-            ))),
+        if spec.name == "knowledge.query" {
+            let query = knowledge_text_arg(&mut values, spec, "query")?;
+            let max_tokens = knowledge_whole_number_arg(&mut values, spec, "max_tokens")?;
+            self.knowledge_recall(&query, max_tokens)
+        } else if spec.name == "knowledge.list" {
+            let query = knowledge_text_arg(&mut values, spec, "query")?;
+            let limit = knowledge_whole_number_arg(&mut values, spec, "limit")?;
+            self.knowledge_list(&query, limit)
+        } else {
+            let id = knowledge_text_arg(&mut values, spec, "id")?;
+            let max_tokens = knowledge_whole_number_arg(&mut values, spec, "max_tokens")?;
+            self.knowledge_open(&id, max_tokens)
         }
     }
 
@@ -1062,7 +1044,7 @@ impl TaskExecutor {
             match ks_arc {
                 Some(ks_arc) => Ok(Some(ks_arc)),
                 None => Err(RuntimeError::Unsupported(
-                    "recall and knowledge.query require an agent with a knowledge store".into(),
+                    "recall, knowledge.query, knowledge.list and knowledge.open require an agent with a knowledge store".into(),
                 )),
             }
         } else {
@@ -5261,54 +5243,45 @@ fn executor_value_kind(value: &Value) -> &'static str {
     }
 }
 
-enum KnowledgeArgValue {
-    Text(String),
-    WholeNumber(usize),
-}
-
-fn parse_knowledge_arg_value(
+fn knowledge_text_arg(
+    values: &mut HashMap<&str, ConfidentValue>,
     spec: &KnowledgeCallSpec,
-    arg_name: &str,
-    kind: KnowledgeArgKind,
-    value: ConfidentValue,
-) -> Result<KnowledgeArgValue, RuntimeError> {
-    match kind {
-        KnowledgeArgKind::Text => match value.value {
-            Value::Text(s) => Ok(KnowledgeArgValue::Text(s)),
-            other => Err(RuntimeError::FlowError(format!(
-                "{}: argument `{arg_name}` must be Text, got {}",
-                spec.name,
-                executor_value_kind(&other)
-            ))),
-        },
-        KnowledgeArgKind::WholeNumber => match value.value {
-            Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => {
-                Ok(KnowledgeArgValue::WholeNumber(n as usize))
-            }
-            Value::Number(n) => Err(RuntimeError::FlowError(format!(
-                "{}: argument `{arg_name}` must be a non-negative integer, got {n}",
-                spec.name
-            ))),
-            other => Err(RuntimeError::FlowError(format!(
-                "{}: argument `{arg_name}` must be a Number, got {}",
-                spec.name,
-                executor_value_kind(&other)
-            ))),
-        },
+    name: &str,
+) -> Result<String, RuntimeError> {
+    match values
+        .remove(name)
+        .expect("validated argument was evaluated")
+        .value
+    {
+        Value::Text(s) => Ok(s),
+        other => Err(RuntimeError::FlowError(format!(
+            "{}: argument `{name}` must be Text, got {}",
+            spec.name,
+            executor_value_kind(&other)
+        ))),
     }
 }
 
-fn expect_knowledge_text(value: Option<KnowledgeArgValue>) -> String {
-    match value {
-        Some(KnowledgeArgValue::Text(s)) => s,
-        _ => unreachable!("validated knowledge Text argument"),
-    }
-}
-
-fn expect_knowledge_number(value: Option<KnowledgeArgValue>) -> usize {
-    match value {
-        Some(KnowledgeArgValue::WholeNumber(n)) => n,
-        _ => unreachable!("validated knowledge Number argument"),
+fn knowledge_whole_number_arg(
+    values: &mut HashMap<&str, ConfidentValue>,
+    spec: &KnowledgeCallSpec,
+    name: &str,
+) -> Result<usize, RuntimeError> {
+    match values
+        .remove(name)
+        .expect("validated argument was evaluated")
+        .value
+    {
+        Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => Ok(n as usize),
+        Value::Number(n) => Err(RuntimeError::FlowError(format!(
+            "{}: argument `{name}` must be a non-negative integer, got {n}",
+            spec.name
+        ))),
+        other => Err(RuntimeError::FlowError(format!(
+            "{}: argument `{name}` must be a Number, got {}",
+            spec.name,
+            executor_value_kind(&other)
+        ))),
     }
 }
 

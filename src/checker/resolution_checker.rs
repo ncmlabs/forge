@@ -972,8 +972,8 @@ fn check_knowledge_call_args(
         }
     };
 
-    for &(arg_name, kind) in spec.args {
-        let arg_expr = &parsed.expect_arg(arg_name).node.value;
+    for (&(arg_name, kind), arg) in spec.args.iter().zip(parsed) {
+        let arg_expr = &arg.node.value;
         let arg_span = arg_expr.span;
         match kind {
             KnowledgeArgKind::Text => {
@@ -987,7 +987,7 @@ fn check_knowledge_call_args(
                                 spec.name
                             ),
                             arg_span.start..arg_span.end,
-                            format!("{} requires a Text {arg_name}", spec.name),
+                            caption.clone(),
                         ));
                     }
                 }
@@ -995,11 +995,6 @@ fn check_knowledge_call_args(
             KnowledgeArgKind::WholeNumber => {
                 if let Some(n) = static_number_literal(arg_expr) {
                     if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
-                        let caption = if arg_name == "max_tokens" {
-                            format!("{arg_name} is a whole-number token estimate")
-                        } else {
-                            format!("{arg_name} is a whole-number count")
-                        };
                         diagnostics.push(Diagnostic::error(
                             "E014",
                             file,
@@ -1008,7 +1003,7 @@ fn check_knowledge_call_args(
                                 spec.name
                             ),
                             arg_span.start..arg_span.end,
-                            caption,
+                            caption.clone(),
                         ));
                     }
                 } else if let Some(actual) = static_type(arg_expr) {
@@ -1021,7 +1016,7 @@ fn check_knowledge_call_args(
                                 spec.name
                             ),
                             arg_span.start..arg_span.end,
-                            format!("{arg_name} takes a non-negative integer"),
+                            caption.clone(),
                         ));
                     }
                 }

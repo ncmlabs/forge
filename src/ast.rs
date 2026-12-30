@@ -808,25 +808,6 @@ pub const KNOWLEDGE_CALLS: &[KnowledgeCallSpec] = &[
     },
 ];
 
-/// The validated named arguments of a knowledge capability call.
-pub struct ParsedKnowledgeCall<'a> {
-    pub spec: &'static KnowledgeCallSpec,
-    pub args: Vec<(&'static str, &'a Spanned<CallArg>)>,
-}
-
-impl<'a> ParsedKnowledgeCall<'a> {
-    pub fn arg(&self, name: &str) -> Option<&'a Spanned<CallArg>> {
-        self.args
-            .iter()
-            .find(|(arg_name, _)| *arg_name == name)
-            .map(|(_, arg)| *arg)
-    }
-
-    pub fn expect_arg(&self, name: &str) -> &'a Spanned<CallArg> {
-        self.arg(name).expect("validated knowledge argument")
-    }
-}
-
 /// One malformed knowledge call argument, with the span to report.
 pub struct KnowledgeArgError {
     pub message: String,
@@ -865,7 +846,7 @@ pub fn parse_knowledge_call_args<'a>(
     spec: &'static KnowledgeCallSpec,
     args: &'a [Spanned<CallArg>],
     call_span: Span,
-) -> Result<ParsedKnowledgeCall<'a>, Vec<KnowledgeArgError>> {
+) -> Result<Vec<&'a Spanned<CallArg>>, Vec<KnowledgeArgError>> {
     let mut found: Vec<Option<&Spanned<CallArg>>> = vec![None; spec.args.len()];
     let mut errors = Vec::new();
 
@@ -926,15 +907,10 @@ pub fn parse_knowledge_call_args<'a>(
         return Err(errors);
     }
 
-    Ok(ParsedKnowledgeCall {
-        spec,
-        args: spec
-            .args
-            .iter()
-            .zip(found)
-            .map(|((name, _), arg)| (*name, arg.expect("validated argument present")))
-            .collect(),
-    })
+    Ok(found
+        .into_iter()
+        .map(|arg| arg.expect("validated argument present"))
+        .collect())
 }
 
 #[derive(Debug, Clone)]
