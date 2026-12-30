@@ -366,6 +366,11 @@ impl SystemRuntime {
         Some(WebhookDriver::new(regs))
     }
 
+    /// Declaration names bound by this system's `use` block.
+    pub(crate) fn bound_agent_declarations(&self) -> impl Iterator<Item = &str> {
+        self.bindings.iter().map(|(_, target)| target.as_str())
+    }
+
     /// Override the wall-clock source used by WakeService. Defaults to
     /// `SystemClock`. Tests and replay harnesses inject `MockClock` /
     /// `RecordedClock` to control firing cadence deterministically.

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
+use crate::ast::{Program, TopLevel};
 use crate::config::ForgeConfig;
 use crate::runtime::cost_aggregator::CostAggregator;
 use crate::runtime::event_bus::SharedEventBus;
@@ -18,8 +19,34 @@ use crate::runtime::executor::TaskExecutor;
 use crate::runtime::http_server::ForgeServer;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::storage::SharedStorage;
+use crate::runtime::system::SystemRuntime;
 use crate::runtime::task_history_aggregator::TaskHistoryAggregator;
 use crate::runtime::warded::SharedWardenSnapshots;
+
+fn warn_unused_wake_blocks(program: &Program, system_runtime: Option<&SystemRuntime>) {
+    for item in &program.items {
+        let TopLevel::Agent(agent) = &item.node else {
+            continue;
+        };
+        let name = &agent.name.node;
+        if system_runtime
+            .is_some_and(|sr| sr.bound_agent_declarations().any(|target| target == name))
+        {
+            continue;
+        }
+        for (kind, declared) in [
+            ("webhook", !agent.webhooks.is_empty()),
+            ("schedule", !agent.schedules.is_empty()),
+            ("correlate", !agent.correlates.is_empty()),
+        ] {
+            if declared {
+                eprintln!(
+                    "warning: the `{kind}` block of agent '{name}' has no effect: no running system lists the agent under `use`"
+                );
+            }
+        }
+    }
+}
 
 /// Finish wiring the HTTP server and system runtime from already-built parts.
 ///
@@ -51,9 +78,13 @@ pub async fn wire_server(
             if let Some(ref storage) = inspect_storage {
                 sr = sr.with_shared_storage(storage.clone());
             }
+            warn_unused_wake_blocks(executor.program(), Some(&sr));
             Some(sr)
         }
-        Ok(None) => None,
+        Ok(None) => {
+            warn_unused_wake_blocks(executor.program(), None);
+            None
+        }
         Err(e) => {
             eprintln!("Warning: failed to build system runtime: {e}");
             None
