@@ -3142,6 +3142,133 @@ mod tests {
         }
     }
 
+    struct GatedKillController {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl SessionController for GatedKillController {
+        async fn request_cancel(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn force_kill(&self) -> Result<(), String> {
+            let _ = self.started.send(());
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn session_stop_with_used_up_limit_still_starts_the_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = SessionStop::new();
+        let base = default_session_dir(dir.path());
+        let manager = Arc::new(SessionManager::new_in_list(base, &stop.list));
+        let controller = Arc::new(TestController::default());
+        let driver_controller = controller.clone();
+        manager.register_driver(
+            "fake",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(move || runtime_keepalive(driver_controller.clone())),
+                resume_factory: None,
+            }),
+        );
+        let _id = manager
+            .spawn(SessionConfig::new("review", "fake"))
+            .await
+            .unwrap();
+
+        let _clean = stop.stop(Duration::ZERO).await;
+        assert_eq!(
+            controller.kill_requests.load(Ordering::SeqCst),
+            1,
+            "the kill must still be started when the limit is already used up"
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_session_state_is_written_before_a_hanging_kill_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = SessionStop::new();
+        let base = default_session_dir(dir.path());
+        let manager = Arc::new(SessionManager::new_in_list(base.clone(), &stop.list));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hung_controller = Arc::new(GatedKillController {
+            started: started_tx,
+            release: release.clone(),
+        });
+        let factory_controller = hung_controller.clone();
+        manager.register_driver(
+            "gated",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(move || {
+                    let (tx, rx) = mpsc::unbounded_channel::<SessionDriverEvent>();
+                    tokio::spawn(async move {
+                        let _tx = tx;
+                        std::future::pending::<()>().await;
+                    });
+                    SessionRuntimeHandle {
+                        external_session_id: None,
+                        process_id: None,
+                        events: rx,
+                        controller: factory_controller.clone(),
+                    }
+                }),
+                resume_factory: None,
+            }),
+        );
+        manager.register_driver(
+            "ok",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(|| runtime_keepalive(Arc::new(TestController::default()))),
+                resume_factory: None,
+            }),
+        );
+        let _hung = manager
+            .spawn(SessionConfig::new("review", "gated"))
+            .await
+            .unwrap();
+        let done_id = manager
+            .spawn(SessionConfig::new("review", "ok"))
+            .await
+            .unwrap();
+        let output = text("finished");
+        let expected = output.value.to_string();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(&done_id).unwrap();
+            entry.state.status = SessionStatus::Done;
+            entry.state.output = Some(output);
+            entry.live = None;
+        }
+        let done_path = state_path(&base, &done_id);
+
+        let stop_task = tokio::spawn(async move { stop.stop(Duration::from_secs(10)).await });
+        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("the hanging kill must start")
+            .expect("kill signal sent");
+        assert!(
+            !stop_task.is_finished(),
+            "the stop must still be waiting on the hanging kill"
+        );
+
+        let after: SessionState =
+            serde_json::from_str(&fs::read_to_string(&done_path).unwrap()).unwrap();
+        assert_eq!(after.status, SessionStatus::Done);
+        assert_eq!(
+            after.output.expect("done output kept").value.to_string(),
+            expected
+        );
+
+        release.notify_one();
+        let clean = stop_task.await.expect("stop task join");
+        assert!(clean, "the released kill makes the stop clean");
+    }
+
     #[tokio::test]
     async fn session_stop_writes_state_inside_limit_when_kill_hangs() {
         let dir = tempfile::tempdir().unwrap();

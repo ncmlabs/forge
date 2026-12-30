@@ -28,6 +28,7 @@ use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::task_owner::{Admission, RunOwner};
+use forge::runtime::warded::{SharedWardenSnapshots, WardenSnapshot};
 use forge::tracer::Tracer;
 use tokio::sync::mpsc;
 
@@ -642,15 +643,18 @@ system scheduled
     assert_eq!(owner.running(), 0);
     assert_eq!(bus.read().await.subscriber_count("Beat"), 0);
 
-    tokio::time::advance(Duration::from_secs(10)).await;
-    for _ in 0..10 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
+    for cycle in 1..=3 {
+        clock.set(2_000 + cycle * 2_000);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            fired(&tracer),
+            before_stop,
+            "a stopped wake service must not fire again (cycle {cycle})"
+        );
     }
-    assert_eq!(
-        fired(&tracer),
-        before_stop,
-        "a stopped wake service must not fire again"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -801,4 +805,537 @@ system tree
     assert_eq!(owner.running(), 0);
     assert!(owner.owned_instances().is_empty());
     assert!(registry.read().await.find_all().is_empty());
+}
+
+// ── Correction 1 (#643, PR #816) ─────────────────────────────────────────────
+
+fn fired_count(tracer: &Tracer) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, _)| name == "schedule_fired")
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_system_future_is_not_clean_and_nothing_keeps_running() {
+    let src = r#"use
+  llm.reason
+
+event Beat
+  n: Number
+
+agent worker
+  schedule beat
+    when: every 1s
+    precision: high
+    mode: spawn
+    emit: Beat
+  subscribe Beat
+  on start
+    result = reason "worker boot"
+    say result
+  on beat()
+    say "beat"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 3 per 60s then escalate
+
+system scheduled
+  use
+    w: worker
+"#;
+    let (providers, mut events) =
+        ProbeProvider::providers(vec![("worker boot", Probe::Reply)], None);
+    let tracer = Tracer::with_capture();
+    let clock = TestClock::new();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+    let program = parse_program(src);
+    let runtime = SystemRuntime::new(
+        &system_decl(&program),
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap()
+    .with_shared_storage(storage)
+    .with_clock(Arc::new(clock.clone()));
+    let owner = runtime.run_owner().clone();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let stop = system_stop(&runtime);
+    let system = tokio::spawn(async move { runtime.start().await });
+    wait_for_event(&mut events, "worker boot").await;
+    clock.set(2_000);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        if fired_count(&tracer) > 0 {
+            break;
+        }
+    }
+    assert!(fired_count(&tracer) > 0, "the schedule must fire");
+    let before_stop = fired_count(&tracer);
+
+    // Hold the bus write lock so the next sweep blocks in its bus read; an
+    // aborted system future must abort that wake task, not leave it detached.
+    let mut bus_guard = bus.write().await;
+    let mut late_events = bus_guard.subscribe("beat", "late-observer", None);
+    clock.set(4_000);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        if fired_count(&tracer) > before_stop {
+            break;
+        }
+    }
+    assert!(
+        fired_count(&tracer) > before_stop,
+        "the second schedule must fire into the blocked dispatch"
+    );
+
+    system.abort();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    drop(bus_guard);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        late_events.try_recv().is_err(),
+        "the aborted system future's wake service must not stay behind detached"
+    );
+    drop(late_events);
+    let mut run: Option<RunFuture<'static>> =
+        Some(Box::pin(async move { system.await.map(|_| ()) }));
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
+    assert!(!clean, "an aborted system future must not be a clean stop");
+    let after_stop = fired_count(&tracer);
+    assert_eq!(owner.running(), 0);
+    assert!(owner.owned_instances().is_empty());
+    assert!(registry.read().await.find_all().is_empty());
+    assert_eq!(bus.read().await.subscriber_count("Beat"), 0);
+
+    clock.set(4_000);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        fired_count(&tracer),
+        after_stop,
+        "warden loops and the wake service must not stay behind after an aborted system future"
+    );
+}
+
+#[tokio::test]
+async fn request_before_start_terminates_a_shared_lifecycle() {
+    let src = r#"agent worker
+  on start
+    say "must not start"
+
+system early
+  use
+    w: worker
+"#;
+    let program = parse_program(src);
+    let mut runtime = SystemRuntime::new(
+        &system_decl(&program),
+        &program,
+        mock_providers(),
+        None,
+        None,
+    )
+    .unwrap();
+    let lifecycle = runtime.ensure_lifecycle();
+    let owner = runtime.run_owner().clone();
+    let stop = system_stop(&runtime);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    stop.system.as_ref().unwrap().request_stop(deadline);
+
+    let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        runtime
+            .start()
+            .await
+            .expect("start after request must return Ok");
+        Ok(())
+    }));
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
+    assert!(clean, "a request before start must stop cleanly");
+    assert!(
+        lifecycle.is_terminated(),
+        "the shared lifecycle must be terminated before start"
+    );
+    assert!(owner.is_stopped());
+    assert_eq!(owner.running(), 0);
+    assert!(stop.owners[0].registry.read().await.find_all().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_child_of_fn_main_stops_through_the_prepared_default_executor() {
+    let src = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "worker probe"
+    say "worker-finished"
+
+agent parent
+  on start
+    spawn worker as "child"
+    say "parent-finished"
+
+fn main
+  spawn parent as "p"
+  say "main-finished"
+"#;
+    let (providers, mut events) =
+        ProbeProvider::providers(vec![("worker probe", Probe::Never)], None);
+    let (executor, stop) = TaskExecutor::new(parse_program(src), providers, None)
+        .with_stdout_echo(false)
+        .prepare_run();
+    let stop_owner = stop
+        .owners
+        .first()
+        .cloned()
+        .expect("prepared stop has an owner");
+    let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let _ = executor.run().await;
+        Ok(())
+    }));
+    tokio::select! {
+        biased;
+        result = run.as_mut().unwrap() => panic!("fn main run ended before the stop: {result:?}"),
+        _ = wait_for_event(&mut events, "worker probe") => {}
+    }
+
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
+    assert!(clean, "the detached child must stop cleanly");
+    assert_eq!(stop_owner.owner.running(), 0);
+    assert!(stop_owner.owner.owned_instances().is_empty());
+    assert!(stop_owner.registry.read().await.find_all().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_stops_through_task_executor_stop_handle() {
+    let src = r#"use
+  llm.reason
+
+event Go
+  n: Number
+
+agent worker
+  subscribe Go
+  on Go(n: Number)
+    result = reason "busy call"
+    say result
+
+system busy
+  use
+    w: worker
+"#;
+    let (providers, mut events) = ProbeProvider::providers(vec![("busy call", Probe::Never)], None);
+    let (executor, stop) = TaskExecutor::new(parse_program(src), providers, None)
+        .with_stdout_echo(false)
+        .prepare_run();
+    assert!(
+        stop.system.is_some(),
+        "prepare_run must carry the system shutdown request"
+    );
+    let stop_owner = stop
+        .owners
+        .first()
+        .cloned()
+        .expect("prepared stop has an owner");
+    let bus = stop_owner.bus.clone().expect("prepared stop has a bus");
+    let run_task = tokio::spawn(async move { executor.run().await });
+    let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let joined = run_task.await.expect("run task join");
+        assert!(joined.is_ok(), "system run returned {joined:?}");
+        Ok(())
+    }));
+
+    wait_until!(bus.read().await.subscriber_count("Go") > 0);
+    let mut fields = HashMap::new();
+    fields.insert(
+        "n".to_string(),
+        forge::runtime::confidence::ConfidentValue::deterministic(
+            forge::runtime::confidence::Value::Number(1.0),
+        ),
+    );
+    bus.read()
+        .await
+        .publish(&forge::runtime::event_bus::EventPayload {
+            event_name: "Go".to_string(),
+            args: Vec::new(),
+            source_agent: "test".to_string(),
+            fields,
+        });
+    wait_for_event(&mut events, "busy call").await;
+    assert!(
+        !stop_owner.owner.owned_instances().is_empty(),
+        "the system agent must be owned by the prepared owner"
+    );
+
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
+    assert!(clean, "a system through TaskExecutor must stop cleanly");
+    assert_eq!(stop_owner.owner.running(), 0);
+    assert!(stop_owner.owner.owned_instances().is_empty());
+    assert!(stop_owner.registry.read().await.find_all().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_during_wake_drain_uses_the_requested_deadline() {
+    let src = r#"use
+  llm.reason
+
+event Beat
+  n: Number
+
+agent worker
+  schedule beat
+    when: every 1s
+    precision: high
+    mode: spawn
+    emit: Beat
+  on start
+    result = reason "worker boot"
+    say result
+
+system scheduled
+  use
+    w: worker
+"#;
+    let (providers, mut events) =
+        ProbeProvider::providers(vec![("worker boot", Probe::Reply)], None);
+    let tracer = Tracer::with_capture();
+    let clock = TestClock::new();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+    let program = parse_program(src);
+    let mut runtime = SystemRuntime::new(
+        &system_decl(&program),
+        &program,
+        providers,
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap()
+    .with_shared_storage(storage)
+    .with_clock(Arc::new(clock.clone()));
+    let lifecycle = runtime.ensure_lifecycle();
+    let owner = runtime.run_owner().clone();
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let stop = system_stop(&runtime);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_for_task = release.clone();
+    let _held = owner
+        .spawn_cleanup(async move { release_for_task.notified().await })
+        .expect("cleanup admitted");
+    let system = tokio::spawn(async move { runtime.start().await });
+    wait_for_event(&mut events, "worker boot").await;
+
+    // Hold the bus write lock so the wake sweep blocks in its bus read.
+    let bus_guard = bus.write().await;
+    clock.set(2_000);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        if fired_count(&tracer) > 0 {
+            break;
+        }
+    }
+    assert!(
+        fired_count(&tracer) > 0,
+        "the schedule must fire into the blocked dispatch"
+    );
+
+    // Expire the cleanup deadline so the monitor reaches drain_wake_service
+    // while the wake join is still blocked on the bus lock.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !system.is_finished(),
+        "the system must be in the wake drain"
+    );
+    assert!(
+        !lifecycle.is_terminated(),
+        "a normal drain leaves the lifecycle open"
+    );
+
+    release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    stop.system.as_ref().unwrap().request_stop(deadline);
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        if lifecycle.is_terminated() {
+            break;
+        }
+    }
+    assert!(
+        lifecycle.is_terminated(),
+        "the wake drain must see the request and terminate the lifecycle"
+    );
+    drop(bus_guard);
+    let result = tokio::time::timeout(Duration::from_secs(5), system)
+        .await
+        .expect("the system must finish after the drain")
+        .expect("system join");
+    assert!(result.is_ok(), "system returned {result:?}");
+    assert!(owner.is_stopped());
+    assert_eq!(owner.running(), 0);
+    assert!(registry.read().await.find_all().is_empty());
+}
+
+#[tokio::test]
+async fn partial_start_with_one_agent_admitted_stops_cleanly_on_request() {
+    let src = r#"use
+  llm.reason
+
+agent first
+  on start
+    result = reason "first on start"
+    say result
+
+agent second
+  on start
+    result = reason "second on start"
+    say result
+
+warden boss
+  manages [first]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 3 per 60s then escalate
+
+system partial
+  use
+    f: first
+    s: second
+"#;
+    let (providers, mut events) = ProbeProvider::providers(
+        vec![
+            ("first on start", Probe::Reply),
+            ("second on start", Probe::Reply),
+        ],
+        None,
+    );
+    let snapshots: SharedWardenSnapshots =
+        Arc::new(tokio::sync::RwLock::new(Vec::<WardenSnapshot>::new()));
+    let program = parse_program(src);
+    let mut runtime = SystemRuntime::new(&system_decl(&program), &program, providers, None, None)
+        .unwrap()
+        .with_shared_warden_snapshots(snapshots.clone());
+    let lifecycle = runtime.ensure_lifecycle();
+    let owner = runtime.run_owner().clone();
+    let registry = runtime.instance_registry().clone();
+    let stop = system_stop(&runtime);
+
+    let snapshots_guard = snapshots.write().await;
+    let system = tokio::spawn(async move { runtime.start().await });
+    wait_until!(registry.read().await.find_by_name("first").len() == 1);
+    let registry_guard = registry.write().await;
+    drop(snapshots_guard);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!system.is_finished(), "the second agent must be blocked");
+
+    let run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let result = system.await.expect("system join");
+        assert!(result.is_ok(), "partial start returned {result:?}");
+        Ok(())
+    }));
+    let stop_for_task = stop.clone();
+    let stop_task = tokio::spawn(async move {
+        let mut run = run;
+        stop_program_work(&stop_for_task, Duration::from_secs(10), &mut run).await
+    });
+    wait_until!(lifecycle.is_terminated());
+    drop(registry_guard);
+    let clean = tokio::time::timeout(Duration::from_secs(10), stop_task)
+        .await
+        .expect("stop task returned")
+        .expect("stop task join");
+    assert!(clean, "the partial start stop must end cleanly");
+    assert!(events.try_recv().is_err(), "no agent may run on start");
+    assert_eq!(owner.running(), 0);
+    assert!(owner.owned_instances().is_empty());
+    assert!(registry.read().await.find_all().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warden_with_a_dropped_gate_does_not_restart() {
+    let src = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "worker boot"
+    say result
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 3 per 60s then escalate
+"#;
+    let program = parse_program(src);
+    let warden_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Warden(w) => Some(w.clone()),
+            _ => None,
+        })
+        .expect("warden declaration");
+    let (providers, _events) = ProbeProvider::providers(vec![], None);
+    let mut runtime =
+        forge::runtime::warded::WardedRuntime::new(warden_decl, &program, providers, None);
+    let bus = runtime.event_bus().clone();
+    let mut restarted = bus.write().await.subscribe("WardenRestarted", "test", None);
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    runtime.set_start_gate(gate_rx);
+    runtime.spawn_all().await.expect("spawn_all");
+    drop(gate_tx);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), runtime.run())
+        .await
+        .expect("the warden must finish after the refusal");
+    assert!(
+        result.is_ok(),
+        "the refusal must end supervision cleanly: {result:?}"
+    );
+    assert!(
+        restarted.try_recv().is_err(),
+        "a dropped gate must not restart the agent"
+    );
+    assert!(runtime
+        .instance_registry()
+        .read()
+        .await
+        .find_all()
+        .is_empty());
 }
