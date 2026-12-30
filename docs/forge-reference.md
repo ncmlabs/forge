@@ -517,9 +517,16 @@ Every multi-stage wave carries a publish gate that closes when the wave ends by
 success, error, early return or cancellation: once a flow call has returned, a
 stage of it that is still running (held in a synchronous call) starts no
 further statement and publishes nothing, and a publish that has already begun
-is delivered once (#741). The statement that was held may still finish its own
-work, for example a `say`, or a `spawn` whose alias was being evaluated. A child
-that a stage runs inline is part of the stage and stops with it.
+is delivered once (#741). A held statement ends at the held expression: when
+that expression returns after the wave has ended, the refusal replaces its
+result, so the statement does not apply it — a `say` is not printed, a `retire`
+is not carried out, `learn`, `data.store` and persistent-memory writes do not
+happen, a `spawn`, `session` or pool call creates, stores, registers or starts
+nothing, remaining `emit` arguments start no model calls, and a `try ... or`
+fallback is not evaluated after that refusal (#777). A child that a stage runs
+inline is part of the stage and stops with it. A correlated `emit` that passed
+its first gate check can still wake its target if the wave ends before the
+publish, because the wake runs before the publish (#777).
 
 ### Dependency Declaration
 

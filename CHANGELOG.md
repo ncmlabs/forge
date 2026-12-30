@@ -534,6 +534,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A flow stage that outlives its wave (for example, held in a synchronous call
   past the drain limit) now starts no further statement and publishes nothing
   after the flow returns; a publish already begun is delivered once (#741).
+- A flow stage held past its wave ends each held statement at the held
+  expression: when the expression returns after the wave ended, the refusal
+  replaces its result, so no `say` is printed, no `retire` is carried out,
+  `learn`, `data.store` and persistent-memory writes do not happen, a `spawn`,
+  `session` or pool call does not create, store, register or start work, and
+  `try ... or` does not evaluate its fallback after a late-stage refusal; the
+  gate check runs when expression evaluation returns and only inside a stage
+  gate scope; a correlated `emit` can still wake its target before its refused
+  publish (#777).
 - Records and skill arguments render in field-name order instead of random
   `HashMap` order (#764): templates, `say`, prompts, persisted JSON and skill
   prompts (positional `_0`..`_10` numerically); type errors print values with
