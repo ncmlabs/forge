@@ -478,7 +478,7 @@ fn forge_dependency_spec() -> String {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let cargo_toml = Path::new(manifest_dir).join("Cargo.toml");
     if cargo_toml.exists() {
-        format!("{{ path = \"{}\" }}", manifest_dir)
+        format!("{{ path = \"{}\" }}", manifest_dir.replace('\\', "/"))
     } else {
         format!("\"{}\"", env!("CARGO_PKG_VERSION"))
     }
