@@ -458,6 +458,15 @@ fn increment_event(kind: &str, value: f32) -> SessionDriverEvent {
     }
 }
 
+/// Scripted agent that records each interrupt. Perl, because a shell cannot trap
+/// a signal that was ignored when it started, as in a background test run.
+#[cfg(unix)]
+const CANCEL_COUNTING_AGENT: &str = r#"#!/usr/bin/env perl
+$SIG{INT} = sub { open(my $f, '>>', '.forge-data/cancel-count'); print $f "cancelled\n"; close($f); };
+open(my $r, '>', '.forge-data/script-ready'); close($r);
+sleep 1 while 1;
+"#;
+
 async fn wait_for_cleanup(owner: &RunOwner) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while owner.cleanup_running() > 0 {
@@ -2319,11 +2328,7 @@ async fn resume_default_sessions_shares_the_run_owner_with_the_run() {
     let repo = TempRepo::new();
     let root = repo.path.clone();
     let script = root.join("fake-agent.sh");
-    fs::write(
-        &script,
-        "#!/bin/sh\ntrap 'echo cancelled >> .forge-data/cancel-count' INT\necho ready > .forge-data/script-ready\nwhile :; do sleep 0.2; done\n",
-    )
-    .expect("write scripted adapter");
+    fs::write(&script, CANCEL_COUNTING_AGENT).expect("write scripted adapter");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
         .expect("make scripted adapter executable");
     let adapter_dir = root.join("adapters").join("fake");
@@ -2443,11 +2448,7 @@ cost_per_1k_output = 1.0
     )
     .expect("write config");
     let script = root.join("fake-agent.sh");
-    fs::write(
-        &script,
-        "#!/bin/sh\ntrap 'echo cancelled >> .forge-data/cancel-count' INT\necho ready > .forge-data/script-ready\nwhile :; do sleep 0.2; done\n",
-    )
-    .expect("write scripted adapter");
+    fs::write(&script, CANCEL_COUNTING_AGENT).expect("write scripted adapter");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
         .expect("make scripted adapter executable");
     let adapter_dir = root.join("adapters").join("fake-agent");
