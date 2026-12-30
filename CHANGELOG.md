@@ -279,6 +279,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A `session` expression now succeeds only when the session ends `done`
+  (#775). A failed or cancelled session fails the expression with the
+  session's stored error (`session cancelled` when it has none) instead of
+  returning the empty default `AgentResult` and running `on complete`;
+  `try session ... or ...` catches it, while the run budget stays uncatchable.
+  Progress events that arrived before the failure are still delivered to
+  `on progress`; a `done` session without output keeps the default result and
+  a done session with verification contradictions is unchanged. Programs that
+  relied on the empty result now get an error; use `try session ... or ...`
+  as the remedy.
 - `correlate ... emit: E` is now checked by `forge check`: an undeclared `E`
   is `E138`, an emitted event without an `on E` handler in the agent is
   `E135` for both `mode: wake` and `mode: spawn`, a correlate without `emit:`

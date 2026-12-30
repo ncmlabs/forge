@@ -1314,11 +1314,11 @@ HTTP server stays up. Ordinary detached child errors are discarded (#615).
   whose final cost reaches the run budget, or exceeds its own budget, ends
   `failed` (not `cancelled`) with the budget error and fails its `session`
   expression with it, unless a `cancel` was accepted before (see §19). A
-  session's own timeout or own budget stop also fails its
-  `session` expression with that error and no `on complete`; `try ... or`
-  catches these two but not the run budget. A stop accepted while the session
-  still starts or resumes is carried to its handle, and a failed kill keeps the
-  session live for a later `cancel` (see §19).
+  session's own timeout, own budget stop, failed end or cancelled end also
+  fails its `session` expression with that error and no `on complete`;
+  `try ... or` catches all of those but not the run budget. A stop accepted
+  while the session still starts or resumes is carried to its handle, and a
+  failed kill keeps the session live for a later `cancel` (see §19).
 - A negative or non-finite cost counts as a used-up budget when a limit is set
   and is ignored without one.
 
@@ -3270,7 +3270,7 @@ See §17 for the full domain, gate table, sink list and limitations of the stati
 task review_patch
   gives AgentResult
   do
-    result = session "code-review" agent "claude" prompt "Review this patch for bugs" tools ["Read", "Grep"] timeout 5m budget 0.50 gives AgentResult
+    result = try session "code-review" agent "claude" prompt "Review this patch for bugs" tools ["Read", "Grep"] timeout 5m budget 0.50 gives AgentResult or AgentResult(plan: "review failed", confidence: 0.0)
     when result.sure -> give result
     when result.unsure -> give result
     else -> give AgentResult(plan: "review failed", confidence: 0.0)
@@ -3302,7 +3302,7 @@ event ReviewDone
 task run_review
   gives Text
   do
-    result = session "code-review" agent "codex" prompt "Review src/runtime for bugs" on progress -> emit ReviewUpdate(it) on complete -> emit ReviewDone(it)
+    result = try session "code-review" agent "codex" prompt "Review src/runtime for bugs" on progress -> emit ReviewUpdate(it) on complete -> emit ReviewDone(it) or "review failed"
     when result.sure -> give result
     else -> give "review failed"
 ```
@@ -3321,7 +3321,9 @@ A stop is accepted once per session and the first reason wins:
 - A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. A session whose final cost reaches the run budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the budget error; after an accepted `cancel` the cancel rule above applies instead, and the cost still counts. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
 - A cancel, timeout or budget accepted while the session is starting or resuming is carried to the handle once it arrives; the timeout and run budget are watched from the start of the attempt. The prompt is written in the background while the timeout already runs, so a large prompt to an agent that never reads stdin does not block the start.
 
-Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
+A `session` expression succeeds only if the session ends `done`. Any other ending fails the expression with the session's stored error, or `session cancelled` when it has none; `try ... or` catches that error, and there is no default result and no `on complete`. Progress events that arrived before the ending are still delivered to `on progress`. A `done` session without an output keeps the default result, and a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session. The run-budget error stays uncatchable (see the Run Budget section above).
+
+Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
 When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills the session processes it started, including a handle that arrives from a driver still in `start`/`resume`; the stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
 
