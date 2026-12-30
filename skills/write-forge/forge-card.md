@@ -19,7 +19,7 @@ Authoring loop: `forge check app.forge` (parse + resolve + check — fix every e
 
 ## 3. The determinism boundary
 
-`task` may call oracles and perform effects; `pure` may not — it is deterministic and always returns confidence 1.0. Forbidden in `pure`: `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `knowledge.supersede`, `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`, calls to a `task`, `flow` or `pool`, and every built-in capability except `text.to_number`, `text.replace`, `toml.parse` and `json.parse`.
+`task` may call oracles and perform effects; `pure` may not — it is deterministic and always returns confidence 1.0. Forbidden in `pure`: `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `knowledge.supersede`, `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`, calls to a `task`, `flow` or `pool`, and every built-in capability except `text.to_number`, `text.replace`, `toml.parse` and `json.parse`. `text.to_number` returns confidence 1.0 even from uncertain text and raises a runtime error on unreadable text (empty, `NaN`, `inf`, `infinity`); the error leaves `pure`, so the calling `task` catches it with `try ... or ...` (`try ... or` stays `E031` in `pure`).
 
 Wrong — `reason` in a pure function; the fix is to move the oracle call into a `task` (§5 shows both):
 ```forge-error

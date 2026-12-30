@@ -330,6 +330,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `POST` with `Content-Type: application/json` and a non-empty body that is
   not valid JSON now gets HTTP `400` (#821); an empty or whitespace-only body
   still runs the endpoint without parameters.
+- `text.to_number(s)` now raises a runtime error when `s` is not a number
+  (optional sign, digits, fraction and exponent with surrounding white space;
+  empty text, `NaN`, `inf` and `infinity` are rejected) instead of returning
+  `0.0`, naming the function and showing the text shortened to 80 characters.
+  Use `try text.to_number(s) or 0` to get the old default explicitly; inside
+  `pure` the error leaves the function and the calling `task` catches it with
+  `try ... or ...`. `toml.parse` / `json.parse` still return a zero-confidence
+  value on unreadable input and `text.replace` accepts any text.
 - Duplicate top-level declarations in one file are now refused (`E170`): a
   repeated top-level name (across any declaration kind), a second `system` or
   a second `fn main` reports an error on the later declaration's name (the
