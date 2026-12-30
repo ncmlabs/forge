@@ -594,6 +594,20 @@ task t
     }
 
     #[test]
+    fn knowledge_supersede_is_effect_not_oracle_and_needs_no_dispatch() {
+        for src in [
+            "task t\n  gives Text\n  do\n    give knowledge.supersede(id: \"x\", content: \"y\")\n",
+            "task t\n  gives Text\n  do\n    r = knowledge.supersede(id: \"x\", content: \"y\")\n    give r\n",
+        ] {
+            let ds = diags(src);
+            assert!(
+                ds.is_empty(),
+                "knowledge.supersede is an effect, not an oracle: {src}: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
     fn recall_result_needs_dispatch_after_binding() {
         let msgs =
             uncertain_errors("task t\n  gives Text\n  do\n    r = recall \"q\"\n    give r\n");

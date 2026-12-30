@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::portability::{build_package, prepare_imported_entries, AgentSchema};
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::knowledge_store::{KnowledgeEntry, KnowledgeSource, KnowledgeStore};
 
@@ -321,4 +322,46 @@ async fn spawn_knowledge_filter_non_text_is_a_type_error() {
         ),
         "expected a Text type error, got: {err:?}"
     );
+}
+
+#[test]
+fn transfer_export_and_merge_skip_superseded_entries() {
+    let tmp = TempDir::new().unwrap();
+    let parent_path = tmp.path().join("parent").to_string_lossy().to_string();
+    let mut parent = KnowledgeStore::new(&parent_path, Some(100), None).unwrap();
+    parent
+        .learn_direct_categorized("OLDONLY task fact", "TASKS")
+        .unwrap();
+    let old_id = parent.export_entries()[0].id.clone();
+    parent.supersede(&old_id, "NEWONLY task fact").unwrap();
+
+    let transferred = parent.export_by_category("TASKS");
+    assert_eq!(transferred.len(), 1);
+    assert_eq!(transferred[0].content, "NEWONLY task fact");
+
+    let child_path = tmp.path().join("child").to_string_lossy().to_string();
+    let mut child = KnowledgeStore::new(&child_path, Some(100), None).unwrap();
+    assert_eq!(child.merge_imported(transferred).unwrap(), 1);
+    assert_eq!(child.entry_count(), 1);
+    assert_eq!(child.recall("OLDONLY", 1000).confidence, 0.0);
+    assert!(format!("{}", child.recall("NEWONLY", 1000).value).contains("NEWONLY task fact"));
+}
+
+#[test]
+fn prepare_imported_entries_clears_superseded_links_and_assigns_new_ids() {
+    let mut source = make_entry("imported text", 0.9, "TASKS");
+    let source_id = source.id.clone();
+    source.superseded_by = Some("dangling-id".to_string());
+    let schema = AgentSchema {
+        fields: vec![],
+        knowledge_config: None,
+    };
+    let pkg = build_package("a", "a-001", None, schema, vec![source]);
+
+    let prepared = prepare_imported_entries(&pkg, 1.0);
+    assert_eq!(prepared.len(), 1);
+    assert_ne!(prepared[0].id, source_id);
+    assert_ne!(prepared[0].id, "dangling-id");
+    assert!(prepared[0].superseded_by.is_none());
+    assert!(prepared[0].is_current());
 }

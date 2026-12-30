@@ -721,6 +721,7 @@ task secret
     for call in [
         "knowledge.list(query: \"{secret(1)}\", limit: 5)",
         "knowledge.open(id: \"{secret(1)}\", max_tokens: 10)",
+        "knowledge.supersede(id: \"{secret(1)}\", content: \"new\")",
     ] {
         let client = format!(
             "#! boundary: client\n\ntask use_it\n  gives Text\n  do\n    x = {call}\n    give x\n"

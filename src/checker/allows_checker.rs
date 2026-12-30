@@ -572,6 +572,7 @@ agent code_inv
         for call in [
             "knowledge.list(query: \"{skill.slack.send_approval(1, 2, 3, 4)}\", limit: 5)",
             "knowledge.open(id: \"{skill.slack.send_approval(1, 2, 3, 4)}\", max_tokens: 10)",
+            "knowledge.supersede(id: \"x\", content: \"{skill.slack.send_approval(1, 2, 3, 4)}\")",
         ] {
             let src = format!(
                 "agent code_inv\n  allows skill.github.*\n  on Ping(thread_ts: Text)\n    r = {call}\n    say r\n"

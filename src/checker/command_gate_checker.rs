@@ -3815,6 +3815,14 @@ task t
     r = knowledge.open(id: "{x.stdout}", max_tokens: 10)
     give r
 "#,
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    r = knowledge.supersede(id: "{x.stdout}", content: "{x.stderr}")
+    give r
+"#,
         ] {
             assert_clean(src);
         }

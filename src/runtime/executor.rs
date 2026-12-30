@@ -1102,11 +1102,7 @@ impl TaskExecutor {
         }
     }
 
-    fn knowledge_supersede(
-        &self,
-        id: &str,
-        content: &str,
-    ) -> Result<ConfidentValue, RuntimeError> {
+    fn knowledge_supersede(&self, id: &str, content: &str) -> Result<ConfidentValue, RuntimeError> {
         if let Some(ks_arc) = self.resolve_knowledge_store()? {
             let mut ks = ks_arc.lock().unwrap();
             let new_id = ks.supersede(id, content)?;
