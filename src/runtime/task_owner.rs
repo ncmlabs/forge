@@ -859,7 +859,7 @@ mod tests {
     async fn panicking_cleanup_blocking_task_leaves_owner_empty() {
         let owner = RunOwner::new();
         let handle = owner
-            .spawn_cleanup_blocking(|| -> () { panic!("blocking boom") })
+            .spawn_cleanup_blocking(|| panic!("blocking boom"))
             .expect("cleanup admitted");
         let err = handle.await.unwrap_err();
         assert!(err.is_panic());
