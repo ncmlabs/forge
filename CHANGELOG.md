@@ -37,6 +37,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   boundary/allow-list/information-flow walking; `knowledge` is now a built-in
   capability namespace while remaining valid as a variable, parameter, or
   field name.
+- Knowledge references (#604): `knowledge.list(query: "...", limit: 5)` returns
+  at most `limit` matching references, best match first, as an uncertain list
+  of records carrying `id`, `source` (`direct`, `interaction`, `document`, or
+  `transfer`), `created_at`, `confidence` (stored), and `tokens` (estimated
+  size). It never exposes entry text or an interaction's question, uses the
+  same scoring, scope filter, and match confidence as `knowledge.query`, returns
+  an empty list with confidence 0 when `limit: 0` or nothing matches, updates no
+  access counter, and saves nothing. `knowledge.open(id: "...", max_tokens:
+  512)` returns one entry's whole text in scope with its stored confidence as an
+  uncertain value, updating access metadata and saving like `recall`; it fails
+  with an error catchable by `try ... or` for an unknown in-scope id (another
+  project scope is reported as unknown) or when the entry exceeds `max_tokens`
+  (naming both sizes). Both calls validate their named arguments like
+  `knowledge.query` (`knowledge.list`: `query: Text`, `limit: Number`;
+  `knowledge.open`: `id: Text`, `max_tokens: Number`), cost no model tokens,
+  and are treated as oracles everywhere `knowledge.query` is (pure rejection,
+  confidence dispatch, requires warnings, and boundary/allow-list/
+  information-flow walking).
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per

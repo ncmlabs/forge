@@ -2953,7 +2953,7 @@ FORGE enforces **taint tracking** on LLM oracle outputs to guarantee that uncert
 
 | Rule | Description |
 |------|-------------|
-| Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
+| Oracle expressions produce taint | `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `exec`, `command`, `session`, and `command.*`/`session.*` methods return tainted (uncertain) values |
 | Taint blocks `give` | A tainted value **cannot** be passed directly to `give` -- this is a compile error |
 | Clearing taint | The value must be dispatched through `when` or `match` before it can be used in `give` |
 | Taint propagates through assignment | Assigning a tainted value to a new variable with a plain name (also parenthesised) keeps it tainted and puts both names in one group of names known to hold the same value; confidence dispatch on any name in the group clears the whole group |
@@ -2998,7 +2998,7 @@ A gate evaluates its condition (checking nested sinks), then removes the gated t
 
 A `for` loop evaluates its iterable once and assigns the loop variable the iterable's `pending` with `direct = None`. The loop head is the join of the state before the loop and the back-edge state. Before joining a back-edge, every `Current(site)` whose site lies inside the loop body becomes `Historical(site)` in every `pending`, and `direct` is cleared wherever it was that token; `Historical` tokens are never removed by any gate. The loop runs to a stable head, suppresses diagnostics during the fixed-point walks, and emits diagnostics only from the walk over the stable head; after the loop the state is the join of the zero-iteration state and the promoted back-edge state.
 
-A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `knowledge.query`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
+A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
 
 The roots checked are tasks (`do`, `is` and `if_fails`), pure functions, `fn main`, endpoints, flow stages, agent handlers and `if stuck` bodies. Parameters start with empty values. At the end of a flow stage, the names the stage binds at its top level (including inside `if`/`when`, but not inside `for` bodies or `match` arms) are sinks if their flat-map value has non-empty pending, because stages export those bindings. For a handler, each `requires` condition is evaluated in order for nested sinks with no gate credit, its `on fail: give <expr>` policy is a sink, and then the body is checked.
 
@@ -3015,12 +3015,12 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` of the direct foreground `command` binding (the field itself, also parenthesised) clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding, a background handle, or an alias is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `session` prompt text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` of the direct foreground `command` binding (the field itself, also parenthesised) clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding, a background handle, or an alias is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `session` prompt or argument text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 
 - Propagation is coarse: field-sensitive collection analysis, callee summaries and memory provenance are not tracked, so passing an unchecked value into a task flags the call site but the task's own body is not analysed against that caller's origin.
-- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `knowledge.query` / `session` prompts are not.
+- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `session` prompts and arguments are not.
 - `transition` statements take no value, so they are never flagged.
 - `command ... background true` handles are exempt from E150 (they are inspected through `command.status`); `when h.sure` on that status is now equivalent to a success check, because background confidence follows the process outcome (#507).
 - A name newly introduced inside a loop iteration, match arm or pipe stage is kept by the checker after that scope even though the runtime removes it; reading it there is only flagged if the runtime would already fail with an undefined variable.
@@ -3390,6 +3390,44 @@ task bounded_memory
     else -> give "no matching memory"
 ```
 
+`knowledge.list(query: "...", limit: 5)` returns at most `limit` matching
+references, best match first, as an uncertain list of records. Each record has
+`id`, `source` (`direct`, `interaction`, `document`, or `transfer`),
+`created_at` (RFC 3339 text), `confidence` (the entry's stored confidence), and
+`tokens` (the entry's estimated size, `ceil(UTF-8 bytes / 4)`). The text of an
+entry and the question of an interaction are never in a reference. `knowledge.list`
+uses the same scope filter and match confidence as `knowledge.query`, returns an
+empty list with confidence 0 when `limit: 0` or nothing matches, changes no
+access counter, and writes nothing to the store.
+
+`knowledge.open(id: "...", max_tokens: 512)` returns the whole text of one
+entry in the agent's scope with its stored confidence as an uncertain value. It
+updates the entry's access metadata and saves the store like `recall`. It fails
+with an error that `try ... or` catches when the id is unknown in the agent's
+scope (including an id from another project scope), or when the whole entry is
+larger than `max_tokens` estimated tokens; the size error names both sizes.
+Both calls require their named arguments exactly once: `knowledge.list` takes
+`query: Text` and `limit: Number`, and `knowledge.open` takes `id: Text` and
+`max_tokens: Number`; number arguments must be non-negative whole numbers.
+Literal argument errors surface at `forge check` when visible there and at
+runtime otherwise, naming the argument. Both calls are oracles everywhere
+`knowledge.query` is: rejected in `pure`, requiring confidence dispatch, and
+reporting the `KnowledgeRecall` source and information-flow behavior.
+
+```forge
+task show_references
+  needs topic: Text
+  gives Text
+  do
+    refs = knowledge.list(query: "FORGE {topic}", limit: 5)
+    say "references: {refs.length}"
+    for ref in refs
+      entry = knowledge.open(id: ref.id, max_tokens: 512)
+      when entry.sure -> say entry
+      else -> say "unreadable {ref.id}"
+    give "done"
+```
+
 A knowledge store with `project_id: "<id>"` persists and recalls under
 `<store>/<id>/knowledge.json`; without it the store stays unscoped at
 `<store>/knowledge.json`. `project_id` is a store filter, not access control:
@@ -3513,7 +3551,7 @@ Built-in capability families:
 | Text | `text.to_number`, `text.replace`, `text.short_id` | `text.to_number`, `text.replace` yes; `text.short_id` no (`E034`) |
 | Environment | `env.get` | No (`E034`) |
 | Process | `proc.exit` | No (`E034`) |
-| Knowledge | `knowledge.query(query:, max_tokens:)` | No (`E034`) |
+| Knowledge | `knowledge.query(query:, max_tokens:)`, `knowledge.list(query:, limit:)`, `knowledge.open(id:, max_tokens:)` | No (`E034`) |
 | Skills | `skill.<namespace>.<capability>(...)` | No (`E030`) |
 
 The pure allow list is an allow list: a new registered capability is refused in
