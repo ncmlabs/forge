@@ -24,6 +24,7 @@
 //! | E165–E167   | emit checker          |
 //! | E168        | resolution checker    |
 //! | E169        | emit checker          |
+//! | E170        | duplicate checker     |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -1845,6 +1846,21 @@ agent worker
   on Ping(n: Number)
     say "got {n}""#,
     },
+    CodeInfo {
+        code: "E170",
+        title: "duplicate top-level declaration",
+        explain: r#"A top-level declaration repeats a name already declared in the same file, or a second `system` or `fn main` appears. The first declaration wins at runtime, so the checker rejects the later one on its name (or on the `fn main` header). The message names the kind and the line of the first declaration. The same rules already apply across files of a composed program.
+
+Wrong:
+event Ping
+  n: Number
+event Ping
+  m: Text
+
+Right:
+event Ping
+  n: Number"#,
+    },
 ];
 
 /// Look up a diagnostic code. Returns `None` for unknown codes.
@@ -1919,6 +1935,7 @@ mod tests {
             include_str!("checker/boundary_checker.rs"),
             include_str!("checker/command_gate_checker.rs"),
             include_str!("checker/correlate_checker.rs"),
+            include_str!("checker/duplicate_checker.rs"),
             include_str!("checker/emit_checker.rs"),
             include_str!("checker/pure_checker.rs"),
             include_str!("checker/requires_checker.rs"),

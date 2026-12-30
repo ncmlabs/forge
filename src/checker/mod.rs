@@ -5,6 +5,7 @@ pub mod allows_checker;
 pub mod boundary_checker;
 pub mod command_gate_checker;
 pub mod correlate_checker;
+pub mod duplicate_checker;
 pub mod emit_checker;
 pub mod pure_checker;
 pub mod requires_checker;
@@ -66,6 +67,7 @@ pub fn check_all(program: &Program, file: &str) -> Vec<Diagnostic> {
     // (#532, Principle IX — checker/runtime separation).
     diagnostics.extend(emit_checker::check(program, file));
 
+    diagnostics.extend(duplicate_checker::check(program, file));
     // boundary_checker::check() is called separately from main.rs (multi-program signature)
     diagnostics
 }

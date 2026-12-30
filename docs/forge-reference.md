@@ -3171,6 +3171,14 @@ agent starter
     emit Kickoff(topic: topic)
 ```
 
+### Duplicate Checks (E170)
+
+The rules `compose::merge_programs` applies across files also hold inside one file: at most one `fn main`, at most one `system`, and no repeated top-level name (`task`, `pure`, `flow`, `agent`, `pool`, `event`, `states`, `type`, `endpoint`, `contract`, `warden`, `system`). `forge check` reports one `E170` per later declaration, on its name (or the `fn main` header), naming the kind and the line of the first declaration. Every later duplicate is reported, so three declarations of one name give two errors; a different kind with the same name is also a duplicate, as the merge already refuses it. Declarations in nested scopes — handler parameters, record fields, flow stages — are not top-level names and are not affected.
+
+| Code | Rule |
+|------|------|
+| `E170` | A top-level declaration repeats a name already declared in the same file, or a second `system`/`fn main` appears. Reported on the later declaration's name span (`fn main`: its header), with the first declaration's kind and line; three equal declarations give two errors |
+
 ---
 
 ## 18. Command, Exec, and Process Handles
@@ -3856,6 +3864,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build` and `forge
 | `E167` | emit checker (invalid handler for a reserved warden event) |
 | `E168` | resolution checker (undeclared name read) |
 | `E169` | emit checker (handler parameter does not match its declared event) |
+| `E170` | duplicate checker (duplicate top-level declaration) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 

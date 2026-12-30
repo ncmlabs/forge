@@ -319,6 +319,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Duplicate top-level declarations in one file are now refused (`E170`): a
+  repeated top-level name (across any declaration kind), a second `system` or
+  a second `fn main` reports an error on the later declaration's name (the
+  `fn main` header), naming the kind and the line of the first. The rules match
+  what composing several files already refuses; programs that passed the check
+  before may now be refused (#807).
 - The README now describes the language as it is today (#812): what FORGE adds
   compared with a general-purpose language and where it does not fit, a quick
   start with `forge init`, and programs that a test checks on every change.
