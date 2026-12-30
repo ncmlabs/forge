@@ -3299,6 +3299,12 @@ Supported modifiers:
 | `on complete -> emit Event(...)` | Emits completion events |
 | `isolate worktree "branch-name"` | Runs the session in an isolated git worktree |
 
+An isolated worktree is created before the session starts and removed once both
+the session has ended and the session expression, including its hooks, is done;
+whichever ends second removes it, so a failed hook or a dropped expression
+waits for the session, a failed kill keeps it while the session is live, and a
+normal run end leaves it while the session still runs.
+
 Without `gives AgentResult`, a `session` expression is `Text`: its text is the
 result's `plan` field, or `patch_summary` when `plan` is missing or empty; when
 both are missing or empty, an `AgentResult` record yields empty text and any
@@ -3341,6 +3347,10 @@ A `session` expression succeeds only if the session ends `done`. Any other endin
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
 When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills the session processes it started, including a handle that arrives from a driver still in `start`/`resume`; the stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
+
+Sessions resumed at startup belong to the run owner created before resuming, so
+a run that ends after the budget is used up cancels them with the run, while a
+normal run end leaves them running.
 
 ### AgentResult
 

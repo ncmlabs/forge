@@ -480,6 +480,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A session's isolated worktree is now removed once both the session has ended
+  and its expression, including hooks, is done, so a failed progress hook or a
+  dropped expression no longer leaves the worktree behind; the branch can be
+  used again after removal, while a failed kill or a normal run end keeps the
+  worktree while the session is still live (#753). Resumed sessions now share
+  the run owner created before resuming, so a run that ends after the budget is
+  used up cancels a resumed session exactly once (#753).
 - Servers built with `forge build` now share the `forge serve` wiring for
   `correlate` blocks, `webhook` triggers, the shared agent lifecycle,
   wake-secret storage, cost/task-history aggregators and server introspection

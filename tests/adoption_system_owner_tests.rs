@@ -24,7 +24,7 @@ use forge::llm::{
 use forge::runtime::agent::{AgentProcess, AgentSignal};
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
-use forge::runtime::executor::RuntimeError;
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::task_owner::{Admission, RunOwner};
@@ -1717,6 +1717,82 @@ system cleanup
         !worktree.exists(),
         "start() returned before removing {}",
         worktree.display()
+    );
+}
+
+const OWNER_ISOLATION_SYSTEM: &str = r#"use
+  llm.reason
+
+agent worker
+  on start
+    retire
+
+system isolated
+  use
+    w: worker
+"#;
+
+/// Guards: `build_system_runtime` leaves the system run owner separate from
+/// the executor's owner. Fails if a server/system runtime built from an
+/// executor shares and then seals that owner when stopping, refusing later
+/// endpoint work.
+#[test]
+fn build_system_runtime_does_not_share_the_executor_run_owner() {
+    let program = parse_program(OWNER_ISOLATION_SYSTEM);
+    let executor_owner = RunOwner::new();
+    let executor =
+        TaskExecutor::new(program, mock_providers(), None).with_run_owner(executor_owner.clone());
+    let runtime = executor
+        .build_system_runtime()
+        .expect("system builds")
+        .expect("system is declared");
+    let system_owner = runtime.run_owner().clone();
+
+    system_owner.seal();
+
+    assert!(system_owner.is_stopped());
+    assert!(
+        !executor_owner.is_stopped(),
+        "build_system_runtime shared the executor's run owner with the system"
+    );
+}
+
+const SYSTEM_ENTRY_TERMINAL_ERROR: &str = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "bomb budget call"
+    say result
+
+system entry_failure
+  use
+    w: worker
+"#;
+
+/// Guards: `TaskExecutor::run` gives its owner to a system entry point, so a
+/// terminal system error stops the owner the caller supplied. Fails without
+/// that wiring in `run()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_entry_run_stops_the_given_owner_on_terminal_error() {
+    let (providers, _events, _release) = gated_providers();
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(parse_program(SYSTEM_ENTRY_TERMINAL_ERROR), providers, None)
+        .with_cost_tracker(tracker)
+        .with_run_owner(owner.clone());
+
+    let result = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the system run must end");
+
+    assert!(
+        matches!(result, Err(RuntimeError::BudgetExceeded { .. })),
+        "expected BudgetExceeded, got {result:?}"
+    );
+    assert!(
+        owner.is_stopped(),
+        "the given run owner must be stopped after a terminal system error"
     );
 }
 

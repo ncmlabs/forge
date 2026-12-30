@@ -556,13 +556,19 @@ async fn main() -> anyhow::Result<()> {{
         forge::runtime::storage::StorageError::RootInUse {{ .. }} => anyhow::anyhow!("{{}}", e),
         other => anyhow::anyhow!("failed to open storage: {{}}", other),
     }})?;
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(None, Some(cost_tracker.clone())).await;
+    let run_owner = forge::runtime::task_owner::RunOwner::new();
+    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
+        None,
+        Some(cost_tracker.clone()),
+        run_owner.clone(),
+    )
+    .await;
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker);
+    ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker).with_run_owner(run_owner);
     if let Some(storage) = storage {{
         executor = executor.with_storage(Arc::new(storage));
     }}
@@ -1348,6 +1354,15 @@ mod tests {
         assert!(
             main_rs.contains("including wake secrets; run forge wake rotate again"),
             "generated server --reset message must mention wake secrets"
+        );
+        let executable = generate_executable_main(&[], None);
+        assert!(
+            executable.contains("resume_default_sessions_if_present(")
+                && executable.contains("run_owner.clone()")
+                && executable.contains(".with_run_owner(run_owner)")
+        );
+        assert!(
+            main_rs.contains("SessionRunContext::with_tracker(") && !main_rs.contains("run_owner")
         );
     }
 
