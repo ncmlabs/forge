@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use forge::ast::*;
@@ -282,10 +282,12 @@ async fn aborted_mid_handler_cancels_timers() {
     assert!(handle.await.unwrap_err().is_cancelled());
 
     let metrics = tokio::runtime::Handle::current().metrics();
-    for _ in 0..100 {
-        if metrics.num_alive_tasks() == 0 {
-            break;
-        }
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while metrics.num_alive_tasks() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timer task survived the agent abort"
+        );
         tokio::task::yield_now().await;
     }
     assert_eq!(
@@ -764,10 +766,12 @@ async fn owner_tracks_agent_timer_task() {
 
     handle.abort();
     assert!(handle.await.unwrap_err().is_cancelled());
-    for _ in 0..100 {
-        if owner.running() == 0 {
-            break;
-        }
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while owner.running() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timer task must end when the agent is aborted"
+        );
         tokio::task::yield_now().await;
     }
     assert_eq!(
