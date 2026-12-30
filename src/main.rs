@@ -2111,7 +2111,16 @@ fn check_expected_output(
         .output()
         .map_err(|e| anyhow::anyhow!("failed to run forge test: {e}"))?;
     if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let reason = match output.status.code() {
+            Some(code) => format!("replay exited with code {code}"),
+            None => "replay terminated by a signal".to_string(),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let message = if stderr.is_empty() {
+            reason
+        } else {
+            format!("{reason}: {stderr}")
+        };
         if out.json {
             let env = forge::cli_output::Envelope::error(
                 "test",

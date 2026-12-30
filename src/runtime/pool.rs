@@ -217,9 +217,10 @@ impl PoolExecutor {
         };
 
         // With a budget configured the pool call owns every worker until it
-        // finishes or the pool timeout expires; without a budget the base
-        // abort-all behaviour is unchanged (#602 decision 21).
-        let mut result = if self.has_budget() {
+        // finishes or the pool timeout expires; a `proc.exit` ends the call
+        // immediately, aborting the remaining workers like a run without a
+        // budget (#602 decision 21, #747).
+        let mut result = if self.has_budget() && !matches!(&result, Err(RuntimeError::Exit(_))) {
             let remaining_error = self.await_remaining_workers(&mut join_set, deadline).await;
             match result {
                 Err(e) if is_terminal(&e) => Err(e),
@@ -266,7 +267,9 @@ impl PoolExecutor {
     }
 
     /// Await remaining workers until they finish or the pool deadline expires.
-    /// Returns the first terminal budget error observed, if any.
+    /// Returns the first terminal error observed, if any. A `proc.exit` from
+    /// one of the remaining workers aborts the others and returns at once
+    /// (#747).
     async fn await_remaining_workers(
         &self,
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
@@ -291,6 +294,11 @@ impl PoolExecutor {
                 break;
             };
             if let Ok(Err(e)) = result {
+                if matches!(&e, RuntimeError::Exit(_)) {
+                    join_set.abort_all();
+                    self.drain_aborted_workers(join_set).await;
+                    return Some(e);
+                }
                 if is_terminal(&e) && terminal_error.is_none() {
                     terminal_error = Some(e);
                 }
@@ -682,11 +690,15 @@ impl PoolExecutor {
         };
 
         let fallback_result = executor.call_task(&task, args.to_vec()).await;
-        self.check_budget()?;
         match fallback_result {
-            Ok(val) => Ok(Some(val)),
             Err(e) if is_terminal(&e) => Err(e),
-            Err(_) => Ok(None),
+            other => {
+                self.check_budget()?;
+                match other {
+                    Ok(val) => Ok(Some(val)),
+                    Err(_) => Ok(None),
+                }
+            }
         }
     }
 }
@@ -835,5 +847,73 @@ mod tests {
         assert_eq!(strategy_label(&PoolStrategy::Majority), "majority");
         assert_eq!(strategy_label(&PoolStrategy::Quorum(3.0)), "quorum(3)");
         assert_eq!(strategy_label(&PoolStrategy::First(2.0)), "first(2)");
+    }
+
+    #[tokio::test]
+    async fn await_remaining_workers_returns_exit_and_aborts_the_rest() {
+        let program = crate::parser::parse(
+            r#"task Worker
+  needs input: Text
+  gives Text
+  do
+    give "ok"
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+
+fn main
+  result = workers.send("run", "x")
+  say result
+"#,
+        )
+        .expect("pool program parses");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Pool(pool) => Some(pool.clone()),
+                _ => None,
+            })
+            .expect("pool declaration");
+        let mut pool = PoolExecutor::new(
+            decl,
+            &program,
+            Arc::new(ProviderRegistry::new("mock")),
+            None,
+        )
+        .expect("pool executor");
+        pool.cost_tracker = Some(CostTracker::new(Some(10.0), 100));
+
+        let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+        join_set.spawn(async { Err(RuntimeError::Exit(7)) });
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let never = Arc::new(tokio::sync::Notify::new());
+        join_set.spawn(async move {
+            never.notified().await;
+            let _ = done_tx.send(());
+            Ok(ConfidentValue::deterministic(Value::Text(
+                "late".to_string(),
+            )))
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            pool.await_remaining_workers(&mut join_set, None),
+        )
+        .await
+        .expect("an exit from a remaining worker must end the wait");
+        assert!(
+            matches!(result, Some(RuntimeError::Exit(7))),
+            "expected Exit(7), got {result:?}"
+        );
+        assert!(join_set.is_empty(), "remaining workers must be drained");
+        assert!(
+            matches!(
+                done_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ),
+            "the blocked worker must be aborted"
+        );
     }
 }
