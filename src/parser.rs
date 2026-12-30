@@ -1165,11 +1165,28 @@ fn build_postfix_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     let span = to_span(&pair);
     let mut inner = pair.into_inner();
     let base_pair = inner.next().unwrap();
-    let mut result = build_pipe_term(base_pair)?;
+    let result = build_pipe_term(base_pair)?;
+    let ops: Vec<Pair> = inner.filter(|p| p.as_rule() == Rule::postfix_op).collect();
+    apply_postfix_ops(result, ops, span)
+}
 
-    for op_pair in inner {
-        if op_pair.as_rule() != Rule::postfix_op {
-            continue;
+/// Maximum postfix operators (`.field`, `.method()`, `[index]`) on one
+/// expression. A longer chain is a left-nested `Box` spine that every AST
+/// walk recurses over; 256 survives a debug build on a 2 MiB stack with
+/// headroom (1024 terms still check, 2000 abort), so deeper chains become
+/// a parse diagnostic instead of a stack overflow.
+pub const MAX_POSTFIX_OPS: usize = 256;
+
+fn apply_postfix_ops(
+    mut result: Spanned<Expr>,
+    ops: Vec<Pair>,
+    span: Span,
+) -> anyhow::Result<Spanned<Expr>> {
+    for (index, op_pair) in ops.into_iter().enumerate() {
+        if index >= MAX_POSTFIX_OPS {
+            return Err(anyhow::Error::new(PostfixLimit {
+                offset: span_base() + op_pair.as_span().start(),
+            }));
         }
         let op_str = op_pair.as_str();
         let op_span = Span {
@@ -1240,15 +1257,61 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     let span = to_span(&pair);
     let children: Vec<Pair> = pair.into_inner().collect();
     if children.len() == 1 {
-        return build_postfix_expr(children.into_iter().next().unwrap());
+        let child = children.into_iter().next().unwrap();
+        return if child.as_rule() == Rule::expr {
+            // Parenthesized expression; keep the paren node and its span.
+            let inner = build_expr(child)?;
+            Ok(Spanned::new(Expr::Paren(Box::new(inner)), span))
+        } else {
+            build_postfix_expr(child)
+        };
     }
-    let mut exprs = Vec::new();
-    for child in children {
-        if child.as_rule() == Rule::postfix_expr {
-            exprs.push(build_postfix_expr(child)?);
+    let mut exprs = Vec::with_capacity(children.len());
+    let mut ops = Vec::new();
+    let mut first_op_start = None;
+    let mut first_offset = None;
+    for (i, child) in children.into_iter().enumerate() {
+        if i == 0 {
+            first_offset = Some(span_base() + child.as_span().start());
+        }
+        match child.as_rule() {
+            Rule::expr if i == 0 => exprs.push(build_expr(child)?),
+            Rule::postfix_expr => exprs.push(build_postfix_expr(child)?),
+            Rule::postfix_op => {
+                if first_op_start.is_none() {
+                    first_op_start = Some(span_base() + child.as_span().start());
+                }
+                ops.push(child);
+            }
+            _ => {}
         }
     }
-    Ok(Spanned::new(Expr::FanOut(exprs), span))
+    let base_end = first_op_start.unwrap_or(span.end);
+    let base_span = Span {
+        start: span.start,
+        end: base_end,
+    };
+    // A fan-out (`|` present, so more than one branch) may only start with a
+    // postfix expression: `BinOp`, `UnaryOp` and `Compose` are the only
+    // top-level forms `build_expr` can produce above postfix level.
+    if exprs.len() > 1
+        && matches!(
+            exprs[0].node,
+            Expr::BinOp(..) | Expr::UnaryOp(..) | Expr::Compose(_)
+        )
+    {
+        return Err(anyhow::Error::new(FanOutBranch {
+            offset: first_offset.unwrap_or(span.start),
+        }));
+    }
+    let base = if exprs.len() == 1 {
+        // The single parenthesized alternative always wraps in Paren.
+        let inner = exprs.into_iter().next().unwrap();
+        Spanned::new(Expr::Paren(Box::new(inner)), base_span)
+    } else {
+        Spanned::new(Expr::FanOut(exprs), base_span)
+    };
+    apply_postfix_ops(base, ops, span)
 }
 
 fn build_unary_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
@@ -2937,6 +3000,41 @@ fn build_program(pairs: Pairs) -> anyhow::Result<Program> {
 
 // ── Public API ───────────────────────────────────────────────
 
+/// A postfix chain past [`MAX_POSTFIX_OPS`], carried inside `anyhow` from
+/// `apply_postfix_ops` so `parse_source` can turn it into an `E001`
+/// diagnostic at the offending operator instead of an internal error.
+#[derive(Debug)]
+struct PostfixLimit {
+    offset: usize,
+}
+
+impl std::fmt::Display for PostfixLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "postfix chain exceeds the maximum of {MAX_POSTFIX_OPS} operators"
+        )
+    }
+}
+
+impl std::error::Error for PostfixLimit {}
+
+/// A fan-out whose first branch carries an operator (`(n + 1 | n)`), carried
+/// inside `anyhow` from `build_fan_out_expr` so `parse_source` can turn it
+/// into an `E001` diagnostic at that branch.
+#[derive(Debug)]
+struct FanOutBranch {
+    offset: usize,
+}
+
+impl std::fmt::Display for FanOutBranch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fan-out branch with an operator needs parentheses")
+    }
+}
+
+impl std::error::Error for FanOutBranch {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     #[error("{message}")]
@@ -2987,6 +3085,7 @@ pub fn parse_at(source: &str, base: usize) -> Result<Program, ParseError> {
 }
 
 fn parse_source(source: &str) -> Result<Program, ParseError> {
+    check_nesting_depth(source)?;
     let pairs = ForgeParser::parse(Rule::program, source).map_err(|e| {
         let (start, end) = match e.location {
             pest::error::InputLocation::Pos(p) => (p, (p + 1).min(source.len())),
@@ -3028,5 +3127,111 @@ fn parse_source(source: &str) -> Result<Program, ParseError> {
         }
     })?;
 
-    build_program(pairs).map_err(|e| ParseError::Internal(e.to_string()))
+    build_program(pairs).map_err(|e| {
+        if let Some(limit) = e.downcast_ref::<PostfixLimit>() {
+            ParseError::Syntax {
+                message: format!(
+                    "postfix chain exceeds the maximum of {MAX_POSTFIX_OPS} operators"
+                ),
+                span_start: limit.offset,
+                span_end: limit.offset + 1,
+            }
+        } else if let Some(branch) = e.downcast_ref::<FanOutBranch>() {
+            ParseError::Syntax {
+                message: "fan-out branch with an operator needs parentheses".to_string(),
+                span_start: branch.offset,
+                span_end: branch.offset + 1,
+            }
+        } else {
+            ParseError::Internal(e.to_string())
+        }
+    })
+}
+
+/// Maximum nesting of parentheses, calls, arrays and maps in one expression.
+/// Keeps the recursive descent parser and every AST walk inside a fixed stack
+/// budget and turns deeper input into a parse diagnostic with a location.
+pub const MAX_NESTING_DEPTH: usize = 64;
+
+enum ScanFrame {
+    String,
+    Interp,
+    Bracket(u8),
+}
+
+/// Reject bracket nesting beyond [`MAX_NESTING_DEPTH`] before the grammar
+/// parser recurses into it. Template strings are scanned so bracketed code
+/// inside `{...}` interpolation counts, while literal text and comments do not.
+fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
+    let bytes = source.as_bytes();
+    let mut stack: Vec<ScanFrame> = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    let mut in_comment = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if matches!(stack.last(), Some(ScanFrame::String)) {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                stack.pop();
+            } else if b == b'{' {
+                stack.push(ScanFrame::Interp);
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(nesting_depth_error(i));
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'#' => in_comment = true,
+            b'"' => stack.push(ScanFrame::String),
+            b'(' | b'[' | b'{' => {
+                stack.push(ScanFrame::Bracket(b));
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(nesting_depth_error(i));
+                }
+            }
+            b')' | b']' | b'}' => {
+                let closes_frame = matches!(
+                    (stack.last(), b),
+                    (Some(ScanFrame::Bracket(b'(')), b')')
+                        | (Some(ScanFrame::Bracket(b'[')), b']')
+                        | (Some(ScanFrame::Bracket(b'{')), b'}')
+                        | (Some(ScanFrame::Interp), b'}')
+                );
+                if closes_frame {
+                    stack.pop();
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn nesting_depth_error(offset: usize) -> ParseError {
+    ParseError::Syntax {
+        message: format!("expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"),
+        span_start: offset,
+        span_end: offset + 1,
+    }
 }

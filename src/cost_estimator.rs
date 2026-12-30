@@ -365,9 +365,10 @@ impl CostWalker {
                     self.walk_expr(p, context, multiplier);
                 }
             }
-            Expr::BinOp(a, _, b) => {
-                self.walk_expr(a, context, multiplier);
-                self.walk_expr(b, context, multiplier);
+            Expr::BinOp(..) => {
+                crate::ast::walk_binop_operands(expr, &mut |child| {
+                    self.walk_expr(child, context, multiplier);
+                });
             }
             Expr::UnaryOp(_, a) => {
                 self.walk_expr(a, context, multiplier);

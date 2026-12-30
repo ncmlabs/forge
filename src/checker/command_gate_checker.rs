@@ -824,11 +824,12 @@ impl<'a> Checker<'a> {
                     direct: None,
                 }
             }
-            Expr::BinOp(left, _op, right) => {
-                let left_value = self.eval_expr(left.as_ref(), state);
-                let right_value = self.eval_expr(right.as_ref(), state);
-                let mut pending = left_value.pending;
-                pending.extend(right_value.pending);
+            Expr::BinOp(..) => {
+                let mut pending = HashSet::new();
+                crate::ast::walk_binop_operands(expr, &mut |child| {
+                    let value = self.eval_expr(child, state);
+                    pending.extend(value.pending);
+                });
                 AbstractValue {
                     pending,
                     direct: None,
@@ -1304,11 +1305,36 @@ fn join_two_states(a: &State, b: &State) -> State {
 }
 
 fn join_states(states: Vec<State>) -> State {
-    let mut iter = states.into_iter();
-    let Some(first) = iter.next() else {
-        return State::default();
-    };
-    iter.fold(first, |acc, next| join_two_states(&acc, &next))
+    // Single pass over every entry: folding `join_two_states` re-walked the
+    // accumulated bindings for each arm, which is quadratic when arms bind
+    // distinct names (a 10 000-arm match took ~100 s in a debug build).
+    let count = states.len();
+    let mut bindings: HashMap<String, AbstractValue> = HashMap::new();
+    let mut present: HashMap<&str, usize> = HashMap::new();
+    for state in &states {
+        for (name, value) in &state.bindings {
+            *present.entry(name.as_str()).or_insert(0) += 1;
+            match bindings.get_mut(name) {
+                Some(acc) => {
+                    acc.pending.extend(value.pending.iter().copied());
+                    acc.direct = match (acc.direct, value.direct) {
+                        (Some(a), Some(b)) if a == b => Some(a),
+                        _ => None,
+                    };
+                }
+                None => {
+                    bindings.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+    // A name absent from any state has no certain `direct` value.
+    for (name, value) in &mut bindings {
+        if present[name.as_str()] != count {
+            value.direct = None;
+        }
+    }
+    State { bindings }
 }
 
 /// Remove a gated token from every pending set. `direct` is independent
@@ -1470,10 +1496,11 @@ pub(crate) fn walk_children(expr: &Spanned<Expr>, f: &mut impl FnMut(&Spanned<Ex
                 f(expr);
             }
         }
-        Expr::TryOr(a, b) | Expr::Index(a, b) | Expr::BinOp(a, _, b) => {
+        Expr::TryOr(a, b) | Expr::Index(a, b) => {
             f(a);
             f(b);
         }
+        Expr::BinOp(..) => crate::ast::walk_binop_operands(expr, f),
         Expr::Compose(items) | Expr::FanOut(items) | Expr::ArrayLit(items) => {
             for item in items {
                 f(item);

@@ -178,6 +178,61 @@ async fn endpoint_with_no_params() {
 }
 
 #[tokio::test]
+async fn post_json_empty_and_whitespace_bodies_reach_the_endpoint_without_params() {
+    let base = spawn_server(NO_PARAMS_SERVER).await;
+    let client = reqwest::Client::new();
+    for body in ["", "   \n\t "] {
+        let resp = client
+            .post(format!("{base}/ping"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .expect("request failed");
+        assert_eq!(resp.status(), 200, "body {body:?} must not be a 400");
+        assert_eq!(resp.text().await.unwrap(), "pong");
+    }
+}
+
+#[tokio::test]
+async fn post_json_broken_or_too_deep_body_is_400() {
+    let base = spawn_server(NO_PARAMS_SERVER).await;
+    let client = reqwest::Client::new();
+    for body in [
+        "{not json",
+        &format!("{}1{}", "[".repeat(500), "]".repeat(500)),
+    ] {
+        let resp = client
+            .post(format!("{base}/ping"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("request failed");
+        assert_eq!(resp.status(), 400, "body starting {body:?} must be 400");
+    }
+    // The server is still alive afterwards.
+    let ok = reqwest::get(format!("{base}/ping"))
+        .await
+        .expect("request failed");
+    assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn post_json_array_body_reaches_the_endpoint_without_params() {
+    let base = spawn_server(NO_PARAMS_SERVER).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/ping"))
+        .header("content-type", "application/json")
+        .body("[1, 2, 3]")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "pong");
+}
+
+#[tokio::test]
 async fn endpoint_map_populated() {
     let executor = parse_and_build(HELLO_SERVER);
     let endpoints = executor.endpoints();
@@ -641,6 +696,22 @@ async fn webhook_invalid_json_returns_400() {
         .post(format!("{base}/webhook/hook"))
         .header("content-type", "application/json")
         .body("not json at all {{{")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn webhook_empty_json_body_returns_400() {
+    // Unlike a plain endpoint POST, `/webhook/:name` always required a JSON
+    // payload: an empty body was a 400 before the invalid-JSON check for
+    // endpoints existed, and it stays one.
+    let base = spawn_webhook_server(WEBHOOK_SERVER).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/webhook/hook"))
+        .header("content-type", "application/json")
+        .body("")
         .send()
         .await
         .expect("request failed");

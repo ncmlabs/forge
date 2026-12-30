@@ -873,6 +873,8 @@ not is_spam(message)
 **Syntax:** `(expr1 | expr2 | expr3)`
 
 Evaluates all expressions in parallel and returns an Array containing all results in order.
+Postfix operators may follow a parenthesized fan-out (`("a" | "b")[0]`).
+A fan-out inside another stays nested (`((1 | 2) | 3)` is `[[1, 2], 3]`).
 
 **Use case:** Run multiple independent operations simultaneously and collect results.
 
@@ -3940,6 +3942,33 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge se
 | `E171` | resolution checker (`give` whose certain type cannot be the declared type) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
+
+### Runtime limits
+
+- **Expression nesting:** source brackets (`()`, `[]`, `{}`) and template
+  interpolations may nest at most **64** levels. Deeper nesting is a parser
+  `E001` diagnostic at the opening bracket, never a stack overflow.
+- **Call depth:** at most **500** FORGE function calls may be active in one
+  chain. Every direct call to a `pure`, `task`, `flow` or other callable counts
+  one level. Each `forge run`, HTTP endpoint request, agent handler, test and
+  generated program starts at depth 0; flow stages and pool task workers
+  inherit their caller's depth. Exceeding the limit returns the runtime error
+  `call depth limit of 500 exceeded: function '<name>' at line <line>, column
+  <column>` — in a multi-file program the file is named first and the
+  line/column are within that file; with no source attached only the function
+  is named. No byte range is reported. `try ... or` catches it and wardens
+  supervise it like other runtime errors. The process and other requests
+  continue. Deep evaluation grows the stack on demand, so the limit is
+  reached safely in debug builds without raising `RUST_MIN_STACK`.
+- **Postfix chains:** one expression may carry at most **256** postfix
+  operators (`.field`, `.method()`, `[index]`). Longer chains are a parser
+  `E001` diagnostic at the offending operator, never a stack overflow.
+- **Deep request bodies:** a JSON request that exceeds the JSON parser's depth
+  limit receives HTTP `400` and leaves the server running. A `POST` with
+  `Content-Type: application/json` and a non-empty body that is not valid JSON
+  also receives `400`; an empty (or whitespace-only) body carries no
+  parameters, as before. A webhook (`/webhook/:name`) always requires a JSON
+  payload, so an empty body is `400` there.
 
 Warnings reuse the same range with a `W` prefix (for example `W070` is the "requires clause uses an LLM operation" warning).
 

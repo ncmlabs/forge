@@ -37,6 +37,9 @@ pub enum ComposeError {
 
     #[error("multiple `system` declarations found: {}", pair(file1, file2))]
     MultipleSystem { file1: String, file2: String },
+
+    #[error("parse error in {file}: {message}")]
+    ParseError { file: String, message: String },
 }
 
 fn pair(file1: &str, file2: &str) -> String {
@@ -209,29 +212,58 @@ pub fn check_composed(files: &[SourceFile]) -> Result<Vec<Diagnostic>, Vec<Compo
 
 // ── Public helpers for generated binaries ─────────────────────
 
-/// Parse embedded (filename, content) pairs and merge into a single Program.
-/// Used by generated binaries that embed .forge sources via `include_str!`.
-pub fn parse_and_merge_sources(sources: &[(&str, &str)]) -> Result<Program, String> {
-    let mut files = Vec::with_capacity(sources.len());
-
-    for (name, content) in sources {
-        let program = crate::parser::parse(content)
-            .map_err(|e| format!("parse error in {}: {}", name, e.to_diagnostic(name).message))?;
-        files.push(SourceFile {
-            path: name.to_string(),
-            source: content.to_string(),
+/// Merge `files` into one program, reparsing each at a cumulative base
+/// (a one-byte `"\n"` separator between files) so spans are unique across
+/// files and a span→file map such as `TaskExecutor::with_sources` can
+/// name the file and local line/column. Unlike the offset-0 programs in
+/// `files`, these spans are not local to any one file.
+pub fn merge_programs_with_bases(
+    files: &[SourceFile],
+) -> Result<ComposedProgram, Vec<ComposeError>> {
+    let mut programs = Vec::with_capacity(files.len());
+    let mut base = 0;
+    for file in files {
+        let program = crate::parser::parse_at(&file.source, base).map_err(|e| {
+            vec![ComposeError::ParseError {
+                file: file.path.clone(),
+                message: e.to_string(),
+            }]
+        })?;
+        programs.push(SourceFile {
+            path: file.path.clone(),
+            source: file.source.clone(),
             program,
         });
+        base += file.source.len() + 1;
     }
+    merge_programs(&programs)
+}
 
-    let composed = merge_programs(&files).map_err(|errs| {
-        errs.iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-
-    Ok(composed.program)
+/// Parse embedded (filename, content) pairs and merge into a single Program.
+/// Used by generated binaries that embed .forge sources via `include_str!`.
+/// Sources are parsed at cumulative bases (a one-byte `"\n"` separator
+/// between files), the same layout `TaskExecutor::with_sources` stores, so
+/// runtime locations stay per-file.
+pub fn parse_and_merge_sources(sources: &[(&str, &str)]) -> Result<Program, String> {
+    let files: Vec<SourceFile> = sources
+        .iter()
+        .map(|(name, content)| SourceFile {
+            path: (*name).to_string(),
+            source: (*content).to_string(),
+            program: Program {
+                boundary: None,
+                items: Vec::new(),
+            },
+        })
+        .collect();
+    merge_programs_with_bases(&files)
+        .map(|composed| composed.program)
+        .map_err(|errs| {
+            errs.iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
 }
 
 /// Find the (first or named) agent declaration in a merged program.
