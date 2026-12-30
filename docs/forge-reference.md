@@ -328,7 +328,7 @@ The following cause **compiler errors** in pure function bodies:
 
 ### Confidence
 
-Pure functions always return confidence **1.0** (deterministic). No confidence annotation is required. A pure built-in may still fail at run time: `text.to_number` on unreadable text raises a runtime error, which propagates out of the `pure` function (see Section 23).
+Pure functions are deterministic: same input, same output, no model call. Their result confidence is at most the lowest confidence of their arguments: sure arguments (`1.0`) give confidence **1.0** (deterministic), while an argument of `0.7` caps the result at `0.7`, whether or not the body uses that argument. A lower confidence from the body is kept (a failed `json.parse` is `0.0`). The pure built-ins (`text.to_number`, `text.replace`, `toml.parse`, `json.parse`) follow the same rule. No confidence annotation is required. At check time a value computed from an unsure one (method, template, built-in or call) still needs no `when` before `give`; the runtime carries the lower confidence. A pure built-in may still fail at run time: `text.to_number` on unreadable text raises a runtime error, which propagates out of the `pure` function (see Section 23).
 
 ### Examples
 
@@ -444,7 +444,7 @@ The FORGE compiler enforces strict separation between tasks and pure functions:
 1. **Use pure functions for deterministic logic** — Keep data transformations, formatting, and validation in pure functions
 2. **Use tasks for LLM operations** — Reserve tasks for reasoning, classification, and search
 3. **Compose tasks and pure functions** — Tasks can call pure functions; pure functions cannot call tasks
-4. **Document confidence** — While pure functions always return 1.0, document task confidence expectations in comments
+4. **Document confidence** — Pure functions and their built-ins keep no more confidence than their arguments, and a lower body result is kept; document task confidence expectations in comments
 
 ---
 
@@ -3709,8 +3709,8 @@ Built-in capability families:
 | Data | `data.store`, `data.get`, `data.list`, `data.delete`, `data.embed`, `data.search` | No (`E034`) |
 | Command | `command.status`, `command.output`, `command.cancel` | No (`E034`) |
 | Files | `file.read`, `file.write` (server-only) | No (`E034`) |
-| Structured Data | `toml.parse`, `json.parse` | Yes (parse failures return a zero-confidence value, not a runtime error) |
-| Text | `text.to_number`, `text.replace`, `text.short_id` | `text.to_number`, `text.replace` yes (`text.to_number` errors propagate to the caller); `text.short_id` no (`E034`) |
+| Structured Data | `toml.parse`, `json.parse` | Yes (parse failures return a zero-confidence value, not a runtime error; a successful parse is capped by its arguments' confidence) |
+| Text | `text.to_number`, `text.replace`, `text.short_id` | `text.to_number`, `text.replace` yes (their result is capped by their arguments; `text.to_number` errors propagate to the caller); `text.short_id` no (`E034`) |
 | Environment | `env.get` | No (`E034`) |
 | Process | `proc.exit` | No (`E034`) |
 | Knowledge | `knowledge.query(query:, max_tokens:)`, `knowledge.list(query:, limit:)`, `knowledge.open(id:, max_tokens:)`, `knowledge.supersede(id:, content:)` | No (`E034`) |
@@ -3776,8 +3776,8 @@ FORGE exposes three built-in capabilities for loading structured config from dis
 | Capability | Signature | Boundary | Notes |
 |---|---|---|---|
 | `file.read(path)` | `Text -> Text` | server-only | Not pure (`E034`). Reads a UTF-8 file and returns its contents. Errors surface as low-confidence text. |
-| `toml.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Pure. Parses TOML into a typed record using the named `type` declaration as the schema. Unreadable input returns a zero-confidence value, not a runtime error (see Error Surfacing). |
-| `json.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Pure. Parses JSON into a typed record using the named `type` declaration as the schema. Unreadable input returns a zero-confidence value, not a runtime error (see Error Surfacing). |
+| `toml.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Pure. Parses TOML into a typed record using the named `type` declaration as the schema. Unreadable input returns a zero-confidence value, not a runtime error (see Error Surfacing). A successful parse keeps at most the lowest confidence of its arguments. |
+| `json.parse(text, "TypeName")` | `(Text, Text) -> TypeName` | any | Pure. Parses JSON into a typed record using the named `type` declaration as the schema. Unreadable input returns a zero-confidence value, not a runtime error (see Error Surfacing). A successful parse keeps at most the lowest confidence of its arguments. |
 
 ### Schema-Driven Parsing
 
@@ -3831,9 +3831,9 @@ Every failure mode returns a `ConfidentValue` with confidence `0.0`, matching th
 | Invalid TOML/JSON syntax | `ConfidenceSource::Derived(0.0)` |
 | Schema mismatch (wrong shape, unknown type name) | `ConfidenceSource::Derived(0.0)` |
 
-The compiler requires callers to bind the result and discriminate with `when x.sure` / `else` before using it — the same taint-clearing rules as any other uncertain operation (see Section 17).
+The compiler does not require callers to bind the result and discriminate with `when x.sure` / `else` before using it: like any computed value (method, template, built-in or call), a parsed record still needs no `when` before `give`; the runtime carries the lower confidence. A failed parse has confidence `0.0`, so `when x.sure / else` can route it.
 
-This is why `toml.parse` and `json.parse` do not raise a runtime error like `text.to_number`: they are pure transforms over runtime-loaded structured text whose failure stays an uncertain zero-confidence `Text`, so `when x.sure / else` can route it even inside `pure`. `text.replace` never rejects its input at all; it accepts any text and substitutes every occurrence.
+This is why `toml.parse` and `json.parse` do not raise a runtime error like `text.to_number`: they are pure transforms over runtime-loaded structured text whose failure stays an uncertain zero-confidence `Text`, so `when x.sure / else` can route it even inside `pure`. A successful parse is capped by the confidence of its arguments, so parsing unsure text gives an unsure record. `text.replace` never rejects its input at all; it accepts any text and substitutes every occurrence.
 
 ### Boundary Rule for `file.read`
 
@@ -3853,8 +3853,8 @@ Small leaf intrinsics for runtime-only operations that don't fit the LLM/skill/d
 
 | Capability | Signature | Boundary | Notes |
 |---|---|---|---|
-| `text.to_number(s)` | `Text -> Number` | any | Pure. Parses text to a number: optional sign, digits, fraction and exponent, with surrounding white space. Empty text, `NaN`, `inf` and `infinity` are not numbers and raise a runtime error naming the function and showing the text (shortened to 80 characters on a character boundary). `try text.to_number(s) or 0` gives the old default explicitly. The result is deterministic (confidence `1.0`) even when the text came from an uncertain value. |
-| `text.replace(s, find, replacement)` | `(Text, Text, Text) -> Text` | any | Pure. Substitutes every occurrence of `find` in `s` with `replacement`. Empty `find` is a no-op. Accepts any text and returns a deterministic result (confidence `1.0`). |
+| `text.to_number(s)` | `Text -> Number` | any | Pure. Parses text to a number: optional sign, digits, fraction and exponent, with surrounding white space. Empty text, `NaN`, `inf` and `infinity` are not numbers and raise a runtime error naming the function and showing the text (shortened to 80 characters on a character boundary). `try text.to_number(s) or 0` gives the old default explicitly. The result confidence is at most the lowest confidence of its arguments: sure text keeps `1.0`, an unsure text caps it at that confidence. |
+| `text.replace(s, find, replacement)` | `(Text, Text, Text) -> Text` | any | Pure. Substitutes every occurrence of `find` in `s` with `replacement`. Empty `find` is a no-op. Accepts any text. The result confidence is at most the lowest confidence of its arguments: sure arguments keep `1.0`, an unsure argument caps it at that confidence. |
 | `text.short_id()` | `() -> Text` | any | Not pure (`E034`, random). Returns an 8-char lowercase hex prefix of a v4 UUID. Not security-grade; useful for collision-resistant suffixes (~16M values). |
 | `env.get(name, default)` | `(Text, Text) -> Text` | any | Not pure (`E034`). Reads an env var at runtime; returns `default` if unset. |
 | `proc.exit(code)` | `Number -> Unit` | any | Not pure (`E034`). Ends the program with `code`, clamped to `0..=255` (`1` for a non-number). Not an error: no error text is printed. It is uncatchable by `try ... or`, pool strategy/`fallback`, or a warden (no signal, restart or escalation); running agents stop as on budget exhaustion, open sessions are stopped, and background commands are stopped at the end of `forge run`, `forge send` and `forge agent` (#643). The first terminal result decides the exit code; if two agents exit in the same moment, either code can win. With `--json` the envelope carries the output produced so far: `success` for `0`, else `error` with message `proc.exit(code)`, and the process exits with `code`. A serving request fails with HTTP `500` naming `proc.exit` while the server stays up. |

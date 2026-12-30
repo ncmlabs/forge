@@ -824,8 +824,9 @@ impl TaskExecutor {
         }
     }
 
-    /// Dispatch the three structured-data intrinsics (`file.read`,
-    /// `toml.parse`, `json.parse` — #380). Called via `Box::pin` from
+    /// Dispatch the built-in capabilities that are not LLM/skill/data calls
+    /// (`file.read`, `file.write`, `toml.parse`, `json.parse`,
+    /// `text.to_number`, `text.replace`). Called via `Box::pin` from
     /// `eval_expr`, so this helper's async state machine (including the
     /// arg-eval loop) lives on the heap and contributes only a fat
     /// pointer's worth of state to eval_expr's combined state machine.
@@ -833,29 +834,26 @@ impl TaskExecutor {
     /// dispatch back into eval_expr overflowed the Windows 1 MiB default
     /// stack on the wiki docgen flow.
     #[inline(never)]
-    async fn dispatch_structured_intrinsic(
-        &self,
-        ns: String,
-        method: String,
-        args: &[Spanned<CallArg>],
-        env: &mut Env,
+    async fn dispatch_builtin<'a>(
+        &'a self,
+        ns: &'a str,
+        method: &'a str,
+        args: &'a [Spanned<CallArg>],
+        env: &'a mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
         let mut arg_vals = Vec::with_capacity(args.len());
         for arg in args {
             arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
         }
-        let text_arg = |i: usize| {
-            arg_vals
-                .get(i)
-                .map(|v| format!("{}", v.value))
-                .unwrap_or_default()
-        };
-        Ok(match (ns.as_str(), method.as_str()) {
+        let (result, pure) = match (ns, method) {
             ("file", "read") => {
-                let path_s = text_arg(0);
-                match std::fs::read_to_string(&path_s) {
-                    Ok(content) => ConfidentValue::deterministic(Value::Text(content)),
-                    Err(e) => ConfidentValue::from_io_error(format!("file.read('{path_s}'): {e}")),
+                let path_s = builtin_text_arg(&arg_vals, 0);
+                match std::fs::read_to_string(path_s.as_ref()) {
+                    Ok(content) => (ConfidentValue::deterministic(Value::Text(content)), false),
+                    Err(e) => (
+                        ConfidentValue::from_io_error(format!("file.read('{path_s}'): {e}")),
+                        false,
+                    ),
                 }
             }
             // file.write(path, content) -> Text — write UTF-8 content to a
@@ -866,13 +864,18 @@ impl TaskExecutor {
             // `file.read` / `skill.*` contract so `when sure / else` routes
             // the failure. Server-only (see boundary_checker.rs).
             ("file", "write") => {
-                let path_s = text_arg(0);
-                let content = text_arg(1);
+                let path_s = builtin_text_arg(&arg_vals, 0);
+                let content = builtin_text_arg(&arg_vals, 1);
                 if path_s.is_empty() {
-                    ConfidentValue::from_io_error("file.write: empty path argument".to_string())
+                    (
+                        ConfidentValue::from_io_error(
+                            "file.write: empty path argument".to_string(),
+                        ),
+                        false,
+                    )
                 } else {
-                    let path = std::path::Path::new(&path_s);
-                    match path
+                    let path = std::path::Path::new(path_s.as_ref());
+                    let result = match path
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .map(std::fs::create_dir_all)
@@ -880,50 +883,100 @@ impl TaskExecutor {
                         Some(Err(e)) => ConfidentValue::from_io_error(format!(
                             "file.write('{path_s}'): cannot create parent dir: {e}"
                         )),
-                        _ => match std::fs::write(path, &content) {
+                        _ => match std::fs::write(path, content.as_bytes()) {
                             Ok(()) => ConfidentValue::deterministic(Value::Text("ok".to_string())),
                             Err(e) => ConfidentValue::from_io_error(format!(
                                 "file.write('{path_s}'): {e}"
                             )),
                         },
-                    }
+                    };
+                    (result, false)
                 }
             }
             ("toml", "parse") => {
-                let text = text_arg(0);
-                let type_name = text_arg(1);
-                let Some(schema) = self.type_registry.lookup(&type_name) else {
-                    return Ok(ConfidentValue::from_parse_error(format!(
-                        "toml.parse: unknown type '{type_name}'"
-                    )));
-                };
-                match crate::runtime::structured_parse::toml_to_record(
-                    &text,
-                    schema,
-                    &self.type_registry,
-                ) {
-                    Ok(v) => ConfidentValue::deterministic(v),
-                    Err(e) => ConfidentValue::from_parse_error(e),
+                let text = builtin_text_arg(&arg_vals, 0);
+                let type_name = builtin_text_arg(&arg_vals, 1);
+                match self.type_registry.lookup(&type_name) {
+                    None => (
+                        ConfidentValue::from_parse_error(format!(
+                            "toml.parse: unknown type '{type_name}'"
+                        )),
+                        true,
+                    ),
+                    Some(schema) => match crate::runtime::structured_parse::toml_to_record(
+                        &text,
+                        schema,
+                        &self.type_registry,
+                    ) {
+                        Ok(v) => (ConfidentValue::deterministic(v), true),
+                        Err(e) => (ConfidentValue::from_parse_error(e), true),
+                    },
                 }
             }
             ("json", "parse") => {
-                let text = text_arg(0);
-                let type_name = text_arg(1);
-                let Some(schema) = self.type_registry.lookup(&type_name) else {
-                    return Ok(ConfidentValue::from_parse_error(format!(
-                        "json.parse: unknown type '{type_name}'"
-                    )));
-                };
-                match crate::runtime::structured_parse::json_to_record(
-                    &text,
-                    schema,
-                    &self.type_registry,
-                ) {
-                    Ok(v) => ConfidentValue::deterministic(v),
-                    Err(e) => ConfidentValue::from_parse_error(e),
+                let text = builtin_text_arg(&arg_vals, 0);
+                let type_name = builtin_text_arg(&arg_vals, 1);
+                match self.type_registry.lookup(&type_name) {
+                    None => (
+                        ConfidentValue::from_parse_error(format!(
+                            "json.parse: unknown type '{type_name}'"
+                        )),
+                        true,
+                    ),
+                    Some(schema) => match crate::runtime::structured_parse::json_to_record(
+                        &text,
+                        schema,
+                        &self.type_registry,
+                    ) {
+                        Ok(v) => (ConfidentValue::deterministic(v), true),
+                        Err(e) => (ConfidentValue::from_parse_error(e), true),
+                    },
                 }
             }
-            _ => ConfidentValue::deterministic(Value::Unit),
+            // text.to_number(s) — parse a text string to a number.
+            // Unreadable text is a runtime error, like other failed
+            // built-in calls; `try ... or 0` restores the old default.
+            ("text", "to_number") => {
+                let s = builtin_text_arg(&arg_vals, 0);
+                match s.trim().parse::<f64>() {
+                    Ok(n) if n.is_finite() => {
+                        (ConfidentValue::deterministic(Value::Number(n)), true)
+                    }
+                    _ => {
+                        const MAX_SHOWN: usize = 80;
+                        let mut chars = s.chars();
+                        let prefix: String = chars.by_ref().take(MAX_SHOWN).collect();
+                        let shown = if chars.next().is_some() {
+                            format!("{prefix}…")
+                        } else {
+                            prefix
+                        };
+                        return Err(RuntimeError::FlowError(format!(
+                            "text.to_number: '{shown}' is not a number"
+                        )));
+                    }
+                }
+            }
+            // text.replace(s, find, replacement) — substitute every
+            // occurrence of `find` in `s` with `replacement`. Empty `find`
+            // is a no-op (matches Rust's str::replace semantics).
+            ("text", "replace") => {
+                let s = builtin_text_arg(&arg_vals, 0);
+                let find = builtin_text_arg(&arg_vals, 1);
+                let replacement = builtin_text_arg(&arg_vals, 2);
+                let out = if find.is_empty() {
+                    s.into_owned()
+                } else {
+                    s.replace(find.as_ref(), replacement.as_ref())
+                };
+                (ConfidentValue::deterministic(Value::Text(out)), true)
+            }
+            _ => (ConfidentValue::deterministic(Value::Unit), false),
+        };
+        Ok(if pure {
+            result.capped(min_confidence(&arg_vals))
+        } else {
+            result
         })
     }
 
@@ -931,7 +984,7 @@ impl TaskExecutor {
     /// `knowledge.supersede` — validate named arguments, evaluate them in
     /// source order, and run the store operation.
     /// Kept out of line and heap-pinned from `eval_expr` for the same Windows
-    /// stack-size reason as `dispatch_structured_intrinsic`.
+    /// stack-size reason as `dispatch_builtin`.
     #[inline(never)]
     async fn dispatch_knowledge_call(
         &self,
@@ -3731,10 +3784,11 @@ impl TaskExecutor {
                     let obj = self.eval_expr(obj_expr, env).await?;
                     match (&obj.value, field.node.as_str()) {
                         // Array/List property accessors (no-arg methods as properties)
-                        (Value::Array(v) | Value::List(v), "first") => Ok(v
-                            .first()
-                            .cloned()
-                            .unwrap_or(ConfidentValue::deterministic(Value::Unit))),
+                        (Value::Array(v) | Value::List(v), "first") => {
+                            Ok(v.first().cloned().unwrap_or(
+                                ConfidentValue::deterministic(Value::Unit).capped(obj.confidence),
+                            ))
+                        }
                         (Value::Array(v) | Value::List(v), "all_same") => {
                             let same = if v.is_empty() {
                                 true
@@ -3742,13 +3796,16 @@ impl TaskExecutor {
                                 let first = &v[0].value;
                                 v.iter().all(|item| values_equal(&item.value, first))
                             };
-                            Ok(ConfidentValue::deterministic(Value::Bool(same)))
+                            Ok(ConfidentValue::deterministic(Value::Bool(same))
+                                .capped(obj.confidence))
                         }
                         (Value::Array(v) | Value::List(v), "len" | "length" | "count") => {
-                            Ok(ConfidentValue::deterministic(Value::Number(v.len() as f64)))
+                            Ok(ConfidentValue::deterministic(Value::Number(v.len() as f64))
+                                .capped(obj.confidence))
                         }
                         (Value::Text(s), "len" | "length") => {
-                            Ok(ConfidentValue::deterministic(Value::Number(s.len() as f64)))
+                            Ok(ConfidentValue::deterministic(Value::Number(s.len() as f64))
+                                .capped(obj.confidence))
                         }
                         // Record field access — transparently unwrap _type/_value wrapper
                         (Value::Record(fields), _) => {
@@ -3828,13 +3885,13 @@ impl TaskExecutor {
                         }
                     }
 
-                    // file.read / toml.parse / json.parse — structured-data
-                    // intrinsics (#380). Dispatch goes through a Box::pin'd
-                    // helper so the arg-eval loop's future is heap-allocated
-                    // rather than merged into eval_expr's combined state
-                    // machine. Inlining bloated the state machine enough to
-                    // overflow the Windows 1 MiB default stack on the wiki
-                    // docgen flow (six parallel reason() stages).
+                    // Built-in capabilities (file, structured-data and text
+                    // transforms). Dispatch goes through a Box::pin'd helper
+                    // so the arg-eval loop's future is heap-allocated rather
+                    // than merged into eval_expr's combined state machine.
+                    // Inlining bloated the state machine enough to overflow
+                    // the Windows 1 MiB default stack on the wiki docgen flow
+                    // (six parallel reason() stages).
                     if let Expr::Ident(ref ns) = obj_expr.node {
                         if matches!(
                             (ns.as_str(), method.node.as_str()),
@@ -3842,85 +3899,16 @@ impl TaskExecutor {
                                 | ("file", "write")
                                 | ("toml", "parse")
                                 | ("json", "parse")
+                                | ("text", "to_number")
+                                | ("text", "replace")
                         ) {
-                            let ns = ns.clone();
-                            let method_name = method.node.clone();
-                            return Box::pin(self.dispatch_structured_intrinsic(
-                                ns,
-                                method_name,
+                            return Box::pin(self.dispatch_builtin(
+                                ns.as_str(),
+                                method.node.as_str(),
                                 args,
                                 env,
                             ))
                             .await;
-                        }
-                    }
-
-                    // text.to_number(s) — parse a text string to a number.
-                    // Unreadable text is a runtime error, like other failed
-                    // built-in calls; `try ... or 0` restores the old default.
-                    if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "text" && method.node == "to_number" {
-                            let mut arg_vals = Vec::new();
-                            for arg in args {
-                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
-                            }
-                            let s = arg_vals
-                                .first()
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            match s.trim().parse::<f64>() {
-                                Ok(n) if n.is_finite() => {
-                                    return Ok(ConfidentValue::deterministic(Value::Number(n)));
-                                }
-                                _ => {}
-                            }
-                            const MAX_SHOWN: usize = 80;
-                            let mut chars = s.chars();
-                            let prefix: String = chars.by_ref().take(MAX_SHOWN).collect();
-                            let shown = if chars.next().is_some() {
-                                format!("{prefix}…")
-                            } else {
-                                prefix
-                            };
-                            return Err(RuntimeError::FlowError(format!(
-                                "text.to_number: '{shown}' is not a number"
-                            )));
-                        }
-                    }
-
-                    // text.replace(s, find, replacement) — substitute every
-                    // occurrence of `find` in `s` with `replacement`. Added
-                    // for T8.5 (#360): templates loaded from TOML are inert
-                    // text (parse-time `{var}` interpolation doesn't apply
-                    // to runtime-loaded strings), so dev-cycle uses chained
-                    // text.replace calls to render commit messages with
-                    // {issue_id}/{title}/{body} substitutions. Empty `find`
-                    // is a no-op (matches Rust's str::replace semantics:
-                    // empty needles otherwise insert between every char).
-                    if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "text" && method.node == "replace" {
-                            let mut arg_vals = Vec::new();
-                            for arg in args {
-                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
-                            }
-                            let s = arg_vals
-                                .first()
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            let find = arg_vals
-                                .get(1)
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            let replacement = arg_vals
-                                .get(2)
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            let out = if find.is_empty() {
-                                s
-                            } else {
-                                s.replace(&find, &replacement)
-                            };
-                            return Ok(ConfidentValue::deterministic(Value::Text(out)));
                         }
                     }
 
@@ -4423,7 +4411,7 @@ impl TaskExecutor {
                     }
 
                     let obj = self.eval_expr(obj_expr, env).await?;
-                    match method.node.as_str() {
+                    let (result, max_conf) = match method.node.as_str() {
                         "len" | "count" => {
                             let len = match &obj.value {
                                 Value::Array(v) | Value::List(v) => v.len(),
@@ -4435,7 +4423,10 @@ impl TaskExecutor {
                                     })
                                 }
                             };
-                            Ok(ConfidentValue::deterministic(Value::Number(len as f64)))
+                            (
+                                ConfidentValue::deterministic(Value::Number(len as f64)),
+                                obj.confidence,
+                            )
                         }
                         "contains" | "any" => {
                             if args.is_empty() {
@@ -4458,7 +4449,10 @@ impl TaskExecutor {
                                 }
                                 _ => false,
                             };
-                            Ok(ConfidentValue::deterministic(Value::Bool(found)))
+                            (
+                                ConfidentValue::deterministic(Value::Bool(found)),
+                                obj.confidence.min(needle.confidence),
+                            )
                         }
                         "all_same" => {
                             let same = match &obj.value {
@@ -4472,18 +4466,25 @@ impl TaskExecutor {
                                 }
                                 _ => false,
                             };
-                            Ok(ConfidentValue::deterministic(Value::Bool(same)))
+                            (
+                                ConfidentValue::deterministic(Value::Bool(same)),
+                                obj.confidence,
+                            )
                         }
-                        "first" => match &obj.value {
-                            Value::Array(v) | Value::List(v) => Ok(v
-                                .first()
-                                .cloned()
-                                .unwrap_or(ConfidentValue::deterministic(Value::Unit))),
-                            _ => Err(RuntimeError::TypeError {
-                                expected: "Array or List".to_string(),
-                                got: format!("{}", obj.value),
-                            }),
-                        },
+                        "first" => {
+                            return match &obj.value {
+                                Value::Array(v) | Value::List(v) => {
+                                    Ok(v.first().cloned().unwrap_or(
+                                        ConfidentValue::deterministic(Value::Unit)
+                                            .capped(obj.confidence),
+                                    ))
+                                }
+                                _ => Err(RuntimeError::TypeError {
+                                    expected: "Array or List".to_string(),
+                                    got: format!("{}", obj.value),
+                                }),
+                            };
+                        }
                         "none" => {
                             if args.is_empty() {
                                 return Err(RuntimeError::TypeError {
@@ -4498,7 +4499,10 @@ impl TaskExecutor {
                                     .any(|item| values_equal(&item.value, &needle.value)),
                                 _ => true,
                             };
-                            Ok(ConfidentValue::deterministic(Value::Bool(none)))
+                            (
+                                ConfidentValue::deterministic(Value::Bool(none)),
+                                obj.confidence.min(needle.confidence),
+                            )
                         }
                         "lower" => {
                             let text = match &obj.value {
@@ -4510,7 +4514,10 @@ impl TaskExecutor {
                                     })
                                 }
                             };
-                            Ok(ConfidentValue::derived(Value::Text(text), obj.confidence))
+                            (
+                                ConfidentValue::deterministic(Value::Text(text)),
+                                obj.confidence,
+                            )
                         }
                         "upper" => {
                             let text = match &obj.value {
@@ -4522,7 +4529,10 @@ impl TaskExecutor {
                                     })
                                 }
                             };
-                            Ok(ConfidentValue::derived(Value::Text(text), obj.confidence))
+                            (
+                                ConfidentValue::deterministic(Value::Text(text)),
+                                obj.confidence,
+                            )
                         }
                         "trim" => {
                             let text = match &obj.value {
@@ -4534,7 +4544,10 @@ impl TaskExecutor {
                                     })
                                 }
                             };
-                            Ok(ConfidentValue::derived(Value::Text(text), obj.confidence))
+                            (
+                                ConfidentValue::deterministic(Value::Text(text)),
+                                obj.confidence,
+                            )
                         }
                         "split" => {
                             if args.len() != 1 {
@@ -4568,7 +4581,10 @@ impl TaskExecutor {
                                     ConfidentValue::deterministic(Value::Text(part.to_string()))
                                 })
                                 .collect();
-                            Ok(ConfidentValue::deterministic(Value::Array(parts)))
+                            (
+                                ConfidentValue::deterministic(Value::Array(parts)),
+                                obj.confidence.min(delim_val.confidence),
+                            )
                         }
                         "join" => {
                             if args.len() != 1 {
@@ -4601,10 +4617,16 @@ impl TaskExecutor {
                                 .map(|item| format!("{}", item.value))
                                 .collect::<Vec<_>>()
                                 .join(&delimiter);
-                            Ok(ConfidentValue::deterministic(Value::Text(joined)))
+                            (
+                                ConfidentValue::deterministic(Value::Text(joined)),
+                                obj.confidence.min(delim_val.confidence),
+                            )
                         }
-                        other => Err(RuntimeError::Unsupported(format!("method .{}()", other))),
-                    }
+                        other => {
+                            return Err(RuntimeError::Unsupported(format!("method .{}()", other)))
+                        }
+                    };
+                    Ok(result.capped(max_conf))
                 }
 
                 Expr::TypeAccess(type_name, variant) => {
@@ -4667,8 +4689,10 @@ impl TaskExecutor {
                     } else if name.starts_with(|c: char| c.is_uppercase()) {
                         // Uppercase names not in task/pure/flow/pool maps are type constructors
                         let mut fields = HashMap::new();
+                        let mut min_conf = 1.0_f32;
                         for (i, arg) in call.args.iter().enumerate() {
                             let val = self.eval_expr(&arg.node.value, env).await?;
+                            min_conf = min_conf.min(val.confidence);
                             let key = arg
                                 .node
                                 .label
@@ -4690,7 +4714,12 @@ impl TaskExecutor {
                                 ConfidentValue::deterministic(Value::Text(name.clone())),
                             );
                             wrapper.insert("_value".to_string(), inner);
-                            Ok(ConfidentValue::deterministic(Value::Record(wrapper)))
+                            let result = ConfidentValue::deterministic(Value::Record(wrapper));
+                            Ok(if min_conf >= 1.0 {
+                                result
+                            } else {
+                                ConfidentValue::derived(result.value, min_conf)
+                            })
                         }
                     } else if name == "winning_lines" {
                         // Built-in: returns the 8 triplets for tic-tac-toe win detection
@@ -4741,8 +4770,10 @@ impl TaskExecutor {
 
                 Expr::Constructor(ctor) => {
                     let mut fields = HashMap::new();
+                    let mut min_conf = 1.0_f32;
                     for (i, arg) in ctor.args.iter().enumerate() {
                         let val = self.eval_expr(&arg.node.value, env).await?;
+                        min_conf = min_conf.min(val.confidence);
                         let key = arg
                             .node
                             .label
@@ -4764,14 +4795,19 @@ impl TaskExecutor {
                                 _ => None,
                             })
                             .unwrap_or(0.0);
-                        let conf = wrapper_conf.clamp(0.0, 1.0);
+                        let conf = wrapper_conf.clamp(0.0, 1.0).min(min_conf);
                         return Ok(ConfidentValue {
                             value: Value::Record(defaults),
                             confidence: conf,
                             source: crate::types::ConfidenceSource::Derived(conf),
                         });
                     }
-                    Ok(ConfidentValue::deterministic(Value::Record(fields)))
+                    let result = ConfidentValue::deterministic(Value::Record(fields));
+                    Ok(if min_conf >= 1.0 {
+                        result
+                    } else {
+                        ConfidentValue::derived(result.value, min_conf)
+                    })
                 }
 
                 // ── CLI execution (issue #40) ────────────────────────────────
@@ -5369,8 +5405,8 @@ impl TaskExecutor {
             Err(RuntimeError::GiveSignal(val, ..)) => val,
             Err(e) => return Err(e),
         };
-        // Pure functions always return deterministic confidence
-        Ok(ConfidentValue::deterministic(result.value))
+        // A pure computation is no surer than its arguments (#827).
+        Ok(result.capped(min_confidence(&args)))
     }
 
     // ── Flow execution ────────────────────────────────────────────────────────
@@ -5867,6 +5903,23 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Unit, Value::Unit) => true,
         _ => false,
+    }
+}
+
+/// Lowest confidence among `values`; `1.0` when there are none (#827).
+fn min_confidence<'a>(values: impl IntoIterator<Item = &'a ConfidentValue>) -> f32 {
+    values
+        .into_iter()
+        .map(|value| value.confidence)
+        .fold(1.0, f32::min)
+}
+
+/// Render a built-in argument as text without allocating when it is already Text.
+fn builtin_text_arg<'a>(args: &'a [ConfidentValue], i: usize) -> std::borrow::Cow<'a, str> {
+    match args.get(i).map(|value| &value.value) {
+        Some(Value::Text(text)) => std::borrow::Cow::Borrowed(text),
+        Some(other) => std::borrow::Cow::Owned(other.to_string()),
+        None => std::borrow::Cow::Borrowed(""),
     }
 }
 

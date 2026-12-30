@@ -57,4 +57,4 @@ The `.sure(threshold)` form lets you set a custom minimum confidence.
 
 - [task](/docs?slug=task) — tasks return uncertain values
 - [pool](/docs?slug=pool) — consensus-based confidence from multiple workers
-- [pure](/docs?slug=pure) — pure functions always return deterministic (sure) values
+- [pure](/docs?slug=pure) — pure functions are deterministic and keep at most their arguments' confidence
