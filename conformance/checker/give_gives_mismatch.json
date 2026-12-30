@@ -1,0 +1,12 @@
+{
+  "name": "give_gives_mismatch",
+  "category": "checker",
+  "subcategory": "resolution",
+  "description": "A give whose certain type cannot be the declared gives is an error (#820)",
+  "input": "pure f\n  gives Text\n  do\n    give 42\n",
+  "expected": {
+    "outcome": "compile_error",
+    "error_code": "E171",
+    "error_contains": ["does not match declared type `Text`"]
+  }
+}
