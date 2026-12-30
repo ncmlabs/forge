@@ -395,25 +395,10 @@ The `give` statement:
 - Works inside `if/else`, `match`, and `for` blocks
 - Immediately returns the specified value
 - Type must match the declared `gives` type. This is checked at check time
-  (`E171`): the resolution checker compares every `give` in a `pure`, `task`
-  (including an `is` body and `if_fails`), flow stage or endpoint with its
-  declared `gives`, but only when the given value's type is certain —
-  literals, templates, comparisons and boolean operators, arithmetic on
-  certain numbers, array literals of certain elements, record and event
-  constructors, `needs` parameters, results of calls with a declared
-  `gives`, and local names bound to the same certain type on every path.
-  A loop body treats every name assigned anywhere in it as unknown on entry
-  unless its type is the same on the pre-loop binding and on every
-  end-of-body path; an `if fails` body keeps only names never assigned in
-  the main body; a flow stage treats names of stages it `needs` as unknown.
-  Built-in type names with no runtime value of their own (`Results`,
-  `Report`, `Intent`, `Classification`, `Summary`, `Failure`,
-  `Conversation`, `Profile`, `SearchResults`, `Request`, `Response`,
-  `Headers`) are unknown too: a declared `gives` naming one accepts any
-  value. Anything else (fields of unknown records, capabilities,
-  `reason`/`classify`/`session`/`exec` results, names bound differently on
-  different paths, loop variables of unknown arrays) is unknown and gives no
-  diagnostic: a false error is worse than a missed one. There is no
+  (`E171`) where the value's type is certain — literals, templates,
+  comparisons and boolean operators, arithmetic, array literals, record
+  constructors, `needs` parameters, calls with a declared `gives`, and names
+  certain on every path. Anything else is not reported; there is no
   run-time check — the runtime hands a `give` value to the caller unchecked.
 
 ### Example with Multiple Returns
@@ -3239,15 +3224,19 @@ The rules `compose::merge_programs` applies across files also hold inside one fi
 
 ### Give Checks (E171)
 
-`give` must match the declared `gives`, and the resolution checker enforces
-that where the given value's type is certain. The runtime never checks it:
-a `give` value is handed to the caller verbatim, so a certain mismatch is a
-broken promise the checker rejects instead. A declaration without `gives`
-is not checked, and agent handlers have no declared result type.
+`give` must match the declared `gives` where the value's type is certain:
+for example literals, templates, comparisons, arithmetic, array literals,
+record constructors, `needs` parameters, calls with a declared `gives`, and
+names certain on every path. Anything else — unknown values, loop-assigned
+names, `if fails` names assigned in the body, stage `needs`, built-in types
+without their own runtime values, `_pipe`, `winning_lines`, type-dot access,
+fan-out, glob access and division — is not reported. The runtime never
+checks `give`; a declaration without `gives` and agent handlers are not
+checked.
 
 | Code | Rule |
 |------|------|
-| `E171` | A `give` (or an `is`-bodied task's expression, or an `if_fails` `give`) whose type is certain and cannot be the declared `gives` type. Certain: number, boolean and string literals, templates (`Text`), comparisons and boolean operators (`Bool`), arithmetic on certain numbers, array literals of certain elements, record and event constructors of declared types, constructor values of a declared `A or B` result, `needs` parameters, results of calls to a `pure`/`task`/`flow` with a declared `gives`, and local names certain on every path. Array sizes are ignored — the runtime never enforces one. Built-in type names without a runtime value of their own — `Results`, `Report`, `Intent`, `Classification`, `Summary`, `Failure`, `Conversation`, `Profile`, `SearchResults`, `Request`, `Response` and `Headers` — are unknown: a declared `gives` naming one accepts any value, and parameters or results of that type are unknown. Only `Text`, `Number`, `Bool` and `AgentResult` have their own runtime values. A loop body treats every name assigned anywhere in it as unknown on entry unless its type is the same on the pre-loop binding and on every end-of-body path; an `if fails` body keeps only names never assigned in the main body; a flow stage treats names of stages it `needs` as unknown. A no-argument uppercase call (`Player()`) is a string tag (`Text`), not a record. Unknown values give no diagnostic |
+| `E171` | A `give` whose type is certain and cannot be the declared `gives`: literals, templates, comparisons/boolean operators, arithmetic, array literals of a certain element type, constructors, `needs` parameters, calls with a declared `gives`, and names certain on every path. Anything else is not reported; there is no run-time check |
 
 ```forge
 pure f

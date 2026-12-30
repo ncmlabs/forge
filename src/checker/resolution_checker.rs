@@ -284,25 +284,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Run a branch or nested expression in a forked context, merging the names
-    /// it reports back into this context's report set and returning its names.
-    fn scoped(&mut self, run: impl FnOnce(&mut Ctx<'_>)) -> HashSet<String> {
-        let (names, reported) = {
-            let mut child = self.fork();
-            run(&mut child);
-            let Ctx {
-                names, reported, ..
-            } = child;
-            (names, reported)
-        };
-        self.reported.extend(reported);
-        names
-    }
-
-    /// Run a branch in a forked context, merging its reported names back and
-    /// returning the branch's end-of-branch names and certain types. The
-    /// caller intersects the type maps of every path, so a name keeps a type
-    /// only when it is bound to that type on every path.
+    /// Run a branch in a forked context and return its end names and types.
     fn branch(
         &mut self,
         run: impl FnOnce(&mut Ctx<'_>),
@@ -327,67 +309,50 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     for item in &program.items {
         match &item.node {
             TopLevel::Task(d) => {
-                let initial = param_names(&d.needs);
-                let initial_types = param_types(&d.needs);
-                let expected = index.gives.get(&d.name.node).cloned();
-                let mut body_names = initial.clone();
-                let mut body_types = initial_types.clone();
+                let mut ctx = Ctx::new(
+                    param_names(&d.needs),
+                    true,
+                    false,
+                    false,
+                    file,
+                    &mut diagnostics,
+                );
+                ctx.types = param_types(&d.needs);
+                ctx.expected = index.gives.get(&d.name.node).cloned();
                 match &d.body.node {
-                    TaskBody::Do(stmts) => {
-                        let (names, types) = index.run_body(
-                            stmts,
-                            initial,
-                            initial_types.clone(),
-                            expected.clone(),
-                            true,
-                            file,
-                            &mut diagnostics,
-                        );
-                        body_names = names;
-                        body_types = types;
-                    }
+                    TaskBody::Do(stmts) => index.stmts_with(stmts, &mut ctx),
                     TaskBody::Is(expr) => {
-                        let mut ctx = Ctx::new(initial, true, false, false, file, &mut diagnostics);
-                        ctx.types = initial_types.clone();
-                        ctx.expected = expected.clone();
                         index.expr_with(expr, &mut ctx);
                         index.check_return(expr, &mut ctx);
                     }
                 }
                 if let Some(if_fails) = &d.if_fails {
-                    // The body can fail anywhere, so a name assigned anywhere
-                    // in it may or may not have its final binding. Only names
-                    // never assigned (parameters) keep their certain type.
-                    let mut fail_types = body_types;
+                    // The body can fail anywhere; assigned names are unknown.
                     if let TaskBody::Do(stmts) = &d.body.node {
                         let mut assigned = HashSet::new();
                         collect_bound_names_in_stmts(stmts, &mut assigned);
                         for name in assigned {
-                            fail_types.remove(&name);
+                            ctx.types.remove(&name);
                         }
                     }
-                    index.run_body(
-                        if_fails,
-                        body_names,
-                        fail_types,
-                        expected,
-                        true,
-                        file,
-                        &mut diagnostics,
-                    );
+                    // `if fails` is a separate body for E168/E161 reporting.
+                    ctx.reported.clear();
+                    ctx.bindings.clear();
+                    index.stmts_with(if_fails, &mut ctx);
                 }
             }
             TopLevel::Pure(d) => {
-                let initial = param_names(&d.needs);
-                index.run_body(
-                    &d.body,
-                    initial,
-                    param_types(&d.needs),
-                    index.gives.get(&d.name.node).cloned(),
+                let mut ctx = Ctx::new(
+                    param_names(&d.needs),
                     true,
+                    false,
+                    false,
                     file,
                     &mut diagnostics,
                 );
+                ctx.types = param_types(&d.needs);
+                ctx.expected = index.gives.get(&d.name.node).cloned();
+                index.stmts_with(&d.body, &mut ctx);
             }
             TopLevel::Flow(d) => {
                 let flow_params = param_names(&d.needs);
@@ -409,24 +374,17 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     let mut initial_types = flow_types.clone();
                     for needs in &stage.node.needs {
                         initial.insert(needs.node.stage.clone());
-                        // A needed stage's result is the stage's exported
-                        // record, not a flow parameter of the same name.
+                        // A needed stage's record shadows a same-named parameter.
                         initial_types.remove(&needs.node.stage);
                     }
-                    let expected = if final_stages.contains(&stage.node.name.node) {
+                    let mut ctx = Ctx::new(initial, true, false, false, file, &mut diagnostics);
+                    ctx.types = initial_types;
+                    ctx.expected = if final_stages.contains(&stage.node.name.node) {
                         flow_gives.clone()
                     } else {
                         None
                     };
-                    index.run_body(
-                        &stage.node.body,
-                        initial,
-                        initial_types,
-                        expected.clone(),
-                        true,
-                        file,
-                        &mut diagnostics,
-                    );
+                    index.stmts_with(&stage.node.body, &mut ctx);
                 }
             }
             TopLevel::Agent(d) => {
@@ -498,28 +456,16 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 }
             }
             TopLevel::Endpoint(d) => {
-                let mut initial = param_names(&d.params);
-                initial.insert("request".to_string());
-                index.run_body(
-                    &d.body,
-                    initial,
-                    param_types(&d.params),
-                    declared_types(&d.return_type),
-                    true,
-                    file,
-                    &mut diagnostics,
-                );
+                let mut names = param_names(&d.params);
+                names.insert("request".to_string());
+                let mut ctx = Ctx::new(names, true, false, false, file, &mut diagnostics);
+                ctx.types = param_types(&d.params);
+                ctx.expected = declared_types(&d.return_type);
+                index.stmts_with(&d.body, &mut ctx);
             }
             TopLevel::FnMain(d) => {
-                index.run_body(
-                    &d.body,
-                    HashSet::new(),
-                    HashMap::new(),
-                    None,
-                    true,
-                    file,
-                    &mut diagnostics,
-                );
+                let mut ctx = Ctx::new(HashSet::new(), true, false, false, file, &mut diagnostics);
+                index.stmts_with(&d.body, &mut ctx);
             }
             TopLevel::Import(d) => {
                 index.run_expr_no_names(&d.source, file, &mut diagnostics);
@@ -610,77 +556,6 @@ impl Index {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_body(
-        &self,
-        stmts: &[Spanned<Stmt>],
-        names: HashSet<String>,
-        initial_types: HashMap<String, ForgeType>,
-        expected: Option<Vec<ForgeType>>,
-        check_names: bool,
-        file: &str,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> (HashSet<String>, HashMap<String, ForgeType>) {
-        let mut ctx = Ctx::new(names, check_names, false, false, file, diagnostics);
-        ctx.types = initial_types;
-        ctx.expected = expected;
-        self.stmts_with(stmts, &mut ctx);
-        (ctx.names, ctx.types)
-    }
-
-    /// Certain types at the entry of a loop body. Every name assigned
-    /// anywhere in the body can carry a value from an earlier round, so it is
-    /// unknown unless its type is the same as the pre-loop binding and as
-    /// every end-of-body path (verified by a diagnostics-free probe walk).
-    fn loop_entry_types(
-        &self,
-        body: &[Spanned<Stmt>],
-        binding: &str,
-        elem_type: Option<&ForgeType>,
-        pre_types: &HashMap<String, ForgeType>,
-        names: HashSet<String>,
-    ) -> HashMap<String, ForgeType> {
-        let mut assigned = HashSet::new();
-        collect_bound_names_in_stmts(body, &mut assigned);
-        // The loop variable is re-bound to an item at the start of every
-        // round, so its entry type does not depend on the previous round.
-        assigned.remove(binding);
-        let mut entry = pre_types.clone();
-        match elem_type {
-            Some(ty) => {
-                entry.insert(binding.to_string(), ty.clone());
-            }
-            None => {
-                entry.remove(binding);
-            }
-        }
-        loop {
-            let mut ignored = Vec::new();
-            let mut probe = Ctx::new(names.clone(), false, false, false, "", &mut ignored);
-            probe.types = entry.clone();
-            self.stmts_with(body, &mut probe);
-            let mut remove = Vec::new();
-            for name in &assigned {
-                if let Some(entry_ty) = entry.get(name) {
-                    let same = probe
-                        .types
-                        .get(name)
-                        .is_some_and(|end| same_ignoring_size(entry_ty, end));
-                    if !same {
-                        remove.push(name.clone());
-                    }
-                }
-            }
-            if remove.is_empty() {
-                break;
-            }
-            for name in remove {
-                entry.remove(&name);
-            }
-        }
-        entry
-    }
-
     fn run_expr_no_names(
         &self,
         expr: &Spanned<Expr>,
@@ -703,13 +578,11 @@ impl Index {
         };
         if expected
             .iter()
-            .any(|declared| type_accepted(&actual, declared))
+            .any(|declared| same_ignoring_size(&actual, declared))
         {
             return;
         }
-        // A string tag (`Draw`, `Player()`) is a value of the declared
-        // variant it names: the runtime matches it exactly like a record
-        // built by that name.
+        // A string tag is a value of the declared variant it names.
         if actual == ForgeType::Text {
             if let Some(tag) = string_tag(expr, ctx, self) {
                 if expected
@@ -825,13 +698,10 @@ impl Index {
                         let mut bound = HashSet::new();
                         collect_pattern_bindings(&arm.node.pattern, &mut bound);
                         collect_pattern_bindings(&arm.node.pattern, &mut inner.names);
-                        // A pattern binding shadows any outer binding of the
-                        // same name with an unknown type, except a bare arm
-                        // binding which binds the subject itself.
+                        // Pattern bindings shadow outer names as unknown.
                         for name in &bound {
                             inner.types.remove(name);
                         }
-                        // A bare binding arm binds the subject itself.
                         if let Pattern::Binding(name) = &arm.node.pattern.node {
                             if let Some(ty) = &subject_type {
                                 inner.types.insert(name.clone(), ty.clone());
@@ -878,27 +748,33 @@ impl Index {
                     Some(ForgeType::Array(inner, _)) => Some(*inner),
                     _ => None,
                 };
-                let mut body_names = ctx.names.clone();
-                body_names.insert(f.binding.node.clone());
-                // The body runs for each item; a binding anywhere in the body
-                // can be present from an earlier iteration.
-                collect_bound_names_in_stmts(&f.body, &mut body_names);
-                let entry_types = self.loop_entry_types(
-                    &f.body,
-                    &f.binding.node,
-                    elem_type.as_ref(),
-                    &ctx.types,
-                    body_names.clone(),
-                );
+                let mut assigned = HashSet::new();
+                collect_bound_names_in_stmts(&f.body, &mut assigned);
+                let mut names = ctx.names.clone();
+                names.extend(assigned.iter().cloned());
+                names.insert(f.binding.node.clone());
+                let mut types = ctx.types.clone();
+                for name in &assigned {
+                    types.remove(name);
+                }
+                if let Some(ty) = elem_type {
+                    types.insert(f.binding.node.clone(), ty);
+                } else {
+                    types.remove(&f.binding.node);
+                }
                 let (names, types) = ctx.branch(|body| {
                     body.bindings.remove(&f.binding.node);
-                    body.names = body_names;
-                    body.types = entry_types;
-                    self.stmts_with(&f.body, body);
+                    body.names = names;
+                    body.types = types;
+                    for stmt in &f.body {
+                        self.stmt(stmt, body);
+                        for name in &assigned {
+                            body.types.remove(name);
+                        }
+                    }
                 });
                 ctx.names.extend(names);
-                // The loop may run zero times, so only types certain both
-                // before the loop and after the body survive.
+                // The loop may run zero times; intersect with the pre-loop types.
                 ctx.types = intersect_types(vec![types, ctx.types.clone()]);
             }
             Stmt::When(w) => {
@@ -1014,7 +890,7 @@ impl Index {
                                 .push(raw_interp_removed(&part.span, ctx.file));
                             // Keep walking so nested E160/E163 surfaces, but
                             // raw interpolation is already rejected as a whole.
-                            ctx.scoped(|raw_ctx| {
+                            let _ = ctx.branch(|raw_ctx| {
                                 raw_ctx.check_names = false;
                                 self.expr_with(e, raw_ctx);
                             });
@@ -1080,7 +956,7 @@ impl Index {
                     if i == 0 {
                         self.expr_with(item, ctx);
                     } else {
-                        ctx.scoped(|pipe_ctx| {
+                        let _ = ctx.branch(|pipe_ctx| {
                             pipe_ctx.names.insert("_pipe".to_string());
                             self.expr_with(item, pipe_ctx);
                         });
@@ -1119,7 +995,7 @@ impl Index {
                     self.expr_with(e, ctx);
                 }
                 {
-                    ctx.scoped(|hook_ctx| {
+                    let _ = ctx.branch(|hook_ctx| {
                         hook_ctx.names.insert("it".to_string());
                         for hook in [&s.on_progress, &s.on_complete].into_iter().flatten() {
                             if let Some(diag) =
@@ -1387,29 +1263,20 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
     }
 }
 
-/// The declared type of a `gives` or endpoint return slot, or `None` when
-/// the declaration has none. `Boolean` is the reference's spelling of the
-/// `Bool` value (the parser keeps it a custom name), so it is normalised
-/// here and in [`param_types`]. A built-in type with no runtime value of its
-/// own (`Results`, `Report`, ...) accepts anything, so the whole declaration
-/// is unknown and unchecked.
+/// Declared `gives` types to check; opaque built-ins and removed types are unchecked.
 fn declared_types(ot: &Option<Spanned<OutputType>>) -> Option<Vec<ForgeType>> {
     let ot = ot.as_ref()?;
-    // A removed type (`Html`, E164) already rejects the declaration; do not
-    // pile a `gives` mismatch on top of it.
+    // A removed type already rejects the declaration.
     if ot.node.types.iter().any(|t| contains_removed_type(&t.node)) {
         return None;
     }
-    let types: Vec<ForgeType> = ot
+    let types = ot
         .node
         .types
         .iter()
         .map(|t| forge_type_of(&t.node))
-        .collect();
-    if types.iter().any(contains_opaque_builtin) {
-        return None;
-    }
-    Some(types)
+        .collect::<Vec<_>>();
+    (!types.iter().any(contains_opaque_builtin)).then_some(types)
 }
 
 fn contains_removed_type(ty: &TypeName) -> bool {
@@ -1420,6 +1287,7 @@ fn contains_removed_type(ty: &TypeName) -> bool {
     }
 }
 
+/// `Boolean` is the reference's spelling of `Bool`.
 fn forge_type_of(ty: &TypeName) -> ForgeType {
     match from_type_name(ty) {
         ForgeType::Named(name) if name == "Boolean" => ForgeType::Bool,
@@ -1427,12 +1295,7 @@ fn forge_type_of(ty: &TypeName) -> ForgeType {
     }
 }
 
-/// Built-in type names the runtime has no value of its own for: of the
-/// grammar's built-ins only `Text`, `Number`, `Bool` and `AgentResult` are
-/// distinct runtime values (`Value::Text`, `Value::Number`, `Value::Bool`
-/// and the typed `AgentResult` record). The rest are language-level names
-/// whose producers return `Text`, lists or plain records, so a declared
-/// `gives` naming one accepts any value and is treated as unknown.
+/// Built-in names with no runtime value of their own accept anything.
 fn is_opaque_builtin(ty: &ForgeType) -> bool {
     matches!(
         ty,
@@ -1461,22 +1324,15 @@ fn contains_opaque_builtin(ty: &ForgeType) -> bool {
 fn param_types(params: &[Spanned<Param>]) -> HashMap<String, ForgeType> {
     params
         .iter()
-        .filter(|param| {
-            !contains_removed_type(&param.node.type_name.node)
-                && !contains_opaque_builtin(&forge_type_of(&param.node.type_name.node))
-        })
-        .map(|param| {
-            (
-                param.node.name.clone(),
-                forge_type_of(&param.node.type_name.node),
-            )
+        .filter_map(|param| {
+            let ty = forge_type_of(&param.node.type_name.node);
+            (!contains_removed_type(&param.node.type_name.node) && !contains_opaque_builtin(&ty))
+                .then(|| (param.node.name.clone(), ty))
         })
         .collect()
 }
 
-/// Type equality ignoring array sizes: the runtime never enforces a declared
-/// size on a value (`winning_lines` reads any array, `memory` defaults
-/// aside), so `Text[9]` and `Text[]` are the same certain type here.
+/// Type equality ignoring array sizes, which the runtime never enforces.
 fn same_ignoring_size(a: &ForgeType, b: &ForgeType) -> bool {
     match (a, b) {
         (ForgeType::Array(inner_a, _), ForgeType::Array(inner_b, _)) => {
@@ -1486,33 +1342,17 @@ fn same_ignoring_size(a: &ForgeType, b: &ForgeType) -> bool {
     }
 }
 
-/// Whether a certain value type can be handed over for a declared type.
-/// Declarations naming an opaque built-in ([`is_opaque_builtin`]) are already
-/// unknown and accept anything; for the rest, only the distinctions the
-/// runtime actually carries are enforced: `Text`, `Number` and `Bool` are
-/// distinct `Value` variants, arrays match on element type, and a record
-/// matches its own name.
-fn type_accepted(actual: &ForgeType, declared: &ForgeType) -> bool {
-    same_ignoring_size(actual, declared)
-}
-
-/// The types of the end-of-branch maps that hold on every path: a name
-/// keeps its type only when every path binds it to that same type.
+/// Keep only names holding the same type on every branch path.
 fn intersect_types(maps: Vec<HashMap<String, ForgeType>>) -> HashMap<String, ForgeType> {
     let mut iter = maps.into_iter();
-    let Some(mut acc) = iter.next() else {
-        return HashMap::new();
-    };
+    let mut acc = iter.next().unwrap_or_default();
     for map in iter {
         acc.retain(|name, ty| map.get(name) == Some(ty));
     }
     acc
 }
 
-/// The variant name a string-tag expression hands over: an unbound bare
-/// uppercase name (`Draw`) or a no-argument uppercase call (`Player()`) that
-/// is not a declared callable. A string literal is not a tag — `"Draw"` is
-/// just `Text`.
+/// The variant name a string tag hands over: unbound `Draw` or `Player()`.
 fn string_tag(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<String> {
     match &expr.node {
         Expr::Paren(inner) => string_tag(inner, ctx, index),
@@ -1532,67 +1372,38 @@ fn string_tag(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<String> 
     }
 }
 
-/// The certain type of an expression, if the runtime can only hand over one.
-/// Follows bindings, parameters and calls with a declared `gives`. Anything
-/// whose value depends on an oracle, a capability, a field of an unknown
-/// record or a path-dependent binding is unknown (`None`). `pipe` carries the
-/// shadowed `_pipe` binding inside `>>`: `None` means not shadowed,
-/// `Some(None)` means shadowed with an unknown type.
+/// The certain type of an expression; anything not obvious is unknown.
 fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeType> {
-    infer_type_with_pipe(expr, ctx, index, None)
-}
-
-fn infer_type_with_pipe(
-    expr: &Spanned<Expr>,
-    ctx: &Ctx,
-    index: &Index,
-    pipe: Option<Option<&ForgeType>>,
-) -> Option<ForgeType> {
     match &expr.node {
-        Expr::Paren(inner) => infer_type_with_pipe(inner, ctx, index, pipe),
+        Expr::Paren(inner) => infer_type(inner, ctx, index),
         Expr::NumberLit(_) => Some(ForgeType::Number),
         Expr::BoolLit(_) => Some(ForgeType::Bool),
         Expr::Template(_) => Some(ForgeType::Text),
         Expr::Ident(name) => {
             if name == "_pipe" {
-                // The runtime's `>>` binds `_pipe` through `Env::bind`, which
-                // can overwrite an outer binding of the same name in place,
-                // so an outer `_pipe` is never certain outside the pipe's own
-                // shadowed value.
-                return pipe.and_then(|bound| bound.cloned());
+                return None;
             }
             if let Some(ty) = ctx.types.get(name) {
                 return Some(ty.clone());
             }
-            // A name that may be bound on some path has an unknown value;
-            // only an unbound uppercase name is a variant tag (`Value::Text`).
-            if ctx.names.contains(name) {
-                return None;
-            }
-            name.starts_with(|c: char| c.is_uppercase())
+            // An unbound uppercase name is a variant tag.
+            (!ctx.names.contains(name) && name.starts_with(|c: char| c.is_uppercase()))
                 .then_some(ForgeType::Text)
         }
         Expr::ArrayLit(elems) => {
             let mut iter = elems.iter();
-            let first = infer_type_with_pipe(iter.next()?, ctx, index, pipe)?;
-            if iter.all(|elem| {
-                infer_type_with_pipe(elem, ctx, index, pipe)
-                    .is_some_and(|ty| same_ignoring_size(&ty, &first))
-            }) {
-                Some(ForgeType::Array(Box::new(first), None))
-            } else {
-                None
-            }
+            let first = infer_type(iter.next()?, ctx, index)?;
+            iter.all(|elem| {
+                infer_type(elem, ctx, index).is_some_and(|ty| same_ignoring_size(&ty, &first))
+            })
+            .then(|| ForgeType::Array(Box::new(first), None))
         }
         Expr::UnaryOp(op, inner) => match op.node {
-            // `not` falls back to truthiness at runtime, so it is always Bool.
             UnaryOp::Not => Some(ForgeType::Bool),
-            UnaryOp::Neg => (infer_type_with_pipe(inner, ctx, index, pipe)
-                == Some(ForgeType::Number))
-            .then_some(ForgeType::Number),
+            UnaryOp::Neg => (infer_type(inner, ctx, index) == Some(ForgeType::Number))
+                .then_some(ForgeType::Number),
         },
         Expr::BinOp(a, op, b) => match op.node {
-            // Comparisons and boolean operators always produce `Value::Bool`.
             BinOp::Eq
             | BinOp::Ne
             | BinOp::Lt
@@ -1601,10 +1412,7 @@ fn infer_type_with_pipe(
             | BinOp::Ge
             | BinOp::And
             | BinOp::Or => Some(ForgeType::Bool),
-            BinOp::Add => match (
-                infer_type_with_pipe(a, ctx, index, pipe),
-                infer_type_with_pipe(b, ctx, index, pipe),
-            ) {
+            BinOp::Add => match (infer_type(a, ctx, index), infer_type(b, ctx, index)) {
                 (Some(ForgeType::Number), Some(ForgeType::Number)) => Some(ForgeType::Number),
                 (Some(ForgeType::Text), Some(ForgeType::Text)) => Some(ForgeType::Text),
                 (Some(ForgeType::Array(inner, _)), Some(ForgeType::Array(other, _)))
@@ -1614,71 +1422,30 @@ fn infer_type_with_pipe(
                 }
                 _ => None,
             },
-            BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                let left_number =
-                    infer_type_with_pipe(a, ctx, index, pipe) == Some(ForgeType::Number);
-                let right_number =
-                    infer_type_with_pipe(b, ctx, index, pipe) == Some(ForgeType::Number);
-                // Division by a literal zero always errors and never hands a
-                // value over, so it has no certain result type.
-                if left_number
-                    && right_number
-                    && !(op.node == BinOp::Div && static_number_literal(b) == Some(0.0))
-                {
-                    Some(ForgeType::Number)
-                } else {
-                    None
-                }
-            }
+            BinOp::Sub | BinOp::Mul => (infer_type(a, ctx, index) == Some(ForgeType::Number)
+                && infer_type(b, ctx, index) == Some(ForgeType::Number))
+            .then_some(ForgeType::Number),
+            BinOp::Div => None,
         },
-        // A constructor always builds a record of its named type, including
-        // the built-in record types (`AgentResult`, `Failure`, ...).
         Expr::Constructor(c) => Some(forge_type_of(&c.type_name.node)),
         Expr::Call(c) => {
-            // The runtime dispatches declared callables before tags and
-            // builtins, ignoring any local or parameter of the same name.
+            // Declared callables dispatch before tags and ignore locals.
             if index.callable.contains(&c.name.node) {
-                return index.gives.get(&c.name.node).and_then(|gives| {
-                    // A union `gives` hands over one member, but which one is
-                    // not certain.
-                    (gives.len() == 1).then(|| gives[0].clone())
-                });
+                return index
+                    .gives
+                    .get(&c.name.node)
+                    .and_then(|gives| (gives.len() == 1).then(|| gives[0].clone()));
             }
             if c.name.node.starts_with(|ch: char| ch.is_uppercase()) {
-                // No-arg uppercase call: a string tag. With args: a tagged
-                // record of that name.
                 return Some(if c.args.is_empty() {
                     ForgeType::Text
                 } else {
                     ForgeType::Named(c.name.node.clone())
                 });
             }
-            if c.name.node == "winning_lines" {
-                // Missing cells fall back to Text "_"; only a Text board makes
-                // every element of every line certainly Text.
-                let first = c.args.first()?;
-                return match infer_type_with_pipe(&first.node.value, ctx, index, pipe) {
-                    Some(ForgeType::Array(inner, _)) if *inner == ForgeType::Text => {
-                        Some(ForgeType::Array(
-                            Box::new(ForgeType::Array(Box::new(ForgeType::Text), None)),
-                            None,
-                        ))
-                    }
-                    _ => None,
-                };
-            }
             None
         }
-        Expr::TypeAccess(type_name, variant) => Some(
-            if matches!(type_name.node, TypeName::AgentResult) && variant.node == "default" {
-                ForgeType::AgentResult
-            } else {
-                // `Intent.unknown` and friends hand over the variant name as Text.
-                ForgeType::Text
-            },
-        ),
-        Expr::FieldAccess(base, field) => match infer_type_with_pipe(base, ctx, index, pipe) {
-            // Arrays support len/length/count; Text only len/length.
+        Expr::FieldAccess(base, field) => match infer_type(base, ctx, index) {
             Some(ForgeType::Array(_, _))
                 if matches!(field.node.as_str(), "len" | "length" | "count") =>
             {
@@ -1693,37 +1460,16 @@ fn infer_type_with_pipe(
                 .map(|(_, ty)| ty),
             _ => None,
         },
-        Expr::Index(base, _) => match infer_type_with_pipe(base, ctx, index, pipe) {
+        Expr::Index(base, _) => match infer_type(base, ctx, index) {
             Some(ForgeType::Array(inner, _)) => Some(*inner),
             _ => None,
         },
         Expr::TryOr(a, b) => {
-            let left = infer_type_with_pipe(a, ctx, index, pipe)?;
-            let right = infer_type_with_pipe(b, ctx, index, pipe)?;
+            let left = infer_type(a, ctx, index)?;
+            let right = infer_type(b, ctx, index)?;
             same_ignoring_size(&left, &right).then_some(left)
         }
-        Expr::Compose(parts) => {
-            let first = parts.first()?;
-            let mut current = infer_type_with_pipe(first, ctx, index, pipe);
-            for part in &parts[1..] {
-                let next = infer_type_with_pipe(part, ctx, index, Some(current.as_ref()));
-                current = next;
-            }
-            current
-        }
-        Expr::FanOut(parts) => {
-            let mut iter = parts.iter();
-            let first = infer_type_with_pipe(iter.next()?, ctx, index, pipe)?;
-            if iter.all(|part| {
-                infer_type_with_pipe(part, ctx, index, pipe)
-                    .is_some_and(|ty| same_ignoring_size(&ty, &first))
-            }) {
-                Some(ForgeType::Array(Box::new(first), None))
-            } else {
-                None
-            }
-        }
-        Expr::GlobAccess(inner) => infer_type_with_pipe(inner, ctx, index, pipe),
+        Expr::Compose(parts) => parts.last().and_then(|last| infer_type(last, ctx, index)),
         _ => None,
     }
 }
@@ -3483,7 +3229,7 @@ fn main
         assert_e171("pure f\n  gives Player\n  do\n    give \"Player\"\n");
         assert_no_e171("pure f\n  gives Text\n  do\n    give Continue\n");
         assert_no_e171("pure f\n  gives Text\n  do\n    give Intent.unknown\n");
-        assert_e171("pure f\n  gives Number\n  do\n    give Intent.unknown\n");
+        assert_no_e171("pure f\n  gives Number\n  do\n    give Intent.unknown\n");
     }
 
     #[test]
@@ -3562,7 +3308,7 @@ fn main
         assert_no_e171(
             "pure inner\n  gives Report\n  do\n    give \"x\"\n\npure outer\n  gives Number\n  do\n    give inner()\n",
         );
-        assert_e171("pure f\n  gives Number\n  do\n    give Intent.unknown\n");
+        assert_no_e171("pure f\n  gives Number\n  do\n    give Intent.unknown\n");
     }
 
     #[test]
@@ -3649,8 +3395,9 @@ fn main
         assert_no_e171(
             "pure f\n  needs xs: Number[]\n  gives Text\n  do\n    x = 1\n    for i in xs\n      if i > 1\n        give x\n      x = \"a\"\n    give \"end\"\n",
         );
-        // Same type on every assignment stays certain.
-        assert_e171(
+        // Loop-assigned names are unknown on entry, even when every
+        // assignment has the same type.
+        assert_no_e171(
             "pure f\n  gives Text\n  do\n    x = 1\n    for i in [1, 2]\n      x = 2\n      give x\n",
         );
         // Assignments nested in if/match bodies count as assignments in the
@@ -3705,22 +3452,22 @@ fn main
         assert_e171("pure f\n  needs xs: Text[]\n  gives Text\n  do\n    give xs.len\n");
         assert_no_e171("pure f\n  needs s: Text\n  gives Text\n  do\n    give s.count\n");
 
-        // winning_lines falls back to Text "_" for missing cells, so only a
-        // Text board has a certain result type.
+        // winning_lines is unknown.
         assert_no_e171(
             "pure f\n  needs board: Text[9]\n  gives Text[]\n  do\n    give winning_lines(board)[0]\n",
         );
-        assert_e171(
+        assert_no_e171(
             "pure f\n  needs board: Text[9]\n  gives Number[]\n  do\n    give winning_lines(board)[0]\n",
         );
         assert_no_e171(
             "pure f\n  needs board: Number[9]\n  gives Number[]\n  do\n    give winning_lines(board)[0]\n",
         );
 
-        // Compose binds `_pipe` in a fresh scope; it shadows an outer
-        // parameter or local of the same name.
+        // `_pipe` is always unknown; Compose has the type of its last part.
         assert_no_e171("pure f\n  needs _pipe: Text\n  gives Number\n  do\n    give 1 >> _pipe\n");
-        assert_e171("pure f\n  needs _pipe: Text\n  gives Number\n  do\n    give \"a\" >> _pipe\n");
+        assert_no_e171(
+            "pure f\n  needs _pipe: Text\n  gives Number\n  do\n    give \"a\" >> _pipe\n",
+        );
         // `>>` can overwrite an outer `_pipe` in place, so an outer `_pipe`
         // is not certain after a composition.
         assert_no_e171(
@@ -3730,16 +3477,16 @@ fn main
         assert_no_e171("pure f\n  gives Text\n  do\n    broken = 1 / 0\n    give broken\n");
         assert_no_e171("pure f\n  gives Text\n  do\n    give 1 / 0\n");
 
-        // Glob access returns the inner value unchanged.
+        // FanOut and GlobAccess are unknown.
         assert_no_e171("pure f\n  needs x: Number\n  gives Number\n  do\n    give x.*\n");
-        assert_e171("pure f\n  needs x: Number\n  gives Text\n  do\n    give x.*\n");
+        assert_no_e171("pure f\n  needs x: Number\n  gives Text\n  do\n    give x.*\n");
 
         // TryOr and FanOut keep only the types certain on every result.
         assert_no_e171("pure f\n  gives Number\n  do\n    give try 1 or 2\n");
         assert_e171("pure f\n  gives Text\n  do\n    give try 1 or 2\n");
         assert_no_e171("pure f\n  gives Text\n  do\n    give try 1 or \"a\"\n");
         assert_no_e171("pure f\n  gives Number[]\n  do\n    give (1 | 2)\n");
-        assert_e171("pure f\n  gives Text[]\n  do\n    give (1 | 2)\n");
+        assert_no_e171("pure f\n  gives Text[]\n  do\n    give (1 | 2)\n");
 
         // A call resolves the declared callable even when a parameter or
         // local has the same name; an uppercase call to a declared callable
