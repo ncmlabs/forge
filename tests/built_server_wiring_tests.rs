@@ -256,6 +256,12 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
     let mut stderr = child.stderr.take().expect("server stderr");
     let mut lines = BufReader::new(stdout).lines();
     let mut process = ServerProcess { child: Some(child) };
+    // Drain stderr while the server runs; a full pipe would block it.
+    let stderr_task = tokio::spawn(async move {
+        let mut err = String::new();
+        let _ = stderr.read_to_string(&mut err).await;
+        err
+    });
 
     wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -299,8 +305,7 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
     wait_for_line(&mut lines, "webhook:hello", Duration::from_secs(15)).await;
 
     process.stop().await;
-    let mut err = String::new();
-    let _ = stderr.read_to_string(&mut err).await;
+    let err = stderr_task.await.expect("stderr reader task");
     assert!(
         !err.contains("System runtime error"),
         "built server reported a system runtime error: {err}"

@@ -452,6 +452,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wake-secret storage, cost/task-history aggregators and server introspection
   hooks, so correlated events route and signed `/wake/{agent}/{trigger}`
   requests are accepted (#789).
+- `forge build` now reads the generated executable path from Cargo's JSON
+  message stream, so it works on Windows and with `CARGO_TARGET_DIR` or
+  `CARGO_BUILD_TARGET`, and the copied output gets the platform executable
+  suffix when it has no extension (#789).
 - A `session` expression without `gives AgentResult` now returns the result's
   `plan` text, falling back to `patch_summary` and then to empty text for an
   `AgentResult` record, instead of the newline-joined text of every result

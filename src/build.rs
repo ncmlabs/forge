@@ -2,7 +2,7 @@
 // See issue #74 for specification
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::compose::{self, ProgramKind, SourceFile};
 use crate::manifest::ProjectManifest;
@@ -344,54 +344,55 @@ serde_json = "1"
     }
 
     fn cargo_build(&self, crate_dir: &Path, _kind: ProgramKind) -> anyhow::Result<PathBuf> {
-        let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
-            Some(dir) => {
-                let dir = PathBuf::from(dir);
-                if dir.is_relative() {
-                    crate_dir.join(dir)
-                } else {
-                    dir
-                }
-            }
-            None => crate_dir.join("target"),
-        };
+        let crate_dir = crate_dir.canonicalize().map_err(|e| {
+            anyhow::anyhow!(
+                "cannot resolve crate directory {}: {e}",
+                crate_dir.display()
+            )
+        })?;
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
         if self.release {
             cmd.arg("--release");
         }
-        cmd.arg("--target-dir").arg(&target_dir);
-        cmd.current_dir(crate_dir);
+        cmd.arg("--message-format=json-render-diagnostics");
+        cmd.current_dir(&crate_dir);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
 
         eprintln!("  compiling...");
-        let output = cmd
-            .output()
+        let child = cmd
+            .spawn()
             .map_err(|e| anyhow::anyhow!("failed to run cargo: {}", e))?;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| anyhow::anyhow!("failed to wait for cargo: {}", e))?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("cargo build failed:\n{}", stderr);
+            anyhow::bail!("cargo build failed: {}", output.status);
         }
 
-        // Find the built binary (cargo names it after [package].name)
-        let profile = if self.release { "release" } else { "debug" };
-        let crate_name = &self.manifest.project.name;
-        let built_binary = target_dir.join(profile).join(crate_name);
-
-        if !built_binary.exists() {
-            anyhow::bail!(
-                "expected binary at {} but it doesn't exist",
-                built_binary.display()
-            );
-        }
+        let executable = cargo_executable(
+            &String::from_utf8_lossy(&output.stdout),
+            &self.manifest.project.name,
+        )?;
+        let built_binary = if executable.is_absolute() {
+            executable
+        } else {
+            crate_dir.join(executable)
+        };
 
         // Copy to output location (using manifest output name, which may differ from crate name)
         let output_name = self.manifest.output_name();
-        let output_path = self
+        let mut output_path = self
             .output_dir
             .as_ref()
             .map(|d| d.join(output_name))
             .unwrap_or_else(|| PathBuf::from(output_name));
+        if output_path.extension().is_none() && !std::env::consts::EXE_SUFFIX.is_empty() {
+            let mut name = output_path.into_os_string();
+            name.push(std::env::consts::EXE_SUFFIX);
+            output_path = PathBuf::from(name);
+        }
 
         // Create output directory if it doesn't exist
         if let Some(parent) = output_path.parent() {
@@ -413,6 +414,36 @@ serde_json = "1"
 
         Ok(output_path)
     }
+}
+
+/// Read cargo's JSON message stream and return the generated package's
+/// executable path. Library artifacts and other packages are skipped; a
+/// missing executable is an error rather than a guessed target-dir path.
+fn cargo_executable(stdout: &str, package_name: &str) -> anyhow::Result<PathBuf> {
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        let Some(target) = message.get("target") else {
+            continue;
+        };
+        let is_bin = target
+            .get("kind")
+            .and_then(|kind| kind.as_array())
+            .is_some_and(|kind| kind.iter().any(|v| v.as_str() == Some("bin")));
+        let is_package = target.get("name").and_then(|v| v.as_str()) == Some(package_name);
+        if is_bin && is_package {
+            if let Some(executable) = message.get("executable").and_then(|v| v.as_str()) {
+                if !executable.is_empty() {
+                    return Ok(PathBuf::from(executable));
+                }
+            }
+        }
+    }
+    anyhow::bail!("cargo build produced no executable for package '{package_name}'")
 }
 
 // ── Agent codegen info ────────────────────────────────────────
@@ -991,7 +1022,7 @@ struct Cli {{
     /// Validate config and test provider connectivity, then exit.
     #[arg(long)]
     check: bool,
-    /// Clear persisted state (storage, lifecycle) before starting.
+    /// Clear persisted state (storage, lifecycle, wake secrets) before starting.
     #[arg(long)]
     reset: bool,
 
@@ -1097,7 +1128,7 @@ async fn main() -> anyhow::Result<()> {{
 
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
-    let mut config = resolve_config()?;
+    let config = resolve_config()?;
 
     // Print which config was loaded
     if let Some(ref path) = cli.config {{
@@ -1183,11 +1214,11 @@ async fn main() -> anyhow::Result<()> {{
     std::fs::create_dir_all(&storage_root).ok();
     let storage_path = storage_root.join("store.redb");
 
-    // --reset: clear persisted state before opening storage
+    // --reset: clear persisted state before opening storage (including wake secrets)
     if cli.reset {{
         if storage_path.exists() {{
             std::fs::remove_file(&storage_path).ok();
-            eprintln!("  Reset: cleared persisted state at {{}}", storage_path.display());
+            eprintln!("  Reset: cleared persisted state at {{}} (including wake secrets; run forge wake rotate again)", storage_path.display());
         }}
     }}
 
@@ -1242,6 +1273,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cargo_executable_reads_bin_artifact_after_library() {
+        let stdout = concat!(
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///dep#serde@1.0.0","target":{"kind":["lib"],"name":"serde"},"executable":null}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///tmp/build#wiredserver@0.1.0","target":{"kind":["bin"],"name":"wiredserver"},"executable":"C:/temp/wiredserver.exe"}"#,
+            "\n",
+            r#"{"reason":"build-finished","success":true}"#,
+            "\n",
+        );
+
+        let executable = cargo_executable(stdout, "wiredserver").expect("bin executable");
+        assert_eq!(executable, PathBuf::from("C:/temp/wiredserver.exe"));
+    }
+
+    #[test]
+    fn cargo_executable_reports_missing_executable() {
+        let stdout = concat!(
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///dep#serde@1.0.0","target":{"kind":["lib"],"name":"serde"},"executable":null}"#,
+            "\n",
+        );
+
+        let err = cargo_executable(stdout, "wiredserver")
+            .expect_err("missing executable must be an error")
+            .to_string();
+        assert!(
+            err.contains("no executable") && err.contains("wiredserver"),
+            "error should name the missing executable and package: {err}"
+        );
+    }
+
+    #[test]
     fn generated_server_wires_agent_knowledge_store_for_endpoints() {
         let source_entries = vec![
             r#"    ("web.forge", include_str!("../sources/web.forge"))"#.to_string(),
@@ -1282,6 +1344,10 @@ mod tests {
         assert!(
             main_rs.contains("let wake_storage = inspect_storage.clone();"),
             "generated server must pass its opened storage as the wake-secret storage"
+        );
+        assert!(
+            main_rs.contains("including wake secrets; run forge wake rotate again"),
+            "generated server --reset message must mention wake secrets"
         );
     }
 
