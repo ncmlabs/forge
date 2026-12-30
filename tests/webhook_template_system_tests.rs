@@ -245,7 +245,10 @@ async fn scaffolded_webhook_template_serves_signed_wake_and_endpoint() {
     );
 
     let main = project.join("main.forge");
-    let expected = std::fs::read_to_string(project.join("expected.txt")).expect("read expected");
+    // A checkout on Windows can give the template CRLF line ends.
+    let expected = std::fs::read_to_string(project.join("expected.txt"))
+        .expect("read expected")
+        .replace("\r\n", "\n");
     let run = forge_command(&project, &storage_root)
         .args(["run".as_ref(), main.as_os_str()])
         .output()
@@ -353,7 +356,7 @@ async fn scaffolded_webhook_template_serves_signed_wake_and_endpoint() {
         "template server reported a system runtime error: {stderr}"
     );
     assert!(
-        !stderr.contains("no system uses it"),
+        !stderr.contains("no running system lists"),
         "the template system uses triage_bot: {stderr}"
     );
 }
@@ -372,7 +375,7 @@ async fn server_warns_once_per_agent_and_block_kind_without_system() {
 
     let warnings: Vec<&str> = stderr
         .lines()
-        .filter(|line| line.contains("no system uses it"))
+        .filter(|line| line.contains("no running system lists"))
         .collect();
     assert_eq!(
         warnings.len(),
@@ -385,7 +388,7 @@ async fn server_warns_once_per_agent_and_block_kind_without_system() {
         ("matcher", "correlate"),
     ] {
         let expected =
-            format!("warning: agent '{agent}' declares a `{kind}` block but no system uses it");
+            format!("warning: the `{kind}` block of agent '{agent}' has no effect: no running system lists the agent under `use`");
         assert_eq!(
             warnings.iter().filter(|line| **line == expected).count(),
             1,
@@ -412,7 +415,7 @@ async fn invalid_system_prints_only_the_build_error_without_unused_warnings() {
         "expected the system build error: {stderr}"
     );
     assert!(
-        !stderr.contains("no system uses it"),
+        !stderr.contains("no running system lists"),
         "an invalid system must not add unused-agent warnings: {stderr}"
     );
 }

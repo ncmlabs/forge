@@ -41,7 +41,7 @@ fn warn_unused_wake_blocks(program: &Program, system_runtime: Option<&SystemRunt
         ] {
             if declared {
                 eprintln!(
-                    "warning: agent '{name}' declares a `{kind}` block but no system uses it"
+                    "warning: the `{kind}` block of agent '{name}' has no effect: no running system lists the agent under `use`"
                 );
             }
         }
