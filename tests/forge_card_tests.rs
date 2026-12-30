@@ -12,6 +12,7 @@ use forge::diagnostic::{Diagnostic, DiagnosticKind};
 use forge::resolver::{CapabilityRegistry, CheckContext};
 
 const CARD: &str = "docs/forge-card.md";
+const README: &str = "README.md";
 /// The installable `write-forge` agent skill ships its own copy of the card
 /// (#482): `npx skills add ncmlabs/forge` installs a skill directory, so the
 /// card has to travel with it. `skill_card_copy_matches_the_card` keeps the two
@@ -26,10 +27,14 @@ struct Snippet {
     source: String,
 }
 
-fn card_source() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(CARD);
+fn read_source(relative: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()))
+}
+
+fn card_source() -> String {
+    read_source(CARD)
 }
 
 /// Split markdown into fenced blocks, tagging each with the fence info string.
@@ -57,7 +62,7 @@ fn snippets(markdown: &str) -> Vec<Snippet> {
         }
     }
 
-    assert!(open.is_none(), "unclosed fenced block in {CARD}");
+    assert!(open.is_none(), "unclosed fenced block");
     blocks
 }
 
@@ -76,8 +81,8 @@ fn check_single(source: &str, filename: &str) -> Result<Vec<Diagnostic>, String>
     Ok(diags)
 }
 
-fn blocks_with_info(info: &str) -> Vec<Snippet> {
-    snippets(&card_source())
+fn blocks_with_info(doc: &str, info: &str) -> Vec<Snippet> {
+    snippets(&read_source(doc))
         .into_iter()
         .filter(|block| block.info == info)
         .collect()
@@ -106,27 +111,36 @@ fn skill_card_copy_matches_the_card() {
 
 #[test]
 fn every_forge_snippet_checks_clean() {
-    let checked = blocks_with_info("forge");
-    // Guard against the extractor silently matching nothing after a card rewrite.
+    assert_forge_snippets_clean(CARD, 10);
+}
+
+#[test]
+fn every_readme_forge_snippet_checks_clean() {
+    assert_forge_snippets_clean(README, 6);
+}
+
+fn assert_forge_snippets_clean(doc: &str, at_least: usize) {
+    let checked = blocks_with_info(doc, "forge");
+    // Guard against the extractor silently matching nothing after a rewrite.
     assert!(
-        checked.len() >= 10,
-        "expected at least 10 `forge` snippets in {CARD}, found {}",
+        checked.len() >= at_least,
+        "expected at least {at_least} `forge` snippets in {doc}, found {}",
         checked.len()
     );
 
     let mut failures = Vec::new();
     for (index, block) in checked.iter().enumerate() {
-        let filename = format!("{CARD}#forge-{}", index + 1);
+        let filename = format!("{doc}#forge-{}", index + 1);
         match check_single(&block.source, &filename) {
             Err(parse_error) => failures.push(format!(
-                "{CARD}:{} (forge-{}): parse failed: {parse_error}",
+                "{doc}:{} (forge-{}): parse failed: {parse_error}",
                 block.line,
                 index + 1
             )),
-            // `forge check` exits non-zero on warnings too, so the card stays
+            // `forge check` exits non-zero on warnings too, so these stay
             // diagnostic-free, not merely error-free.
             Ok(diags) if !diags.is_empty() => failures.push(format!(
-                "{CARD}:{} (forge-{}): {} diagnostic(s): {}",
+                "{doc}:{} (forge-{}): {} diagnostic(s): {}",
                 block.line,
                 index + 1,
                 diags.len(),
@@ -142,14 +156,14 @@ fn every_forge_snippet_checks_clean() {
 
     assert!(
         failures.is_empty(),
-        "every `forge` snippet in the card must check clean:\n{}",
+        "every `forge` snippet in {doc} must check clean:\n{}",
         failures.join("\n")
     );
 }
 
 #[test]
 fn every_forge_error_snippet_fails() {
-    let expected = blocks_with_info("forge-error");
+    let expected = blocks_with_info(CARD, "forge-error");
     assert!(
         expected.len() >= 2,
         "expected at least 2 `forge-error` snippets in {CARD}, found {}",

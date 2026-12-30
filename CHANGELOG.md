@@ -325,6 +325,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fn main` header), naming the kind and the line of the first. The rules match
   what composing several files already refuses; programs that passed the check
   before may now be refused (#807).
+- The README now describes the language as it is today (#812): what FORGE adds
+  compared with a general-purpose language and where it does not fit, a quick
+  start with `forge init`, and programs that a test checks on every change.
 - A `session` expression now succeeds only when the session ends `done`
   (#775). A failed or cancelled session fails the expression with the
   session's stored error (`session cancelled` when it has none) instead of
@@ -1266,7 +1269,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - forge-sensei `/api/ingest-fact` (and `POST /webhook/webhook_ingest`) now actually persist facts to the knowledge store. The subscription filter in `forge_sensei` was `where source == "toolkit" or source == "specialist"`, which silently rejected events emitted by HTTP endpoints (`source: "api"`) and webhooks (`source: "webhook"`) — the endpoint returned `Learned [CATEGORY]` while the event was dropped at the agent's event loop. Widened the filter to include `"api"` and `"webhook"` so external ingest actually reaches `learn` (#284)
 - `tests/sensei_live_tests.rs` harness now builds and starts the declared `SystemRuntime`, matching production (`src/main.rs::serve_program`). Previously the harness created a server with an event bus but never spawned the `forge_sensei` agent, so every endpoint-`emit` → agent-`subscribe` path ran with no subscriber and regressions like #284 went undetected. Tests also route knowledge-store writes to a per-test tempdir instead of `~/.forge/sensei` (#284)
 - forge-sensei client handlers (query/review/ingest/deep-dive/update-mastery) now form-encode their POST bodies (e.g. `question=...`) so the server can bind the parameters instead of failing with `undefined variable` (#258)
-- `install-sensei.sh` default config now points to vLLM on `192.168.10.195:8000` instead of stale Ollama localhost defaults; server wrapper uses `--config` flag for unambiguous config resolution (#247)
+- `install-sensei.sh` default config now points to a vLLM server instead of stale Ollama localhost defaults; server wrapper uses `--config` flag for unambiguous config resolution (#247)
 - Multi-file project builds (`forge build`) no longer fail on cross-file lifecycle references; checker now validates the merged program (#167)
 - Quiz tutor example now runs cleanly with `FORGE_MOCK=1 forge run examples/agents/quiz_tutor.forge`, and mock-runnable examples reject checker warnings in the validation gate (#231)
 - FORGE reference, training workflow doc, and local examples now cover implemented command/session/AgentResult/verification/knowledge/skill surfaces (#229)
