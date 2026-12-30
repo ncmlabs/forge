@@ -111,7 +111,7 @@ fn snippet_pair(code: &str) -> (String, String) {
 
 #[test]
 fn correlate_code_snippets_report_their_code_and_right_passes_check() {
-    for code in ["E135", "E138", "E139"] {
+    for code in ["E135", "E138", "E139", "E169"] {
         let (wrong, right) = snippet_pair(code);
 
         let program = parse(&wrong)
