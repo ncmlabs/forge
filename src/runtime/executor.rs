@@ -3,6 +3,7 @@
 // calls LLM providers. See issue #9.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
@@ -43,6 +44,13 @@ pub enum RuntimeError {
 
     #[error("not callable: {name}")]
     NotCallable { name: String },
+
+    #[error("call depth limit of {limit} exceeded: function '{function}' at {location}")]
+    CallDepthExceeded {
+        function: String,
+        limit: usize,
+        location: String,
+    },
 
     #[error("division by zero")]
     DivisionByZero,
@@ -364,11 +372,17 @@ struct SessionWorktreeGuard {
 }
 
 /// Stack headroom kept below a polled FORGE expression before stacker switches
-/// to a fresh segment. A debug expression frame is under 200 KiB, so 1 MiB
-/// leaves room for several frames between two growth checks.
-const STACK_RED_ZONE: usize = 1024 * 1024;
+/// to a fresh segment. Measured stack use per recursive call level is ~500 KiB
+/// in a debug build and ~62 KiB in release, so 2 MiB leaves almost four debug
+/// levels of growth headroom between checks.
+const STACK_RED_ZONE: usize = 2 * 1024 * 1024;
 /// Size of the stack segment allocated when the red zone is reached.
 const STACK_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of active FORGE function calls (pure, task, flow, fn) in
+/// one call chain. Entry points (run, endpoint request, agent handler) start
+/// at depth zero; every call in the chain counts one.
+pub const MAX_CALL_DEPTH: usize = 500;
 
 /// Polls its inner future inside `stacker::maybe_grow`, so deep FORGE calls and
 /// nested expressions grow the stack on demand. Pinning is structural: the
@@ -387,6 +401,16 @@ impl<F: std::future::Future> std::future::Future for GrowStack<F> {
         let this = unsafe { self.get_unchecked_mut() };
         let future = unsafe { std::pin::Pin::new_unchecked(&mut this.0) };
         stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT_BYTES, || future.poll(cx))
+    }
+}
+
+struct CallDepthGuard<'a> {
+    depth: &'a AtomicUsize,
+}
+
+impl Drop for CallDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -509,6 +533,13 @@ pub struct TaskExecutor {
     /// that dispatches work; keeping the field pointer-sized matters for
     /// the combined state-machine footprint on small-stack platforms.
     type_registry: Arc<crate::runtime::type_registry::TypeRegistry>,
+    /// Active FORGE call depth of this executor's call chain (#821). Clones
+    /// snapshot the current depth for child work (flow stages); a fresh run,
+    /// request or agent handler starts from zero.
+    call_depth: Arc<AtomicUsize>,
+    /// Source text of a single-file program, used to report call-site
+    /// line/column on runtime errors when available.
+    source: Option<Arc<str>>,
 }
 
 impl Clone for TaskExecutor {
@@ -549,6 +580,8 @@ impl Clone for TaskExecutor {
             correlation_driver: self.correlation_driver.clone(),
             agent_lifecycle: self.agent_lifecycle.clone(),
             type_registry: self.type_registry.clone(),
+            call_depth: Arc::new(AtomicUsize::new(self.call_depth.load(Ordering::Relaxed))),
+            source: self.source.clone(),
         }
     }
 }
@@ -668,6 +701,8 @@ impl TaskExecutor {
             correlation_driver: None,
             agent_lifecycle: None,
             type_registry,
+            call_depth: Arc::new(AtomicUsize::new(0)),
+            source: None,
         }
     }
 
@@ -843,6 +878,65 @@ impl TaskExecutor {
     pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.working_dir = Some(dir);
         self
+    }
+
+    /// Attach the source text used to turn a runtime span into line/column.
+    pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// Start a child chain at the given depth (pool workers inherit their
+    /// caller's depth).
+    pub(crate) fn with_call_depth(mut self, depth: usize) -> Self {
+        self.call_depth = Arc::new(AtomicUsize::new(depth));
+        self
+    }
+
+    pub(crate) fn current_call_depth(&self) -> usize {
+        self.call_depth.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reset_call_depth(&self) {
+        self.call_depth.store(0, Ordering::Relaxed);
+    }
+
+    fn call_location(&self, span: Span) -> String {
+        if let Some(source) = &self.source {
+            let mut end = span.start.min(source.len());
+            while end > 0 && !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            let prefix = &source[..end];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = prefix
+                .rsplit('\n')
+                .next()
+                .map(|s| s.chars().count())
+                .unwrap_or(0)
+                + 1;
+            return format!("line {line}, column {column}");
+        }
+        format!("byte {}..{}", span.start, span.end)
+    }
+
+    fn enter_call(
+        &self,
+        function: &str,
+        call_site: Span,
+    ) -> Result<CallDepthGuard<'_>, RuntimeError> {
+        let depth = self.call_depth.fetch_add(1, Ordering::Relaxed) + 1;
+        if depth > MAX_CALL_DEPTH {
+            self.call_depth.fetch_sub(1, Ordering::Relaxed);
+            return Err(RuntimeError::CallDepthExceeded {
+                function: function.to_string(),
+                limit: MAX_CALL_DEPTH,
+                location: self.call_location(call_site),
+            });
+        }
+        Ok(CallDepthGuard {
+            depth: &self.call_depth,
+        })
     }
 
     /// Attach a ForgeConfig for system runtime configuration.
@@ -1894,6 +1988,7 @@ impl TaskExecutor {
     fn with_fresh_overflow_latch(&self) -> Self {
         let mut exec = self.clone();
         exec.emit_overflow = Arc::new(OnceLock::new());
+        exec.call_depth.store(0, Ordering::Relaxed);
         exec
     }
 
@@ -2266,7 +2361,8 @@ impl TaskExecutor {
                 self.output.clone(),
                 self.stdout_echo,
                 self.cost_tracker.clone(),
-            );
+            )
+            .with_source(self.source.clone());
             if let Some(ref owner) = self.run_owner {
                 system_runtime = system_runtime.with_run_owner(owner.clone());
             }
@@ -2308,7 +2404,8 @@ impl TaskExecutor {
                     self.tracer.clone(),
                     system_config,
                     self.skill_executor.clone(),
-                )?;
+                )?
+                .with_source(self.source.clone());
                 if let Some(ref storage) = self.storage {
                     runtime = runtime.with_shared_storage(storage.clone());
                 }
@@ -2949,6 +3046,9 @@ impl TaskExecutor {
                         None,
                     )
                     .with_inbox_capacity(self.inbox_capacity);
+                    if let Some(source) = self.source.clone() {
+                        child_process = child_process.with_source(source);
+                    }
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
                     // removes it on drop (#639).
@@ -3293,23 +3393,21 @@ impl TaskExecutor {
         let gated = ACTIVE_PUBLISH_GATES
             .try_with(|gates| !gates.is_empty())
             .unwrap_or(false);
-        let inner = self.eval_expr_inner(expr, env);
-        let future = async move {
-            let result = inner.await;
-            if !gated {
-                return result;
-            }
-            match result {
+        if !gated {
+            return Box::pin(GrowStack(self.eval_expr_inner(expr, env)));
+        }
+        Box::pin(GrowStack(async move {
+            match self.eval_expr_inner(expr, env).await {
                 Err(error) if Self::is_uncatchable_runtime_error(&error) => Err(error),
                 result => {
                     check_publish_gates()?;
                     result
                 }
             }
-        };
-        Box::pin(GrowStack(future))
+        }))
     }
 
+    #[allow(clippy::manual_async_fn)]
     fn eval_expr_inner<'a>(
         &'a self,
         expr: &'a Spanned<Expr>,
@@ -3347,8 +3445,8 @@ impl TaskExecutor {
                                 // `{!expr}` is removed (#485); the checker rejects
                                 // it, so the executor should never see one.
                                 return Err(RuntimeError::Unsupported(
-                                    "`{!expr}` raw interpolation was removed in v0.3; use `{expr}` (see CHANGELOG, #485)".to_string(),
-                                ));
+                                        "`{!expr}` raw interpolation was removed in v0.3; use `{expr}` (see CHANGELOG, #485)".to_string(),
+                                    ));
                             }
                         }
                     }
@@ -3822,10 +3920,10 @@ impl TaskExecutor {
                                         .map(|v| format!("{}", v.value))
                                         .unwrap_or_default();
                                     let provider = self.embedding_provider.as_ref().ok_or_else(|| {
-                                        RuntimeError::Unsupported(
-                                            "data.embed requires [embeddings] configuration in forge.config.toml".to_string(),
-                                        )
-                                    })?;
+                                            RuntimeError::Unsupported(
+                                                "data.embed requires [embeddings] configuration in forge.config.toml".to_string(),
+                                            )
+                                        })?;
                                     let vi = self.vector_index.as_ref().ok_or_else(|| {
                                         RuntimeError::Unsupported(
                                             "data.embed requires [embeddings] configuration"
@@ -3918,10 +4016,10 @@ impl TaskExecutor {
                                         .unwrap_or(5);
 
                                     let provider = self.embedding_provider.as_ref().ok_or_else(|| {
-                                        RuntimeError::Unsupported(
-                                            "data.search requires [embeddings] configuration in forge.config.toml".to_string(),
-                                        )
-                                    })?;
+                                            RuntimeError::Unsupported(
+                                                "data.search requires [embeddings] configuration in forge.config.toml".to_string(),
+                                            )
+                                        })?;
                                     let vi = self.vector_index.as_ref().ok_or_else(|| {
                                         RuntimeError::Unsupported(
                                             "data.search requires [embeddings] configuration"
@@ -4056,14 +4154,14 @@ impl TaskExecutor {
                                         Err(crate::runtime::skill::SkillError::Budget(e)) => {
                                             let Some(ref tracker) = self.cost_tracker else {
                                                 return match e {
-                                                    crate::llm::cost_tracker::BudgetError::Exceeded {
-                                                        spent,
-                                                        budget,
-                                                    } => Err(RuntimeError::BudgetExceeded {
-                                                        spent,
-                                                        budget,
-                                                    }),
-                                                };
+                                                        crate::llm::cost_tracker::BudgetError::Exceeded {
+                                                            spent,
+                                                            budget,
+                                                        } => Err(RuntimeError::BudgetExceeded {
+                                                            spent,
+                                                            budget,
+                                                        }),
+                                                    };
                                             };
                                             Err(Self::budget_runtime_error(tracker))
                                         }
@@ -4074,8 +4172,8 @@ impl TaskExecutor {
                                     };
                                 } else {
                                     return Err(RuntimeError::Unsupported(
-                                        "skill calls require a skill executor — configure [skills] in forge.config.toml".to_string(),
-                                    ));
+                                            "skill calls require a skill executor — configure [skills] in forge.config.toml".to_string(),
+                                        ));
                                 }
                             }
                         }
@@ -4106,7 +4204,9 @@ impl TaskExecutor {
                                 .with_stdout_echo(self.stdout_echo)
                                 .with_cost_tracker_opt(self.cost_tracker.clone())
                                 .with_instance_registry_opt(self.instance_registry.clone())
-                                .with_run_owner_opt(self.run_owner().cloned());
+                                .with_run_owner_opt(self.run_owner().cloned())
+                                .with_call_depth(self.current_call_depth())
+                                .with_source_opt(self.source.clone());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -4321,15 +4421,19 @@ impl TaskExecutor {
                         if let Some(ref tracer) = self.tracer {
                             tracer.task_call(name);
                         }
-                        let result = self.call_task(&task_decl, arg_vals).await;
+                        let result = self
+                            .call_task_at(&task_decl, arg_vals, call.name.span)
+                            .await;
                         if let Some(ref tracer) = self.tracer {
                             tracer.task_return(name, result.is_ok());
                         }
                         result
                     } else if let Some(pure_decl) = self.pure_map.get(name).cloned() {
-                        self.call_pure(&pure_decl, arg_vals).await
+                        self.call_pure_at(&pure_decl, arg_vals, call.name.span)
+                            .await
                     } else if let Some(flow_decl) = self.flow_map.get(name).cloned() {
-                        self.call_flow(&flow_decl, arg_vals).await
+                        self.call_flow_at(&flow_decl, arg_vals, call.name.span)
+                            .await
                     } else if let Some(pool_decl) = self.pool_map.get(name).cloned() {
                         let pool = crate::runtime::pool::PoolExecutor::new(
                             pool_decl,
@@ -4341,7 +4445,9 @@ impl TaskExecutor {
                         .with_stdout_echo(self.stdout_echo)
                         .with_cost_tracker_opt(self.cost_tracker.clone())
                         .with_instance_registry_opt(self.instance_registry.clone())
-                        .with_run_owner_opt(self.run_owner().cloned());
+                        .with_run_owner_opt(self.run_owner().cloned())
+                        .with_call_depth(self.current_call_depth())
+                        .with_source_opt(self.source.clone());
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))
@@ -4816,10 +4922,10 @@ impl TaskExecutor {
                     let labels: Vec<String> =
                         classify.labels.iter().map(|l| l.node.clone()).collect();
                     let prompt = format!(
-                    "Classify the following into exactly one of these categories: {}\n\nInput: {}\n\nRespond with just the category name.",
-                    labels.join(", "),
-                    input.value,
-                );
+                        "Classify the following into exactly one of these categories: {}\n\nInput: {}\n\nRespond with just the category name.",
+                        labels.join(", "),
+                        input.value,
+                    );
                     let phase = classify.phase.as_ref().map(|s| s.node.clone());
                     let request_id = Tracer::new_request_id();
 
@@ -4995,7 +5101,6 @@ impl TaskExecutor {
             }
         }
     }
-
     // ── Task/Pure call helpers ─────────────────────────────────────────────────
 
     pub(crate) async fn call_task(
@@ -5003,6 +5108,16 @@ impl TaskExecutor {
         decl: &TaskDecl,
         args: Vec<ConfidentValue>,
     ) -> Result<ConfidentValue, RuntimeError> {
+        self.call_task_at(decl, args, decl.name.span).await
+    }
+
+    async fn call_task_at(
+        &self,
+        decl: &TaskDecl,
+        args: Vec<ConfidentValue>,
+        call_site: Span,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        let _depth = self.enter_call(&decl.name.node, call_site)?;
         let mut env = Env::new();
         for (i, param) in decl.needs.iter().enumerate() {
             let val = args
@@ -5022,11 +5137,13 @@ impl TaskExecutor {
         }
     }
 
-    async fn call_pure(
+    async fn call_pure_at(
         &self,
         decl: &PureDecl,
         args: Vec<ConfidentValue>,
+        call_site: Span,
     ) -> Result<ConfidentValue, RuntimeError> {
+        let _depth = self.enter_call(&decl.name.node, call_site)?;
         let mut env = Env::new();
         for (i, param) in decl.needs.iter().enumerate() {
             let val = args
@@ -5046,11 +5163,22 @@ impl TaskExecutor {
 
     // ── Flow execution ────────────────────────────────────────────────────────
 
+    #[cfg(test)]
     async fn call_flow(
         &self,
         decl: &FlowDecl,
         args: Vec<ConfidentValue>,
     ) -> Result<ConfidentValue, RuntimeError> {
+        self.call_flow_at(decl, args, decl.name.span).await
+    }
+
+    async fn call_flow_at(
+        &self,
+        decl: &FlowDecl,
+        args: Vec<ConfidentValue>,
+        call_site: Span,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        let _depth = self.enter_call(&decl.name.node, call_site)?;
         use crate::planner::FlowPlanner;
 
         let graph = FlowPlanner::dependency_graph(decl)

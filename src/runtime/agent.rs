@@ -981,6 +981,12 @@ impl AgentProcess {
         self
     }
 
+    /// Attach source text for runtime call-site locations (#821).
+    pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {
+        self.executor = self.executor.clone().with_source(source);
+        self
+    }
+
     /// Mark this process as committed to a run task so an abort or panic
     /// traces one `AgentShutdown` from `Drop` (#590, #637).
     pub fn arm_for_run(&mut self) {
@@ -1024,6 +1030,8 @@ impl AgentProcess {
         event: &str,
         params: HashMap<String, ConfidentValue>,
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        // Each handler starts a fresh call chain (#821).
+        self.executor.reset_call_depth();
         // A damaged knowledge store blocks every handler, including direct
         // dispatch callers that never go through `run()`. Damaged persistent
         // memory stays tolerated here (#614). Do not consume the error:

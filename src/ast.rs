@@ -731,12 +731,8 @@ impl Clone for Expr {
             Expr::Recall(inner) => Expr::Recall(inner.clone()),
             Expr::Exec(inner) => Expr::Exec(inner.clone()),
             Expr::Command(command) => Expr::Command(command.clone()),
-            Expr::CommandMethod(method, args) => {
-                Expr::CommandMethod(method.clone(), args.clone())
-            }
-            Expr::SessionMethod(method, args) => {
-                Expr::SessionMethod(method.clone(), args.clone())
-            }
+            Expr::CommandMethod(method, args) => Expr::CommandMethod(method.clone(), args.clone()),
+            Expr::SessionMethod(method, args) => Expr::SessionMethod(method.clone(), args.clone()),
             Expr::Session(session) => Expr::Session(session.clone()),
             Expr::Find(find) => Expr::Find(find.clone()),
             Expr::TryOr(a, b) => Expr::TryOr(a.clone(), b.clone()),
@@ -767,7 +763,11 @@ impl Clone for Expr {
                 for (span, o, r) in spine.into_iter().rev() {
                     inner = Spanned::new(Expr::BinOp(Box::new(inner), o, Box::new(r)), span);
                 }
-                Expr::BinOp(Box::new(inner), op.clone(), Box::new(right.as_ref().clone()))
+                Expr::BinOp(
+                    Box::new(inner),
+                    op.clone(),
+                    Box::new(right.as_ref().clone()),
+                )
             }
         }
     }

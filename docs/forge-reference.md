@@ -3906,6 +3906,24 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge se
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 
+### Runtime limits
+
+- **Expression nesting:** source brackets (`()`, `[]`, `{}`) and template
+  interpolations may nest at most **64** levels. Deeper nesting is a parser
+  `E001` diagnostic at the opening bracket, never a stack overflow.
+- **Call depth:** at most **500** FORGE function calls may be active in one
+  chain. Every direct call to a `pure`, `task`, `flow` or other callable counts
+  one level. Each `forge run`, HTTP endpoint request, agent handler, test and
+  generated program starts at depth 0; flow stages and pool task workers
+  inherit their caller's depth. Exceeding the limit returns the runtime error
+  `call depth limit of 500 exceeded: function '<name>' at line <line>, column
+  <column>` (byte span when the source is unavailable), which `try ... or`
+  catches and wardens supervise like other runtime errors. The process and
+  other requests continue. Deep evaluation grows the stack on demand, so the
+  limit is reached safely in debug builds without raising `RUST_MIN_STACK`.
+- **Deep request bodies:** a JSON request that exceeds the JSON parser's depth
+  limit receives HTTP `400` and leaves the server running.
+
 Warnings reuse the same range with a `W` prefix (for example `W070` is the "requires clause uses an LLM operation" warning).
 
 Codes are part of the CLI contract: they are never renumbered or reused. `forge explain <code>` prints the code, its title, and a short explanation with a `Wrong:` and a `Right:` snippet:

@@ -438,6 +438,9 @@ impl AgentLifecycle {
             None,
         )
         .with_inbox_capacity(self.inbox_capacity);
+        if let Some(source) = blueprint.source.clone() {
+            process = process.with_source(source);
+        }
         if let Some(claim) = live_claim {
             process = process.with_live_claim(claim);
         }
@@ -754,6 +757,7 @@ mod tests {
             registry: Arc::new(ProviderRegistry::new("test")),
             tracer: None,
             skill_executor: None,
+            source: None,
         }
     }
 

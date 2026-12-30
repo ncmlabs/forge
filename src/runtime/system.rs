@@ -184,6 +184,7 @@ impl SystemRuntime {
                     registry: providers.clone(),
                     tracer: tracer.clone(),
                     skill_executor: skill_executor.clone(),
+                    source: None,
                 },
             );
         }
@@ -376,6 +377,17 @@ impl SystemRuntime {
     /// `RecordedClock` to control firing cadence deterministically.
     pub fn with_clock(mut self, clock: SharedClock) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Carry source text into every system agent and warden restart (#821).
+    pub fn with_source(mut self, source: Option<Arc<str>>) -> Self {
+        for blueprint in self.blueprints.values_mut() {
+            blueprint.source = source.clone();
+        }
+        for warded in &mut self.warded_runtimes {
+            warded.set_source(source.clone());
+        }
         self
     }
 
@@ -580,6 +592,9 @@ impl SystemRuntime {
             None,
         )
         .with_inbox_capacity(self.inbox_capacity);
+        if let Some(source) = blueprint.source.clone() {
+            process = process.with_source(source);
+        }
         if let Some(claim) = live_claim {
             process = process.with_live_claim(claim);
         }

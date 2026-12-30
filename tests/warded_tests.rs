@@ -2991,6 +2991,7 @@ async fn a_released_name_starts_a_new_lineage_when_adopted_again() {
             registry: mock_registry(),
             tracer: Some(tracer.clone()),
             skill_executor: None,
+            source: None,
         },
     );
 
@@ -4526,6 +4527,7 @@ async fn adopted_running_instance_supervises_again_and_its_signal_acts() {
             registry: mock_registry(),
             tracer: Some(tracer.clone()),
             skill_executor: None,
+            source: None,
         },
     );
     let managed = runtime.snapshot().managed_agents;
@@ -4584,6 +4586,7 @@ async fn adopted_exit_then_signal_acts_once_and_drops_the_late_signal() {
             registry: mock_registry(),
             tracer: Some(tracer.clone()),
             skill_executor: None,
+            source: None,
         },
     );
     let signals = runtime.signal_sender();
@@ -4646,6 +4649,7 @@ async fn adopted_signal_then_finished_crash_acts_once_as_crash() {
             registry: mock_registry(),
             tracer: Some(tracer.clone()),
             skill_executor: None,
+            source: None,
         },
     );
     let signals = runtime.signal_sender();

@@ -1165,12 +1165,17 @@ fn build_postfix_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     let span = to_span(&pair);
     let mut inner = pair.into_inner();
     let base_pair = inner.next().unwrap();
-    let mut result = build_pipe_term(base_pair)?;
+    let result = build_pipe_term(base_pair)?;
+    let ops: Vec<Pair> = inner.filter(|p| p.as_rule() == Rule::postfix_op).collect();
+    apply_postfix_ops(result, ops, span)
+}
 
-    for op_pair in inner {
-        if op_pair.as_rule() != Rule::postfix_op {
-            continue;
-        }
+fn apply_postfix_ops(
+    mut result: Spanned<Expr>,
+    ops: Vec<Pair>,
+    span: Span,
+) -> anyhow::Result<Spanned<Expr>> {
+    for op_pair in ops {
         let op_str = op_pair.as_str();
         let op_span = Span {
             start: result.span.start,
@@ -1250,14 +1255,33 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
         };
     }
     let mut exprs = Vec::with_capacity(children.len());
+    let mut ops = Vec::new();
+    let mut first_op_start = None;
     for (i, child) in children.into_iter().enumerate() {
         match child.as_rule() {
             Rule::expr if i == 0 => exprs.push(build_expr(child)?),
             Rule::postfix_expr => exprs.push(build_postfix_expr(child)?),
+            Rule::postfix_op => {
+                if first_op_start.is_none() {
+                    first_op_start = Some(child.as_span().start());
+                }
+                ops.push(child);
+            }
             _ => {}
         }
     }
-    Ok(Spanned::new(Expr::FanOut(exprs), span))
+    let base_end = first_op_start.unwrap_or(span.end);
+    let base_span = Span {
+        start: span.start,
+        end: base_end,
+    };
+    let base = if exprs.len() == 1 {
+        let inner = exprs.into_iter().next().unwrap();
+        Spanned::new(Expr::Paren(Box::new(inner)), base_span)
+    } else {
+        Spanned::new(Expr::FanOut(exprs), base_span)
+    };
+    apply_postfix_ops(base, ops, span)
 }
 
 fn build_unary_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
@@ -3102,14 +3126,14 @@ fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
                 }
             }
             b')' | b']' | b'}' => {
-                let matches = match (stack.last(), b) {
+                let closes_frame = matches!(
+                    (stack.last(), b),
                     (Some(ScanFrame::Bracket(b'(')), b')')
-                    | (Some(ScanFrame::Bracket(b'[')), b']')
-                    | (Some(ScanFrame::Bracket(b'{')), b'}') => true,
-                    (Some(ScanFrame::Interp), b'}') => true,
-                    _ => false,
-                };
-                if matches {
+                        | (Some(ScanFrame::Bracket(b'[')), b']')
+                        | (Some(ScanFrame::Bracket(b'{')), b'}')
+                        | (Some(ScanFrame::Interp), b'}')
+                );
+                if closes_frame {
                     stack.pop();
                     depth = depth.saturating_sub(1);
                 }
@@ -3123,9 +3147,7 @@ fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
 
 fn nesting_depth_error(offset: usize) -> ParseError {
     ParseError::Syntax {
-        message: format!(
-            "expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
-        ),
+        message: format!("expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"),
         span_start: offset,
         span_end: offset + 1,
     }

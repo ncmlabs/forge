@@ -55,6 +55,8 @@ pub struct AgentBlueprint {
     pub registry: Arc<ProviderRegistry>,
     pub tracer: Option<Tracer>,
     pub skill_executor: Option<Arc<crate::runtime::skill_executor::SkillExecutor>>,
+    /// Source text for runtime call-site locations (#821).
+    pub source: Option<Arc<str>>,
 }
 
 // ── ManagedAgent ────────────────────────────────────────────────────────────
@@ -161,6 +163,7 @@ impl WardedRuntime {
                         registry: registry.clone(),
                         tracer: tracer.clone(),
                         skill_executor: None,
+                        source: None,
                     },
                 );
             }
@@ -242,6 +245,7 @@ impl WardedRuntime {
                         registry: registry.clone(),
                         tracer: tracer.clone(),
                         skill_executor: skill_executor.clone(),
+                        source: None,
                     },
                 );
             }
@@ -329,6 +333,13 @@ impl WardedRuntime {
     /// Hand the configured event inbox capacity to every spawned agent (#607).
     pub fn set_inbox_capacity(&mut self, capacity: usize) {
         self.inbox_capacity = capacity;
+    }
+
+    /// Carry source text into agents this warden spawns and restarts (#821).
+    pub(crate) fn set_source(&mut self, source: Option<Arc<str>>) {
+        for blueprint in self.blueprints.values_mut() {
+            blueprint.source = source.clone();
+        }
     }
 
     /// Hand the system start gate to every agent spawned from here (#545).
@@ -654,6 +665,9 @@ impl WardedRuntime {
         )
         .with_inbox_capacity(self.inbox_capacity)
         .with_warden_signal(self.signal_tx.clone());
+        if let Some(source) = blueprint.source.clone() {
+            process = process.with_source(source);
+        }
         if let Some(claim) = live_claim {
             process = process.with_live_claim(claim);
         }

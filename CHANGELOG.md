@@ -509,6 +509,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Deep expressions and recursion no longer abort the process (#821). A chain of
+  binary operators is evaluated, checked, resolved and costed iteratively
+  (one stack frame per term, not one per operator), and `Expr` cloning and
+  dropping are iterative. Source bracket nesting is capped at 64 with an
+  `E001` diagnostic at the opening bracket. Evaluation grows the stack on
+  demand, and active FORGE calls are capped at 500: going deeper is a catchable
+  runtime error naming the function and its line/column, handled by wardens
+  and `try ... or`; another request, agent handler or run starts at depth 0.
+  Flow stages and pool task workers inherit the caller's depth, generated
+  programs carry the same limit and source locations, and a deeply nested JSON
+  request body gets HTTP `400` instead of crashing the server. Test threads no
+  longer need `.cargo/config.toml`'s raised `RUST_MIN_STACK`.
 - `forge send` and `forge agent` now run the same single-file static check
   as `forge run` before storage is opened, a provider is asked or anything
   starts: errors print the usual diagnostics and end with exit code `1`

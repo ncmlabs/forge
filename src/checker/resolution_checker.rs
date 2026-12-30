@@ -1066,10 +1066,9 @@ fn static_type(expr: &Spanned<Expr>) -> Option<&'static str> {
                         (Some("Array"), Some("Array")) => Some("Array"),
                         _ => None,
                     },
-                    BinOp::Sub | BinOp::Mul | BinOp::Div => (
-                        ty == Some("Number") && right_ty == Some("Number")
-                    )
-                        .then_some("Number"),
+                    BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                        (ty == Some("Number") && right_ty == Some("Number")).then_some("Number")
+                    }
                 };
             }
             ty

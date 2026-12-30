@@ -66,6 +66,10 @@ pub struct PoolExecutor {
     /// fire-and-forget wiring for a directly built pool.
     instance_registry: Option<SharedInstanceRegistry>,
     run_owner: Option<RunOwner>,
+    /// Caller's active FORGE call depth; workers continue that chain (#821).
+    call_depth: usize,
+    /// Source text used for runtime call-site locations (#821).
+    source: Option<Arc<str>>,
 }
 
 impl PoolExecutor {
@@ -111,6 +115,8 @@ impl PoolExecutor {
             cost_tracker: None,
             instance_registry: None,
             run_owner: None,
+            call_depth: 0,
+            source: None,
         })
     }
 
@@ -126,6 +132,18 @@ impl PoolExecutor {
     /// passes `false` so only the envelope reaches stdout (#475).
     pub fn with_stdout_echo(mut self, echo: bool) -> Self {
         self.stdout_echo = echo;
+        self
+    }
+
+    /// Carry the caller's FORGE call depth into pool workers (#821).
+    pub(crate) fn with_call_depth(mut self, depth: usize) -> Self {
+        self.call_depth = depth;
+        self
+    }
+
+    /// Carry the owning program's source into pool workers (#821).
+    pub(crate) fn with_source_opt(mut self, source: Option<Arc<str>>) -> Self {
+        self.source = source;
         self
     }
 
@@ -364,6 +382,7 @@ impl PoolExecutor {
                     let cost_tracker = self.cost_tracker.clone();
                     let registry = self.instance_registry.clone();
                     let owner = self.run_owner.clone();
+                    let source = self.source.clone();
                     let event = event.to_string();
                     let args = args.to_vec();
                     let fut = async move {
@@ -373,6 +392,9 @@ impl PoolExecutor {
                         .with_shared_output(output)
                         .with_stdout_echo(stdout_echo)
                         .with_cost_tracker_opt(cost_tracker);
+                        if let Some(source) = source {
+                            process = process.with_source(source);
+                        }
                         if let Some(owner) = owner {
                             process = process.with_run_owner(owner);
                         }
@@ -457,7 +479,11 @@ impl PoolExecutor {
         .with_command_manager(cmd_mgr.clone())
         .with_shared_output(self.output.clone())
         .with_stdout_echo(self.stdout_echo)
-        .with_cost_tracker_opt(self.cost_tracker.clone());
+        .with_cost_tracker_opt(self.cost_tracker.clone())
+        .with_call_depth(self.call_depth);
+        if let Some(ref source) = self.source {
+            executor = executor.with_source(source.clone());
+        }
         if let Some(ref registry) = self.instance_registry {
             executor = executor.with_instance_registry(registry.clone());
         }

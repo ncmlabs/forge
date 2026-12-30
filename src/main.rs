@@ -2517,6 +2517,7 @@ async fn run_program(
         Arc::clone(&providers),
         Some(tracer.clone()),
     )
+    .with_source(source.clone())
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
     .with_stdout_echo(!out.json)
@@ -2713,6 +2714,11 @@ async fn run_manifest(
     )
     .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
+    let single_source = if source_files.len() == 1 {
+        Some(source_files[0].source.clone())
+    } else {
+        None
+    };
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
@@ -2723,6 +2729,9 @@ async fn run_manifest(
     .with_stdout_echo(!out.json)
     .with_cost_tracker(cost_tracker.clone())
     .with_run_owner(run_owner);
+    if let Some(source) = single_source {
+        executor = executor.with_source(source);
+    }
     if let Some(storage) = run_storage {
         executor = executor.with_storage(storage);
     }
@@ -3012,6 +3021,11 @@ fn try_build_executor_multi(
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let session_mgr =
         forge::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
+    let single_source = if source_files.len() == 1 {
+        Some(source_files[0].source.clone())
+    } else {
+        None
+    };
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
@@ -3021,6 +3035,9 @@ fn try_build_executor_multi(
     .with_command_manager(cmd_mgr)
     .with_session_manager(session_mgr)
     .with_cost_tracker(cost_tracker);
+    if let Some(source) = single_source {
+        executor = executor.with_source(source);
+    }
     if let Some(ref se) = skill_exec {
         executor = executor.with_skill_executor(se.clone());
     }
@@ -3096,6 +3113,7 @@ fn try_build_executor(
         forge::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
     let mut executor =
         forge::runtime::executor::TaskExecutor::new(program, Arc::clone(&providers), tracer)
+            .with_source(source.clone())
             .with_config(config.clone())
             .with_command_manager(cmd_mgr)
             .with_session_manager(session_mgr)
@@ -3385,6 +3403,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         None,
         None,
     )
+    .with_source(source.clone())
     .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
     if let Some(se) = skill_exec {
@@ -3751,6 +3770,7 @@ async fn send_to_agent(
         Some(instance_registry),
         None,
     )
+    .with_source(source.clone())
     .with_inbox_capacity(inbox_capacity)
     // `forge send --json` must not let a handler `say` reach stdout; the lines
     // go into the envelope's `data.output` instead (#475).

@@ -479,7 +479,9 @@ async fn handle_post_endpoint(
                     Some(map) => (json_object_to_string_params(map), json_object_to_args(map)),
                     None => (HashMap::new(), HashMap::new()),
                 },
-                Err(_) => (HashMap::new(), HashMap::new()),
+                Err(_) => {
+                    return (StatusCode::BAD_REQUEST, "invalid JSON body").into_response();
+                }
             }
         } else if !raw_body.contains('=') {
             match endpoint.as_ref() {
