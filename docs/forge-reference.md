@@ -2452,7 +2452,10 @@ slowest worker, so declare a `timeout` on pools whose workers may not return.
 
 A worker that calls `proc.exit(code)` ends the pool call with that exit: the
 strategy does not convert it into a result, remaining workers are aborted,
-and no `fallback` task runs.
+and no `fallback` task runs. A worker call aborted this way may still be
+charged by the provider without being counted, as with the pool timeout.
+Without a budget a winning result ends the pool at once, so an exit that
+finishes in the same moment may be dropped.
 
 ### Examples
 
