@@ -13,6 +13,13 @@ use uuid::Uuid;
 use crate::runtime::agent::AgentContext;
 use crate::runtime::executor::{is_fatal_state_error, RuntimeError};
 
+// Bound a long-running server while keeping recent ended children findable (#786).
+#[cfg(not(test))]
+const MAX_RETAINED_INSTANCES: usize = 1000;
+// Keep unit tests fast without adding a public knob for the cap.
+#[cfg(test)]
+const MAX_RETAINED_INSTANCES: usize = 8;
+
 /// A detached child's terminal error ends the run (#602 decision 18, #615):
 /// budget, retry limit, inbox overflow, and fatal state errors.
 pub(crate) fn detached_terminal(err: &RuntimeError) -> bool {
@@ -450,7 +457,34 @@ impl InstanceRegistry {
             self.by_alias.insert(a.to_string(), id);
         }
         self.note_change();
+        self.prune_ended(&id);
         id
+    }
+
+    /// Drop the oldest ended entries, never the one just registered, until the
+    /// registry is within the cap. `unregister` removes names, aliases and the
+    /// retained worktree information together.
+    fn prune_ended(&mut self, keep: &Uuid) {
+        let excess = self.by_id.len().saturating_sub(MAX_RETAINED_INSTANCES);
+        if excess == 0 {
+            return;
+        }
+        let mut ended: Vec<(Instant, Uuid)> = self
+            .by_id
+            .iter()
+            .filter(|(id, info)| *id != keep && info.process_state() == ProcessState::Ended)
+            .map(|(id, info)| (info.spawned_at, *id))
+            .collect();
+        if ended.len() <= excess {
+            for (_, id) in ended {
+                self.unregister(&id);
+            }
+            return;
+        }
+        ended.sort_by_key(|(spawned_at, _)| *spawned_at);
+        for (_, id) in ended.into_iter().take(excess) {
+            self.unregister(&id);
+        }
     }
 
     /// Unregister an agent instance by ID. Cleans up all maps.
@@ -867,5 +901,284 @@ mod tests {
         }
         assert!(reg.take_detached_terminal_error().is_none());
         reg.abort_detached();
+    }
+
+    fn register_with_state(
+        reg: &mut InstanceRegistry,
+        name: &str,
+        alias: Option<&str>,
+        state: SharedProcessState,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        reg.register_with_id_with_worktree_and_state(id, name, alias, None, state);
+        id
+    }
+
+    fn register_ended(reg: &mut InstanceRegistry, name: &str, alias: Option<&str>) -> Uuid {
+        let state = SharedProcessState::running();
+        let id = register_with_state(reg, name, alias, state.clone());
+        state.mark_ended();
+        id
+    }
+
+    /// #786: more than the cap of ended entries drops the oldest ones and
+    /// cleans up their names and aliases.
+    #[test]
+    fn ended_entries_beyond_cap_drop_oldest_and_keep_newest() {
+        let mut reg = InstanceRegistry::new();
+        let total = MAX_RETAINED_INSTANCES + 5;
+        let ids: Vec<Uuid> = (0..total)
+            .map(|i| register_ended(&mut reg, "worker", Some(&format!("w_{i}"))))
+            .collect();
+
+        assert_eq!(reg.len(), MAX_RETAINED_INSTANCES);
+        assert_eq!(reg.find_by_name("worker").len(), MAX_RETAINED_INSTANCES);
+        for (i, id) in ids.iter().enumerate() {
+            let alias = format!("w_{i}");
+            if i < 5 {
+                assert!(
+                    reg.get(id).is_none(),
+                    "oldest ended entry {i} must be dropped"
+                );
+                assert!(
+                    reg.find_by_alias(&alias).is_none(),
+                    "dropped entry {i} alias must be cleaned up"
+                );
+            } else {
+                assert!(reg.get(id).is_some(), "recent ended entry {i} must remain");
+                assert_eq!(reg.find_by_alias(&alias).unwrap().instance_id, *id);
+            }
+        }
+    }
+
+    /// #786: the instance just registered is never dropped, even if it is
+    /// already ended.
+    #[test]
+    fn just_registered_ended_entry_is_never_dropped() {
+        let mut reg = InstanceRegistry::new();
+        for i in 0..MAX_RETAINED_INSTANCES {
+            register_ended(&mut reg, "worker", Some(&format!("old_{i}")));
+        }
+
+        let state = SharedProcessState::running();
+        state.mark_ended();
+        let id = register_with_state(&mut reg, "worker", Some("newest"), state);
+
+        assert_eq!(reg.len(), MAX_RETAINED_INSTANCES);
+        assert!(
+            reg.get(&id).is_some(),
+            "the just-registered ended entry must stay"
+        );
+        assert_eq!(reg.find_by_alias("newest").unwrap().instance_id, id);
+        assert!(
+            reg.find_by_alias("old_0").is_none(),
+            "the oldest ended entry must be dropped instead"
+        );
+    }
+
+    /// #786: running and stopping entries are never dropped to make room.
+    #[test]
+    fn running_and_stopping_entries_stay_when_ended_entries_are_dropped() {
+        let mut reg = InstanceRegistry::new();
+        let running = register_with_state(
+            &mut reg,
+            "live",
+            Some("live_alias"),
+            SharedProcessState::running(),
+        );
+        let stopping_state = SharedProcessState::running();
+        stopping_state.mark_stopping();
+        let stopping = register_with_state(
+            &mut reg,
+            "live",
+            Some("stopping_alias"),
+            stopping_state.clone(),
+        );
+        for i in 0..(MAX_RETAINED_INSTANCES + 5) {
+            register_ended(&mut reg, "worker", Some(&format!("w_{i}")));
+        }
+
+        assert_eq!(reg.len(), MAX_RETAINED_INSTANCES);
+        assert_eq!(reg.get(&running).unwrap().status, InstanceStatus::Running);
+        assert_eq!(reg.get(&stopping).unwrap().status, InstanceStatus::Stopping);
+        assert_eq!(stopping_state.get(), ProcessState::Stopping);
+        assert_eq!(
+            reg.find_by_alias("live_alias").unwrap().instance_id,
+            running
+        );
+        assert_eq!(
+            reg.find_by_alias("stopping_alias").unwrap().instance_id,
+            stopping
+        );
+        assert_eq!(reg.find_by_name("worker").len(), MAX_RETAINED_INSTANCES - 2);
+        assert!(reg.find_by_alias("w_0").is_none());
+        assert!(reg
+            .find_by_alias(&format!("w_{}", MAX_RETAINED_INSTANCES + 4))
+            .is_some());
+    }
+
+    /// #786: evicting an old ended instance must leave an alias that a newer
+    /// instance has taken over pointing at the newer one.
+    #[test]
+    fn evicting_old_ended_entry_keeps_alias_taken_by_newer_instance() {
+        let mut reg = InstanceRegistry::new();
+        let old = register_ended(&mut reg, "worker", Some("shared"));
+        let newer = register_with_state(
+            &mut reg,
+            "worker",
+            Some("shared"),
+            SharedProcessState::running(),
+        );
+        for i in 0..MAX_RETAINED_INSTANCES {
+            register_ended(&mut reg, "worker", Some(&format!("w_{i}")));
+        }
+
+        assert!(
+            reg.get(&old).is_none(),
+            "the older ended entry must be evicted"
+        );
+        assert_eq!(
+            reg.find_by_alias("shared")
+                .expect("the newer instance owns the alias")
+                .instance_id,
+            newer
+        );
+        assert_eq!(reg.get(&newer).unwrap().status, InstanceStatus::Running);
+    }
+
+    /// #786: real detached children spawned from an agent handler stay bounded
+    /// while the newest ended ones remain findable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handler_spawned_ended_children_stay_bounded() {
+        use crate::ast::TopLevel;
+        use crate::llm::registry::ProviderRegistry;
+        use crate::runtime::confidence::{ConfidentValue, Value};
+        use crate::runtime::event_bus::{EventBus, EventPayload};
+        use crate::runtime::system::SystemRuntime;
+
+        let total = MAX_RETAINED_INSTANCES * 2;
+        let source = format!(
+            r#"event Go
+  n: Number
+
+agent child
+  on start
+    say "child-done"
+
+agent parent
+  subscribe Go
+  on Go(n: Number)
+    spawn child as "c_{{n}}"
+    if n >= {total}
+      retire
+
+system bounded
+  use
+    p: parent
+"#
+        );
+        let program = crate::parser::parse(&source).expect("test source must parse");
+        let system_decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::System(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("source must declare a system");
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let bus = EventBus::new_shared(None);
+        let providers = Arc::new(ProviderRegistry::new("mock"));
+        let runtime = SystemRuntime::new(&system_decl, &program, providers, None, None)
+            .expect("system builds")
+            .with_shared_infrastructure(bus.clone(), registry.clone());
+        let system = tokio::spawn(async move { runtime.start().await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if bus.read().await.subscriber_count("Go") > 0
+                    && !registry.read().await.find_by_name("parent").is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("parent must subscribe before events are published");
+
+        let mut seen = std::collections::HashSet::new();
+        for i in 1..=total {
+            {
+                let reg = registry.read().await;
+                for info in reg.find_all() {
+                    seen.insert(info.instance_id);
+                }
+            }
+            let mut fields = HashMap::new();
+            fields.insert(
+                "n".to_string(),
+                ConfidentValue::deterministic(Value::Number(i as f64)),
+            );
+            let payload = EventPayload {
+                event_name: "Go".to_string(),
+                args: Vec::new(),
+                source_agent: "test".to_string(),
+                fields,
+            };
+            assert_eq!(
+                bus.read().await.publish(&payload),
+                1,
+                "parent must handle Go {i}"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let ended_new = {
+                        let reg = registry.read().await;
+                        reg.find_by_name("child").into_iter().any(|info| {
+                            info.process_state() == ProcessState::Ended
+                                && !seen.contains(&info.instance_id)
+                        })
+                    };
+                    if ended_new {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("child {i} must finish"));
+            let reg = registry.read().await;
+            for info in reg.find_all() {
+                seen.insert(info.instance_id);
+            }
+        }
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), system)
+            .await
+            .expect("system must finish")
+            .expect("system task join");
+        assert!(result.is_ok(), "system failed: {result:?}");
+
+        let reg = registry.read().await;
+        let children = reg.find_by_name("child");
+        assert!(!children.is_empty(), "recent ended children stay findable");
+        assert!(
+            reg.len() <= MAX_RETAINED_INSTANCES,
+            "registry must stay bounded, got {} entries",
+            reg.len()
+        );
+        assert!(children
+            .iter()
+            .all(|info| info.process_state() == ProcessState::Ended));
+        assert!(
+            reg.find_by_alias("c_1").is_none(),
+            "the oldest ended child must be dropped"
+        );
+        assert!(
+            reg.find_by_alias(&format!("c_{total}")).is_some(),
+            "the newest ended child must remain"
+        );
     }
 }
