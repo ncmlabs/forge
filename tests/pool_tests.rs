@@ -309,7 +309,7 @@ async fn majority_all_failed_names_worker_error() {
 }
 
 #[tokio::test]
-async fn majority_mixed_failure_and_success_keeps_result_and_traces_error() {
+async fn majority_mixed_failure_and_success_keeps_result_and_traces_failure() {
     let tracer = Tracer::with_capture();
     let registry = mock_registry_with_sequence(vec!["bad".to_string(), "42".to_string()]);
     let result = run_pool_program(
@@ -332,14 +332,13 @@ async fn majority_mixed_failure_and_success_keeps_result_and_traces_error() {
     let log = tracer.captured_log();
     assert!(
         log.iter().any(|(name, value)| {
-            name == "task_return"
-                && value["task"] == "worker"
-                && value["success"] == false
-                && value["error"]
-                    .as_str()
-                    .is_some_and(|e| e.contains("text.to_number: 'bad' is not a number"))
+            name == "task_return" && value["task"] == "worker" && value["success"] == false
         }),
-        "the failed worker's error must be traced: {log:?}"
+        "the failed worker must be traced: {log:?}"
+    );
+    assert!(
+        !format!("{log:?}").contains("is not a number"),
+        "error text can hold prompts or secrets and stays out of the trace: {log:?}"
     );
 }
 

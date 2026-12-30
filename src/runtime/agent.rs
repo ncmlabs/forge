@@ -1114,7 +1114,6 @@ impl AgentProcess {
                         "blocked_by_requires",
                         0,
                         None,
-                        None,
                     );
                 }
                 return self.apply_fail_policy(&req.node.on_fail, &mut env).await;
@@ -1158,7 +1157,6 @@ impl AgentProcess {
                                 "error",
                                 handler_started_at.elapsed().as_millis() as u64,
                                 None,
-                                Some(&pe.to_string()),
                             );
                         }
                         return Err(pe);
@@ -1169,7 +1167,6 @@ impl AgentProcess {
                             event,
                             status,
                             handler_started_at.elapsed().as_millis() as u64,
-                            None,
                             None,
                         );
                     }
@@ -1182,7 +1179,6 @@ impl AgentProcess {
                         "error",
                         handler_started_at.elapsed().as_millis() as u64,
                         None,
-                        Some(&e.to_string()),
                     );
                 }
                 return Err(e);
@@ -1194,14 +1190,6 @@ impl AgentProcess {
                         agent_name: self.decl.name.node.clone(),
                     }));
                 }
-                // Typed so the supervisor can classify this failure as
-                // `Timeout` if it sees the exit before the queued signal
-                // (#679).
-                let error = RuntimeError::HandlerTimeout {
-                    agent: self.decl.name.node.clone(),
-                    handler: event.to_string(),
-                    seconds: handler_timeout.as_secs(),
-                };
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
                         &self.decl.name.node,
@@ -1209,10 +1197,16 @@ impl AgentProcess {
                         "timeout",
                         handler_started_at.elapsed().as_millis() as u64,
                         None,
-                        Some(&error.to_string()),
                     );
                 }
-                return Err(error);
+                // Typed so the supervisor can classify this failure as
+                // `Timeout` if it sees the exit before the queued signal
+                // (#679).
+                return Err(RuntimeError::HandlerTimeout {
+                    agent: self.decl.name.node.clone(),
+                    handler: event.to_string(),
+                    seconds: handler_timeout.as_secs(),
+                });
             }
         };
 
@@ -1225,7 +1219,6 @@ impl AgentProcess {
                 "success",
                 handler_started_at.elapsed().as_millis() as u64,
                 confidence,
-                None,
             );
         }
 

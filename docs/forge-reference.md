@@ -2461,7 +2461,7 @@ pool <name>
 | `quorum(N)` | Return when at least N workers agree |
 | `first(N)` | Return the first N results |
 
-When a strategy has no usable result, its error names the first worker error (a worker panic is reported as `worker panicked: ...`), while a failed worker alongside a successful result does not end the pool.
+When a strategy has no usable result, its error names the first worker error (a worker panic is reported as `worker panicked: ...`). `all` fails with the first worker error; with every other strategy a failed worker counts as no answer. The trace shows that a worker failed, without the error text.
 
 ### Sending Work to a Pool
 

@@ -398,11 +398,8 @@ impl PoolExecutor {
                         }
                         let result = executor.call_task(&decl, args).await;
                         if let Some(ref tracer) = tracer {
-                            let error = match &result {
-                                Err(RuntimeError::RetireSignal) | Ok(_) => None,
-                                Err(e) => Some(e.to_string()),
-                            };
-                            tracer.task_return(&decl.name.node, result.is_ok(), error.as_deref());
+                            // No error text: it can hold prompts or secrets.
+                            tracer.task_return(&decl.name.node, result.is_ok());
                         }
                         result
                     };

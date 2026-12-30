@@ -4657,11 +4657,7 @@ impl TaskExecutor {
                             .call_task_at(&task_decl, arg_vals, call.name.span)
                             .await;
                         if let Some(ref tracer) = self.tracer {
-                            let error = match &result {
-                                Err(RuntimeError::RetireSignal) | Ok(_) => None,
-                                Err(e) => Some(e.to_string()),
-                            };
-                            tracer.task_return(name, result.is_ok(), error.as_deref());
+                            tracer.task_return(name, result.is_ok());
                         }
                         result
                     } else if let Some(pure_decl) = self.pure_map.get(name).cloned() {
