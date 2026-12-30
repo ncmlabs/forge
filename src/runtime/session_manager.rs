@@ -523,8 +523,59 @@ impl SessionManagerList {
     }
 }
 
-static SESSION_MANAGERS: LazyLock<Mutex<SessionManagerList>> =
-    LazyLock::new(|| Mutex::new(SessionManagerList::new()));
+static SESSION_MANAGERS: LazyLock<Arc<Mutex<SessionManagerList>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(SessionManagerList::new())));
+
+/// A set of session managers one program stop ends (#643). The global set
+/// holds every manager in the process (#803); a test can own a private set.
+#[derive(Clone)]
+pub struct SessionStop {
+    list: Arc<Mutex<SessionManagerList>>,
+}
+
+impl SessionStop {
+    pub fn global() -> Self {
+        Self {
+            list: SESSION_MANAGERS.clone(),
+        }
+    }
+
+    pub fn new() -> Self {
+        Self {
+            list: Arc::new(Mutex::new(SessionManagerList::new())),
+        }
+    }
+
+    /// Stop every manager in this set within `within`, state writes included.
+    pub async fn stop(&self, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        let managers = {
+            let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+            list.begin_stop()
+        };
+        let mut stops = tokio::task::JoinSet::new();
+        for (base_dir, inner) in managers {
+            stops.spawn(SessionManager::stop_inner(base_dir, inner, deadline));
+        }
+        let mut clean = true;
+        while let Some(joined) = stops.join_next().await {
+            match joined {
+                Ok(ok) => clean &= ok,
+                Err(error) => {
+                    eprintln!("session manager stop failed: {}", error);
+                    clean = false;
+                }
+            }
+        }
+        clean
+    }
+}
+
+impl Default for SessionStop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone)]
 pub struct SessionManager {
@@ -704,10 +755,15 @@ impl SessionManager {
     /// unless its process could not be killed; other stored state stays as it
     /// was and worktrees stay.
     pub async fn stop_for_exit(&self) {
-        Self::stop_inner(self.base_dir.clone(), self.inner.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let _ = Self::stop_inner(self.base_dir.clone(), self.inner.clone(), deadline).await;
     }
 
-    async fn stop_inner(base_dir: PathBuf, inner: Arc<Mutex<SessionManagerInner>>) {
+    async fn stop_inner(
+        base_dir: PathBuf,
+        inner: Arc<Mutex<SessionManagerInner>>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
         let mut entries = {
             let mut guard = inner.lock().unwrap();
             guard.stopping_for_exit = true;
@@ -721,49 +777,63 @@ impl SessionManager {
                 let session_id = session_id.clone();
                 failed_kills.insert(session_id.clone());
                 kills.spawn(async move {
-                    let result = match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        live.controller.force_kill(),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err("timed out after 5s".to_string()),
-                    };
+                    let result =
+                        match tokio::time::timeout_at(deadline, live.controller.force_kill()).await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err("timed out".to_string()),
+                        };
                     (session_id, result)
                 });
             }
         }
 
-        while let Some(joined) = kills.join_next().await {
-            match joined {
-                Ok((session_id, result)) => match result {
-                    Ok(()) => {
-                        failed_kills.remove(&session_id);
-                    }
+        // A terminal state does not depend on the kill: write it before waiting
+        // so a hanging kill cannot keep it out of the stop limit.
+        for entry in entries.values() {
+            if entry.state.status.is_terminal() {
+                let _ = write_state(&base_dir, &entry.state);
+            }
+        }
+
+        let mut clean = true;
+        loop {
+            match tokio::time::timeout_at(deadline, kills.join_next()).await {
+                Ok(Some(joined)) => match joined {
+                    Ok((session_id, result)) => match result {
+                        Ok(()) => {
+                            failed_kills.remove(&session_id);
+                        }
+                        Err(error) => {
+                            clean = false;
+                            eprintln!("session {}: force kill failed: {}", session_id, error);
+                        }
+                    },
                     Err(error) => {
-                        eprintln!("session {}: force kill failed: {}", session_id, error);
+                        clean = false;
+                        eprintln!("session force kill failed: {}", error);
                     }
                 },
-                Err(error) => {
-                    eprintln!("session force kill failed: {}", error);
+                Ok(None) => break,
+                Err(_) => {
+                    kills.abort_all();
+                    clean = false;
+                    break;
                 }
             }
         }
 
         let _inner = inner.lock().unwrap();
         for (session_id, mut entry) in entries {
-            if entry.state.status.is_terminal()
-                || (entry.stop.is_some() && !failed_kills.contains(&session_id))
+            if !entry.state.status.is_terminal()
+                && entry.stop.is_some()
+                && !failed_kills.contains(&session_id)
             {
-                let snapshot = if entry.state.status.is_terminal() {
-                    entry.state
-                } else {
-                    entry.finish_ending(Ending::Cancelled(None)).1
-                };
+                let snapshot = entry.finish_ending(Ending::Cancelled(None)).1;
                 let _ = write_state(&base_dir, &snapshot);
             }
         }
+        clean
     }
 
     pub async fn spawn(&self, config: SessionConfig) -> Result<SessionId, String> {
@@ -2419,19 +2489,7 @@ fn write_state(base_dir: &Path, state: &SessionState) -> Result<(), String> {
 /// The stop flag is set under the registry lock and the live managers are
 /// taken out; the lock is released before awaiting their stops together.
 pub async fn stop_all_for_exit() {
-    let managers = {
-        let mut list = SESSION_MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
-        list.begin_stop()
-    };
-    let mut stops = tokio::task::JoinSet::new();
-    for (base_dir, inner) in managers {
-        stops.spawn(SessionManager::stop_inner(base_dir, inner));
-    }
-    while let Some(joined) = stops.join_next().await {
-        if let Err(error) = joined {
-            eprintln!("session manager stop failed: {}", error);
-        }
-    }
+    let _ = SessionStop::global().stop(Duration::from_secs(5)).await;
 }
 
 pub fn new_shared_default_session_manager(tracer: Option<Tracer>) -> SharedSessionManager {
@@ -3077,5 +3135,178 @@ mod tests {
             .await
             .expect_err("a manager created after the stop must refuse sessions");
         assert!(err.contains("stopping for exit"), "{err}");
+    }
+
+    struct HangingController;
+
+    #[async_trait]
+    impl SessionController for HangingController {
+        async fn request_cancel(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn force_kill(&self) -> Result<(), String> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn session_stop_writes_state_inside_limit_when_kill_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = SessionStop::new();
+        let base = default_session_dir(dir.path());
+        let manager = Arc::new(SessionManager::new_in_list(base.clone(), &stop.list));
+        manager.register_driver(
+            "hanging",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(|| {
+                    let (tx, rx) = mpsc::unbounded_channel::<SessionDriverEvent>();
+                    tokio::spawn(async move {
+                        let _tx = tx;
+                        std::future::pending::<()>().await;
+                    });
+                    SessionRuntimeHandle {
+                        external_session_id: None,
+                        process_id: None,
+                        events: rx,
+                        controller: Arc::new(HangingController),
+                    }
+                }),
+                resume_factory: None,
+            }),
+        );
+        manager.register_driver(
+            "ok",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(|| runtime_keepalive(Arc::new(TestController::default()))),
+                resume_factory: None,
+            }),
+        );
+        let _hung = manager
+            .spawn(SessionConfig::new("review", "hanging"))
+            .await
+            .unwrap();
+        let done_id = manager
+            .spawn(SessionConfig::new("review", "ok"))
+            .await
+            .unwrap();
+        let output = text("finished");
+        let expected = output.value.to_string();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(&done_id).unwrap();
+            entry.state.status = SessionStatus::Done;
+            entry.state.output = Some(output);
+            entry.live = None;
+        }
+        let done_path = state_path(&base, &done_id);
+        let before: SessionState =
+            serde_json::from_str(&fs::read_to_string(&done_path).unwrap()).unwrap();
+        assert_eq!(before.status, SessionStatus::Running);
+
+        let clean = tokio::time::timeout(
+            Duration::from_secs(3),
+            stop.stop(Duration::from_millis(200)),
+        )
+        .await
+        .expect("stop must return despite a hanging kill");
+        assert!(!clean, "a hanging kill is not a clean stop");
+
+        let after: SessionState =
+            serde_json::from_str(&fs::read_to_string(&done_path).unwrap()).unwrap();
+        assert_eq!(after.status, SessionStatus::Done);
+        assert_eq!(
+            after.output.expect("done output kept").value.to_string(),
+            expected
+        );
+    }
+
+    struct ResumeGateDriver {
+        entered: mpsc::UnboundedSender<()>,
+        release: Arc<Notify>,
+        calls: AtomicUsize,
+        controllers: Arc<Mutex<Vec<Arc<TestController>>>>,
+    }
+
+    #[async_trait]
+    impl SessionDriver for ResumeGateDriver {
+        async fn start(
+            &self,
+            _session_id: &str,
+            _config: &SessionConfig,
+        ) -> Result<SessionRuntimeHandle, String> {
+            Err("start is unused".to_string())
+        }
+
+        async fn resume(
+            &self,
+            _state: &SessionState,
+        ) -> Result<Option<SessionRuntimeHandle>, String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                let _ = self.entered.send(());
+                self.release.notified().await;
+            }
+            let controller = Arc::new(TestController::default());
+            self.controllers.lock().unwrap().push(controller.clone());
+            Ok(Some(runtime_keepalive(controller)))
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_resume_reaches_already_resumed_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = SessionStop::new();
+        let base = default_session_dir(dir.path());
+        let manager = Arc::new(SessionManager::new_in_list(base, &stop.list));
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let controllers = Arc::new(Mutex::new(Vec::new()));
+        manager.register_driver(
+            "fake",
+            Arc::new(ResumeGateDriver {
+                entered: entered_tx,
+                release: release.clone(),
+                calls: AtomicUsize::new(0),
+                controllers: controllers.clone(),
+            }),
+        );
+        for id in ["s1", "s2"] {
+            let mut state = SessionState::new(id.to_string(), SessionConfig::new("review", "fake"));
+            state.status = SessionStatus::Running;
+            state.updated_at = Utc::now();
+            manager.persist_state(&state).unwrap();
+        }
+
+        let resume_manager = manager.clone();
+        let resume_task = tokio::spawn(async move { resume_manager.resume_all().await });
+        tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("the second resume must begin")
+            .expect("driver entered");
+
+        let clean = stop.stop(Duration::from_secs(5)).await;
+        assert!(clean, "the already resumed session must stop cleanly");
+        assert_eq!(
+            controllers.lock().unwrap()[0]
+                .kill_requests
+                .load(Ordering::SeqCst),
+            1,
+            "stop during resume must reach the session already resumed"
+        );
+
+        release.notify_one();
+        let resumed = tokio::time::timeout(Duration::from_secs(3), resume_task)
+            .await
+            .expect("resume must return")
+            .expect("resume join");
+        assert_eq!(resumed.len(), 1, "only the first session had resumed");
+        assert_eq!(
+            controllers.lock().unwrap()[1]
+                .kill_requests
+                .load(Ordering::SeqCst),
+            1,
+            "a late handle after stop must be killed"
+        );
     }
 }
