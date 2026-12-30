@@ -378,12 +378,28 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
             TopLevel::Flow(d) => {
                 let flow_params = param_names(&d.needs);
                 let flow_types = param_types(&d.needs);
-                let expected = index.gives.get(&d.name.node).cloned();
+                let flow_gives = index.gives.get(&d.name.node).cloned();
+                // Only the last wave's `give`s are observable: the runtime
+                // keeps the last `give` value it sees, so an earlier stage's
+                // `give` is overwritten whenever a later stage gives. If the
+                // waves cannot be computed, no stage is checked.
+                let final_stages: HashSet<String> =
+                    crate::planner::FlowPlanner::dependency_graph(d)
+                        .and_then(|graph| crate::planner::FlowPlanner::execution_waves(&graph))
+                        .ok()
+                        .and_then(|waves| waves.last().cloned())
+                        .map(|wave| wave.into_iter().collect())
+                        .unwrap_or_default();
                 for stage in &d.stages {
                     let mut initial = flow_params.clone();
                     for needs in &stage.node.needs {
                         initial.insert(needs.node.stage.clone());
                     }
+                    let expected = if final_stages.contains(&stage.node.name.node) {
+                        flow_gives.clone()
+                    } else {
+                        None
+                    };
                     index.run_body(
                         &stage.node.body,
                         initial,
@@ -615,6 +631,19 @@ impl Index {
         };
         if expected.iter().any(|declared| type_accepted(&actual, declared)) {
             return;
+        }
+        // A string tag (`Draw`, `Player()`) is a value of the declared
+        // variant it names: the runtime matches it exactly like a record
+        // built by that name.
+        if actual == ForgeType::Text {
+            if let Some(tag) = string_tag(expr) {
+                if expected
+                    .iter()
+                    .any(|declared| *declared == ForgeType::Named(tag.clone()))
+                {
+                    return;
+                }
+            }
         }
         let declared = expected
             .iter()
@@ -1352,6 +1381,20 @@ fn intersect_types(maps: Vec<HashMap<String, ForgeType>>) -> HashMap<String, For
         acc.retain(|name, ty| map.get(name) == Some(ty));
     }
     acc
+}
+
+/// The variant name a string-tag expression hands over: a bare uppercase
+/// name (`Draw`) or a no-argument uppercase call (`Player()`). A string
+/// literal is not a tag — `"Draw"` is just `Text`.
+fn string_tag(expr: &Spanned<Expr>) -> Option<String> {
+    match &expr.node {
+        Expr::Paren(inner) => string_tag(inner),
+        Expr::Ident(name) if name.starts_with(|c: char| c.is_uppercase()) => Some(name.clone()),
+        Expr::Call(c) if c.args.is_empty() && c.name.node.starts_with(|ch: char| ch.is_uppercase()) => {
+            Some(c.name.node.clone())
+        }
+        _ => None,
+    }
 }
 
 /// The certain type of an expression, if the runtime can only hand over one.
@@ -3230,9 +3273,12 @@ fn main
         );
         assert_e171("pure f\n  gives Ok or Err\n  do\n    give Nope(1)\n");
         assert_e171("pure f\n  gives Ok or Err\n  do\n    give 42\n");
-        // A no-arg uppercase call is a string tag at runtime.
+        // A no-arg uppercase call is a string tag at runtime, and a tag is
+        // a value of the declared variant it names.
         assert_no_e171("pure f\n  gives Text\n  do\n    give Player()\n");
-        assert_e171("pure f\n  gives Player\n  do\n    give Player()\n");
+        assert_no_e171("pure f\n  gives Player\n  do\n    give Player()\n");
+        assert_e171("pure f\n  gives Winner\n  do\n    give Player()\n");
+        assert_e171("pure f\n  gives Player\n  do\n    give \"Player\"\n");
         assert_no_e171("pure f\n  gives Text\n  do\n    give Continue\n");
         assert_no_e171("pure f\n  gives Text\n  do\n    give Intent.unknown\n");
         assert_e171("pure f\n  gives Number\n  do\n    give Intent.unknown\n");
@@ -3256,6 +3302,14 @@ fn main
         );
         assert_no_e171(
             "flow f\n  gives Text\n\n  stage s\n    give \"x\"\n",
+        );
+        // Only the last wave's `give` is observable: an earlier stage's
+        // `give` is overwritten by a later stage's, so it is not checked.
+        assert_no_e171(
+            "flow f\n  gives Text\n\n  stage first\n    give 42\n\n  stage last\n    needs first.x\n    give \"done\"\n",
+        );
+        assert_e171(
+            "flow f\n  gives Text\n\n  stage first\n    give 42\n\n  stage last\n    needs first.x\n    give 42\n",
         );
         assert_e171("endpoint health() -> Text\n  give 42\n");
         assert_no_e171("endpoint health() -> Text\n  give \"ok\"\n");
