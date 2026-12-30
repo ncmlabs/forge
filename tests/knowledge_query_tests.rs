@@ -841,6 +841,12 @@ fn knowledge_supersede_works_with_try_or_and_returns_exact_id() {
     found = recall "NEWONLY"
     when found.sure -> say "RECALL:{found}"
     else -> say "RECALL_ELSE:{found}"
+    queried = knowledge.query(query: "NEWONLY", max_tokens: 100)
+    when queried.sure -> say "QUERY:{queried}"
+    else -> say "QUERY_ELSE:{queried}"
+    old_query = knowledge.query(query: "OLDONLY", max_tokens: 100)
+    when old_query.unreliable -> say "OLDQUERY:EMPTY:{old_query}"
+    else -> say "OLDQUERY:UNEXPECTED:{old_query}"
 "#;
     let output = run_program(
         dir.path(),
@@ -871,6 +877,8 @@ fn knowledge_supersede_works_with_try_or_and_returns_exact_id() {
         line_starting(&lines, "RECALL:"),
         "RECALL:NEWONLY alpha beta"
     );
+    assert_eq!(line_starting(&lines, "QUERY:"), "QUERY:NEWONLY alpha beta");
+    assert_eq!(line_starting(&lines, "OLDQUERY:"), "OLDQUERY:EMPTY:");
     assert!(
         lines.iter().all(|line| !line.contains("OLDONLY")),
         "superseded text must not be returned: {lines:?}"

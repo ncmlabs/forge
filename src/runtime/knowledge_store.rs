@@ -3929,7 +3929,7 @@ agent keeper
         assert_eq!(store.entry_count(), 2);
         let old = store.entries.iter().find(|e| e.id == old_id).unwrap();
         assert!(old.superseded_by.is_none());
-        assert!(store.tf_index.get("gamma").is_none());
+        assert!(!store.tf_index.contains_key("gamma"));
         assert_eq!(store.doc_count, 2);
 
         fs::set_permissions(&json_path, original_permissions).unwrap();
