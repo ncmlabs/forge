@@ -1096,20 +1096,6 @@ async fn main() -> anyhow::Result<()> {{
         eprintln!("  Config: auto-discovered");
     }}
 
-    // Apply CLI overrides
-    if let Some(ref mut server) = config.server {{
-        server.host = Some(cli.host);
-        server.port = Some(cli.port);
-    }} else {{
-        config.server = Some(forge::config::ServerConfig {{
-            host: Some(cli.host),
-            port: Some(cli.port),
-            cors_origins: None,
-            removed_static: None,
-            webhook_secrets: None,
-        }});
-    }}
-
     let registry = forge::llm::registry::ProviderRegistry::from_config(config.clone())
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
     let cost_tracker = config.cost_tracker();
@@ -1149,20 +1135,22 @@ async fn main() -> anyhow::Result<()> {{
             forge::runtime::knowledge_store::resolve_store_config(&knowledge.node)
         }});
 
+    let (events_tx, _) = tokio::sync::broadcast::channel::<String>(256);
+    let tracer = Some(forge::tracer::Tracer::with_live(events_tx.clone()));
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
-    let session_mgr = forge::runtime::session_manager::new_shared_default_session_manager(None);
+    let session_mgr = forge::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
     let _ = session_mgr
         .resume_all_with_context(
             forge::runtime::session_manager::SessionRunContext::with_tracker(Some(cost_tracker.clone())),
         )
         .await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
-        program, Arc::new(registry), None,
+        program, Arc::new(registry), tracer.clone(),
     ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
     .with_cost_tracker(cost_tracker);
 
     let event_bus = forge::runtime::event_bus::EventBus::new_shared_with_capacity(
-        None,
+        tracer,
         config.inbox_capacity(),
     );
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry =
@@ -1191,12 +1179,18 @@ async fn main() -> anyhow::Result<()> {{
         }}
     }}
 
-    let mut inspect_storage = None;
-    if let Ok(storage) = forge::runtime::storage::ForgeStorage::open(&storage_path) {{
-        let shared = Arc::new(storage);
-        inspect_storage = Some(shared.clone());
-        executor = executor.with_storage(shared);
-    }}
+    let inspect_storage = match forge::runtime::storage::ForgeStorage::open(&storage_path) {{
+        Ok(storage) => {{
+            let shared = Arc::new(storage);
+            executor = executor.with_storage(shared.clone());
+            Some(shared)
+        }}
+        Err(e) => {{
+            eprintln!("Warning: could not open storage: {{}}", e);
+            None
+        }}
+    }};
+    let wake_storage = inspect_storage.clone();
     // Attach the first declared store as the endpoint and mastery store (#309).
     let executor = if let Some(first_store) = declared_stores.first() {{
         executor.with_shared_knowledge_store_arc(first_store.clone())
@@ -1204,82 +1198,20 @@ async fn main() -> anyhow::Result<()> {{
         executor
     }};
 
-    let topology = executor.extract_topology();
-    let system_runtime = match executor.build_system_runtime() {{
-        Ok(Some(sr)) => {{
-            let mut sr = sr
-                .with_shared_infrastructure(event_bus.clone(), instance_registry.clone())
-                .with_shared_warden_snapshots(warden_snapshots.clone());
-            if let Some(ref storage) = inspect_storage {{
-                sr = sr.with_shared_storage(storage.clone());
-            }}
-            Some(sr)
-        }}
-        Ok(None) => None,
-        Err(e) => {{
-            eprintln!("Warning: failed to build system runtime: {{}}", e);
-            None
-        }}
-    }};
-    let signal_senders = system_runtime
-        .as_ref()
-        .map(|sr| sr.collect_signal_senders());
-    let (events_tx, _) = tokio::sync::broadcast::channel::<String>(256);
-    let cost_aggregator = Arc::new(tokio::sync::RwLock::new(
-        forge::runtime::cost_aggregator::CostAggregator::new(),
-    ));
-    forge::runtime::cost_aggregator::spawn_cost_listener(
-        events_tx.subscribe(),
-        cost_aggregator.clone(),
-    );
-
-    // Task-history aggregator (issue #304) — mirrors `main.rs` wire-up.
-    let mastery_knowledge_store = executor.knowledge_store_handle();
-    let task_history_aggregator = Arc::new(tokio::sync::RwLock::new(
-        forge::runtime::task_history_aggregator::TaskHistoryAggregator::default(),
-    ));
-    forge::runtime::task_history_aggregator::spawn_task_listener(
-        event_bus.clone(),
-        task_history_aggregator.clone(),
+    let session_manager_for_exit = executor.session_manager_for_exit();
+    let server = forge::runtime::server_wiring::wire_server(
+        executor,
+        &config,
+        event_bus,
+        events_tx,
+        instance_registry,
+        warden_snapshots,
+        inspect_storage,
+        wake_storage,
+        Some(cli.host),
+        Some(cli.port),
     )
     .await;
-
-    let session_manager_for_exit = executor.session_manager_for_exit();
-    let mut server = forge::runtime::http_server::ForgeServer::new(executor, config.server.as_ref())
-        .with_event_bus(event_bus)
-        .with_events_tx(events_tx)
-        .with_instance_registry(instance_registry)
-        .with_warden_snapshots(warden_snapshots)
-        .with_cost_aggregator(cost_aggregator)
-        .with_task_history_aggregator(task_history_aggregator);
-    if let Some(ks) = mastery_knowledge_store {{
-        server = server.with_mastery_knowledge_store(ks);
-    }}
-    if let Some(senders) = signal_senders {{
-        server = server.with_signal_senders(senders);
-    }}
-    if let Some(storage) = inspect_storage {{
-        server = server.with_inspect_storage(storage);
-    }}
-    if let Some(topo) = topology {{
-        server = server.with_topology(topo);
-    }}
-    if let Some(ref srv_config) = config.server {{
-        if let Some(ref secrets) = srv_config.webhook_secrets {{
-            server = server.with_webhook_secrets(secrets.clone());
-        }}
-    }}
-    if let Some(sr) = system_runtime {{
-        tokio::spawn(async move {{
-            if let Err(e) = sr.start().await {{
-                eprintln!("System runtime error: {{}}", e);
-            }}
-        }});
-    }}
-
-    let listen_host = config.server.as_ref().and_then(|s| s.host.as_deref()).unwrap_or("127.0.0.1");
-    let listen_port = config.server.as_ref().and_then(|s| s.port).unwrap_or(3000);
-    eprintln!("  Listening on http://{{}}:{{}}", listen_host, listen_port);
 
     let result = server.run().await;
     forge::runtime::executor::stop_sessions_for_exit(session_manager_for_exit).await;
@@ -1316,7 +1248,7 @@ mod tests {
         for marker in [
             "resume_all",
             "if cli.reset",
-            "build_system_runtime",
+            "forge::runtime::server_wiring::wire_server(",
             "ForgeStorage::open(&storage_path)",
         ] {
             let pos = main_rs
@@ -1331,6 +1263,14 @@ mod tests {
         assert!(main_rs.contains("executor.with_shared_knowledge_store_arc(first_store.clone())"));
         assert!(main_rs.contains("ForgeStorage::resolve_root"));
         assert!(main_rs.contains("knowledge_store_path.as_deref()"));
+        assert!(
+            main_rs.contains("Tracer::with_live(events_tx.clone())"),
+            "generated server must wire a live tracer from its events channel"
+        );
+        assert!(
+            main_rs.contains("let wake_storage = inspect_storage.clone();"),
+            "generated server must pass its opened storage as the wake-secret storage"
+        );
     }
 
     #[test]
