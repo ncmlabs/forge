@@ -534,6 +534,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Type constructor calls evaluate their arguments once (#832): calls in
+  constructor arguments ran and were charged twice; they now run left to right
+  once each, two arguments keep their left-to-right order, and nested
+  constructors no longer double the work per level. Record shape, labels,
+  positional names, `match` and confidence are unchanged.
 - Deepest programs allowed by the existing limits no longer abort (#821): the
   CLI and generated binaries run on a 256 MiB stack with 64 MiB tokio worker
   stacks (`forge::run_on_big_stack`), so 64 nested parentheses with 256 postfix
