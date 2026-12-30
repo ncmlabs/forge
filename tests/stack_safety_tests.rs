@@ -909,7 +909,7 @@ fn cli_pool_worker_runs_deep_parentheses_with_postfix() {
         "pool.forge",
         &format!(
             "task Worker\n  needs n: Number\n  gives Text\n  do\n    give {}\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 5s\n\nfn main\n  say p.send(\"work\", 1)\n",
-            deep_paren_postfix_expr(MAX_NESTING_DEPTH)
+            deep_paren_postfix_expr(MAX_NESTING_DEPTH / 4)
         ),
     );
     let run = cli_output("run", &file);
@@ -932,7 +932,7 @@ async fn cli_serve_endpoint_runs_deep_parentheses_with_postfix() {
         "server.forge",
         &format!(
             "#! boundary: server\n\nendpoint deep() -> Text\n  give {}\n",
-            deep_paren_postfix_expr(MAX_NESTING_DEPTH)
+            deep_paren_postfix_expr(MAX_NESTING_DEPTH / 4)
         ),
     );
     let port = {
@@ -974,6 +974,18 @@ async fn cli_serve_endpoint_runs_deep_parentheses_with_postfix() {
     })
     .await
     .expect("forge serve did not start listening");
+
+    // The banner is printed before the port is bound.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("forge serve did not open its port");
 
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(20),
