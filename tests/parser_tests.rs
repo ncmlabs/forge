@@ -712,6 +712,98 @@ fn parse_fan_out_expression() {
 }
 
 #[test]
+fn fan_out_first_branch_stays_a_postfix_expr() {
+    // `(n + 1 | n)` was an error and must stay one: a fan-out branch is a
+    // postfix expression, not a bare `expr`.
+    let src = "task test_task\n  do\n    x = (1 + 2 | 3)\n";
+    assert!(parse(src).is_err(), "(1 + 2 | 3) must not parse");
+    // Parenthesized expressions and postfix on them still parse.
+    for body in [
+        "x = (1)",
+        "x = (1 + 2)",
+        "x = (\"ab\").len",
+        "x = (\"ab\" | \"cd\").len",
+        "x = ((1) | 2)",
+        "x = (\"a\".trim() | \"b\")",
+        "x = (((((1)))))",
+    ] {
+        parse_task_with(body);
+    }
+    // `(a)` keeps its Paren node; `(a).b` is a field access on it.
+    match bind_expr(first_stmt(&parse_task_with("x = (1)"))) {
+        Expr::Paren(_) => {}
+        other => panic!("expected Paren, got {:?}", other),
+    }
+    match bind_expr(first_stmt(&parse_task_with("x = (\"ab\").len"))) {
+        Expr::FieldAccess(inner, _) if matches!(&inner.node, Expr::Paren(_)) => {}
+        other => panic!("expected FieldAccess on Paren, got {:?}", other),
+    }
+}
+
+#[test]
+fn fan_out_span_is_absolute_in_a_second_file() {
+    // A composed program parses each file at a cumulative base; the
+    // fan-out's span must be in joined coordinates, not the file's own.
+    let source = "task test_task\n  do\n    x = (\"a\" | \"b\")\n";
+    let base = "fn main\n  say 1\n".len() + 1; // separator between files
+    let prog =
+        forge::parser::parse_at(source, base).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let stmt = first_stmt(&prog);
+    let expr = match stmt {
+        Stmt::Bind(_, expr) => expr,
+        other => panic!("expected bind, got {other:?}"),
+    };
+    assert!(matches!(expr.node, Expr::FanOut(_)), "got {:?}", expr.node);
+    assert_eq!(expr.span.start, base + source.find("(\"a\"").unwrap());
+    assert_eq!(expr.span.end, base + source.len() - 1); // just past the closing `)`
+
+    // With a trailing postfix op the span must stay absolute too.
+    let with_postfix = "task test_task\n  do\n    x = (\"a\" | \"b\").len\n";
+    let prog =
+        forge::parser::parse_at(with_postfix, base).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let expr = match first_stmt(&prog) {
+        Stmt::Bind(_, expr) => expr,
+        other => panic!("expected bind, got {other:?}"),
+    };
+    assert_eq!(expr.span.start, base + with_postfix.find("(\"a\"").unwrap());
+    assert_eq!(expr.span.end, base + with_postfix.len() - 1);
+}
+
+#[test]
+fn deep_parenthesized_fan_out_and_additive_rows_parse_in_linear_time() {
+    // All three rows at depth 60, in one test: the first and third must
+    // parse, the second is an E001 at its first branch. Together they must
+    // stay well under 5 s in a debug build (the two-alternative grammar
+    // re-parsed each parenthesis and went exponential).
+    let mut fan_out = "n".to_string();
+    for _ in 0..60 {
+        fan_out = format!("({fan_out} | n)");
+    }
+    parse_task_with(&format!("x = {fan_out}"));
+
+    let mut bad_first = "(n + 1 | n)".to_string();
+    for _ in 0..59 {
+        bad_first = format!("({bad_first} | n)");
+    }
+    let src = format!("task test_task\n  do\n    x = {bad_first}\n");
+    let err = parse(&src).expect_err("(n + 1 | n) must not parse");
+    let diag = err.to_diagnostic("deep.forge");
+    assert_eq!(diag.code, "E001", "diagnostic: {diag:?}");
+    assert!(
+        diag.message
+            .contains("fan-out branch with an operator needs parentheses"),
+        "diagnostic: {}",
+        diag.message
+    );
+
+    let mut additive = "n + 1".to_string();
+    for _ in 0..60 {
+        additive = format!("({additive} + 1)");
+    }
+    parse_task_with(&format!("x = {additive}"));
+}
+
+#[test]
 fn parse_operator_precedence_mul_before_add() {
     // 1 + 2 * 3 should parse as BinOp(1, Add, BinOp(2, Mul, 3))
     let prog = parse_task_with("x = 1 + 2 * 3");

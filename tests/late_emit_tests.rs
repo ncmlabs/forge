@@ -1447,6 +1447,7 @@ async fn correlated_emit_with_a_held_argument_starts_no_agent_and_publishes_noth
                     registry: providers.clone(),
                     tracer: Some(tracer.clone()),
                     skill_executor: None,
+                    source: None,
                 },
             )])),
             registry.clone(),

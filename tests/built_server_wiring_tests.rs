@@ -50,6 +50,21 @@ system built_wiring
 endpoint trigger() -> Text
   emit Inbound(thread_ts: "T1", text: "hello")
   give "ok"
+
+pure f
+  needs n: Number
+  gives Number
+  do
+    if n == 0
+      give 0
+    give 1 + f(n - 1)
+
+endpoint boom() -> Text
+  x = f(100000)
+  give "never"
+
+endpoint ping() -> Text
+  give "pong"
 "#;
 
 fn shell_path(path: &Path) -> String {
@@ -285,6 +300,24 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
     assert_eq!(response.status(), 200);
     assert_eq!(response.text().await.unwrap(), "ok");
     wait_for_line(&mut lines, "reply:T1:hello", Duration::from_secs(15)).await;
+
+    let boom = reqwest::get(format!("{base}/boom"))
+        .await
+        .expect("recursion request");
+    assert_eq!(boom.status(), 500);
+    let boom_body = boom.text().await.unwrap();
+    assert!(
+        boom_body.contains("call depth limit")
+            && boom_body.contains("'f'")
+            && boom_body.contains("at server.forge: line ")
+            && boom_body.contains(", column "),
+        "generated server depth error: {boom_body}"
+    );
+    let ping = reqwest::get(format!("{base}/ping"))
+        .await
+        .expect("request after recursion");
+    assert_eq!(ping.status(), 200);
+    assert_eq!(ping.text().await.unwrap(), "pong");
 
     let body = br#"{"value":"hello"}"#;
     let signature = format!("sha256={}", hmac_hex(&secret, body));

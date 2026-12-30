@@ -355,31 +355,15 @@ impl Command {
     }
 }
 
-/// The executor polls a program's whole future tree on the calling thread, and
-/// Windows sizes the main thread's stack at 1 MiB — deep flows, pools and
-/// agents overflow it and abort (`ulimit -s 1024` reproduces this on Linux).
-/// Run the CLI on a thread whose stack we choose instead.
-// ponytail: 8 MiB, and it matches CI's RUST_MIN_STACK. The upgrade path is to
-// flatten the executor's future nesting so no stack bump is needed at all.
-const MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
-
 fn main() -> anyhow::Result<()> {
     // First thing: every envelope's `duration_ms` is wall-clock time of the
     // command, not the time since `emit` first asked (#479).
     forge::cli_output::start_clock();
-    let handle = std::thread::Builder::new()
-        .name("forge".to_string())
-        .stack_size(MAIN_STACK_BYTES)
-        .spawn(run)
-        .map_err(|e| anyhow::anyhow!("cannot start the forge runtime: {e}"))?;
-    match handle.join() {
-        Ok(result) => result,
-        // Keep a panic in the CLI a panic of the process, as it was before.
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
+    // Run on a large stack with a large-stack tokio runtime
+    // (`forge::run_on_big_stack`); a panic stays a panic of the process.
+    forge::run_on_big_stack(run())
 }
 
-#[tokio::main]
 async fn run() -> anyhow::Result<()> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -2765,6 +2749,7 @@ async fn run_program(
         Arc::clone(&providers),
         Some(tracer.clone()),
     )
+    .with_source(source.clone())
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
     .with_stdout_echo(!out.json)
@@ -2941,9 +2926,10 @@ async fn run_manifest(
         out.done(&blocked);
     }
 
-    // Merge and execute
-    let composed =
-        forge::compose::merge_programs(&source_files).map_err(|errs| compose_failure(&errs))?;
+    // Merge and execute. Cumulative bases keep spans unique across files so
+    // runtime locations can name the file and its local line/column.
+    let composed = forge::compose::merge_programs_with_bases(&source_files)
+        .map_err(|errs| compose_failure(&errs))?;
 
     let run_storage = match open_forge_run_storage(&config_clone) {
         Ok(storage) => storage,
@@ -2962,11 +2948,16 @@ async fn run_manifest(
     let session_mgr =
         resume_sessions(out, command, &fname, &tracer, &cost_tracker, &run_owner).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
+    let source_pairs: Vec<(&str, &str)> = source_files
+        .iter()
+        .map(|sf| (sf.path.as_str(), sf.source.as_str()))
+        .collect();
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
         Some(tracer.clone()),
     )
+    .with_sources(&source_pairs)
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
     .with_stdout_echo(!out.json)
@@ -3238,8 +3229,9 @@ fn try_build_executor_multi(
 
     // Merge programs before semantic checks so cross-file references
     // (e.g. lifecycle states declared in one file, used in another) resolve (#313)
-    let composed =
-        forge::compose::merge_programs(&source_files).map_err(|errs| compose_failure(&errs))?;
+    // Cumulative bases keep spans unique for the executor's locations.
+    let composed = forge::compose::merge_programs_with_bases(&source_files)
+        .map_err(|errs| compose_failure(&errs))?;
 
     // Semantic checkers on the composed program (states, requires, spawn, etc.),
     // each diagnostic naming the source file its span belongs to (#516, #519).
@@ -3265,11 +3257,16 @@ fn try_build_executor_multi(
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let session_mgr =
         forge::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
+    let source_pairs: Vec<(&str, &str)> = source_files
+        .iter()
+        .map(|sf| (sf.path.as_str(), sf.source.as_str()))
+        .collect();
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
         tracer,
     )
+    .with_sources(&source_pairs)
     .with_config(config.clone())
     .with_command_manager(cmd_mgr)
     .with_session_manager(session_mgr)
@@ -3349,6 +3346,7 @@ fn try_build_executor(
         forge::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
     let mut executor =
         forge::runtime::executor::TaskExecutor::new(program, Arc::clone(&providers), tracer)
+            .with_source(source.clone())
             .with_config(config.clone())
             .with_command_manager(cmd_mgr)
             .with_session_manager(session_mgr)
@@ -3664,6 +3662,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         None,
         None,
     )
+    .with_source(source.clone())
     .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
     if let Some(se) = skill_exec {
@@ -4055,6 +4054,7 @@ async fn send_to_agent(
         Some(instance_registry),
         None,
     )
+    .with_source(source.clone())
     .with_inbox_capacity(inbox_capacity)
     // `forge send --json` must not let a handler `say` reach stdout; the lines
     // go into the envelope's `data.output` instead (#475).

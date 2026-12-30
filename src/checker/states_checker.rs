@@ -61,13 +61,16 @@ fn collect_transitions_stmt(stmt: &Spanned<Stmt>, targets: &mut Vec<Spanned<Stri
 // ── Lifecycle guard extraction ────────────────────────────────
 
 fn expr_mentions_lifecycle(expr: &Spanned<Expr>) -> bool {
-    match &expr.node {
-        Expr::Ident(name) => name == "lifecycle",
-        Expr::BinOp(a, _, b) => expr_mentions_lifecycle(a) || expr_mentions_lifecycle(b),
-        Expr::Paren(inner) => expr_mentions_lifecycle(inner),
-        Expr::UnaryOp(_, inner) => expr_mentions_lifecycle(inner),
-        _ => false,
-    }
+    let mut found = false;
+    crate::ast::walk_binop_operands(expr, &mut |child| {
+        found |= match &child.node {
+            Expr::Ident(name) => name == "lifecycle",
+            Expr::BinOp(..) => expr_mentions_lifecycle(child),
+            Expr::Paren(inner) | Expr::UnaryOp(_, inner) => expr_mentions_lifecycle(inner),
+            _ => false,
+        };
+    });
+    found
 }
 
 fn extract_lifecycle_guard(expr: &Spanned<Expr>) -> Option<LifecycleGuard> {
