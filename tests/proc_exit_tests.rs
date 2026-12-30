@@ -835,3 +835,96 @@ endpoint health() -> Text
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
+
+#[tokio::test]
+async fn serve_system_proc_exit_logs_exit_and_server_stays_up() {
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    write_program(
+        dir.path(),
+        "server.forge",
+        r#"#! boundary: server
+
+agent quitter
+  on start
+    proc.exit(7)
+
+system demo
+  use
+    q: quitter
+
+endpoint health() -> Text
+  give "ok"
+"#,
+    );
+
+    let port = free_port();
+    let port_arg = port.to_string();
+    let mut command = forge_command(
+        dir.path(),
+        &[
+            "serve",
+            "server.forge",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_arg,
+        ],
+        &[],
+    );
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("spawn forge serve");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let _ = line_tx.send(std::mem::take(&mut line));
+                }
+            }
+        }
+    });
+    wait_for_http(&mut child, port).await;
+
+    let mut stderr = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = line_rx.recv().await {
+            stderr.push_str(&line);
+            if line.contains("system ended with proc.exit(7)") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("system exit must be logged");
+    assert!(
+        stderr.contains("system ended with proc.exit(7)"),
+        "system exit line missing: {stderr}"
+    );
+    assert!(
+        !stderr.contains("System runtime error"),
+        "proc.exit must not be logged as a system runtime error: {stderr}"
+    );
+
+    let health = reqwest::get(format!("http://127.0.0.1:{port}/health"))
+        .await
+        .expect("health request");
+    assert_eq!(health.status(), 200);
+    assert_eq!(health.text().await.unwrap(), "ok");
+    assert!(
+        child.try_wait().expect("poll server").is_none(),
+        "the server must stay alive after a system proc.exit"
+    );
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}

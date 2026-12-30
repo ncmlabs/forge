@@ -6,7 +6,7 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,8 +18,10 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::pool::PoolExecutor;
 use forge::runtime::system::SystemRuntime;
 use forge::tracer::Tracer;
 use tokio::sync::mpsc;
@@ -910,8 +912,15 @@ struct ExitRaceProvider {
     calls: Arc<AtomicUsize>,
     barrier: Arc<Barrier>,
     slow_started: mpsc::UnboundedSender<()>,
-    release_slow: Arc<Notify>,
-    slow_done: mpsc::UnboundedSender<()>,
+    blocked_dropped: Arc<AtomicBool>,
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -926,14 +935,15 @@ impl LLMProvider for ExitRaceProvider {
 
     async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-        self.barrier.wait().await;
         if idx == 0 {
+            self.barrier.wait().await;
             Ok(response(&self.name, "exit", 0.1))
         } else {
+            let _blocked = DropFlag(self.blocked_dropped.clone());
             let _ = self.slow_started.send(());
-            self.release_slow.notified().await;
-            let _ = self.slow_done.send(());
-            Ok(response(&self.name, "slow answer", 0.2))
+            self.barrier.wait().await;
+            std::future::pending::<()>().await;
+            unreachable!("the blocked sibling is aborted")
         }
     }
 }
@@ -963,8 +973,7 @@ fn main
     let program = parse_program(src);
     let calls = Arc::new(AtomicUsize::new(0));
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
-    let release = Arc::new(Notify::new());
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    let blocked_dropped = Arc::new(AtomicBool::new(false));
     let mut registry = ProviderRegistry::new("mock");
     registry.register(
         "mock",
@@ -974,8 +983,7 @@ fn main
             calls: calls.clone(),
             barrier: Arc::new(Barrier::new(2)),
             slow_started: started_tx,
-            release_slow: release.clone(),
-            slow_done: done_tx,
+            blocked_dropped: blocked_dropped.clone(),
         }),
     );
     let tracker = CostTracker::new(Some(10.0), 100);
@@ -999,14 +1007,149 @@ fn main
     assert!(matches!(err, RuntimeError::Exit(7)), "{err:?}");
     assert!(outputs.is_empty(), "{outputs:?}");
 
-    release.notify_one();
-    let completed = tokio::time::timeout(Duration::from_millis(100), done_rx.recv()).await;
     assert!(
-        !matches!(completed, Ok(Some(()))),
-        "the blocked sibling must be aborted"
+        blocked_dropped.load(Ordering::SeqCst),
+        "the blocked sibling must be aborted when send returns"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(tracker.summary().budget_usd.is_some());
+    assert!(
+        (tracker.summary().total_cost_usd - 0.1).abs() < 1e-6,
+        "the exiting worker's cost must be in the tracker: {:?}",
+        tracker.summary()
+    );
+}
+
+struct SendExitProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    release_exit: Arc<Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for SendExitProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            Ok(response(&self.name, "sure", 0.1))
+        } else {
+            self.release_exit.notified().await;
+            Ok(response(&self.name, "exit", 0.2))
+        }
+    }
+}
+
+#[tokio::test]
+async fn budget_pool_send_returns_exit_after_winner_and_skips_fallback() {
+    let src = r#"use
+  llm.reason
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    result = reason "race {input}"
+    if result == "exit"
+      proc.exit(7)
+    say "worker answered"
+    give result
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    say "fallback-ran"
+    give "fallback"
+
+pool racers
+  workers: Worker * 2
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = racers.send("run", "x")
+  say result
+"#;
+    let program = parse_program(src);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Pool(pool) => Some(pool.clone()),
+            _ => None,
+        })
+        .expect("pool declaration");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release_exit = Arc::new(Notify::new());
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(SendExitProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            release_exit: release_exit.clone(),
+        }),
+    );
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let pool = PoolExecutor::new(decl, &program, Arc::new(registry), None)
+        .expect("pool builds")
+        .with_shared_output(output.clone())
+        .with_stdout_echo(false)
+        .with_cost_tracker_opt(Some(tracker.clone()));
+    let send = tokio::spawn(async move {
+        pool.send(
+            "run",
+            vec![ConfidentValue::deterministic(Value::Text("x".to_string()))],
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if output
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "worker answered")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker A must answer first");
+    release_exit.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(2), send)
+        .await
+        .expect("a budget pool must return Exit without waiting for a fallback")
+        .expect("send task");
+    assert!(
+        matches!(result, Err(RuntimeError::Exit(7))),
+        "expected Exit(7), got {result:?}"
+    );
+    assert!(
+        output
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| line != "fallback-ran"),
+        "fallback must not run: {:?}",
+        output.lock().unwrap()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 // ── Detached children (decision 18) ──────────────────────────────────────────
