@@ -1,0 +1,280 @@
+// Generated server binary test (#789): a server built with `forge build` must
+// route a correlated event and accept a signed wake webhook, then stop cleanly.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use forge::build::BuildPipeline;
+use forge::manifest::ProjectManifest;
+use forge::runtime::storage::ForgeStorage;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+const SOURCE: &str = r#"#! boundary: server
+
+event Inbound
+  thread_ts: Text
+  text: Text
+
+event Reply
+  thread_ts: Text
+  text: Text
+
+event Pinged
+  value: Text
+
+agent worker
+  memory persistent
+    thread_ts: Text
+  correlate on Inbound.thread_ts
+    mode: wake
+    emit: Reply
+  on Reply(thread_ts: Text, text: Text)
+    say "reply:{thread_ts}:{text}"
+
+agent hooker
+  webhook ping
+    mode: wake
+    emit: Pinged
+  on Pinged(value: Text)
+    say "webhook:{value}"
+
+system built_wiring
+  use
+    w: worker
+    h: hooker
+
+endpoint trigger() -> Text
+  emit Inbound(thread_ts: "T1", text: "hello")
+  give "ok"
+"#;
+
+fn shell_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn hmac_hex(secret: &str, body: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let mut mac: Hmac<Sha256> = Hmac::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(body);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    listener.local_addr().unwrap().port()
+}
+
+struct ServerProcess {
+    child: Option<Child>,
+}
+
+impl ServerProcess {
+    async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+async fn wait_for_line(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut seen = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                seen.push_str(&line);
+                seen.push('\n');
+                if line.contains(needle) {
+                    return line;
+                }
+            }
+            Ok(Ok(None)) => {
+                panic!("server stdout ended before '{needle}'; seen:\n{seen}");
+            }
+            Ok(Err(e)) => panic!("read server stdout: {e}; seen:\n{seen}"),
+            Err(_) => panic!("timed out waiting for '{needle}'; seen:\n{seen}"),
+        }
+    }
+}
+
+fn write_project(dir: &Path) -> (PathBuf, PathBuf) {
+    let program = dir.join("server.forge");
+    std::fs::write(&program, SOURCE).expect("write server source");
+    std::fs::write(
+        dir.join("forge.project.toml"),
+        r#"[project]
+name = "wiredserver"
+version = "0.1.0"
+
+[build]
+entry = "server.forge"
+"#,
+    )
+    .expect("write manifest");
+
+    let storage_root = dir.join("storage");
+    let config = dir.join("forge.config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[storage]
+root = "{}"
+"#,
+            shell_path(&storage_root)
+        ),
+    )
+    .expect("write config");
+
+    (program, config)
+}
+
+fn server_command(binary: &Path, dir: &Path, config: &Path, port: u16) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("FORGE_CONFIG", config)
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_BUDGET");
+    cmd
+}
+
+#[tokio::test]
+async fn built_server_routes_correlated_event_and_signed_webhook() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_program, config_path) = write_project(dir.path());
+
+    let manifest_path = dir.path().join("forge.project.toml");
+    let manifest = ProjectManifest::load(&manifest_path).expect("load manifest");
+    let bin_dir = dir.path().join("bin");
+    let built = BuildPipeline::new(manifest, dir.path().to_path_buf())
+        .release(false)
+        .output_dir(Some(bin_dir))
+        .build()
+        .expect("build server binary");
+
+    // Store the wake secret the same way an operator does; the built server
+    // must find it in the storage it opens.
+    let mut rotate = Command::new(env!("CARGO_BIN_EXE_forge"));
+    rotate
+        .args(["wake", "rotate", "--agent", "hooker", "--trigger", "ping"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("FORGE_CONFIG", &config_path)
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_STORAGE_ROOT")
+        .env_remove("FORGE_BUDGET");
+    let rotated = rotate.output().await.expect("run forge wake rotate");
+    assert!(
+        rotated.status.success(),
+        "forge wake rotate failed: {}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let secret = String::from_utf8(rotated.stdout)
+        .expect("secret utf8")
+        .trim()
+        .to_string();
+    assert!(!secret.is_empty(), "forge wake rotate printed no secret");
+
+    // Seed the thread correlation row in the same store the server opens.
+    {
+        let storage = ForgeStorage::open(&dir.path().join("storage").join("store.redb"))
+            .expect("open storage for seed");
+        storage
+            .upsert_correlation("worker", "thread_ts", "T1", "worker")
+            .expect("seed correlation row");
+    }
+
+    let port = free_port();
+    let mut child = server_command(&built.binary_path, dir.path(), &config_path, port)
+        .spawn()
+        .expect("spawn built server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut stderr = child.stderr.take().expect("server stderr");
+    let mut lines = BufReader::new(stdout).lines();
+    let mut process = ServerProcess { child: Some(child) };
+
+    wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("built server did not accept connections");
+
+    let base = format!("http://127.0.0.1:{port}");
+    let response = reqwest::get(format!("{base}/trigger"))
+        .await
+        .expect("correlated event request");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "ok");
+    wait_for_line(&mut lines, "reply:T1:hello", Duration::from_secs(15)).await;
+
+    let body = br#"{"value":"hello"}"#;
+    let signature = format!("sha256={}", hmac_hex(&secret, body));
+    let response = reqwest::Client::new()
+        .post(format!("{base}/wake/hooker/ping"))
+        .header("Content-Type", "application/json")
+        .header("X-Hub-Signature-256", signature)
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("webhook request");
+    assert_eq!(
+        response.status(),
+        202,
+        "signed webhook must be accepted: {}",
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_line(&mut lines, "webhook:hello", Duration::from_secs(15)).await;
+
+    process.stop().await;
+    let mut err = String::new();
+    let _ = stderr.read_to_string(&mut err).await;
+    assert!(
+        !err.contains("System runtime error"),
+        "built server reported a system runtime error: {err}"
+    );
+}
