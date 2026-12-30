@@ -19,6 +19,7 @@ pub mod memory;
 pub(crate) mod persistence;
 pub mod pool;
 pub mod sandbox;
+pub mod server_wiring;
 pub mod session_adapter;
 pub mod session_manager;
 pub mod skill;

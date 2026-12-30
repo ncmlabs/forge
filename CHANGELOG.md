@@ -486,6 +486,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `give`. The loop variable is clean when the iterable is dispatched first, does
   not leak taint past the loop, and a shadowed outer name keeps its pre-loop
   state (#799).
+- Servers built with `forge build` now share the `forge serve` wiring for
+  `correlate` blocks, `webhook` triggers, the shared agent lifecycle,
+  wake-secret storage, cost/task-history aggregators and server introspection
+  hooks, so correlated events route and signed `/wake/{agent}/{trigger}`
+  requests are accepted (#789).
+- `forge build` now reads the generated executable path from Cargo's JSON
+  message stream, so it works on Windows and with `CARGO_TARGET_DIR` or
+  `CARGO_BUILD_TARGET`, and the copied output gets the platform executable
+  suffix when it has no extension (#789).
 - The instance registry no longer keeps every ended instance: whenever an
   instance is registered, ended entries beyond the 1000 most recently
   registered ones are dropped, so the registry of a long-running server whose

@@ -1,0 +1,165 @@
+// Shared HTTP server + system runtime wiring (#789).
+//
+// `forge serve` and generated server binaries differ in their CLI, storage
+// paths and tracer setup, but from the point where the executor, config,
+// event bus, registries and storages exist the rest of the wiring must be
+// identical: system runtime build, correlation/webhook/lifecycle sharing,
+// aggregators, introspection hooks, secret verification and starting the
+// system runtime.
+
+use std::sync::Arc;
+
+use tokio::sync::broadcast;
+
+use crate::config::ForgeConfig;
+use crate::runtime::cost_aggregator::CostAggregator;
+use crate::runtime::event_bus::SharedEventBus;
+use crate::runtime::executor::TaskExecutor;
+use crate::runtime::http_server::ForgeServer;
+use crate::runtime::instance_registry::SharedInstanceRegistry;
+use crate::runtime::storage::SharedStorage;
+use crate::runtime::task_history_aggregator::TaskHistoryAggregator;
+use crate::runtime::warded::SharedWardenSnapshots;
+
+/// Finish wiring the HTTP server and system runtime from already-built parts.
+///
+/// Builds the system runtime (when declared), shares one lifecycle between the
+/// serving executor and the HTTP wake/correlation handlers, attaches the cost
+/// and task-history aggregators, wires storage/secrets/introspection, and
+/// spawns the system runtime. `host` and `port` are the caller's CLI overrides,
+/// if any; `None` keeps the value from `config.server`.
+#[allow(clippy::too_many_arguments)]
+pub async fn wire_server(
+    executor: TaskExecutor,
+    config: &ForgeConfig,
+    event_bus: SharedEventBus,
+    events_tx: broadcast::Sender<String>,
+    instance_registry: SharedInstanceRegistry,
+    warden_snapshots: SharedWardenSnapshots,
+    inspect_storage: Option<SharedStorage>,
+    wake_storage: Option<SharedStorage>,
+    host: Option<String>,
+    port: Option<u16>,
+) -> ForgeServer {
+    // Build system runtime (if declared) and inject shared infrastructure (#140)
+    let topology = executor.extract_topology();
+    let mut system_runtime = match executor.build_system_runtime() {
+        Ok(Some(sr)) => {
+            let mut sr = sr
+                .with_shared_infrastructure(event_bus.clone(), instance_registry.clone())
+                .with_shared_warden_snapshots(warden_snapshots.clone());
+            if let Some(ref storage) = inspect_storage {
+                sr = sr.with_shared_storage(storage.clone());
+            }
+            Some(sr)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("Warning: failed to build system runtime: {e}");
+            None
+        }
+    };
+
+    // Correlation + webhook routing (issues #334, #335): when agents declare
+    // `correlate on Event.field` or `webhook TRIGGER`, share one lifecycle
+    // with the serving executor and the HTTP wake handler so rehydrations
+    // register in a single `InstanceRegistry`.
+    let (executor, webhook_driver, agent_lifecycle) = if let Some(ref mut sr) = system_runtime {
+        let correlation_driver = sr.build_correlation_driver();
+        let webhook_driver = sr.build_webhook_driver().map(Arc::new);
+        let needs_lifecycle = correlation_driver.is_some() || webhook_driver.is_some();
+        let lifecycle = if needs_lifecycle {
+            Some(sr.ensure_lifecycle())
+        } else {
+            None
+        };
+        let executor = match (correlation_driver, lifecycle.clone()) {
+            (Some(driver), Some(lc)) => executor.with_correlation(driver, lc),
+            _ => executor,
+        };
+        (executor, webhook_driver, lifecycle)
+    } else {
+        (executor, None, None)
+    };
+
+    // Collect signal senders before system runtime is consumed (issue #143)
+    let signal_senders = system_runtime
+        .as_ref()
+        .map(|sr| sr.collect_signal_senders());
+
+    // Cost aggregator (issue #142) — subscribe before server consumes events_tx
+    let cost_aggregator = Arc::new(tokio::sync::RwLock::new(CostAggregator::new()));
+    crate::runtime::cost_aggregator::spawn_cost_listener(
+        events_tx.subscribe(),
+        cost_aggregator.clone(),
+    );
+
+    // Task-history aggregator (issue #304) — subscribe to `TaskCompleted`
+    // on the event bus so the mastery tile has per-task `review_rounds`
+    // data. Grab the knowledge-store handle here too, before the executor
+    // is moved into the server, so the endpoint can read mastery snapshots.
+    let mastery_knowledge_store = executor.knowledge_store_handle();
+    let task_history_aggregator =
+        Arc::new(tokio::sync::RwLock::new(TaskHistoryAggregator::default()));
+    crate::runtime::task_history_aggregator::spawn_task_listener(
+        event_bus.clone(),
+        task_history_aggregator.clone(),
+    )
+    .await;
+
+    let mut server = ForgeServer::new(executor, config.server.as_ref())
+        .with_event_bus(event_bus)
+        .with_events_tx(events_tx)
+        .with_instance_registry(instance_registry)
+        .with_warden_snapshots(warden_snapshots)
+        .with_cost_aggregator(cost_aggregator)
+        .with_task_history_aggregator(task_history_aggregator);
+
+    if let Some(ks) = mastery_knowledge_store {
+        server = server.with_mastery_knowledge_store(ks);
+    }
+    if let Some(senders) = signal_senders {
+        server = server.with_signal_senders(senders);
+    }
+    if let Some(storage) = inspect_storage {
+        server = server.with_inspect_storage(storage.clone());
+    }
+    if let Some(storage) = wake_storage {
+        server = server.with_wake_storage(storage);
+    }
+    if let Some(topo) = topology {
+        server = server.with_topology(topo);
+    }
+    if let Some(d) = webhook_driver {
+        eprintln!("  webhook triggers registered: {}", d.len());
+        server = server.with_webhook_driver(d);
+    }
+    if let Some(lc) = agent_lifecycle {
+        server = server.with_agent_lifecycle(lc);
+    }
+
+    // Wire webhook secrets from config
+    if let Some(ref srv_config) = config.server {
+        if let Some(ref secrets) = srv_config.webhook_secrets {
+            server = server.with_webhook_secrets(secrets.clone());
+        }
+    }
+
+    if let Some(host) = host {
+        server = server.with_host(host);
+    }
+    if let Some(port) = port {
+        server = server.with_port(port);
+    }
+
+    // Spawn system runtime as background task (#140)
+    if let Some(sr) = system_runtime {
+        tokio::spawn(async move {
+            if let Err(e) = sr.start().await {
+                eprintln!("System runtime error: {e}");
+            }
+        });
+    }
+
+    server
+}

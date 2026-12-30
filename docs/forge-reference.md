@@ -3489,6 +3489,10 @@ Endpoint `recall` and mastery use the first declared store; with more than one
 distinct store, startup prints one stderr line naming it (its declared path, and
 `project_id` if any).
 
+A generated server binary's `--reset` deletes its runtime storage file, which
+also holds the wake secrets registered with `forge wake rotate`; run
+`forge wake rotate` again after a reset.
+
 ```forge
 learn "Tasks can call oracle primitives" category: "TASKS"
 learn from interaction(question, answer, 0.7)
