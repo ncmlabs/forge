@@ -12,8 +12,9 @@ use forge::portability::{
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::command_manager::CommandManager;
 use forge::runtime::confidence::{ConfidentValue, Value};
-use forge::runtime::executor::RuntimeError;
-use forge::runtime::knowledge_store::{open_server_stores, KnowledgeStore};
+use forge::runtime::executor::{ProgramStop, RuntimeError};
+use forge::runtime::knowledge_store::{open_server_stores, KnowledgeStore, SharedKnowledgeStore};
+use forge::runtime::server_wiring::{wire_server, WiredServer};
 
 /// Result of building an executor: (executor, config, skill_sigs, skill_exec).
 type BuildResult = (
@@ -3367,6 +3368,88 @@ async fn serve_program(
     cli_port: Option<u16>,
     manifest_path: Option<&Path>,
 ) -> anyhow::Result<()> {
+    forge::cli_signal::install();
+
+    let setup_stop = ProgramStop {
+        sessions: true,
+        ..Default::default()
+    };
+    let setup = serve_setup(file, sources, cli_host, cli_port, manifest_path).await;
+    let (mut wired, declared_stores) = match setup {
+        Ok(Some(parts)) => parts,
+        Ok(None) => {
+            let mut no_run = None;
+            let clean = forge::runtime::executor::stop_program_work(
+                &setup_stop,
+                forge::cli_signal::STOP_LIMIT,
+                &mut no_run,
+            )
+            .await;
+            if clean {
+                println!("\nServer stopped.");
+                return Ok(());
+            }
+            let kind = forge::cli_signal::recorded_signal()
+                .unwrap_or(forge::cli_signal::SignalKind::Interrupt);
+            std::process::exit(kind.code());
+        }
+        Err(e) => {
+            let mut no_run = None;
+            let _ = forge::runtime::executor::stop_program_work(
+                &setup_stop,
+                forge::cli_signal::STOP_LIMIT,
+                &mut no_run,
+            )
+            .await;
+            return Err(e);
+        }
+    };
+
+    let mut system_run = wired.system_run_future();
+    let server = wired.server;
+    let stop = wired.stop;
+    let result = if forge::cli_signal::recorded_signal().is_some() {
+        Ok(())
+    } else {
+        server
+            .run(async {
+                let _ = forge::cli_signal::wait_first().await;
+            })
+            .await
+    };
+    let clean = forge::runtime::executor::stop_program_work(
+        &stop,
+        forge::cli_signal::STOP_LIMIT,
+        &mut system_run,
+    )
+    .await;
+    drop(declared_stores);
+    match result {
+        Ok(()) => {
+            if clean {
+                println!("\nServer stopped.");
+                Ok(())
+            } else {
+                let kind = forge::cli_signal::recorded_signal()
+                    .unwrap_or(forge::cli_signal::SignalKind::Interrupt);
+                std::process::exit(kind.code());
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn serve_setup(
+    file: &Path,
+    sources: &[PathBuf],
+    cli_host: Option<String>,
+    cli_port: Option<u16>,
+    manifest_path: Option<&Path>,
+) -> anyhow::Result<Option<(WiredServer, Vec<SharedKnowledgeStore>)>> {
+    if forge::cli_signal::recorded_signal().is_some() {
+        return Ok(None);
+    }
+
     // Auto-discover forge.config.toml next to the served file when FORGE_CONFIG is not set.
     if std::env::var_os("FORGE_CONFIG").is_none() {
         if let Some(parent) = file.parent() {
@@ -3394,6 +3477,10 @@ async fn serve_program(
         (None, None)
     };
 
+    if forge::cli_signal::recorded_signal().is_some() {
+        return Ok(None);
+    }
+
     // Build once and serve.
     let (events_tx, _) = tokio::sync::broadcast::channel::<String>(256);
     let (executor, config, _skill_sigs, _skill_exec) = try_build_executor_multi(
@@ -3403,6 +3490,10 @@ async fn serve_program(
         manifest.as_ref(),
         base_dir.as_deref(),
     )?;
+
+    if forge::cli_signal::recorded_signal().is_some() {
+        return Ok(None);
+    }
 
     // Open every declared knowledge store before anything else at startup can
     // change state (#721). The first is the endpoint and mastery store (#309).
@@ -3446,6 +3537,10 @@ async fn serve_program(
     } else {
         executor
     };
+
+    if forge::cli_signal::recorded_signal().is_some() {
+        return Ok(None);
+    }
 
     // Create shared infrastructure for both HTTP server and system runtime (#140).
     // Inject the executor's tracer so agent-originated emits reach SSE (#325):
@@ -3498,7 +3593,11 @@ async fn serve_program(
         executor
     };
 
-    let server = forge::runtime::server_wiring::wire_server(
+    if forge::cli_signal::recorded_signal().is_some() {
+        return Ok(None);
+    }
+
+    let wired = wire_server(
         executor,
         &config,
         event_bus,
@@ -3512,10 +3611,7 @@ async fn serve_program(
     )
     .await;
 
-    let result = server.run().await;
-    forge::runtime::executor::stop_sessions_for_exit().await;
-    drop(declared_stores);
-    result
+    Ok(Some((wired, declared_stores)))
 }
 
 /// Seed markdown files from `content/` directory into storage.

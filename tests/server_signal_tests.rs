@@ -1,0 +1,749 @@
+//! Server shutdown tests for #643 slice 3: real processes and signals.
+
+use std::sync::Arc;
+
+use forge::config::ForgeConfig;
+use forge::llm::registry::ProviderRegistry;
+use forge::runtime::executor::TaskExecutor;
+use forge::runtime::http_server::ForgeServer;
+use forge::runtime::task_owner::RunOwner;
+
+fn in_process_server_with_owner(source: &str, owner: &RunOwner) -> ForgeServer {
+    let program = forge::parser::parse(source).expect("parse test program");
+    let config = ForgeConfig::default_mock_config();
+    let providers =
+        Arc::new(ProviderRegistry::from_config(config).expect("mock provider registry"));
+    ForgeServer::new(
+        TaskExecutor::new(program, providers, None).with_run_owner(owner.clone()),
+        None,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_server_owner_refuses_endpoint_work_with_503() {
+    let owner = RunOwner::new();
+    let server = in_process_server_with_owner(
+        "#! boundary: server\n\nendpoint health() -> Text\n  give \"ok\"\n",
+        &owner,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let port = listener.local_addr().expect("listener addr").port();
+    let task = tokio::spawn(async move {
+        let _ = server.run_on_listener(listener).await;
+    });
+
+    let url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(response) = client.get(format!("{url}/health")).send().await {
+                if response.status() == 200 {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    ready.expect("server did not become ready");
+
+    owner.seal();
+    let response = client
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .expect("request to sealed server");
+    assert_eq!(
+        response.status(),
+        503,
+        "endpoint work after the owner is sealed must be refused"
+    );
+    task.abort();
+}
+
+#[cfg(unix)]
+mod signal_tests {
+    use super::*;
+
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use forge::cli_signal::STOP_LIMIT;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !check() {
+            assert!(start.elapsed() < LIMIT, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_pid_file(path: &Path) -> u32 {
+        let mut pid = None;
+        wait_for("pid file", || {
+            pid = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            pid.is_some()
+        });
+        pid.expect("pid file parsed")
+    }
+
+    fn process_gone(pid: u32) {
+        wait_for("process gone", || {
+            (unsafe { libc::kill(pid as libc::pid_t, 0) }) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        });
+    }
+
+    fn signal(pid: u32, sig: libc::c_int) {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+        assert_eq!(rc, 0, "kill({pid}, {sig}) failed");
+    }
+
+    fn free_port() -> u16 {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind probe");
+        listener.local_addr().unwrap().port()
+    }
+
+    fn write_config(dir: &Path) {
+        let storage = dir.join("storage");
+        std::fs::write(
+            dir.join("forge.config.toml"),
+            format!(
+                "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n\n[storage]\nroot = \"{}\"\n",
+                storage.display()
+            ),
+        )
+        .expect("write config");
+    }
+
+    fn write_program(dir: &Path, source: &str) {
+        std::fs::write(dir.join("server.forge"), source).expect("write server program");
+    }
+
+    fn serve_command(dir: &Path, port: u16) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        cmd.arg("serve")
+            .arg("server.forge")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("FORGE_CONFIG", dir.join("forge.config.toml"))
+            .env_remove("FORGE_APP_CONFIG")
+            .env_remove("FORGE_OUTPUT")
+            .env_remove("FORGE_PROVIDER")
+            .env_remove("FORGE_TRACE")
+            .env_remove("FORGE_STORAGE_ROOT")
+            .env_remove("FORGE_BUDGET")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY");
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        cmd
+    }
+
+    struct ServeProcess {
+        child: Child,
+    }
+
+    impl ServeProcess {
+        fn spawn(dir: &Path, port: u16) -> Self {
+            let child = serve_command(dir, port).spawn().expect("spawn forge serve");
+            Self { child }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn signal(&self, sig: libc::c_int) {
+            signal(self.id(), sig);
+        }
+
+        fn try_wait(&mut self) -> Option<ExitStatus> {
+            self.child.try_wait().expect("try_wait")
+        }
+
+        fn collect_within(&mut self, limit: Duration) -> (ExitStatus, String, String) {
+            let start = Instant::now();
+            while self.try_wait().is_none() {
+                if start.elapsed() >= limit {
+                    unsafe {
+                        libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+                    }
+                    let (status, stdout, stderr) = collect_child(&mut self.child);
+                    panic!(
+                        "server did not exit within {limit:?} ({status:?}): stdout:\n{stdout}\nstderr:\n{stderr}"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            collect_child(&mut self.child)
+        }
+
+        fn wait_exit_within(&mut self, limit: Duration) -> ExitStatus {
+            let start = Instant::now();
+            loop {
+                if let Some(status) = self.try_wait() {
+                    return status;
+                }
+                if start.elapsed() >= limit {
+                    unsafe {
+                        libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+                    }
+                    let (status, stdout, stderr) = collect_child(&mut self.child);
+                    panic!(
+                        "server did not exit within {limit:?} ({status:?}): stdout:\n{stdout}\nstderr:\n{stderr}"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for ServeProcess {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn collect_child(child: &mut Child) -> (ExitStatus, String, String) {
+        let mut stdout = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut stdout);
+        }
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        let status = child.wait().expect("wait");
+        (status, stdout, stderr)
+    }
+
+    fn raw_request(port: u16, request: &[u8]) -> std::io::Result<Vec<u8>> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+        stream.set_read_timeout(Some(LIMIT))?;
+        stream.set_write_timeout(Some(LIMIT))?;
+        stream.write_all(request)?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    fn http_get(port: u16, path: &str) -> std::io::Result<String> {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        raw_request(port, request.as_bytes())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn wait_ready(server: &mut ServeProcess, port: u16) {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = server.try_wait() {
+                panic!("server exited before accepting connections: {status:?}");
+            }
+            if let Ok(response) = http_get(port, "/health") {
+                if response.starts_with("HTTP/1.1 200") {
+                    return;
+                }
+            }
+            assert!(
+                start.elapsed() < LIMIT,
+                "timed out waiting for server on port {port}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn last_line(stdout: &str) -> Option<&str> {
+        stdout.trim_end().lines().last()
+    }
+
+    fn body(response: &str) -> &str {
+        response
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("")
+    }
+
+    fn assert_clean_stop(status: ExitStatus, stdout: &str, stderr: &str) {
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            last_line(stdout),
+            Some("Server stopped."),
+            "stdout:\n{stdout}"
+        );
+    }
+
+    fn health_source() -> &'static str {
+        "#! boundary: server\n\nendpoint health() -> Text\n  give \"ok\"\n"
+    }
+
+    #[test]
+    fn idle_server_sigint_and_sigterm_stop_cleanly() {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            write_program(dir.path(), health_source());
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+            let start = Instant::now();
+            server.signal(sig);
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert_clean_stop(status, &stdout, &stderr);
+            assert!(
+                start.elapsed() < STOP_LIMIT,
+                "idle stop took {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn open_event_stream_ends_at_once_and_server_stops() {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            write_program(dir.path(), health_source());
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let mut stream =
+                TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect SSE");
+            stream.set_read_timeout(Some(LIMIT)).unwrap();
+            stream
+                .write_all(
+                    b"GET /__forge/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n",
+                )
+                .unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 512];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).expect("read SSE headers");
+                assert!(n > 0, "SSE stream closed before headers");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            assert!(
+                String::from_utf8_lossy(&seen).contains("text/event-stream"),
+                "SSE headers: {}",
+                String::from_utf8_lossy(&seen)
+            );
+
+            let start = Instant::now();
+            server.signal(sig);
+            let mut eof = false;
+            while !eof {
+                match stream.read(&mut buf) {
+                    Ok(0) => eof = true,
+                    Ok(_) => {}
+                    Err(e) => panic!("SSE stream did not end cleanly: {e}"),
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "SSE stream took {:?} to end after the signal",
+                start.elapsed()
+            );
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert_clean_stop(status, &stdout, &stderr);
+        }
+    }
+
+    #[test]
+    fn request_ending_within_drain_completes_200() {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            let marker = dir.path().join("started");
+            write_program(
+                dir.path(),
+                &format!(
+                    "#! boundary: server\n\nendpoint slow() -> Text\n  r = file.write(\"{}\", \"started\")\n  out = command \"sleep 0.4\" timeout 5s\n  give \"ok\"\n\nendpoint health() -> Text\n  give \"ok\"\n",
+                    marker.display()
+                ),
+            );
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(http_get(port, "/slow"));
+            });
+            wait_for("request marker", || marker.exists());
+            server.signal(sig);
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            let response = rx
+                .recv_timeout(LIMIT)
+                .expect("client result")
+                .expect("request completes");
+            assert_clean_stop(status, &stdout, &stderr);
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "request would have ended within the drain: {response}"
+            );
+            assert_eq!(body(&response), "ok", "{response}");
+        }
+    }
+
+    #[test]
+    fn slow_command_request_stops_within_limit_and_never_answers_200() {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            let pid_file = dir.path().join("command.pid");
+            write_program(
+                dir.path(),
+                &format!(
+                    "#! boundary: server\n\nendpoint slow() -> Text\n  out = command \"echo $$ > {}; exec sleep 60\" timeout 120s\n  give \"ok\"\n\nendpoint health() -> Text\n  give \"ok\"\n",
+                    pid_file.display()
+                ),
+            );
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(http_get(port, "/slow"));
+            });
+            let command_pid = wait_pid_file(&pid_file);
+            let start = Instant::now();
+            server.signal(sig);
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert!(
+                start.elapsed() < STOP_LIMIT,
+                "slow request stop took {:?}",
+                start.elapsed()
+            );
+            assert_clean_stop(status, &stdout, &stderr);
+            process_gone(command_pid);
+            match rx.recv_timeout(LIMIT).expect("client result") {
+                Err(_) => {}
+                Ok(response) => {
+                    assert!(
+                        !response.starts_with("HTTP/1.1 200"),
+                        "must never send a truncated 200: {response}"
+                    );
+                    assert!(
+                        response.is_empty() || response.starts_with("HTTP/1.1 503"),
+                        "client must get an error or 503: {response}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_agents_commands_wake_and_warden_stop_cleanly() {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            let bg_pid = dir.path().join("bg.pid");
+            let fg_pid = dir.path().join("fg.pid");
+            let beat = dir.path().join("beat");
+            write_program(
+                dir.path(),
+                &format!(
+                    "#! boundary: server\n\nevent Beat\n  n: Number\n\nagent worker\n  on start\n    bg = command \"echo $$ > {bg}; sleep 60\" background true timeout 120s\n    fg = command \"echo $$ > {fg}; sleep 60\" timeout 120s\n\nagent ticker\n  schedule beat\n    when: every 1s\n    precision: high\n    mode: wake\n    emit: Beat\n  subscribe Beat\n  on Beat(n: Number)\n    r = file.write(\"{beat}\", \"beat\")\n\nwarden boss\n  manages [worker, ticker]\n  on crash: restart, self\n  on stuck: nudge, self\n  on hallucination: replace, downstream\n  on contradiction: escalate, self\n  on budget: downgrade, self\n  on timeout: restart, self\n  max_retries 3 per 60s then escalate\n\nsystem busy_sys\n  use\n    w: worker\n    t: ticker\n\nendpoint health() -> Text\n  give \"ok\"\n",
+                    bg = bg_pid.display(),
+                    fg = fg_pid.display(),
+                    beat = beat.display(),
+                ),
+            );
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+            let bg = wait_pid_file(&bg_pid);
+            let fg = wait_pid_file(&fg_pid);
+            wait_for("schedule fire", || beat.exists());
+
+            let start = Instant::now();
+            server.signal(sig);
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert!(
+                start.elapsed() < STOP_LIMIT,
+                "system stop took {:?}",
+                start.elapsed()
+            );
+            assert_clean_stop(status, &stdout, &stderr);
+            assert!(
+                !stderr.contains("still outstanding"),
+                "system stop left work outstanding: {stderr}"
+            );
+            process_gone(bg);
+            process_gone(fg);
+        }
+    }
+
+    #[test]
+    fn computing_endpoint_stops_cleanly() {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            let marker = dir.path().join("started");
+            let items = vec!["1"; 1000].join(", ");
+            write_program(
+                dir.path(),
+                &format!(
+                    "#! boundary: server\n\npure rounds\n  needs items: Number[]\n  gives Number\n  do\n    n = 0\n    for a in items\n      for b in items\n        n = n + 1\n    give n\n\nendpoint compute() -> Number\n  r = file.write(\"{}\", \"started\")\n  items = [{}]\n  give rounds(items)\n\nendpoint health() -> Text\n  give \"ok\"\n",
+                    marker.display(),
+                    items
+                ),
+            );
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(http_get(port, "/compute"));
+            });
+            wait_for("compute marker", || marker.exists());
+            let start = Instant::now();
+            server.signal(sig);
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert!(
+                start.elapsed() < STOP_LIMIT,
+                "computing endpoint stop took {:?}",
+                start.elapsed()
+            );
+            assert_clean_stop(status, &stdout, &stderr);
+            let _ = rx.recv_timeout(LIMIT).expect("client result");
+        }
+    }
+
+    fn mkfifo(path: &Path) {
+        let made = Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo failed");
+    }
+
+    #[test]
+    fn second_signal_while_stop_hangs_exits_at_once() {
+        for (first, second, code) in [
+            (libc::SIGINT, libc::SIGTERM, 143),
+            (libc::SIGTERM, libc::SIGINT, 130),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            let gate = dir.path().join("gate");
+            mkfifo(&gate);
+            write_program(
+                dir.path(),
+                &format!(
+                    "#! boundary: server\n\nendpoint hold() -> Text\n  text = file.read(\"{}\")\n  give text\n\nendpoint health() -> Text\n  give \"ok\"\n",
+                    gate.display()
+                ),
+            );
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+
+            let (client_tx, client_rx) = mpsc::channel();
+            let client = std::thread::spawn(move || {
+                let _ = client_tx.send(http_get(port, "/hold"));
+            });
+            let (open_tx, open_rx) = mpsc::channel();
+            let gate_writer = gate.clone();
+            std::thread::spawn(move || {
+                let _ = open_tx.send(std::fs::OpenOptions::new().write(true).open(&gate_writer));
+            });
+            let writer = open_rx
+                .recv_timeout(LIMIT)
+                .expect("endpoint opened gate FIFO")
+                .expect("open gate FIFO for writing");
+
+            server.signal(first);
+            std::thread::sleep(Duration::from_millis(1200));
+            assert!(
+                server.try_wait().is_none(),
+                "server ended on the first signal while the stop was hanging"
+            );
+            let second_start = Instant::now();
+            server.signal(second);
+            let status = server.wait_exit_within(LIMIT);
+            assert_eq!(status.code(), Some(code));
+            assert!(
+                second_start.elapsed() < Duration::from_secs(1),
+                "second signal took {:?}",
+                second_start.elapsed()
+            );
+            drop(writer);
+            let _ = client_rx.recv_timeout(LIMIT);
+            let _ = client.join();
+        }
+    }
+
+    #[test]
+    fn signal_during_setup_exits_before_server_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        write_program(dir.path(), health_source());
+        let config = dir.path().join("forge.config.toml");
+        mkfifo(&config);
+        let port = free_port();
+        let mut server = ServeProcess::spawn(dir.path(), port);
+
+        let (tx, rx) = mpsc::channel();
+        let config_path = config.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&config_path));
+        });
+        let mut writer = rx
+            .recv_timeout(LIMIT)
+            .expect("child opened config FIFO")
+            .expect("open config FIFO for writing");
+        server.signal(libc::SIGINT);
+        std::thread::sleep(Duration::from_millis(200));
+        writer
+            .write_all(
+                b"[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n\n[storage]\nroot = \"storage\"\n",
+            )
+            .unwrap();
+        drop(writer);
+
+        let (status, stdout, stderr) = server.collect_within(LIMIT);
+        assert_clean_stop(status, &stdout, &stderr);
+        assert!(
+            !stdout.contains("Listening on"),
+            "server accepted after a setup signal: {stdout}"
+        );
+        assert!(stderr.is_empty(), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn port_in_use_exits_1_and_next_start_same_storage_works() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path());
+        write_program(dir.path(), health_source());
+        let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy port");
+        let port = occupied.local_addr().unwrap().port();
+        {
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert_eq!(
+                status.code(),
+                Some(1),
+                "stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stdout.contains("Server stopped."),
+                "bind error must not report a clean stop: {stdout}"
+            );
+            assert!(
+                stderr.contains("Address already in use") || stderr.contains("Error"),
+                "bind error missing: {stderr}"
+            );
+        }
+        drop(occupied);
+
+        let port = free_port();
+        let mut server = ServeProcess::spawn(dir.path(), port);
+        wait_ready(&mut server, port);
+        server.signal(libc::SIGINT);
+        let (status, stdout, stderr) = server.collect_within(LIMIT);
+        assert_clean_stop(status, &stdout, &stderr);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_disconnect_cancels_endpoint_command_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let done = dir.path().join("done");
+        let source = format!(
+            "#! boundary: server\n\nendpoint slow() -> Text\n  r = command \"touch {}; sleep 1; touch {}\" timeout 10s\n  give \"ok\"\n\nendpoint health() -> Text\n  give \"ok\"\n",
+            started.display(),
+            done.display()
+        );
+        let owner = RunOwner::new();
+        let server = in_process_server_with_owner(&source, &owner);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let port = listener.local_addr().expect("listener addr").port();
+        let task = tokio::spawn(async move {
+            let _ = server.run_on_listener(listener).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(response) = client.get(format!("{base}/health")).send().await {
+                    if response.status() == 200 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server ready");
+
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect slow request");
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("endpoint command started");
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !done.exists(),
+            "client disconnect must cancel the endpoint command"
+        );
+        let response = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .expect("server stays up");
+        assert_eq!(response.status(), 200);
+        task.abort();
+    }
+}

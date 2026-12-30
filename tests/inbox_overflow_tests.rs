@@ -593,7 +593,7 @@ flow competing
             let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::join!(
                     request,
-                    release_flow_in_order("overflow", "budget", &mut started, &senders, &owner)
+                    release_flow_in_order("overflow", "budget", &mut started, &senders, &owner, 1,)
                 )
             })
             .await
@@ -607,7 +607,7 @@ flow competing
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let (result, ()) = tokio::join!(
                     executor.run(),
-                    release_flow_in_order("overflow", "budget", &mut started, &senders, &owner)
+                    release_flow_in_order("overflow", "budget", &mut started, &senders, &owner, 0,)
                 );
                 result
             })
@@ -692,7 +692,7 @@ endpoint wait() -> Text
     let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(
             request,
-            release_flow_in_order("overflow", "plain", &mut started, &senders, &owner)
+            release_flow_in_order("overflow", "plain", &mut started, &senders, &owner, 1,)
         )
     })
     .await
@@ -769,9 +769,10 @@ flow outer
                 seen.contains("overflow") && seen.contains("plain") && seen.contains("block"),
                 "unexpected stages: {seen:?}"
             );
+            let extra = usize::from(endpoint);
             assert_eq!(
                 owner.running(),
-                4,
+                4 + extra,
                 "two outer stages and two inner stages must be running"
             );
             senders["overflow"]
@@ -780,10 +781,14 @@ flow outer
             // The overflowing stage task ends only after its emit returned the
             // InboxOverflow and latched it; the inner flow then aborts its
             // blocked sibling, leaving the two outer stages.
-            while owner.running() > 2 {
+            while owner.running() > 2 + extra {
                 tokio::task::yield_now().await;
             }
-            assert_eq!(owner.running(), 2, "the inner stages must have ended");
+            assert_eq!(
+                owner.running(),
+                2 + extra,
+                "the inner stages must have ended"
+            );
             senders["plain"].send(()).expect("release plain stage");
         };
 
@@ -971,6 +976,7 @@ async fn release_flow_in_order(
     started: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     senders: &std::collections::HashMap<String, std::sync::mpsc::Sender<()>>,
     owner: &forge::runtime::task_owner::RunOwner,
+    extra: usize,
 ) {
     let mut seen = std::collections::HashSet::new();
     while seen.len() < 2 {
@@ -980,9 +986,13 @@ async fn release_flow_in_order(
             .expect("both stages must reach their provider");
         seen.insert(label);
     }
-    assert_eq!(owner.running(), 2, "both stages must be owner tasks");
+    assert_eq!(
+        owner.running(),
+        2 + extra,
+        "both stages must be owner tasks"
+    );
     senders[first].send(()).expect("release first stage");
-    while owner.running() != 1 {
+    while owner.running() != 1 + extra {
         tokio::task::yield_now().await;
     }
     senders[second].send(()).expect("release second stage");
@@ -1130,7 +1140,7 @@ fn main
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let (result, ()) = tokio::join!(
                 executor.run(),
-                release_flow_in_order(first, second, &mut started, &senders, &owner)
+                release_flow_in_order(first, second, &mut started, &senders, &owner, 0)
             );
             result
         })
@@ -1221,7 +1231,7 @@ endpoint wait() -> Text
         let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(
                 request,
-                release_flow_in_order(first, second, &mut started, &senders, &owner)
+                release_flow_in_order(first, second, &mut started, &senders, &owner, 1)
             )
         })
         .await

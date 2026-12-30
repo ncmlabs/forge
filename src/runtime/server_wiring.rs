@@ -15,13 +15,29 @@ use crate::ast::{Program, TopLevel};
 use crate::config::ForgeConfig;
 use crate::runtime::cost_aggregator::CostAggregator;
 use crate::runtime::event_bus::SharedEventBus;
-use crate::runtime::executor::TaskExecutor;
+use crate::runtime::executor::{ProgramOwner, ProgramStop, RunFuture, TaskExecutor};
 use crate::runtime::http_server::ForgeServer;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::system::SystemRuntime;
 use crate::runtime::task_history_aggregator::TaskHistoryAggregator;
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::warded::SharedWardenSnapshots;
+
+/// A wired server and the handles its common stop needs.
+pub struct WiredServer {
+    pub server: ForgeServer,
+    pub stop: ProgramStop,
+    pub system_run: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WiredServer {
+    /// Take the running system's future as a `ProgramStop` run future.
+    pub fn system_run_future(&mut self) -> Option<RunFuture<'static>> {
+        let handle = self.system_run.take()?;
+        Some(Box::pin(handle))
+    }
+}
 
 fn warn_unused_wake_blocks(program: &Program, system_runtime: Option<&SystemRuntime>) {
     for item in &program.items {
@@ -67,7 +83,7 @@ pub async fn wire_server(
     wake_storage: Option<SharedStorage>,
     host: Option<String>,
     port: Option<u16>,
-) -> ForgeServer {
+) -> WiredServer {
     // Build system runtime (if declared) and inject shared infrastructure (#140)
     let topology = executor.extract_topology();
     let mut system_runtime = match executor.build_system_runtime() {
@@ -90,6 +106,8 @@ pub async fn wire_server(
             None
         }
     };
+    let system_handle = system_runtime.as_ref().map(|sr| sr.shutdown_handle());
+    let system_owner = system_runtime.as_ref().map(|sr| sr.run_owner().clone());
 
     // Correlation + webhook routing (issues #334, #335): when agents declare
     // `correlate on Event.field` or `webhook TRIGGER`, share one lifecycle
@@ -138,6 +156,16 @@ pub async fn wire_server(
     )
     .await;
 
+    let command_manager = executor.command_manager().cloned();
+    let endpoint_owner: RunOwner = executor.run_owner().cloned().unwrap_or_default();
+    let executor = if executor.run_owner().is_none() {
+        executor.with_run_owner(endpoint_owner.clone())
+    } else {
+        executor
+    };
+    let stop_registry = instance_registry.clone();
+    let stop_bus = event_bus.clone();
+
     let mut server = ForgeServer::new(executor, config.server.as_ref())
         .with_event_bus(event_bus)
         .with_events_tx(events_tx)
@@ -183,8 +211,26 @@ pub async fn wire_server(
         server = server.with_port(port);
     }
 
+    let mut stop = ProgramStop {
+        owners: vec![ProgramOwner {
+            owner: endpoint_owner,
+            registry: stop_registry.clone(),
+            bus: Some(stop_bus.clone()),
+        }],
+        commands: command_manager.into_iter().collect(),
+        system: system_handle,
+        sessions: true,
+    };
+    if let Some(owner) = system_owner {
+        stop.owners.push(ProgramOwner {
+            owner,
+            registry: stop_registry,
+            bus: Some(stop_bus),
+        });
+    }
+
     // Spawn system runtime as background task (#140)
-    if let Some(sr) = system_runtime {
+    let system_run = system_runtime.map(|sr| {
         tokio::spawn(async move {
             if let Err(e) = sr.start().await {
                 match e {
@@ -194,8 +240,12 @@ pub async fn wire_server(
                     e => eprintln!("System runtime error: {e}"),
                 }
             }
-        });
-    }
+        })
+    });
 
-    server
+    WiredServer {
+        server,
+        stop,
+        system_run,
+    }
 }

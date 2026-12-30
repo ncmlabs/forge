@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -13,8 +14,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{broadcast, watch};
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::StreamExt;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -30,6 +31,7 @@ use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::system::{SharedSignalSenders, TopologySnapshot};
 use crate::runtime::task_history_aggregator::SharedTaskHistoryAggregator;
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::warded::SharedWardenSnapshots;
 use crate::runtime::webhook_driver::WebhookDriver;
 use crate::runtime::webhook_rate_limiter::WebhookRateLimiter;
@@ -44,6 +46,10 @@ pub type SwappableExecutor = Arc<RwLock<TaskExecutor>>;
 #[derive(Clone)]
 pub struct AppState {
     pub executor: SwappableExecutor,
+    /// Owner of endpoint and webhook work for this server.
+    pub owner: RunOwner,
+    /// Stops `/__forge/events` streams once the server begins shutting down.
+    stop_rx: watch::Receiver<bool>,
     /// Broadcast channel for live trace events (SSE).
     pub events_tx: Option<broadcast::Sender<String>>,
     /// Shared event bus for webhook → agent event delivery.
@@ -86,10 +92,11 @@ pub struct ForgeServer {
     port: u16,
     cors_origins: Vec<String>,
     webhook_secrets: HashMap<String, String>,
+    stop_tx: watch::Sender<bool>,
 }
 
 impl ForgeServer {
-    pub fn new(executor: TaskExecutor, config: Option<&ServerConfig>) -> Self {
+    pub fn new(mut executor: TaskExecutor, config: Option<&ServerConfig>) -> Self {
         let (host, port, cors_origins) = match config {
             Some(c) => (
                 c.host_or_default().to_string(),
@@ -98,10 +105,22 @@ impl ForgeServer {
             ),
             None => ("127.0.0.1".to_string(), 3000, Vec::new()),
         };
+        let owner = executor.run_owner().cloned().unwrap_or_default();
+        if executor.run_owner().is_none() {
+            executor = executor.with_run_owner(owner.clone());
+        }
+        if let Some(mgr) = executor.command_manager() {
+            mgr.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_owner(owner.clone());
+        }
+        let (stop_tx, stop_rx) = watch::channel(false);
 
         Self {
             state: AppState {
                 executor: Arc::new(RwLock::new(executor)),
+                owner,
+                stop_rx,
                 events_tx: None,
                 event_bus: None,
                 webhook_secrets: HashMap::new(),
@@ -122,6 +141,7 @@ impl ForgeServer {
             port,
             cors_origins,
             webhook_secrets: HashMap::new(),
+            stop_tx,
         }
     }
 
@@ -335,31 +355,52 @@ impl ForgeServer {
         }
     }
 
-    /// Start the HTTP server with graceful shutdown on SIGINT.
-    pub async fn run(self) -> anyhow::Result<()> {
+    /// Start the HTTP server and return once `shutdown` completes and the
+    /// drain limit expires or all requests finish.
+    pub async fn run(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> anyhow::Result<()> {
         self.print_banner();
 
         let addr: SocketAddr = format!("{}:{}", self.host, self.port).parse()?;
         let router = self.build_router();
 
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
-
-        println!("\nServer stopped.");
+        let stop_tx = self.stop_tx.clone();
+        let (fired_tx, mut fired_rx) = watch::channel(false);
+        let server_shutdown = async move {
+            shutdown.await;
+            let _ = stop_tx.send_replace(true);
+            let _ = fired_tx.send_replace(true);
+        };
+        let server = async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(server_shutdown)
+                .await
+        };
+        tokio::pin!(server);
+        let drain = async {
+            let _ = fired_rx.wait_for(|fired| *fired).await;
+            tokio::time::sleep(SERVER_DRAIN_LIMIT).await;
+        };
+        tokio::select! {
+            result = &mut server => { result?; }
+            _ = drain => {}
+        }
         Ok(())
     }
 
     /// Start on a provided listener (for testing with random ports).
     pub async fn run_on_listener(self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
         let router = self.build_router();
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+        axum::serve(listener, router).await?;
         Ok(())
     }
 }
+
+/// How long requests already in progress may finish after a shutdown starts.
+const SERVER_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 /// Print the endpoint list in the startup banner.
 pub fn print_endpoint_list(endpoints: &HashMap<String, crate::ast::EndpointDecl>) {
@@ -528,10 +569,13 @@ async fn handle_sse_events(
         .expect("SSE events route registered without events channel")
         .subscribe();
 
-    let stream = BroadcastStream::new(rx).filter_map(|result| match result {
-        Ok(json) => Some(Ok(Event::default().data(json))),
-        Err(_) => None, // lagged — skip
-    });
+    let events = BroadcastStream::new(rx).filter_map(|result| result.ok().map(Some));
+    let stopped =
+        WatchStream::new(state.stop_rx.clone()).filter_map(|stopped| stopped.then_some(None));
+    let stream = events
+        .merge(stopped)
+        .map_while(|item| item)
+        .map(|json| Ok(Event::default().data(json)));
 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
@@ -1168,6 +1212,20 @@ async fn handle_webhook(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let owner = state.owner.clone();
+    owned_response(
+        &owner,
+        handle_webhook_inner(state, endpoint_name, headers, body),
+    )
+    .await
+}
+
+async fn handle_webhook_inner(
+    state: AppState,
+    endpoint_name: String,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let body_bytes = body.len();
 
     // Compute signature outcome up front so the tracer event (issue #336) can
@@ -1294,6 +1352,21 @@ fn api_endpoint_name(endpoint_name: &str) -> String {
 async fn handle_wake_webhook(
     State(state): State<AppState>,
     Path((agent_name, trigger_name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let owner = state.owner.clone();
+    owned_response(
+        &owner,
+        handle_wake_webhook_inner(state, agent_name, trigger_name, headers, body),
+    )
+    .await
+}
+
+async fn handle_wake_webhook_inner(
+    state: AppState,
+    agent_name: String,
+    trigger_name: String,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1696,7 +1769,32 @@ fn raw_body_to_single_param_args(
     )]))
 }
 
+/// Own endpoint/webhook work under the server owner; once the owner is
+/// sealed, the work is cancelled and the caller answers 503.
+async fn owned_response(owner: &RunOwner, work: impl Future<Output = Response>) -> Response {
+    match owner.run_owned(work).await {
+        Some(response) => response,
+        None => (StatusCode::SERVICE_UNAVAILABLE, "server is stopping").into_response(),
+    }
+}
+
 async fn dispatch_endpoint(
+    executor: TaskExecutor,
+    endpoint_name: &str,
+    args: HashMap<String, ConfidentValue>,
+    request: ConfidentValue,
+) -> Response {
+    let Some(owner) = executor.run_owner().cloned() else {
+        return dispatch_endpoint_inner(executor, endpoint_name, args, request).await;
+    };
+    owned_response(
+        &owner,
+        dispatch_endpoint_inner(executor, endpoint_name, args, request),
+    )
+    .await
+}
+
+async fn dispatch_endpoint_inner(
     executor: TaskExecutor,
     endpoint_name: &str,
     args: HashMap<String, ConfidentValue>,
@@ -1942,6 +2040,15 @@ async fn handle_approval_webhook(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let owner = state.owner.clone();
+    owned_response(&owner, handle_approval_webhook_inner(state, headers, body)).await
+}
+
+async fn handle_approval_webhook_inner(
+    state: AppState,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -2015,7 +2122,7 @@ async fn handle_approval_webhook(
                 }
             }]
         });
-        tokio::spawn(async move {
+        let _ = state.owner.try_spawn(async move {
             let _ = reqwest::Client::new()
                 .post(&url)
                 .json(&update_body)
@@ -2043,12 +2150,6 @@ async fn handle_approval_webhook(
 
 async fn fallback_handler() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
-}
-
-async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("failed to listen for SIGINT");
 }
 
 #[cfg(test)]

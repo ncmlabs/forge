@@ -113,7 +113,7 @@ async fn wire_test_server(
         .with_config(config.clone())
         .with_storage(storage.clone())
         .with_stdout_echo(false);
-    let server = wire_server(
+    let wired = wire_server(
         executor,
         &config,
         event_bus,
@@ -127,7 +127,7 @@ async fn wire_test_server(
     )
     .await;
 
-    (spawn_server(server).await, tracer, dir)
+    (spawn_server(wired.server).await, tracer, dir)
 }
 
 fn say_texts(tracer: &Tracer) -> Vec<String> {
