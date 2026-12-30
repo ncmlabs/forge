@@ -1,6 +1,7 @@
 // Generated server binary test (#789): a server built with `forge build` must
 // route a correlated event and accept a signed wake webhook, then stop cleanly.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -66,6 +67,28 @@ fn hmac_hex(secret: &str, body: &[u8]) -> String {
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
     listener.local_addr().unwrap().port()
+}
+
+struct EnvGuard {
+    key: &'static str,
+    old: Option<OsString>,
+}
+
+impl EnvGuard {
+    fn set_path(key: &'static str, value: &Path) -> Self {
+        let old = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, old }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
 }
 
 struct ServerProcess {
@@ -179,6 +202,11 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
     let manifest_path = dir.path().join("forge.project.toml");
     let manifest = ProjectManifest::load(&manifest_path).expect("load manifest");
     let bin_dir = dir.path().join("bin");
+    let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("forge-build-test");
+    std::fs::create_dir_all(&target_dir).expect("create build target directory");
+    let _target_guard = EnvGuard::set_path("CARGO_TARGET_DIR", &target_dir);
     let built = BuildPipeline::new(manifest, dir.path().to_path_buf())
         .release(false)
         .output_dir(Some(bin_dir))

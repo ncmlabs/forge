@@ -344,11 +344,23 @@ serde_json = "1"
     }
 
     fn cargo_build(&self, crate_dir: &Path, _kind: ProgramKind) -> anyhow::Result<PathBuf> {
+        let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(dir) => {
+                let dir = PathBuf::from(dir);
+                if dir.is_relative() {
+                    crate_dir.join(dir)
+                } else {
+                    dir
+                }
+            }
+            None => crate_dir.join("target"),
+        };
         let mut cmd = Command::new("cargo");
         cmd.arg("build");
         if self.release {
             cmd.arg("--release");
         }
+        cmd.arg("--target-dir").arg(&target_dir);
         cmd.current_dir(crate_dir);
 
         eprintln!("  compiling...");
@@ -364,7 +376,7 @@ serde_json = "1"
         // Find the built binary (cargo names it after [package].name)
         let profile = if self.release { "release" } else { "debug" };
         let crate_name = &self.manifest.project.name;
-        let built_binary = crate_dir.join("target").join(profile).join(crate_name);
+        let built_binary = target_dir.join(profile).join(crate_name);
 
         if !built_binary.exists() {
             anyhow::bail!(
