@@ -603,6 +603,95 @@ fn main
     assert!(executor.outputs().is_empty());
 }
 
+struct FallbackExitProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    tracker: CostTracker,
+}
+
+#[async_trait]
+impl LLMProvider for FallbackExitProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        if idx < 2 {
+            Err(ProviderError::Unavailable {
+                provider: self.name.clone(),
+                reason: "worker failed".to_string(),
+            })
+        } else {
+            // Latch the budget during the fallback, then let the fallback task
+            // reach proc.exit(7).
+            let _ = self.tracker.record_usage(0, 0, 2.0);
+            Ok(response(&self.name, "fallback answer", 0.0))
+        }
+    }
+}
+
+#[tokio::test]
+async fn pool_fallback_proc_exit_wins_over_budget_latched_meanwhile() {
+    let src = r#"use
+  llm.reason
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    result = reason "worker probe {input}"
+    give result
+
+task Backup
+  needs input: Text
+  gives Text
+  do
+    result = reason "fallback probe {input}"
+    say result
+    proc.exit(7)
+
+pool workers
+  workers: Worker * 2
+  strategy: fastest
+  fallback: Backup
+
+fn main
+  result = try workers.send("run", "probe") or "or-fallback"
+  say result
+"#;
+    let program = parse_program(src);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tracker = CostTracker::new(Some(0.001), 100);
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(FallbackExitProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            tracker: tracker.clone(),
+        }),
+    );
+    let executor = TaskExecutor::new(program, Arc::new(registry), None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the fallback's proc.exit(7) must end the run");
+    assert!(matches!(err, RuntimeError::Exit(7)), "{err:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(tracker.is_exhausted());
+    assert_eq!(executor.outputs(), vec!["fallback answer".to_string()]);
+}
+
 // ── Fastest losers with and without a budget (decision 21) ───────────────────
 
 struct FastestProvider {
@@ -813,6 +902,111 @@ async fn fastest_without_budget_aborts_the_loser() {
         "aborted worker spend must not be recorded: {:?}",
         tracker.summary()
     );
+}
+
+struct ExitRaceProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    calls: Arc<AtomicUsize>,
+    barrier: Arc<Barrier>,
+    slow_started: mpsc::UnboundedSender<()>,
+    release_slow: Arc<Notify>,
+    slow_done: mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl LLMProvider for ExitRaceProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.barrier.wait().await;
+        if idx == 0 {
+            Ok(response(&self.name, "exit", 0.1))
+        } else {
+            let _ = self.slow_started.send(());
+            self.release_slow.notified().await;
+            let _ = self.slow_done.send(());
+            Ok(response(&self.name, "slow answer", 0.2))
+        }
+    }
+}
+
+#[tokio::test]
+async fn budget_pool_proc_exit_ends_run_and_aborts_blocked_sibling() {
+    let src = r#"use
+  llm.reason
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    result = reason "race {input}"
+    if result == "exit"
+      proc.exit(7)
+    give result
+
+pool racers
+  workers: Worker * 2
+  strategy: fastest
+
+fn main
+  result = racers.send("run", "x")
+  say result
+"#;
+    let program = parse_program(src);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(ExitRaceProvider {
+            name: "mock".to_string(),
+            caps: priced_caps(),
+            calls: calls.clone(),
+            barrier: Arc::new(Barrier::new(2)),
+            slow_started: started_tx,
+            release_slow: release.clone(),
+            slow_done: done_tx,
+        }),
+    );
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let executor = TaskExecutor::new(program, Arc::new(registry), None)
+        .with_cost_tracker(tracker.clone())
+        .with_stdout_echo(false);
+    let mut run = tokio::spawn(async move {
+        let result = executor.run().await;
+        (result, executor.outputs())
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("blocked sibling must start")
+        .expect("blocked sibling started signal");
+    let (result, outputs) = tokio::time::timeout(Duration::from_secs(2), &mut run)
+        .await
+        .expect("a budget pool must end on proc.exit without waiting for a blocked sibling")
+        .expect("executor task");
+    let err = result.expect_err("proc.exit(7) must end the run");
+    assert!(matches!(err, RuntimeError::Exit(7)), "{err:?}");
+    assert!(outputs.is_empty(), "{outputs:?}");
+
+    release.notify_one();
+    let completed = tokio::time::timeout(Duration::from_millis(100), done_rx.recv()).await;
+    assert!(
+        !matches!(completed, Ok(Some(()))),
+        "the blocked sibling must be aborted"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(tracker.summary().budget_usd.is_some());
 }
 
 // ── Detached children (decision 18) ──────────────────────────────────────────

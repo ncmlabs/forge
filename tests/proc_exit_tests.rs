@@ -18,7 +18,7 @@ fn write_program(root: &Path, name: &str, source: &str) {
     fs::write(root.join(name), source).unwrap();
 }
 
-async fn run_forge(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+fn forge_command(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"));
     command.args(args).current_dir(root).kill_on_drop(true);
     for key in [
@@ -37,10 +37,40 @@ async fn run_forge(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output 
     for (key, value) in envs {
         command.env(key, value);
     }
-    tokio::time::timeout(Duration::from_secs(15), command.output())
+    command
+}
+
+async fn run_forge(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        forge_command(root, args, envs).output(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("forge {:?} timed out", args))
+    .unwrap_or_else(|e| panic!("failed to run forge: {e}"))
+}
+
+async fn run_forge_stdin(root: &Path, args: &[&str], envs: &[(&str, &str)], input: &str) -> Output {
+    use tokio::io::AsyncWriteExt;
+
+    let mut command = forge_command(root, args, envs);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn forge {args:?}: {e}"));
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin
+        .write_all(input.as_bytes())
         .await
-        .unwrap_or_else(|_| panic!("forge {:?} timed out", args))
-        .unwrap_or_else(|e| panic!("failed to run forge: {e}"))
+        .expect("write stdin");
+    drop(stdin);
+    tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("forge {args:?} timed out"))
+        .unwrap_or_else(|e| panic!("failed to wait for forge: {e}"))
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -323,6 +353,237 @@ async fn json_envelope_proc_exit_nonzero_is_error_with_output_so_far() {
     assert_eq!(doc["error"]["message"], "proc.exit(7)");
 }
 
+#[tokio::test]
+async fn trace_proc_exit_ends_with_code_and_output_so_far() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    write_program(
+        dir.path(),
+        "trace.forge",
+        "fn main\n  say \"before\"\n  proc.exit(7)\n  say \"after\"\n",
+    );
+
+    let output = run_forge(dir.path(), &["trace", "trace.forge"], &[]).await;
+
+    assert_exit(&output, 7);
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(stdout.contains("before"), "{stdout}");
+    assert!(
+        !stdout.contains("after"),
+        "say after proc.exit ran: {stdout}"
+    );
+    assert!(
+        !stderr.contains("runtime error:"),
+        "trace must not report a runtime error: {stderr}"
+    );
+    assert!(
+        stderr.contains("\"event\""),
+        "trace mode must emit trace frames to stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn test_replay_proc_exit_exits_with_code() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    write_program(
+        dir.path(),
+        "replay.forge",
+        "fn main\n  say \"hello\"\n  proc.exit(7)\n  say \"after\"\n",
+    );
+    fs::write(
+        dir.path().join("replay.forge.fixtures.json"),
+        r#"{"version":1,"calls":[]}"#,
+    )
+    .unwrap();
+
+    let output = run_forge(dir.path(), &["test", "replay.forge"], &[]).await;
+
+    assert_exit(&output, 7);
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(stdout.contains("hello"), "{stdout}");
+    assert!(
+        !stdout.contains("after"),
+        "say after proc.exit ran: {stdout}"
+    );
+    assert!(
+        !stderr.contains("runtime error:"),
+        "proc.exit must not be reported as a runtime error: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn test_expect_proc_exit_fails_naming_the_replay_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    write_program(
+        dir.path(),
+        "expect.forge",
+        "fn main\n  say \"hello\"\n  proc.exit(7)\n",
+    );
+    fs::write(
+        dir.path().join("expect.forge.fixtures.json"),
+        r#"{"version":1,"calls":[]}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("expected.txt"), "hello\n").unwrap();
+
+    let human = run_forge(
+        dir.path(),
+        &["test", "expect.forge", "--expect", "expected.txt"],
+        &[],
+    )
+    .await;
+    assert_exit(&human, 1);
+    let stderr = text(&human.stderr);
+    assert!(
+        stderr.contains("replay exited with code 7"),
+        "human message must name the replay exit code: {stderr}"
+    );
+    assert!(
+        stderr.contains("0 LLM calls"),
+        "human message must include the child stderr text: {stderr}"
+    );
+
+    let json = run_forge(
+        dir.path(),
+        &["test", "--json", "expect.forge", "--expect", "expected.txt"],
+        &[],
+    )
+    .await;
+    assert_exit(&json, 1);
+    let doc: serde_json::Value =
+        serde_json::from_str(text(&json.stdout).trim()).expect("json envelope");
+    assert_eq!(doc["status"], "error");
+    assert_eq!(doc["context"], "replay failed before comparison");
+    assert_eq!(doc["error"]["type"], "runtime");
+    let message = doc["error"]["message"].as_str().expect("error message");
+    assert!(
+        message.contains("replay exited with code 7"),
+        "envelope message must name the replay exit code: {message}"
+    );
+    assert!(
+        message.contains("0 LLM calls"),
+        "envelope message must include the child stderr text: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_expect_proc_exit_zero_matches_expected_output() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    write_program(
+        dir.path(),
+        "zero.forge",
+        "fn main\n  say \"zero\"\n  proc.exit(0)\n",
+    );
+    fs::write(
+        dir.path().join("zero.forge.fixtures.json"),
+        r#"{"version":1,"calls":[]}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("expected.txt"), "zero\n").unwrap();
+
+    let output = run_forge(
+        dir.path(),
+        &["test", "zero.forge", "--expect", "expected.txt"],
+        &[],
+    )
+    .await;
+
+    assert_exit(&output, 0);
+    assert!(
+        text(&output.stdout).contains("zero"),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+#[tokio::test]
+async fn send_proc_exit_seven_is_error_and_zero_is_success() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    write_program(
+        dir.path(),
+        "send.forge",
+        r#"agent worker
+  on seven
+    say "seven output"
+    proc.exit(7)
+  on zero
+    say "zero output"
+    proc.exit(0)
+"#,
+    );
+
+    let human_seven = run_forge(dir.path(), &["send", "send.forge", "seven"], &[]).await;
+    assert_exit(&human_seven, 7);
+    assert!(text(&human_seven.stdout).contains("seven output"));
+    assert!(
+        !text(&human_seven.stderr).contains("error:"),
+        "human send must not print error text: {}",
+        text(&human_seven.stderr)
+    );
+    let json_seven = run_forge(dir.path(), &["send", "--json", "send.forge", "seven"], &[]).await;
+    assert_exit(&json_seven, 7);
+    let doc: serde_json::Value =
+        serde_json::from_str(text(&json_seven.stdout).trim()).expect("json envelope");
+    assert_eq!(doc["status"], "error");
+    assert_eq!(doc["error"]["message"], "proc.exit(7)");
+    assert_eq!(doc["data"]["output"], serde_json::json!(["seven output"]));
+
+    let human_zero = run_forge(dir.path(), &["send", "send.forge", "zero"], &[]).await;
+    assert_exit(&human_zero, 0);
+    assert!(text(&human_zero.stdout).contains("zero output"));
+    assert!(
+        !text(&human_zero.stderr).contains("error:"),
+        "human send must not print error text: {}",
+        text(&human_zero.stderr)
+    );
+    let json_zero = run_forge(dir.path(), &["send", "--json", "send.forge", "zero"], &[]).await;
+    assert_exit(&json_zero, 0);
+    let doc: serde_json::Value =
+        serde_json::from_str(text(&json_zero.stdout).trim()).expect("json envelope");
+    assert_eq!(doc["status"], "success");
+    assert!(doc["error"].is_null());
+    assert_eq!(doc["data"]["output"], serde_json::json!(["zero output"]));
+}
+
+#[tokio::test]
+async fn agent_repl_proc_exit_from_stdin_ends_with_code() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    write_program(
+        dir.path(),
+        "agent.forge",
+        r#"agent worker
+  on go
+    say "handled"
+    proc.exit(7)
+"#,
+    );
+
+    let output = run_forge_stdin(dir.path(), &["agent", "agent.forge"], &[], "go\n").await;
+
+    assert_exit(&output, 7);
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(
+        stdout.contains("handled"),
+        "output must show the handler say: {stdout}"
+    );
+    assert!(
+        !stderr.contains("error:"),
+        "agent REPL must not print error text: {stderr}"
+    );
+    assert!(
+        !stdout.contains("bye!") && !stderr.contains("bye!"),
+        "agent REPL must exit instead of saying bye: stdout={stdout} stderr={stderr}"
+    );
+}
+
 #[cfg(unix)]
 struct TempCase {
     root: tempfile::TempDir,
@@ -446,7 +707,7 @@ async fn proc_exit_stops_open_session_and_background_command() {
 
 agent exiter
   on start
-    handle = command "sh bgrunner.sh" background true
+    handle = command "exec sh bgrunner.sh" background true
     exec "i=0; while [ ! -f pids.txt ] || [ ! -f bg.pid ]; do i=$((i+1)); [ $i -ge 500 ] && exit 1; sleep 0.01; done"
     say "exiting"
     proc.exit(7)
@@ -457,6 +718,8 @@ system demo
     e: exiter
 "#,
     );
+    // `exec` makes bgrunner.sh replace the shell FORGE started, so the pid it
+    // writes is the process FORGE kills; process-group cleanup is #643.
     let _guard = PidGuard::new(vec![case.pids.clone(), case.bg_pid.clone()]);
     let path_env = format!(
         "{}:{}",
