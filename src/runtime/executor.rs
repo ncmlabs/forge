@@ -363,6 +363,33 @@ struct SessionWorktreeGuard {
     manager: SharedSessionManager,
 }
 
+/// Stack headroom kept below a polled FORGE expression before stacker switches
+/// to a fresh segment. A debug expression frame is under 200 KiB, so 1 MiB
+/// leaves room for several frames between two growth checks.
+const STACK_RED_ZONE: usize = 1024 * 1024;
+/// Size of the stack segment allocated when the red zone is reached.
+const STACK_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Polls its inner future inside `stacker::maybe_grow`, so deep FORGE calls and
+/// nested expressions grow the stack on demand. Pinning is structural: the
+/// wrapper is boxed before polling and never moves its inner future.
+struct GrowStack<F>(F);
+
+impl<F: std::future::Future> std::future::Future for GrowStack<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: `GrowStack` is pinned in a `Box` by `eval_expr`; the inner
+        // future is not moved by this projection.
+        let this = unsafe { self.get_unchecked_mut() };
+        let future = unsafe { std::pin::Pin::new_unchecked(&mut this.0) };
+        stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT_BYTES, || future.poll(cx))
+    }
+}
+
 impl Drop for SessionWorktreeGuard {
     fn drop(&mut self) {
         // Also true if it never started or ended without an event to the listener.
@@ -3266,28 +3293,29 @@ impl TaskExecutor {
         let gated = ACTIVE_PUBLISH_GATES
             .try_with(|gates| !gates.is_empty())
             .unwrap_or(false);
-        if !gated {
-            return self.eval_expr_inner(expr, env);
-        }
-        Box::pin(async move {
-            match self.eval_expr_inner(expr, env).await {
+        let inner = self.eval_expr_inner(expr, env);
+        let future = async move {
+            let result = inner.await;
+            if !gated {
+                return result;
+            }
+            match result {
                 Err(error) if Self::is_uncatchable_runtime_error(&error) => Err(error),
                 result => {
                     check_publish_gates()?;
                     result
                 }
             }
-        })
+        };
+        Box::pin(GrowStack(future))
     }
 
     fn eval_expr_inner<'a>(
         &'a self,
         expr: &'a Spanned<Expr>,
         env: &'a mut Env,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
-    > {
-        Box::pin(async move {
+    ) -> impl std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a {
+        async move {
             match &expr.node {
                 Expr::NumberLit(n) => Ok(ConfidentValue::deterministic(Value::Number(*n))),
 
@@ -4965,7 +4993,7 @@ impl TaskExecutor {
                     Ok(ConfidentValue::derived(Value::Array(results), min_conf))
                 }
             }
-        })
+        }
     }
 
     // ── Task/Pure call helpers ─────────────────────────────────────────────────

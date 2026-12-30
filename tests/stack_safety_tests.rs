@@ -41,6 +41,27 @@ fn nesting_at_the_limit_still_parses() {
     parser::parse(&source).expect("nesting at the limit must parse");
 }
 
+#[tokio::test]
+async fn nesting_at_the_limit_runs_with_a_grown_stack() {
+    use forge::llm::registry::ProviderRegistry;
+    use forge::runtime::executor::TaskExecutor;
+
+    let depth = MAX_NESTING_DEPTH;
+    let source = format!(
+        "fn main\n  x = {}1{}\n  say x\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    let program = parser::parse(&source).expect("nesting at the limit must parse");
+    let registry = Arc::new(
+        ProviderRegistry::from_config(ForgeConfig::default_mock_config())
+            .expect("mock registry"),
+    );
+    let executor = TaskExecutor::new(program, registry, None).with_stdout_echo(false);
+    executor.run().await.expect("nested expression must run");
+    assert_eq!(executor.outputs(), vec!["1".to_string()]);
+}
+
 #[test]
 fn nested_calls_and_arrays_beyond_the_limit_are_diagnostics() {
     let depth = MAX_NESTING_DEPTH + 1;
