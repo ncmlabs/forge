@@ -1914,8 +1914,9 @@ type RecordSnapshot = Option<(PathBuf, Option<Vec<u8>>)>;
 
 /// Race `work` against the first signal (#643 slice 2). On the signal,
 /// `stop_program_work` ends the work within `STOP_LIMIT` (dropped for
-/// `fn main`, awaited for a system). A signal that arrived during setup is
-/// seen before the work is polled; after that the work is polled first.
+/// `fn main`, awaited for a system). The signal is polled first every time:
+/// after compute yields (cooperative budget), the signal future must be
+/// polled with budget left, or `watch::wait_for` yields and never sees it.
 async fn guarded<T: Send>(
     work: impl std::future::Future<Output = T> + Send,
     stop: &forge::runtime::executor::ProgramStop,
@@ -1942,7 +1943,6 @@ async fn guarded<T: Send>(
     }));
     let outcome = tokio::select! {
         biased;
-        _ = run.as_mut().unwrap() => Ok(()),
         kind = &mut signal => {
             let _ = forge::runtime::executor::stop_program_work(
                 stop,
@@ -1952,6 +1952,7 @@ async fn guarded<T: Send>(
             .await;
             Err(kind)
         }
+        _ = run.as_mut().unwrap() => Ok(()),
     };
     drop(run);
     outcome.map(|()| result.take().expect("guarded work completed"))
@@ -2489,7 +2490,7 @@ async fn check_expected_output(
     let mut signal: std::pin::Pin<
         Box<dyn std::future::Future<Output = forge::cli_signal::SignalKind> + Send>,
     > = Box::pin(forge::cli_signal::wait_first());
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(86400));
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(1));
     tokio::pin!(deadline);
     let mut first: Option<forge::cli_signal::SignalKind> = None;
     let mut second: Option<forge::cli_signal::SignalKind> = None;
@@ -2508,7 +2509,7 @@ async fn check_expected_output(
                     signal = Box::pin(std::future::pending());
                 }
             }
-            _ = &mut deadline => {
+            _ = &mut deadline, if second.is_some() => {
                 #[cfg(unix)]
                 forward_signal(pid, None);
                 #[cfg(windows)]

@@ -14,6 +14,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use forge::cli_signal::STOP_LIMIT;
+
 const LIMIT: Duration = Duration::from_secs(20);
 
 fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
@@ -109,6 +111,21 @@ fn collect(child: &mut Child) -> (ExitStatus, String, String) {
         .read_to_string(&mut stderr)
         .unwrap();
     (child.wait().expect("wait"), stdout, stderr)
+}
+
+/// Wait for the child to exit, but kill and fail it after `limit`, so a
+/// missed signal does not hang the suite.
+fn collect_within(child: &mut Child, limit: Duration) -> (ExitStatus, String, String) {
+    let start = Instant::now();
+    while child.try_wait().expect("try_wait").is_none() {
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let (status, stdout, stderr) = collect(child);
+            panic!("child did not exit within {limit:?} ({status:?}): {stdout} {stderr}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    collect(child)
 }
 
 /// A program that says, starts a background command writing its pid, then
@@ -662,4 +679,86 @@ fn test_expect_with_two_signals() {
     assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
     assert!(doc["cost"].is_null(), "{doc}");
     process_gone(bg_pid);
+}
+
+/// A compute-only program: writes its marker, then runs a long `for` loop.
+fn long_for_program(marker: &Path) -> String {
+    let items = vec!["1"; 1000].join(", ");
+    format!(
+        "#! boundary: server\npure rounds\n  needs items: Number[]\n  gives Number\n  do\n    n = 0\n    for a in items\n      for b in items\n        n = n + 1\n    give n\n\nfn main\n  say \"before\"\n  r = file.write(\"{}\", \"started\")\n  items = [{items}]\n  say rounds(items)\n",
+        marker.display()
+    )
+}
+
+/// A compute-only program: writes its marker, then recurses without a loop.
+/// Depth 9 stays well below the debug stack overflow (depth 11 locally);
+/// eight calls keep the computation long enough to signal while it runs.
+fn long_recursion_program(marker: &Path) -> String {
+    let calls = "  a = tree(9)\n".repeat(8);
+    format!(
+        "#! boundary: server\npure tree\n  needs n: Number\n  gives Number\n  do\n    if n <= 0\n      give 0\n    give tree(n - 1) + tree(n - 1) + tree(n - 1)\n\nfn main\n  say \"before\"\n  r = file.write(\"{}\", \"started\")\n{calls}  say a\n",
+        marker.display()
+    )
+}
+
+/// Wait for the marker, send one SIGINT, and require exit 130 within
+/// `STOP_LIMIT` with an interrupted report in either output mode.
+fn compute_sigint_case(dir: &Path, source: &str, marker: &Path, json: bool) {
+    std::fs::write(dir.join("main.forge"), source).unwrap();
+    let mut args = vec!["run"];
+    if json {
+        args.push("--json");
+    }
+    args.push("main.forge");
+    let mut child = spawn_forge(&args, dir, false);
+    wait_for("program marker", || marker.exists());
+    let started = Instant::now();
+    signal(child.id(), libc::SIGINT);
+    let (status, stdout, stderr) = collect_within(&mut child, LIMIT);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < STOP_LIMIT,
+        "SIGINT stop took {elapsed:?}, over STOP_LIMIT {STOP_LIMIT:?}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "json {json}: stdout: {stdout} stderr: {stderr}"
+    );
+    if json {
+        let doc: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {stdout}"));
+        assert_eq!(doc["status"], "error", "{doc}");
+        assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
+        assert!(
+            doc["data"]["output"]
+                .as_array()
+                .map(|lines| lines.iter().any(|l| l == "before"))
+                .unwrap_or(false),
+            "output so far missing: {doc}"
+        );
+    } else {
+        assert!(stderr.contains("interrupted by SIGINT"), "stderr: {stderr}");
+        assert!(stdout.contains("before"), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn sigint_stops_a_long_for_loop() {
+    for json in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let source = long_for_program(&marker);
+        compute_sigint_case(dir.path(), &source, &marker, json);
+    }
+}
+
+#[test]
+fn sigint_stops_long_recursion_without_a_loop() {
+    for json in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let source = long_recursion_program(&marker);
+        compute_sigint_case(dir.path(), &source, &marker, json);
+    }
 }
