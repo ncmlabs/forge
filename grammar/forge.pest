@@ -721,7 +721,7 @@ unary_expr = { unary_op? ~ fan_out_expr }
 unary_op   = { "not" ~ _s | "-" }
 
 fan_out_expr = {
-    "(" ~ _s_opt ~ postfix_expr ~ (_s_opt ~ "|" ~ _s_opt ~ postfix_expr)+ ~ _s_opt ~ ")"
+    "(" ~ _s_opt ~ expr ~ (_s_opt ~ "|" ~ _s_opt ~ postfix_expr)* ~ _s_opt ~ ")"
   | postfix_expr
 }
 

@@ -1240,12 +1240,21 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     let span = to_span(&pair);
     let children: Vec<Pair> = pair.into_inner().collect();
     if children.len() == 1 {
-        return build_postfix_expr(children.into_iter().next().unwrap());
+        let child = children.into_iter().next().unwrap();
+        return if child.as_rule() == Rule::expr {
+            // Parenthesized expression; keep the paren node and its span.
+            let inner = build_expr(child)?;
+            Ok(Spanned::new(Expr::Paren(Box::new(inner)), span))
+        } else {
+            build_postfix_expr(child)
+        };
     }
-    let mut exprs = Vec::new();
-    for child in children {
-        if child.as_rule() == Rule::postfix_expr {
-            exprs.push(build_postfix_expr(child)?);
+    let mut exprs = Vec::with_capacity(children.len());
+    for (i, child) in children.into_iter().enumerate() {
+        match child.as_rule() {
+            Rule::expr if i == 0 => exprs.push(build_expr(child)?),
+            Rule::postfix_expr => exprs.push(build_postfix_expr(child)?),
+            _ => {}
         }
     }
     Ok(Spanned::new(Expr::FanOut(exprs), span))
@@ -2987,6 +2996,7 @@ pub fn parse_at(source: &str, base: usize) -> Result<Program, ParseError> {
 }
 
 fn parse_source(source: &str) -> Result<Program, ParseError> {
+    check_nesting_depth(source)?;
     let pairs = ForgeParser::parse(Rule::program, source).map_err(|e| {
         let (start, end) = match e.location {
             pest::error::InputLocation::Pos(p) => (p, (p + 1).min(source.len())),
@@ -3029,4 +3039,94 @@ fn parse_source(source: &str) -> Result<Program, ParseError> {
     })?;
 
     build_program(pairs).map_err(|e| ParseError::Internal(e.to_string()))
+}
+
+/// Maximum nesting of parentheses, calls, arrays and maps in one expression.
+/// Keeps the recursive descent parser and every AST walk inside a fixed stack
+/// budget and turns deeper input into a parse diagnostic with a location.
+pub const MAX_NESTING_DEPTH: usize = 64;
+
+enum ScanFrame {
+    String,
+    Interp,
+    Bracket(u8),
+}
+
+/// Reject bracket nesting beyond [`MAX_NESTING_DEPTH`] before the grammar
+/// parser recurses into it. Template strings are scanned so bracketed code
+/// inside `{...}` interpolation counts, while literal text and comments do not.
+fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
+    let bytes = source.as_bytes();
+    let mut stack: Vec<ScanFrame> = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    let mut in_comment = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if matches!(stack.last(), Some(ScanFrame::String)) {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                stack.pop();
+            } else if b == b'{' {
+                stack.push(ScanFrame::Interp);
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(nesting_depth_error(i));
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'#' => in_comment = true,
+            b'"' => stack.push(ScanFrame::String),
+            b'(' | b'[' | b'{' => {
+                stack.push(ScanFrame::Bracket(b));
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(nesting_depth_error(i));
+                }
+            }
+            b')' | b']' | b'}' => {
+                let matches = match (stack.last(), b) {
+                    (Some(ScanFrame::Bracket(b'(')), b')')
+                    | (Some(ScanFrame::Bracket(b'[')), b']')
+                    | (Some(ScanFrame::Bracket(b'{')), b'}') => true,
+                    (Some(ScanFrame::Interp), b'}') => true,
+                    _ => false,
+                };
+                if matches {
+                    stack.pop();
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn nesting_depth_error(offset: usize) -> ParseError {
+    ParseError::Syntax {
+        message: format!(
+            "expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
+        ),
+        span_start: offset,
+        span_end: offset + 1,
+    }
 }
