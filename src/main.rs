@@ -2049,6 +2049,81 @@ fn skill_signatures(
     }
 }
 
+/// Config and project manifest beside `file`, as `forge serve` resolves them:
+/// a `forge.config.toml` next to the file pins the config, and a
+/// `forge.project.toml` next to the file declares project skills. Loaded
+/// before any storage, provider or agent starts.
+fn load_agent_scope(
+    file: &Path,
+) -> anyhow::Result<(
+    forge::config::ForgeConfig,
+    Option<forge::manifest::ProjectManifest>,
+    Option<PathBuf>,
+)> {
+    if std::env::var_os("FORGE_CONFIG").is_none() {
+        if let Some(parent) = file.parent() {
+            let local_config = parent.join("forge.config.toml");
+            if local_config.exists() {
+                std::env::set_var("FORGE_CONFIG", &local_config);
+            }
+        }
+    }
+    let (manifest, base_dir) = match file.parent() {
+        Some(parent) => {
+            let candidate = parent.join("forge.project.toml");
+            if candidate.exists() {
+                let base = parent.to_path_buf();
+                (
+                    Some(forge::manifest::ProjectManifest::load(&candidate)?),
+                    Some(base),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+    let config =
+        forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok((config, manifest, base_dir))
+}
+
+/// End a `send` or `agent` blocked by static diagnostics: diagnostics on
+/// stderr, the blocked line and exit 1 — or, in JSON mode, the same envelope
+/// a blocked `run` reports.
+fn blocked_single_file(
+    command: &str,
+    file: &Path,
+    source: &str,
+    diagnostics: &[forge::diagnostic::Diagnostic],
+    out: &forge::cli_output::OutputMode,
+) -> ! {
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
+        .count();
+    let warnings: Vec<String> = diagnostics
+        .iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect();
+    if !out.json {
+        forge::diagnostic::render_diagnostics(source, diagnostics);
+        report_blocked_run(command, errors);
+    }
+    let data = serde_json::json!({
+        "file": file.display().to_string(),
+        "blocked": true,
+        "output": [],
+        "result": serde_json::Value::Null,
+        "diagnostics": diagnostics
+            .iter()
+            .map(|d| forge::cli_output::diagnostic_json(d, Some(source)))
+            .collect::<Vec<_>>(),
+    });
+    let hint = format!("forge check --json {}", file.display());
+    out.done(&blocked_run_envelope(command, &hint, diagnostics, data).with_warnings(warnings));
+}
+
 /// Cross-file boundary diagnostics for parsed sources.
 fn boundary_diagnostics(
     source_files: &[forge::compose::SourceFile],
@@ -3189,8 +3264,31 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         _ => None,
     });
 
-    let config =
-        forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Check before storage, providers or anything starts, with the skills
+    // beside the file known to the check as with `forge run`.
+    let (config, manifest, base_dir) = load_agent_scope(file)?;
+    let diagnostics = check_single_program(
+        &program,
+        &file.display().to_string(),
+        &skill_signatures(&config, manifest.as_ref(), base_dir.as_deref()),
+    );
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
+        .count();
+    if errors > 0 {
+        blocked_single_file(
+            "agent",
+            file,
+            &source,
+            &diagnostics,
+            &forge::cli_output::OutputMode::human(),
+        );
+    }
+    if !diagnostics.is_empty() {
+        forge::diagnostic::render_diagnostics(&source, &diagnostics);
+    }
+
     let inbox_capacity = config.inbox_capacity();
     let storage = if agent_decl.memory_persistent {
         Some(open_forge_storage(&config)?)
@@ -3198,13 +3296,23 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         None
     };
     let cost_tracker = config.cost_tracker();
+    let config_clone = config.clone();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
+    let providers = Arc::new(registry);
+    let (skill_exec, _skill_sigs) = build_skill_executor(
+        &config_clone,
+        &providers,
+        None,
+        Some(&cost_tracker),
+        manifest.as_ref(),
+        base_dir.as_deref(),
+    );
 
-    let agent = AgentProcess::new(
+    let mut agent = AgentProcess::new(
         agent_decl.clone(),
         states_decl.as_ref(),
-        Arc::new(registry),
+        providers,
         None,
         program,
         storage,
@@ -3213,6 +3321,9 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     )
     .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
+    if let Some(se) = skill_exec {
+        agent = agent.with_skill_executor(se);
+    }
 
     // Print banner
     let handler_names: Vec<&str> = agent_decl
@@ -3523,25 +3634,56 @@ async fn send_to_agent(
         _ => None,
     });
 
-    let config =
-        forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Check before storage, providers or anything starts, with the skills
+    // beside the file known to the check as with `forge run`.
+    let (config, manifest, base_dir) = load_agent_scope(file)?;
+    let diagnostics = check_single_program(
+        &program,
+        &file.display().to_string(),
+        &skill_signatures(&config, manifest.as_ref(), base_dir.as_deref()),
+    );
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
+        .count();
+    if errors > 0 {
+        blocked_single_file("send", file, &source, &diagnostics, out);
+    }
+    if !diagnostics.is_empty() && !out.json {
+        forge::diagnostic::render_diagnostics(&source, &diagnostics);
+    }
+    let warnings: Vec<String> = diagnostics
+        .iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect();
+
     let inbox_capacity = config.inbox_capacity();
     // Always open storage in CLI mode — even non-persistent agents need
     // memory to survive across forge-send invocations
     let storage = Some(open_forge_storage(&config)?);
     let cost_tracker = config.cost_tracker();
+    let config_clone = config.clone();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
+    let providers = Arc::new(registry);
+    let (skill_exec, _skill_sigs) = build_skill_executor(
+        &config_clone,
+        &providers,
+        None,
+        Some(&cost_tracker),
+        manifest.as_ref(),
+        base_dir.as_deref(),
+    );
 
     // Create instance registry for find/spawn support
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry = Arc::new(
         tokio::sync::RwLock::new(forge::runtime::instance_registry::InstanceRegistry::new()),
     );
 
-    let agent = AgentProcess::new(
+    let mut agent = AgentProcess::new(
         agent_decl.clone(),
         states_decl.as_ref(),
-        Arc::new(registry),
+        providers,
         None,
         program,
         storage,
@@ -3553,6 +3695,9 @@ async fn send_to_agent(
     // go into the envelope's `data.output` instead (#475).
     .with_stdout_echo(!out.json)
     .with_cost_tracker_opt(Some(cost_tracker.clone()));
+    if let Some(se) = skill_exec {
+        agent = agent.with_skill_executor(se);
+    }
 
     // Build params from positional args matching handler param names
     let handler = agent_decl
@@ -3611,6 +3756,7 @@ async fn send_to_agent(
                 format!("dispatched {event} to {}", agent_decl.name.node),
             )
             .with_cost(cost_tracker.summary().total_cost_usd as f64);
+            let env = env.with_warnings(warnings);
             forge::runtime::executor::stop_sessions_for_exit().await;
             out.done(&env);
         }
