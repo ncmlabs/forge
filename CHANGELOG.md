@@ -447,6 +447,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The instance registry no longer keeps every ended instance: whenever an
+  instance is registered, ended entries beyond the 1000 most recently
+  registered ones are dropped, so the registry of a long-running server whose
+  handlers spawn children stays small. Running and stopping instances do not
+  count and are never dropped, an alias taken over by a newer instance stays
+  with it, and `find` and `retire` of an ended child behave as before while its
+  entry is kept (#786).
 - A `session` expression without `gives AgentResult` now returns the result's
   `plan` text, falling back to `patch_summary` and then to empty text for an
   `AgentResult` record, instead of the newline-joined text of every result
