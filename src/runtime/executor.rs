@@ -6158,8 +6158,8 @@ fn main
         );
         assert!(
             tracer.captured_log().iter().all(|(name, value)| {
-                !(name == "event_emit" && value["event_name"] == "Item")
-                    && !(name == "event_delivery_failed" && value["event_name"] == "Item")
+                (name != "event_emit" && name != "event_delivery_failed")
+                    || value["event_name"] != "Item"
             }),
             "a closed gate traced a publish"
         );
