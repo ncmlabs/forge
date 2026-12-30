@@ -3950,12 +3950,21 @@ The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block
   generated program starts at depth 0; flow stages and pool task workers
   inherit their caller's depth. Exceeding the limit returns the runtime error
   `call depth limit of 500 exceeded: function '<name>' at line <line>, column
-  <column>` (byte span when the source is unavailable), which `try ... or`
-  catches and wardens supervise like other runtime errors. The process and
-  other requests continue. Deep evaluation grows the stack on demand, so the
-  limit is reached safely in debug builds without raising `RUST_MIN_STACK`.
+  <column>` — in a multi-file program the file is named first and the
+  line/column are within that file; with no source attached only the function
+  is named. No byte range is reported. `try ... or` catches it and wardens
+  supervise it like other runtime errors. The process and other requests
+  continue. Deep evaluation grows the stack on demand, so the limit is
+  reached safely in debug builds without raising `RUST_MIN_STACK`.
+- **Postfix chains:** one expression may carry at most **256** postfix
+  operators (`.field`, `.method()`, `[index]`). Longer chains are a parser
+  `E001` diagnostic at the offending operator, never a stack overflow.
 - **Deep request bodies:** a JSON request that exceeds the JSON parser's depth
-  limit receives HTTP `400` and leaves the server running.
+  limit receives HTTP `400` and leaves the server running. A `POST` with
+  `Content-Type: application/json` and a non-empty body that is not valid JSON
+  also receives `400`; an empty (or whitespace-only) body carries no
+  parameters, as before. A webhook (`/webhook/:name`) always requires a JSON
+  payload, so an empty body is `400` there.
 
 Warnings reuse the same range with a `W` prefix (for example `W070` is the "requires clause uses an LLM operation" warning).
 

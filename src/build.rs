@@ -575,7 +575,7 @@ async fn main() -> anyhow::Result<()> {{
     }}
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_source(SOURCES.iter().map(|(_, source)| *source).collect::<Vec<_>>().join("\n"))
+    ).with_sources(SOURCES)
     .with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker).with_run_owner(run_owner);
     if let Some(storage) = storage {{
         executor = executor.with_storage(Arc::new(storage));
@@ -996,7 +996,7 @@ async fn main() -> anyhow::Result<()> {{
         Some(instance_registry),
         None,
     )
-    .with_source(SOURCES.iter().map(|(_, source)| *source).collect::<Vec<_>>().join("\n"))
+    .with_sources(SOURCES)
     .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
 
@@ -1213,7 +1213,7 @@ async fn main() -> anyhow::Result<()> {{
         .await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), tracer.clone(),
-    ).with_source(SOURCES.iter().map(|(_, source)| *source).collect::<Vec<_>>().join("\n"))
+    ).with_sources(SOURCES)
     .with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
     .with_cost_tracker(cost_tracker);
 

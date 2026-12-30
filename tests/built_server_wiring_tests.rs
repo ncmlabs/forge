@@ -309,7 +309,7 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
     assert!(
         boom_body.contains("call depth limit")
             && boom_body.contains("'f'")
-            && boom_body.contains("at line ")
+            && boom_body.contains("at server.forge: line ")
             && boom_body.contains(", column "),
         "generated server depth error: {boom_body}"
     );

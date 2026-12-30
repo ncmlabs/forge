@@ -472,7 +472,11 @@ async fn handle_post_endpoint(
 
     let endpoint = executor.endpoints().get(&endpoint_name).cloned();
     let (params, args): (HashMap<String, String>, HashMap<String, ConfidentValue>) =
-        if content_type.contains("application/json") {
+        if content_type.contains("application/json") && raw_body.trim().is_empty() {
+            // No body (or only whitespace) carries no parameters, as before
+            // the invalid-JSON check: a bare POST still reaches the endpoint.
+            (HashMap::new(), HashMap::new())
+        } else if content_type.contains("application/json") {
             // JSON body
             match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                 Ok(json) => match json.as_object() {

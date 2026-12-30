@@ -48,7 +48,7 @@ pub enum RuntimeError {
     #[error("not callable: {name}")]
     NotCallable { name: String },
 
-    #[error("call depth limit of {limit} exceeded: function '{function}' at {location}")]
+    #[error("call depth limit of {limit} exceeded: function '{function}'{location}")]
     CallDepthExceeded {
         function: String,
         limit: usize,
@@ -629,9 +629,13 @@ pub struct TaskExecutor {
     /// snapshot the current depth for child work (flow stages); a fresh run,
     /// request or agent handler starts from zero.
     call_depth: Arc<AtomicUsize>,
-    /// Source text of a single-file program, used to report call-site
-    /// line/column on runtime errors when available.
+    /// Source text used to report call-site line/column on runtime errors:
+    /// one file, or several joined with `"\n"` (see [`TaskExecutor::with_sources`]).
     source: Option<Arc<str>>,
+    /// Span→file mapping for a multi-file program: `(name, base, len)` per
+    /// file, bases cumulative with a one-byte `"\n"` separator — the same
+    /// layout `compose::check_composed` reparses at. Empty for one file.
+    source_map: Vec<(Arc<str>, usize, usize)>,
 }
 
 impl Clone for TaskExecutor {
@@ -675,6 +679,7 @@ impl Clone for TaskExecutor {
             type_registry: self.type_registry.clone(),
             call_depth: Arc::new(AtomicUsize::new(self.call_depth.load(Ordering::Relaxed))),
             source: self.source.clone(),
+            source_map: self.source_map.clone(),
         }
     }
 }
@@ -722,6 +727,23 @@ impl Drop for SearchAccounting<'_> {
             let _ = self.record(0.0);
         }
     }
+}
+
+/// `line <l>, column <c>` of byte offset `offset` within `text`.
+fn line_column(text: &str, offset: usize) -> String {
+    let mut end = offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &text[..end];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .map(|s| s.chars().count())
+        .unwrap_or(0)
+        + 1;
+    format!("line {line}, column {column}")
 }
 
 impl TaskExecutor {
@@ -797,6 +819,7 @@ impl TaskExecutor {
             type_registry,
             call_depth: Arc::new(AtomicUsize::new(0)),
             source: None,
+            source_map: Vec::new(),
         }
     }
 
@@ -977,6 +1000,28 @@ impl TaskExecutor {
     /// Attach the source text used to turn a runtime span into line/column.
     pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {
         self.source = Some(source.into());
+        self.source_map = Vec::new();
+        self
+    }
+
+    /// Attach several source files, parsed at cumulative bases (a one-byte
+    /// `"\n"` separator between files). The executor keeps the joined text
+    /// plus a span→file map, so a call-site location names its file and the
+    /// line/column *within that file* instead of a byte range.
+    pub fn with_sources(mut self, sources: &[(&str, &str)]) -> Self {
+        let mut map = Vec::with_capacity(sources.len());
+        let mut joined = String::new();
+        let mut base = 0usize;
+        for (name, text) in sources {
+            map.push((Arc::from(*name), base, text.len()));
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str(text);
+            base += text.len() + 1;
+        }
+        self.source = (!joined.is_empty()).then(|| Arc::from(joined));
+        self.source_map = map;
         self
     }
 
@@ -995,23 +1040,26 @@ impl TaskExecutor {
         self.call_depth.store(0, Ordering::Relaxed);
     }
 
+    /// `" at <name>: line <l>, column <c>"` for a multi-file program,
+    /// `" at line <l>, column <c>"` for a single source, or empty when no
+    /// source was attached — the function is named either way, and a bare
+    /// byte range never is.
     fn call_location(&self, span: Span) -> String {
-        if let Some(source) = &self.source {
-            let mut end = span.start.min(source.len());
-            while end > 0 && !source.is_char_boundary(end) {
-                end -= 1;
-            }
-            let prefix = &source[..end];
-            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-            let column = prefix
-                .rsplit('\n')
-                .next()
-                .map(|s| s.chars().count())
-                .unwrap_or(0)
-                + 1;
-            return format!("line {line}, column {column}");
+        let Some(source) = &self.source else {
+            return String::new();
+        };
+        if let Some((name, base, len)) = self
+            .source_map
+            .iter()
+            .rev()
+            .find(|(_, base, len)| span.start >= *base && span.start <= base + *len)
+        {
+            return format!(
+                " at {name}: {}",
+                line_column(&source[*base..base + *len], span.start - *base)
+            );
         }
-        format!("byte {}..{}", span.start, span.end)
+        format!(" at {}", line_column(source, span.start))
     }
 
     fn enter_call(
@@ -3601,8 +3649,8 @@ impl TaskExecutor {
                                 // `{!expr}` is removed (#485); the checker rejects
                                 // it, so the executor should never see one.
                                 return Err(RuntimeError::Unsupported(
-                                        "`{!expr}` raw interpolation was removed in v0.3; use `{expr}` (see CHANGELOG, #485)".to_string(),
-                                    ));
+                                    "`{!expr}` raw interpolation was removed in v0.3; use `{expr}` (see CHANGELOG, #485)".to_string(),
+                                ));
                             }
                         }
                     }
@@ -3631,31 +3679,14 @@ impl TaskExecutor {
 
                 Expr::Paren(inner) => self.eval_expr(inner, env).await,
 
-                Expr::BinOp(left, op, right) => {
-                    // Common single-operator case: no chain buffer needed.
-                    if !matches!(left.node, Expr::BinOp(..)) {
-                        let lval = self.eval_expr(left, env).await?;
-                        let rval = self.eval_expr(right, env).await?;
-                        let min_conf = lval.confidence.min(rval.confidence);
-                        let result = eval_binop(&lval.value, &op.node, &rval.value)?;
-                        return Ok(if min_conf >= 1.0 {
-                            ConfidentValue::deterministic(result)
-                        } else {
-                            ConfidentValue::derived(result, min_conf)
-                        });
-                    }
+                Expr::BinOp(..) => {
                     // Left-nested chain: evaluate the leftmost operand, then
                     // each right operand from innermost to outermost, applying
                     // its operator. Same order, confidence and errors as the
                     // recursive left fold, with no stack per term.
-                    let mut ops: Vec<(&Spanned<BinOp>, &Spanned<Expr>)> = Vec::new();
-                    let mut cur: &Spanned<Expr> = expr;
-                    while let Expr::BinOp(left, op, right) = &cur.node {
-                        ops.push((op, right));
-                        cur = left;
-                    }
-                    let mut acc = self.eval_expr(cur, env).await?;
-                    for (op, right) in ops.into_iter().rev() {
+                    let (first, steps) = crate::ast::binop_chain(expr);
+                    let mut acc = self.eval_expr(first, env).await?;
+                    for (_, op, right) in steps {
                         let rval = self.eval_expr(right, env).await?;
                         let min_conf = acc.confidence.min(rval.confidence);
                         let result = eval_binop(&acc.value, &op.node, &rval.value)?;
@@ -4076,10 +4107,10 @@ impl TaskExecutor {
                                         .map(|v| format!("{}", v.value))
                                         .unwrap_or_default();
                                     let provider = self.embedding_provider.as_ref().ok_or_else(|| {
-                                            RuntimeError::Unsupported(
-                                                "data.embed requires [embeddings] configuration in forge.config.toml".to_string(),
-                                            )
-                                        })?;
+                                        RuntimeError::Unsupported(
+                                            "data.embed requires [embeddings] configuration in forge.config.toml".to_string(),
+                                        )
+                                    })?;
                                     let vi = self.vector_index.as_ref().ok_or_else(|| {
                                         RuntimeError::Unsupported(
                                             "data.embed requires [embeddings] configuration"
@@ -4172,10 +4203,10 @@ impl TaskExecutor {
                                         .unwrap_or(5);
 
                                     let provider = self.embedding_provider.as_ref().ok_or_else(|| {
-                                            RuntimeError::Unsupported(
-                                                "data.search requires [embeddings] configuration in forge.config.toml".to_string(),
-                                            )
-                                        })?;
+                                        RuntimeError::Unsupported(
+                                            "data.search requires [embeddings] configuration in forge.config.toml".to_string(),
+                                        )
+                                    })?;
                                     let vi = self.vector_index.as_ref().ok_or_else(|| {
                                         RuntimeError::Unsupported(
                                             "data.search requires [embeddings] configuration"
@@ -4328,8 +4359,8 @@ impl TaskExecutor {
                                     };
                                 } else {
                                     return Err(RuntimeError::Unsupported(
-                                            "skill calls require a skill executor — configure [skills] in forge.config.toml".to_string(),
-                                        ));
+                                        "skill calls require a skill executor — configure [skills] in forge.config.toml".to_string(),
+                                    ));
                                 }
                             }
                         }
@@ -5078,10 +5109,10 @@ impl TaskExecutor {
                     let labels: Vec<String> =
                         classify.labels.iter().map(|l| l.node.clone()).collect();
                     let prompt = format!(
-                        "Classify the following into exactly one of these categories: {}\n\nInput: {}\n\nRespond with just the category name.",
-                        labels.join(", "),
-                        input.value,
-                    );
+                    "Classify the following into exactly one of these categories: {}\n\nInput: {}\n\nRespond with just the category name.",
+                    labels.join(", "),
+                    input.value,
+                );
                     let phase = classify.phase.as_ref().map(|s| s.node.clone());
                     let request_id = Tracer::new_request_id();
 

@@ -1305,11 +1305,36 @@ fn join_two_states(a: &State, b: &State) -> State {
 }
 
 fn join_states(states: Vec<State>) -> State {
-    let mut iter = states.into_iter();
-    let Some(first) = iter.next() else {
-        return State::default();
-    };
-    iter.fold(first, |acc, next| join_two_states(&acc, &next))
+    // Single pass over every entry: folding `join_two_states` re-walked the
+    // accumulated bindings for each arm, which is quadratic when arms bind
+    // distinct names (a 10 000-arm match took ~100 s in a debug build).
+    let count = states.len();
+    let mut bindings: HashMap<String, AbstractValue> = HashMap::new();
+    let mut present: HashMap<&str, usize> = HashMap::new();
+    for state in &states {
+        for (name, value) in &state.bindings {
+            *present.entry(name.as_str()).or_insert(0) += 1;
+            match bindings.get_mut(name) {
+                Some(acc) => {
+                    acc.pending.extend(value.pending.iter().copied());
+                    acc.direct = match (acc.direct, value.direct) {
+                        (Some(a), Some(b)) if a == b => Some(a),
+                        _ => None,
+                    };
+                }
+                None => {
+                    bindings.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+    // A name absent from any state has no certain `direct` value.
+    for (name, value) in &mut bindings {
+        if present[name.as_str()] != count {
+            value.direct = None;
+        }
+    }
+    State { bindings }
 }
 
 /// Remove a gated token from every pending set. `direct` is independent

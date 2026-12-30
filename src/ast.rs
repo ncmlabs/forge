@@ -656,7 +656,6 @@ pub enum TypeName {
 
 // ── Expressions ───────────────────────────────────────────────
 
-#[derive(Debug)]
 pub enum Expr {
     /// Number literal: `42`, `0.95`
     NumberLit(f64),
@@ -716,6 +715,79 @@ pub enum Expr {
     UnaryOp(Spanned<UnaryOp>, Box<Spanned<Expr>>),
 }
 
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A `BinOp` chain is left-nested: derived Debug recursed once per
+        // term and, pretty-printed, grew quadratically in indent, so
+        // `forge parse` on a 10 000-term chain never finished. Print the
+        // chain flat instead: first operand, then (operator, right) steps
+        // innermost first. Every other variant keeps the derived shape.
+        if let Expr::BinOp(..) = self {
+            let mut steps: Vec<(&Spanned<BinOp>, &Spanned<Expr>)> = Vec::new();
+            let mut cur = self;
+            while let Expr::BinOp(left, op, right) = cur {
+                steps.push((op, right.as_ref()));
+                cur = &left.node;
+            }
+            steps.reverse();
+            // Inline, not pretty-printed: a `steps` list would still print
+            // one indented block per term. One line keeps the output linear.
+            return write!(f, "BinOpChain(first: {cur:?}, steps: {steps:?})");
+        }
+        match self {
+            Expr::NumberLit(n) => f.debug_tuple("NumberLit").field(n).finish(),
+            Expr::BoolLit(b) => f.debug_tuple("BoolLit").field(b).finish(),
+            Expr::Ident(name) => f.debug_tuple("Ident").field(name).finish(),
+            Expr::Template(parts) => f.debug_tuple("Template").field(parts).finish(),
+            Expr::Call(call) => f.debug_tuple("Call").field(call).finish(),
+            Expr::Constructor(ctor) => f.debug_tuple("Constructor").field(ctor).finish(),
+            Expr::Reason(reason) => f.debug_tuple("Reason").field(reason).finish(),
+            Expr::Classify(classify) => f.debug_tuple("Classify").field(classify).finish(),
+            Expr::Search(inner) => f.debug_tuple("Search").field(inner).finish(),
+            Expr::Recall(inner) => f.debug_tuple("Recall").field(inner).finish(),
+            Expr::Exec(inner) => f.debug_tuple("Exec").field(inner).finish(),
+            Expr::Command(command) => f.debug_tuple("Command").field(command).finish(),
+            Expr::CommandMethod(method, args) => f
+                .debug_tuple("CommandMethod")
+                .field(method)
+                .field(args)
+                .finish(),
+            Expr::SessionMethod(method, args) => f
+                .debug_tuple("SessionMethod")
+                .field(method)
+                .field(args)
+                .finish(),
+            Expr::Session(session) => f.debug_tuple("Session").field(session).finish(),
+            Expr::Find(find) => f.debug_tuple("Find").field(find).finish(),
+            Expr::TryOr(a, b) => f.debug_tuple("TryOr").field(a).field(b).finish(),
+            Expr::Compose(parts) => f.debug_tuple("Compose").field(parts).finish(),
+            Expr::FanOut(parts) => f.debug_tuple("FanOut").field(parts).finish(),
+            Expr::FieldAccess(inner, field) => f
+                .debug_tuple("FieldAccess")
+                .field(inner)
+                .field(field)
+                .finish(),
+            Expr::GlobAccess(inner) => f.debug_tuple("GlobAccess").field(inner).finish(),
+            Expr::TypeAccess(type_name, field) => f
+                .debug_tuple("TypeAccess")
+                .field(type_name)
+                .field(field)
+                .finish(),
+            Expr::Paren(inner) => f.debug_tuple("Paren").field(inner).finish(),
+            Expr::ArrayLit(elems) => f.debug_tuple("ArrayLit").field(elems).finish(),
+            Expr::Index(base, index) => f.debug_tuple("Index").field(base).field(index).finish(),
+            Expr::MethodCall(inner, method, args) => f
+                .debug_tuple("MethodCall")
+                .field(inner)
+                .field(method)
+                .field(args)
+                .finish(),
+            Expr::BinOp(..) => unreachable!("handled above"),
+            Expr::UnaryOp(op, inner) => f.debug_tuple("UnaryOp").field(op).field(inner).finish(),
+        }
+    }
+}
+
 impl Clone for Expr {
     fn clone(&self) -> Self {
         match self {
@@ -753,15 +825,13 @@ impl Clone for Expr {
             Expr::BinOp(left, op, right) => {
                 // Clone the left spine iteratively so a long chain uses no
                 // stack per term; keep every node's original span.
-                let mut spine: Vec<(Span, Spanned<BinOp>, Spanned<Expr>)> = Vec::new();
-                let mut cur: &Spanned<Expr> = left.as_ref();
-                while let Expr::BinOp(l, o, r) = &cur.node {
-                    spine.push((cur.span, o.clone(), r.as_ref().clone()));
-                    cur = l.as_ref();
-                }
-                let mut inner = cur.clone();
-                for (span, o, r) in spine.into_iter().rev() {
-                    inner = Spanned::new(Expr::BinOp(Box::new(inner), o, Box::new(r)), span);
+                let (first, steps) = binop_chain(left.as_ref());
+                let mut inner = first.clone();
+                for (span, o, r) in steps {
+                    inner = Spanned::new(
+                        Expr::BinOp(Box::new(inner), o.clone(), Box::new(r.clone())),
+                        span,
+                    );
                 }
                 Expr::BinOp(
                     Box::new(inner),
@@ -797,6 +867,25 @@ impl Drop for Expr {
             drop(expr);
         }
     }
+}
+
+/// Split a left-nested binary-operator chain into its first operand and, in
+/// evaluation order (innermost operator first), each step's span, operator
+/// and right operand. A non-`BinOp` expression is its own first operand with
+/// no steps. Walking the chain once, iteratively, is what lets a chain of
+/// any length be folded without one stack frame per term.
+/// One step of a `BinOp` chain: its span, operator and right operand.
+pub(crate) type BinOpStep<'a> = (Span, &'a Spanned<BinOp>, &'a Spanned<Expr>);
+
+pub(crate) fn binop_chain<'a>(expr: &'a Spanned<Expr>) -> (&'a Spanned<Expr>, Vec<BinOpStep<'a>>) {
+    let mut steps: Vec<BinOpStep<'a>> = Vec::new();
+    let mut cur = expr;
+    while let Expr::BinOp(left, op, right) = &cur.node {
+        steps.push((cur.span, op, right));
+        cur = left;
+    }
+    steps.reverse();
+    (cur, steps)
 }
 
 /// Visit the operands of a left-nested binary-operator chain in evaluation

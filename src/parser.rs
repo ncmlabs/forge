@@ -1170,12 +1170,24 @@ fn build_postfix_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     apply_postfix_ops(result, ops, span)
 }
 
+/// Maximum postfix operators (`.field`, `.method()`, `[index]`) on one
+/// expression. A longer chain is a left-nested `Box` spine that every AST
+/// walk recurses over; 256 survives a debug build on a 2 MiB stack with
+/// headroom (1024 terms still check, 2000 abort), so deeper chains become
+/// a parse diagnostic instead of a stack overflow.
+pub const MAX_POSTFIX_OPS: usize = 256;
+
 fn apply_postfix_ops(
     mut result: Spanned<Expr>,
     ops: Vec<Pair>,
     span: Span,
 ) -> anyhow::Result<Spanned<Expr>> {
-    for op_pair in ops {
+    for (index, op_pair) in ops.into_iter().enumerate() {
+        if index >= MAX_POSTFIX_OPS {
+            return Err(anyhow::Error::new(PostfixLimit {
+                offset: span_base() + op_pair.as_span().start(),
+            }));
+        }
         let op_str = op_pair.as_str();
         let op_span = Span {
             start: result.span.start,
@@ -1246,20 +1258,37 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     let children: Vec<Pair> = pair.into_inner().collect();
     if children.len() == 1 {
         let child = children.into_iter().next().unwrap();
-        return if child.as_rule() == Rule::expr {
+        if child.as_rule() == Rule::expr {
             // Parenthesized expression; keep the paren node and its span.
             let inner = build_expr(child)?;
-            Ok(Spanned::new(Expr::Paren(Box::new(inner)), span))
+            return Ok(Spanned::new(Expr::Paren(Box::new(inner)), span));
+        }
+        let child_span = to_span(&child);
+        let result = build_postfix_expr(child)?;
+        // A postfix branch strictly inside the fan-out span came from the
+        // `"(" postfix_expr ")"` alternative: keep the paren node, as the
+        // `expr` alternative above does. A bare postfix branch shares the
+        // fan-out span and stays unwrapped.
+        return if child_span != span {
+            Ok(Spanned::new(Expr::Paren(Box::new(result)), span))
         } else {
-            build_postfix_expr(child)
+            Ok(result)
         };
     }
     let mut exprs = Vec::with_capacity(children.len());
     let mut ops = Vec::new();
     let mut first_op_start = None;
+    let mut first_was_expr = false;
+    let mut first_child_span = None;
     for (i, child) in children.into_iter().enumerate() {
+        if i == 0 {
+            first_child_span = Some(to_span(&child));
+        }
         match child.as_rule() {
-            Rule::expr if i == 0 => exprs.push(build_expr(child)?),
+            Rule::expr if i == 0 => {
+                first_was_expr = true;
+                exprs.push(build_expr(child)?);
+            }
             Rule::postfix_expr => exprs.push(build_postfix_expr(child)?),
             Rule::postfix_op => {
                 if first_op_start.is_none() {
@@ -1277,7 +1306,16 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     };
     let base = if exprs.len() == 1 {
         let inner = exprs.into_iter().next().unwrap();
-        Spanned::new(Expr::Paren(Box::new(inner)), base_span)
+        // Wrap in Paren when the first branch came from a parenthesized
+        // form: a bare `expr`, or a postfix branch strictly inside the
+        // fan-out span (the `"(" postfix_expr ")" postfix_op*` alternative).
+        let parenthesized =
+            first_was_expr || first_child_span.is_some_and(|s| s.start > span.start);
+        if parenthesized {
+            Spanned::new(Expr::Paren(Box::new(inner)), base_span)
+        } else {
+            Spanned::new(inner.node, base_span)
+        }
     } else {
         Spanned::new(Expr::FanOut(exprs), base_span)
     };
@@ -2970,6 +3008,25 @@ fn build_program(pairs: Pairs) -> anyhow::Result<Program> {
 
 // ── Public API ───────────────────────────────────────────────
 
+/// A postfix chain past [`MAX_POSTFIX_OPS`], carried inside `anyhow` from
+/// `apply_postfix_ops` so `parse_source` can turn it into an `E001`
+/// diagnostic at the offending operator instead of an internal error.
+#[derive(Debug)]
+struct PostfixLimit {
+    offset: usize,
+}
+
+impl std::fmt::Display for PostfixLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "postfix chain exceeds the maximum of {MAX_POSTFIX_OPS} operators"
+        )
+    }
+}
+
+impl std::error::Error for PostfixLimit {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     #[error("{message}")]
@@ -3062,7 +3119,19 @@ fn parse_source(source: &str) -> Result<Program, ParseError> {
         }
     })?;
 
-    build_program(pairs).map_err(|e| ParseError::Internal(e.to_string()))
+    build_program(pairs).map_err(|e| {
+        if let Some(limit) = e.downcast_ref::<PostfixLimit>() {
+            ParseError::Syntax {
+                message: format!(
+                    "postfix chain exceeds the maximum of {MAX_POSTFIX_OPS} operators"
+                ),
+                span_start: limit.offset,
+                span_end: limit.offset + 1,
+            }
+        } else {
+            ParseError::Internal(e.to_string())
+        }
+    })
 }
 
 /// Maximum nesting of parentheses, calls, arrays and maps in one expression.

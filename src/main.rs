@@ -2697,9 +2697,10 @@ async fn run_manifest(
         out.done(&blocked);
     }
 
-    // Merge and execute
-    let composed =
-        forge::compose::merge_programs(&source_files).map_err(|errs| compose_failure(&errs))?;
+    // Merge and execute. Cumulative bases keep spans unique across files so
+    // runtime locations can name the file and its local line/column.
+    let composed = forge::compose::merge_programs_with_bases(&source_files)
+        .map_err(|errs| compose_failure(&errs))?;
 
     let run_storage = match open_forge_run_storage(&config_clone) {
         Ok(storage) => storage,
@@ -2730,24 +2731,21 @@ async fn run_manifest(
         .await;
     }
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
-    let single_source = if source_files.len() == 1 {
-        Some(source_files[0].source.clone())
-    } else {
-        None
-    };
+    let source_pairs: Vec<(&str, &str)> = source_files
+        .iter()
+        .map(|sf| (sf.path.as_str(), sf.source.as_str()))
+        .collect();
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
         Some(tracer.clone()),
     )
+    .with_sources(&source_pairs)
     .with_config(config_clone)
     .with_command_manager(cmd_mgr)
     .with_stdout_echo(!out.json)
     .with_cost_tracker(cost_tracker.clone())
     .with_run_owner(run_owner);
-    if let Some(source) = single_source {
-        executor = executor.with_source(source);
-    }
     if let Some(storage) = run_storage {
         executor = executor.with_storage(storage);
     }
@@ -3010,8 +3008,9 @@ fn try_build_executor_multi(
 
     // Merge programs before semantic checks so cross-file references
     // (e.g. lifecycle states declared in one file, used in another) resolve (#313)
-    let composed =
-        forge::compose::merge_programs(&source_files).map_err(|errs| compose_failure(&errs))?;
+    // Cumulative bases keep spans unique for the executor's locations.
+    let composed = forge::compose::merge_programs_with_bases(&source_files)
+        .map_err(|errs| compose_failure(&errs))?;
 
     // Semantic checkers on the composed program (states, requires, spawn, etc.),
     // each diagnostic naming the source file its span belongs to (#516, #519).
@@ -3037,23 +3036,20 @@ fn try_build_executor_multi(
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let session_mgr =
         forge::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
-    let single_source = if source_files.len() == 1 {
-        Some(source_files[0].source.clone())
-    } else {
-        None
-    };
+    let source_pairs: Vec<(&str, &str)> = source_files
+        .iter()
+        .map(|sf| (sf.path.as_str(), sf.source.as_str()))
+        .collect();
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
         Arc::clone(&providers),
         tracer,
     )
+    .with_sources(&source_pairs)
     .with_config(config.clone())
     .with_command_manager(cmd_mgr)
     .with_session_manager(session_mgr)
     .with_cost_tracker(cost_tracker);
-    if let Some(source) = single_source {
-        executor = executor.with_source(source);
-    }
     if let Some(ref se) = skill_exec {
         executor = executor.with_skill_executor(se.clone());
     }

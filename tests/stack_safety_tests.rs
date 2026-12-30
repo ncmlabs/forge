@@ -2,7 +2,7 @@
 
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
-use forge::parser::{self, MAX_NESTING_DEPTH};
+use forge::parser::{self, MAX_NESTING_DEPTH, MAX_POSTFIX_OPS};
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::executor::{RuntimeError, TaskExecutor, MAX_CALL_DEPTH};
 use forge::runtime::http_server::ForgeServer;
@@ -54,7 +54,7 @@ fn assert_call_depth_error(err: &RuntimeError, function: &str, line: usize) {
             assert_eq!(got, function);
             assert_eq!(*limit, MAX_CALL_DEPTH);
             assert!(
-                location.starts_with(&format!("line {line}, column ")),
+                location.starts_with(&format!(" at line {line}, column ")),
                 "location: {location}"
             );
         }
@@ -287,7 +287,7 @@ async fn parallel_flow_stages_carry_the_call_depth() {
         } => {
             assert_eq!(function, "count");
             assert_eq!(*limit, MAX_CALL_DEPTH);
-            assert!(location.starts_with("line "), "location: {location}");
+            assert!(location.starts_with(" at line "), "location: {location}");
         }
         other => panic!("expected call depth error, got: {other:?}"),
     }
@@ -431,4 +431,266 @@ endpoint rows() -> Row[]
         body.contains("\"hash\":\"h\"") && body.contains("\"message\":\"m\""),
         "body: {body}"
     );
+}
+
+fn postfix_program(base: &str, op: &str, count: usize) -> String {
+    format!("fn main\n  x = {}{}\n  say x\n", base, op.repeat(count))
+}
+
+fn assert_parse_e001(source: &str, needle: &str) {
+    let err = parser::parse(source).expect_err("must be a parse error, not an abort");
+    let diag = err.to_diagnostic("postfix.forge");
+    assert_eq!(diag.code, "E001", "diagnostic: {diag:?}");
+    assert!(
+        diag.message.contains(needle),
+        "diagnostic: {}",
+        diag.message
+    );
+    assert!(
+        diag.span.start > 0,
+        "diagnostic must carry a location: {diag:?}"
+    );
+}
+
+#[test]
+fn postfix_chain_at_the_limit_parses_and_over_it_is_e001() {
+    // Measured: 1024 ops still check, 2000 abort (exit 134) in a debug
+    // build; MAX_POSTFIX_OPS sits well inside that.
+    assert_eq!(MAX_POSTFIX_OPS, 256);
+    for (base, op) in [("\"a\"", ".trim()"), ("\"x\"", ".len"), ("[1]", "[0]")] {
+        parser::parse(&postfix_program(base, op, MAX_POSTFIX_OPS))
+            .unwrap_or_else(|e| panic!("{op} x{MAX_POSTFIX_OPS} must parse: {e}"));
+        assert_parse_e001(
+            &postfix_program(base, op, MAX_POSTFIX_OPS + 1),
+            "postfix chain",
+        );
+        assert_parse_e001(&postfix_program(base, op, 2000), "postfix chain");
+    }
+}
+
+#[tokio::test]
+async fn postfix_chain_at_the_limit_runs() {
+    let (result, outputs) =
+        run_program(&postfix_program("\"a\"", ".trim()", MAX_POSTFIX_OPS)).await;
+    result.expect("postfix chain at the limit must run");
+    assert_eq!(outputs, vec!["a".to_string()]);
+}
+
+#[test]
+fn cli_check_run_and_cost_reject_long_postfix_chains_without_aborting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("postfix.forge");
+    std::fs::write(&file, postfix_program("\"a\"", ".trim()", 2000)).expect("write source");
+    let forge = env!("CARGO_BIN_EXE_forge");
+    for command in ["check", "run", "cost"] {
+        let output = std::process::Command::new(forge)
+            .args([command, file.to_str().unwrap()])
+            .env("FORGE_MOCK", "1")
+            .output()
+            .unwrap_or_else(|e| panic!("run forge {command}: {e}"));
+        assert_ne!(output.status.code(), Some(134), "forge {command} aborted");
+        assert!(
+            !output.status.success(),
+            "forge {command} must reject the chain: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("postfix chain exceeds"),
+            "forge {command} diagnostic: {text}"
+        );
+    }
+}
+
+fn assert_checks_cleanly(source: &str) {
+    let program = parser::parse(source).expect("must parse without aborting");
+    let diags = forge::checker::check_all(&program, "audit.forge");
+    assert!(
+        diags
+            .iter()
+            .all(|d| !matches!(d.kind, forge::diagnostic::DiagnosticKind::Error)),
+        "unexpected checker errors: {diags:?}"
+    );
+    drop(program);
+}
+
+#[test]
+fn ten_thousand_repetitions_of_flat_forms_check_without_aborting() {
+    let n = 10_000;
+    // else-if chain: built as a flat Vec of arms.
+    assert_checks_cleanly(&format!(
+        "fn main\n  x = 1\n  if x == 1\n      say 1\n{}    else\n      say 0\n",
+        (2..=n)
+            .map(|i| format!("    else if x == {i}\n      say {i}\n"))
+            .collect::<String>()
+    ));
+    // `>>` chain: built as a flat Vec.
+    assert_checks_cleanly(&format!(
+        "pure f\n  gives Number\n  do\n    give 1\n\nfn main\n  x = {}\n  say x\n",
+        vec!["f()"; n].join(" >> ")
+    ));
+    // Long array literal.
+    assert_checks_cleanly(&format!(
+        "fn main\n  x = [{}]\n  say x.len\n",
+        vec!["1"; n].join(", ")
+    ));
+    // Long argument list.
+    assert_checks_cleanly(&format!(
+        "pure g\n  needs a: Number\n  gives Number\n  do\n    give a\n\nfn main\n  x = g({})\n  say x\n",
+        vec!["1"; n].join(", ")
+    ));
+    // Template with many parts.
+    assert_checks_cleanly(&format!(
+        "fn main\n  x = \"{}\"\n  say x\n",
+        "{1} ".repeat(n)
+    ));
+    // Many statements.
+    assert_checks_cleanly(&format!(
+        "fn main\n{}  say x0\n",
+        (0..n)
+            .map(|i| format!("  x{i} = {i}\n"))
+            .collect::<String>()
+    ));
+    // Match with many binding arms (was quadratic in command_gate join).
+    assert_checks_cleanly(&format!(
+        "fn main\n  match 1\n{}      _ -> say 0\n",
+        (0..n)
+            .map(|i| format!("      v{i} -> say {i}\n"))
+            .collect::<String>()
+    ));
+}
+
+#[test]
+fn ten_thousand_try_or_chain_is_a_parse_diagnostic_not_an_abort() {
+    // `try ... or` nests on the right; pest's own stack limit turns the
+    // 10 000-deep chain into an E001 before any AST walk recurses into it.
+    assert_parse_e001(
+        &format!("fn main\n  x = {}42\n  say x\n", "try 1 or ".repeat(10_000)),
+        "stack limit",
+    );
+}
+
+#[tokio::test]
+async fn short_try_or_chain_still_runs() {
+    let (result, outputs) = run_program("fn main\n  x = try 1 or try 2 or 42\n  say x\n").await;
+    result.expect("short try chain must run");
+    assert_eq!(outputs, vec!["1".to_string()]);
+}
+
+#[tokio::test]
+async fn deepest_grammatical_nesting_still_runs() {
+    // The grammar caps statement nesting at i4 (two levels of if/for), so
+    // there is no unbounded nesting form left to abort on.
+    for source in [
+        "fn main\n  if true\n      for i in [7]\n        say i\n",
+        "fn main\n  for i in [7]\n      if true\n        say i\n",
+        "fn main\n  if true\n      match 7\n        _ -> say 7\n",
+    ] {
+        let (result, outputs) = run_program(source).await;
+        result.unwrap_or_else(|e| panic!("{source} must run: {e}"));
+        assert_eq!(outputs, vec!["7".to_string()]);
+    }
+}
+
+#[test]
+fn cli_parse_prints_a_flat_binop_chain_without_aborting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("long.forge");
+    std::fs::write(&file, long_sum_program(10_000)).expect("write source");
+    let start = std::time::Instant::now();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["parse", file.to_str().unwrap()])
+        .output()
+        .expect("run forge parse");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "parse took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        output.status.success(),
+        "forge parse failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("BinOpChain"),
+        "flat chain missing from: {}",
+        &stdout[..stdout.len().min(200)]
+    );
+}
+
+#[tokio::test]
+async fn parenthesized_and_fan_out_forms_run() {
+    for (source, expected) in [
+        ("fn main\n  x = (42)\n  say x\n", "42"),
+        ("fn main\n  x = (\"ab\").len\n  say x\n", "2"),
+        ("fn main\n  x = (\"a\".trim() | \"b\")\n  say x\n", "[a, b]"),
+        ("fn main\n  x = ((42) | 1)\n  say x\n", "[42, 1]"),
+    ] {
+        let (result, outputs) = run_program(source).await;
+        result.unwrap_or_else(|e| panic!("{source} must run: {e}"));
+        assert_eq!(outputs, vec![expected.to_string()], "{source}");
+    }
+}
+
+#[tokio::test]
+async fn call_depth_location_names_the_file_and_its_local_line_in_two_files() {
+    // Generated programs embed several sources; the recursive call lives in
+    // the second file. Its location must be that file's own line/column,
+    // not a byte range into the "\n"-joined text.
+    let sources: [(&str, &str); 2] = [
+        ("main.forge", "fn main\n  say f(600)\n"),
+        (
+            "lib.forge",
+            "pure f\n  needs n: Number\n  gives Number\n  do\n    if n == 0\n      give 0\n    give 1 + f(n - 1)\n",
+        ),
+    ];
+    let program =
+        forge::compose::parse_and_merge_sources(&sources).expect("two-file program must merge");
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_stdout_echo(false)
+        .with_sources(&sources);
+    let err = executor
+        .run()
+        .await
+        .expect_err("recursion must hit the depth limit");
+    match err {
+        RuntimeError::CallDepthExceeded {
+            function, location, ..
+        } => {
+            assert_eq!(function, "f");
+            assert_eq!(
+                location, " at lib.forge: line 7, column 14",
+                "location: {location}"
+            );
+        }
+        other => panic!("expected call depth error, got: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn call_depth_location_without_source_names_the_function_only() {
+    let program = parser::parse(&pure_recursion_source(600)).expect("parse failed");
+    let executor = TaskExecutor::new(program, mock_registry(), None).with_stdout_echo(false);
+    let err = executor
+        .run()
+        .await
+        .expect_err("recursion must hit the depth limit");
+    match &err {
+        RuntimeError::CallDepthExceeded {
+            function, location, ..
+        } => {
+            assert_eq!(function, "f");
+            assert!(location.is_empty(), "location: {location:?}");
+        }
+        other => panic!("expected call depth error, got: {other}"),
+    }
+    assert!(!err.to_string().contains("byte"), "error: {err}");
 }

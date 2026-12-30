@@ -327,6 +327,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A `POST` with `Content-Type: application/json` and a non-empty body that is
+  not valid JSON now gets HTTP `400` (#821); an empty or whitespace-only body
+  still runs the endpoint without parameters.
 - Duplicate top-level declarations in one file are now refused (`E170`): a
   repeated top-level name (across any declaration kind), a second `system` or
   a second `fn main` reports an error on the later declaration's name (the
@@ -529,6 +532,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   programs carry the same limit and source locations, and a deeply nested JSON
   request body gets HTTP `400` instead of crashing the server. Test threads no
   longer need `.cargo/config.toml`'s raised `RUST_MIN_STACK`.
+- Long postfix chains no longer abort the process (#821): more than 256
+  `.field`, `.method()` or `[index]` operators on one expression is an `E001`
+  parse error, and `forge parse` prints a binary-operator chain flat instead
+  of dumping it nested. A fan-out's first branch is again a postfix
+  expression, so `(n + 1 | n)` is a parse error as before. A call-depth
+  error in a multi-file program names its file and local line/column.
 - `forge send` and `forge agent` now run the same single-file static check
   as `forge run` before storage is opened, a provider is asked or anything
   starts: errors print the usual diagnostics and end with exit code `1`

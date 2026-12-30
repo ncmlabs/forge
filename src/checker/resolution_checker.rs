@@ -1226,14 +1226,9 @@ fn static_type(expr: &Spanned<Expr>) -> Option<&'static str> {
             UnaryOp::Neg => (static_type(inner) == Some("Number")).then_some("Number"),
         },
         Expr::BinOp(..) => {
-            let mut ops: Vec<(&Spanned<BinOp>, &Spanned<Expr>)> = Vec::new();
-            let mut cur = expr;
-            while let Expr::BinOp(left, op, right) = &cur.node {
-                ops.push((op, right));
-                cur = left;
-            }
-            let mut ty = static_type(cur);
-            for (op, right) in ops.into_iter().rev() {
+            let (first, steps) = crate::ast::binop_chain(expr);
+            let mut ty = static_type(first);
+            for (_, op, right) in steps {
                 let right_ty = static_type(right);
                 ty = match op.node {
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
@@ -1265,14 +1260,9 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
             static_number_literal(inner).map(|n| -n)
         }
         Expr::BinOp(..) => {
-            let mut ops: Vec<(&Spanned<BinOp>, &Spanned<Expr>)> = Vec::new();
-            let mut cur = expr;
-            while let Expr::BinOp(left, op, right) = &cur.node {
-                ops.push((op, right));
-                cur = left;
-            }
-            let mut value = static_number_literal(cur)?;
-            for (op, right) in ops.into_iter().rev() {
+            let (first, steps) = crate::ast::binop_chain(expr);
+            let mut value = static_number_literal(first)?;
+            for (_, op, right) in steps {
                 let right = static_number_literal(right)?;
                 value = match op.node {
                     BinOp::Add => value + right,
@@ -1402,30 +1392,40 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
             UnaryOp::Neg => (infer_type(inner, ctx, index) == Some(ForgeType::Number))
                 .then_some(ForgeType::Number),
         },
-        Expr::BinOp(a, op, b) => match op.node {
-            BinOp::Eq
-            | BinOp::Ne
-            | BinOp::Lt
-            | BinOp::Gt
-            | BinOp::Le
-            | BinOp::Ge
-            | BinOp::And
-            | BinOp::Or => Some(ForgeType::Bool),
-            BinOp::Add => match (infer_type(a, ctx, index), infer_type(b, ctx, index)) {
-                (Some(ForgeType::Number), Some(ForgeType::Number)) => Some(ForgeType::Number),
-                (Some(ForgeType::Text), Some(ForgeType::Text)) => Some(ForgeType::Text),
-                (Some(ForgeType::Array(inner, _)), Some(ForgeType::Array(other, _)))
-                    if same_ignoring_size(&inner, &other) =>
-                {
-                    Some(ForgeType::Array(inner, None))
-                }
-                _ => None,
-            },
-            BinOp::Sub | BinOp::Mul => (infer_type(a, ctx, index) == Some(ForgeType::Number)
-                && infer_type(b, ctx, index) == Some(ForgeType::Number))
-            .then_some(ForgeType::Number),
-            BinOp::Div => None,
-        },
+        Expr::BinOp(..) => {
+            let (first, steps) = crate::ast::binop_chain(expr);
+            let mut ty = infer_type(first, ctx, index);
+            for (_, op, right) in steps {
+                let right_ty = infer_type(right, ctx, index);
+                ty = match op.node {
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::Le
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or => Some(ForgeType::Bool),
+                    BinOp::Add => match (ty, right_ty) {
+                        (Some(ForgeType::Number), Some(ForgeType::Number)) => {
+                            Some(ForgeType::Number)
+                        }
+                        (Some(ForgeType::Text), Some(ForgeType::Text)) => Some(ForgeType::Text),
+                        (Some(ForgeType::Array(inner, _)), Some(ForgeType::Array(other, _)))
+                            if same_ignoring_size(&inner, &other) =>
+                        {
+                            Some(ForgeType::Array(inner, None))
+                        }
+                        _ => None,
+                    },
+                    BinOp::Sub | BinOp::Mul => (ty == Some(ForgeType::Number)
+                        && right_ty == Some(ForgeType::Number))
+                    .then_some(ForgeType::Number),
+                    BinOp::Div => None,
+                };
+            }
+            ty
+        }
         Expr::Constructor(c) => Some(forge_type_of(&c.type_name.node)),
         Expr::Call(c) => {
             // Declared callables dispatch before tags and ignore locals.
@@ -3188,6 +3188,24 @@ fn main
         assert_e171("pure f\n  gives Number\n  do\n    give \"a\" + \"b\"\n");
         // `"a" - 1` has no certain type (the runtime errors), so it is unknown.
         assert_no_e171("pure f\n  gives Number\n  do\n    give \"a\" - 1\n");
+    }
+
+    #[test]
+    fn e171_infers_ten_thousand_term_chains_in_give_assignment_and_endpoint() {
+        let chain = vec!["1"; 10_000].join(" + ");
+        // Direct `give`: the whole chain folds to Number without recursion.
+        assert_no_e171(&format!("pure f\n  gives Number\n  do\n    give {chain}\n"));
+        assert_e171(&format!("pure f\n  gives Text\n  do\n    give {chain}\n"));
+        // Assignment: the binding's certain type comes from the same walk.
+        assert_no_e171(&format!(
+            "pure f\n  gives Number\n  do\n    x = {chain}\n    give x\n"
+        ));
+        assert_e171(&format!(
+            "pure f\n  gives Text\n  do\n    x = {chain}\n    give x\n"
+        ));
+        // Endpoint return.
+        assert_no_e171(&format!("endpoint sum() -> Number\n  give {chain}\n"));
+        assert_e171(&format!("endpoint sum() -> Text\n  give {chain}\n"));
     }
 
     #[test]

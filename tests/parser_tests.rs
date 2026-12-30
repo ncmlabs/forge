@@ -712,6 +712,35 @@ fn parse_fan_out_expression() {
 }
 
 #[test]
+fn fan_out_first_branch_stays_a_postfix_expr() {
+    // `(n + 1 | n)` was an error and must stay one: a fan-out branch is a
+    // postfix expression, not a bare `expr`.
+    let src = "task test_task\n  do\n    x = (1 + 2 | 3)\n";
+    assert!(parse(src).is_err(), "(1 + 2 | 3) must not parse");
+    // Parenthesized expressions and postfix on them still parse.
+    for body in [
+        "x = (1)",
+        "x = (1 + 2)",
+        "x = (\"ab\").len",
+        "x = (\"ab\" | \"cd\").len",
+        "x = ((1) | 2)",
+        "x = (\"a\".trim() | \"b\")",
+        "x = (((((1)))))",
+    ] {
+        parse_task_with(body);
+    }
+    // `(a)` keeps its Paren node; `(a).b` is a field access on it.
+    match bind_expr(first_stmt(&parse_task_with("x = (1)"))) {
+        Expr::Paren(_) => {}
+        other => panic!("expected Paren, got {:?}", other),
+    }
+    match bind_expr(first_stmt(&parse_task_with("x = (\"ab\").len"))) {
+        Expr::FieldAccess(inner, _) if matches!(&inner.node, Expr::Paren(_)) => {}
+        other => panic!("expected FieldAccess on Paren, got {:?}", other),
+    }
+}
+
+#[test]
 fn parse_operator_precedence_mul_before_add() {
     // 1 + 2 * 3 should parse as BinOp(1, Add, BinOp(2, Mul, 3))
     let prog = parse_task_with("x = 1 + 2 * 3");
