@@ -1342,7 +1342,10 @@ async fn completion_after_cancel_charges_once_and_stays_cancelled() {
 
     manager.cancel(&id).unwrap();
     let result = task.await.unwrap();
-    assert!(matches!(result, Ok(ref state) if state.status == SessionStatus::Cancelled));
+    assert!(
+        matches!(result, Err(SessionRunError::Other(ref message)) if message == "session cancelled"),
+        "{result:?}"
+    );
 
     hub.send_start(
         0,
@@ -1772,7 +1775,7 @@ async fn failed_resumed_session_charges_only_total_excess() {
 async fn failed_session_total_after_increment_is_charged_once() {
     let tracker = CostTracker::new(Some(10.0), 100);
     let tracer = Tracer::with_capture();
-    let (result, _temp, _manager, _hub) = run_scripted(
+    let (result, temp, _manager, _hub) = run_scripted(
         SessionConfig::new("failed-total", "fake"),
         vec![
             SessionDriverEvent::Progress {
@@ -1789,7 +1792,12 @@ async fn failed_session_total_after_increment_is_charged_once() {
         None,
     )
     .await;
-    let state = result.expect("failed session without a limit returns its state");
+    assert!(
+        matches!(result, Err(SessionRunError::Other(ref error)) if error == "adapter failed"),
+        "{result:?}"
+    );
+    let states = read_persisted_states(&temp);
+    let state = &states[0];
     assert_eq!(state.status, SessionStatus::Failed);
     assert_close(state.cost_usd, 0.20);
     assert_close(tracker.summary().total_cost_usd, 0.20);
@@ -1801,7 +1809,7 @@ async fn failed_session_total_after_increment_is_charged_once() {
 #[tokio::test]
 async fn failed_session_reported_cost_is_charged() {
     let tracker = CostTracker::new(Some(10.0), 100);
-    let (result, _temp, _manager, _hub) = run_scripted(
+    let (result, temp, _manager, _hub) = run_scripted(
         SessionConfig::new("failed-cost", "fake"),
         vec![
             SessionDriverEvent::Cost { delta_usd: 0.25 },
@@ -1814,7 +1822,12 @@ async fn failed_session_reported_cost_is_charged() {
         None,
     )
     .await;
-    let state = result.expect("failed session without a limit returns its state");
+    assert!(
+        matches!(result, Err(SessionRunError::Other(ref error)) if error == "adapter failed"),
+        "{result:?}"
+    );
+    let states = read_persisted_states(&temp);
+    let state = &states[0];
     assert_eq!(state.status, SessionStatus::Failed);
     assert_eq!(state.cost_usd, 0.25_f32);
     assert_eq!(tracker.summary().total_cost_usd, 0.25_f32);

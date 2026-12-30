@@ -750,6 +750,10 @@ impl SessionManager {
     /// names the warden origin (#679), and the tracker, tracer and run owner
     /// charge and cancel this run's work (#617). Neither lives on the manager,
     /// so executors sharing it charge their own runs.
+    ///
+    /// Only a session that ended `done` succeeds. Any other terminal state
+    /// returns its stored error, or `session cancelled` when it has none; the
+    /// run budget stays a separate, uncatchable error (#617, #775).
     pub async fn run_to_completion_owned(
         &self,
         config: SessionConfig,
@@ -760,34 +764,25 @@ impl SessionManager {
             .spawn_with_listeners(config, local_listeners, context)
             .await?;
         let state = self.wait(&id).await?;
-        let (budget_error, forced_error, completion_error) = {
-            let inner = self.inner.lock().unwrap();
-            let Some(entry) = inner.sessions.get(&id) else {
-                return Ok(state);
-            };
-            let forced_error = entry
-                .stop
-                .filter(|reason| reason.is_forced())
-                .and_then(|_| entry.state.error.clone());
-            // A completion failed by the session's own budget is a Failed
-            // state, not an accepted stop; still report it to the expression.
-            let completion_error = (entry.state.status == SessionStatus::Failed
-                && entry.state.budget_exceeded
-                && entry.budget_error.is_none())
-            .then(|| entry.state.error.clone())
-            .flatten();
-            (entry.budget_error.clone(), forced_error, completion_error)
-        };
-        match budget_error {
-            Some(error) => Err(SessionRunError::Budget(error)),
-            None => match forced_error {
-                Some(error) => Err(SessionRunError::Other(error)),
-                None => match completion_error {
-                    Some(error) => Err(SessionRunError::Other(error)),
-                    None => Ok(state),
-                },
-            },
+        let budget_error = self
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id)
+            .and_then(|entry| entry.budget_error.clone());
+        if let Some(error) = budget_error {
+            return Err(SessionRunError::Budget(error));
         }
+        if state.status != SessionStatus::Done {
+            return Err(SessionRunError::Other(
+                state
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "session cancelled".to_string()),
+            ));
+        }
+        Ok(state)
     }
 
     async fn spawn_with_listeners(

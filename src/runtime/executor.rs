@@ -1419,11 +1419,8 @@ impl TaskExecutor {
         let result = loop {
             tokio::select! {
                 state = &mut run_fut => {
-                    let state = match state {
-                        Ok(state) => state,
-                        Err(error) => break Err(Self::session_run_error_to_runtime(error)),
-                    };
-                    let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
+                    // Deliver progress that arrived before the session ended,
+                    // also when it failed or was cancelled (#775).
                     while let Ok(event) = rx.try_recv() {
                         if let SessionEvent::Progress { payload, .. } = event {
                             if let Some(ref hook) = session.on_progress {
@@ -1431,6 +1428,11 @@ impl TaskExecutor {
                             }
                         }
                     }
+                    let state = match state {
+                        Ok(state) => state,
+                        Err(error) => break Err(Self::session_run_error_to_runtime(error)),
+                    };
+                    let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
                     if let Some(ref hook) = session.on_complete {
                         self.emit_session_hook(&hook.node, output.clone(), env).await?;
                     }

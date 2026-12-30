@@ -20,10 +20,15 @@ use forge::runtime::session_manager::{
     SessionEvent, SessionListener, SessionManager, SessionRunContext, SessionRunError,
     SessionRuntimeHandle, SessionState, SessionStatus,
 };
+use forge::runtime::verification::{
+    Claim, ClaimKind, Contradiction, ContradictionSeverity, Evidence, EvidenceKind,
+    EvidencePolarity,
+};
 use forge::runtime::verification_engine::{
     StageResult, Validator, VerificationContext, VerificationEngine,
 };
 use forge::tracer::Tracer;
+use forge::types::ConfidenceSource;
 use tokio::sync::{mpsc, Notify};
 
 fn new_manager(temp: &tempfile::TempDir) -> Arc<SessionManager> {
@@ -2139,6 +2144,271 @@ async fn run_program_with_session(
     let outputs = executor.outputs();
     let hook_ran = hook_rx.try_recv().is_ok();
     (result, outputs, hook_ran)
+}
+
+async fn run_program_with_session_hooks(
+    source: &str,
+    manager: Arc<SessionManager>,
+) -> (Result<(), RuntimeError>, Vec<String>, Vec<String>, bool) {
+    let bus = EventBus::new_shared(None);
+    let mut progress_rx = bus
+        .write()
+        .await
+        .subscribe("SessionProgress", "progress-listener", None);
+    let mut hook_rx = bus
+        .write()
+        .await
+        .subscribe("SessionDone", "hook-listener", None);
+    let program = forge::parser::parse(source).unwrap();
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_event_bus(bus)
+        .with_session_manager(manager)
+        .with_cost_tracker(CostTracker::new(Some(10.0), 100));
+    let result = executor.run().await.map(|_| ());
+    let outputs = executor.outputs();
+    let mut progress = Vec::new();
+    while let Ok(event) = progress_rx.try_recv() {
+        progress.push(event.args[0].value.to_string());
+    }
+    let hook_ran = hook_rx.try_recv().is_ok();
+    (result, outputs, progress, hook_ran)
+}
+
+#[tokio::test]
+async fn failed_session_fails_expression_delivers_progress_and_try_or_uses_fallback() {
+    let direct_src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" gives AgentResult on progress -> emit SessionProgress(it) on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let try_src = r#"
+task review
+  gives AgentResult
+  do
+    result = try session "s" agent "fake" prompt "p" gives AgentResult on progress -> emit SessionProgress(it) on complete -> emit SessionDone(it) or AgentResult(plan: "fallback", confidence: 0.0)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller);
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_events(vec![
+            SessionDriverEvent::Progress {
+                payload: text_value("working"),
+                cost_delta_usd: 0.0,
+            },
+            SessionDriverEvent::Failed {
+                error: "adapter failed".to_string(),
+            },
+        ])),
+    );
+
+    let (result, outputs, progress, hook_ran) =
+        run_program_with_session_hooks(direct_src, manager.clone()).await;
+    let err = result.expect_err("a failed session must fail its session expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message == "adapter failed"),
+        "{err:?}"
+    );
+    assert!(outputs.is_empty(), "{outputs:?}");
+    assert_eq!(progress, vec!["working"]);
+    assert!(!hook_ran, "completion hook must not run");
+
+    let (result, outputs, progress, hook_ran) =
+        run_program_with_session_hooks(try_src, manager).await;
+    result.expect("try ... or must catch a failed session");
+    assert!(
+        outputs.iter().any(|line| line.contains("fallback")),
+        "{outputs:?}"
+    );
+    assert_eq!(progress, vec!["working"]);
+    assert!(!hook_ran, "completion hook must not run");
+}
+
+#[tokio::test]
+async fn cancelled_session_fails_expression_with_session_cancelled_and_delivers_progress() {
+    let src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" gives AgentResult on progress -> emit SessionProgress(it) on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller);
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_events(vec![
+            SessionDriverEvent::Progress {
+                payload: text_value("working"),
+                cost_delta_usd: 0.0,
+            },
+            SessionDriverEvent::Cancelled,
+        ])),
+    );
+
+    let (result, outputs, progress, hook_ran) = run_program_with_session_hooks(src, manager).await;
+    let err = result.expect_err("a cancelled session must fail its session expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message == "session cancelled"),
+        "{err:?}"
+    );
+    assert!(outputs.is_empty(), "{outputs:?}");
+    assert_eq!(progress, vec!["working"]);
+    assert!(!hook_ran, "completion hook must not run");
+}
+
+#[tokio::test]
+async fn cancel_during_program_fails_session_expression_with_session_cancelled() {
+    let src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" gives AgentResult on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller.clone());
+    let hub_cancel = hub.clone();
+    *controller.on_cancel.lock().unwrap() = Some(Box::new(move || {
+        hub_cancel.send(SessionDriverEvent::Cancelled);
+    }));
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub)));
+    let mut events = capture_events(&manager);
+
+    let bus = EventBus::new_shared(None);
+    let mut hook_rx = bus
+        .write()
+        .await
+        .subscribe("SessionDone", "hook-listener", None);
+    let program = forge::parser::parse(src).unwrap();
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_event_bus(bus)
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(CostTracker::new(Some(10.0), 100));
+    let task = tokio::spawn(async move {
+        let result = executor.run().await.map(|_| ());
+        (result, executor.outputs())
+    });
+
+    let id = wait_spawned(&mut events).await;
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            SessionEvent::StateChanged {
+                status: SessionStatus::Running,
+                ..
+            }
+        )
+    })
+    .await;
+    manager.cancel(&id).unwrap();
+
+    let (result, outputs) = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("program timed out")
+        .unwrap();
+    let err = result.expect_err("a cancelled session must fail its session expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message == "session cancelled"),
+        "{err:?}"
+    );
+    assert!(outputs.is_empty(), "{outputs:?}");
+    assert!(hook_rx.try_recv().is_err(), "completion hook must not run");
+}
+
+struct AlwaysContradicted;
+
+#[async_trait]
+impl Validator for AlwaysContradicted {
+    fn name(&self) -> &str {
+        "contradiction"
+    }
+
+    async fn validate(&self, _ctx: &VerificationContext) -> StageResult {
+        StageResult {
+            evidence: Vec::new(),
+            contradictions: vec![Contradiction::new(
+                Claim::new(
+                    ClaimKind::Other,
+                    "claim",
+                    0.9,
+                    ConfidenceSource::Deterministic,
+                ),
+                Evidence::new(
+                    EvidenceKind::Other,
+                    "contradicting evidence",
+                    EvidencePolarity::Contradicts,
+                    0.9,
+                ),
+                ContradictionSeverity::High,
+            )],
+            fatal: false,
+        }
+    }
+}
+
+#[tokio::test]
+async fn done_session_with_contradiction_keeps_output_and_runs_complete() {
+    let src = r#"
+task review
+  gives AgentResult
+  do
+    result = session "s" agent "fake" prompt "p" gives AgentResult on complete -> emit SessionDone(it)
+    give result
+
+fn main
+  result = review()
+  say result.plan
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let mut engine = VerificationEngine::new();
+    engine.add(Box::new(AlwaysContradicted));
+    let manager = Arc::new(
+        SessionManager::new(default_session_dir(temp.path())).with_verification_engine(engine),
+    );
+    let controller = FakeController::new();
+    let hub = DriverHub::new(controller);
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start_events(vec![SessionDriverEvent::Completed {
+                result: agent_result_with_cost(0.0),
+            }]),
+        ),
+    );
+
+    let (result, outputs, _, hook_ran) = run_program_with_session_hooks(src, manager).await;
+    result.expect("a done session with a contradiction stays unchanged");
+    assert!(
+        outputs.iter().any(|line| line.contains("done")),
+        "{outputs:?}"
+    );
+    assert!(hook_ran, "completion hook must run for a done session");
 }
 
 #[tokio::test]
