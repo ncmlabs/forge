@@ -364,7 +364,7 @@ paths = ["tests/fixtures/engineering_team/knowledge/same-scope.forge"]
 check = "ok"
 
 [[cases]]
-name = "knowledge retrieval: query, list and open (#604)"
+name = "knowledge retrieval: query, list, open and supersede (#604)"
 paths = ["examples/knowledge/query.forge"]
 check = "ok"
 

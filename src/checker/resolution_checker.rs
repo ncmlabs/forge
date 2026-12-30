@@ -2443,6 +2443,11 @@ fn main
                 "E163",
             ),
             (
+                "knowledge.supersede raw interpolation",
+                "fn main\n  r = knowledge.supersede(id: \"x\", content: \"{!y}\")\n  give r\n",
+                "E163",
+            ),
+            (
                 "recall undeclared call",
                 "fn main\n  r = recall \"{judge(1)}\"\n  give r\n",
                 "E160",
@@ -2460,6 +2465,11 @@ fn main
             (
                 "knowledge.open undeclared call",
                 "fn main\n  r = knowledge.open(id: \"{judge(1)}\", max_tokens: 10)\n  give r\n",
+                "E160",
+            ),
+            (
+                "knowledge.supersede undeclared call",
+                "fn main\n  r = knowledge.supersede(id: \"x\", content: \"{judge(1)}\")\n  give r\n",
                 "E160",
             ),
         ];
@@ -2678,5 +2688,59 @@ fn main
         ] {
             assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
         }
+    }
+
+    #[test]
+    fn resolution_validates_knowledge_supersede_arguments_visible_in_source() {
+        let cases = [
+            (
+                "missing content",
+                "fn main\n  r = knowledge.supersede(id: \"x\")\n  give r\n",
+                "content",
+            ),
+            (
+                "missing id",
+                "fn main\n  r = knowledge.supersede(content: \"c\")\n  give r\n",
+                "id",
+            ),
+            (
+                "unknown argument",
+                "fn main\n  r = knowledge.supersede(id: \"x\", content: \"c\", foo: 1)\n  give r\n",
+                "foo",
+            ),
+            (
+                "duplicate argument",
+                "fn main\n  r = knowledge.supersede(id: \"x\", id: \"y\", content: \"c\")\n  give r\n",
+                "duplicate",
+            ),
+            (
+                "non-Text id",
+                "fn main\n  r = knowledge.supersede(id: 1, content: \"c\")\n  give r\n",
+                "`id`",
+            ),
+            (
+                "non-Text content",
+                "fn main\n  r = knowledge.supersede(id: \"x\", content: 1)\n  give r\n",
+                "`content`",
+            ),
+        ];
+        for (name, src, needle) in cases {
+            let ds = diags(src);
+            assert!(!ds.is_empty(), "{name}: expected E014 for {src}");
+            assert!(
+                ds.iter().all(|d| d.code == "E014"),
+                "{name}: unexpected codes {ds:?}"
+            );
+            assert!(
+                ds.iter().any(|d| d.message.contains(needle)),
+                "{name}: messages must name {needle}: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_accepts_valid_knowledge_supersede_arguments() {
+        let src = "fn main\n  r = knowledge.supersede(id: \"x\", content: \"new\")\n  give r\n";
+        assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
     }
 }

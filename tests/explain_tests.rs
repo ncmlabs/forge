@@ -41,6 +41,7 @@ fn explain_w073_covers_recall_and_knowledge_calls() {
     assert!(stdout.contains("knowledge.query"), "stdout: {stdout}");
     assert!(stdout.contains("knowledge.list"), "stdout: {stdout}");
     assert!(stdout.contains("knowledge.open"), "stdout: {stdout}");
+    assert!(stdout.contains("knowledge.supersede"), "stdout: {stdout}");
 }
 
 #[test]

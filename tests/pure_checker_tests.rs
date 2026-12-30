@@ -79,6 +79,10 @@ fn pure_rejects_knowledge_list_and_open() {
             "pure bad\n  needs q: Text\n  gives Text\n  do\n    result = knowledge.open(id: q, max_tokens: 10)\n    give result\n",
             "knowledge.open",
         ),
+        (
+            "pure bad\n  needs q: Text\n  gives Text\n  do\n    result = knowledge.supersede(id: q, content: \"new\")\n    give result\n",
+            "knowledge.supersede",
+        ),
     ];
     for (source, capability) in cases {
         let program = parse(source).unwrap();

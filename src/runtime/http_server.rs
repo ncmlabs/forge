@@ -2050,3 +2050,47 @@ async fn shutdown_signal() {
         .await
         .expect("failed to listen for SIGINT");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::knowledge_store::KnowledgeStore;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    #[test]
+    fn mastery_view_excludes_superseded_entries() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store
+            .learn_direct_categorized(
+                "SWARM-MASTERY specialist:planner project:demo level:novice score:50 clean:1 regress:0 total:1 last_task:T1",
+                "mastery-planner-demo",
+            )
+            .unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        store
+            .supersede(
+                &old_id,
+                "SWARM-MASTERY specialist:planner project:demo level:master score:90 clean:3 regress:0 total:3 last_task:T3",
+            )
+            .unwrap();
+        let shared: SharedKnowledgeStore = Arc::new(Mutex::new(store));
+
+        let (map, projects) = collect_mastery_snapshots(Some(&shared));
+        assert_eq!(projects, vec!["demo".to_string()]);
+        let mastery = &map["planner::demo"];
+        assert_eq!(mastery["current_level"], "master");
+        assert_eq!(mastery["current_score"], 90.0);
+        let transitions = mastery["transitions"].as_array().unwrap();
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0]["level"], "master");
+        assert!(
+            transitions
+                .iter()
+                .all(|transition| transition["level"] != "novice"),
+            "superseded snapshot must not appear: {transitions:?}"
+        );
+    }
+}

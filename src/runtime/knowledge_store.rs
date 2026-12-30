@@ -58,6 +58,9 @@ pub struct KnowledgeEntry {
     pub confidence: f32,
     #[serde(default)]
     pub category: Option<String>,
+    /// Id of the current revision that replaced this entry, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     /// Repo / project identifier this entry was learned for.
     /// `None` for legacy entries written before per-project scoping (see issue #359).
     #[serde(default)]
@@ -66,6 +69,13 @@ pub struct KnowledgeEntry {
     pub last_accessed: DateTime<Utc>,
     pub access_count: u64,
     pub success_associations: u64,
+}
+
+impl KnowledgeEntry {
+    /// Whether this entry is current (not superseded).
+    pub fn is_current(&self) -> bool {
+        self.superseded_by.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,6 +472,7 @@ impl KnowledgeStore {
             source: KnowledgeSource::Direct,
             confidence: 1.0,
             category: None,
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),
@@ -482,6 +493,7 @@ impl KnowledgeStore {
             source: KnowledgeSource::Direct,
             confidence: 1.0,
             category: Some(category.to_string()),
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),
@@ -529,6 +541,7 @@ impl KnowledgeStore {
             },
             confidence,
             category,
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),
@@ -571,6 +584,7 @@ impl KnowledgeStore {
                 },
                 confidence: 1.0,
                 category: category.clone(),
+                superseded_by: None,
                 project_id: None,
                 created_at: Utc::now(),
                 last_accessed: Utc::now(),
@@ -590,7 +604,11 @@ impl KnowledgeStore {
         entry.project_id = self.project_id.clone();
 
         // Content deduplication: exact match
-        if self.entries.iter().any(|e| e.content == entry.content) {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.is_current() && e.content == entry.content)
+        {
             return Ok(());
         }
 
@@ -630,6 +648,9 @@ impl KnowledgeStore {
         let mut scores: Vec<(usize, f32)> = Vec::new();
 
         for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.is_current() {
+                continue;
+            }
             // Per-project recall scoping (#359): in a scoped store, only entries
             // tagged with the same project_id are visible. Path-isolation already
             // prevents cross-project loads in the normal flow; this filter
@@ -845,6 +866,12 @@ impl KnowledgeStore {
                 "knowledge.open: unknown id `{id}`"
             )));
         };
+        if !self.entries[idx].is_current() {
+            let current = self.current_successor_id(&self.entries[idx]);
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.open: entry `{id}` is superseded; current id is `{current}`"
+            )));
+        }
         let entry_tokens = estimate_tokens(&self.entries[idx].content);
         if entry_tokens > max_tokens {
             return Err(RuntimeError::FlowError(format!(
@@ -868,6 +895,105 @@ impl KnowledgeStore {
             confidence,
             source: ConfidenceSource::KnowledgeRecall(confidence),
         })
+    }
+
+    /// Follow `superseded_by` links to the last known id in the chain. Stops
+    /// after at most as many steps as there are entries so a damaged file with
+    /// a cycle cannot hang; a successor that is not stored (or not in scope)
+    /// is itself the last known id.
+    fn current_successor_id(&self, entry: &KnowledgeEntry) -> String {
+        let mut current = entry.id.clone();
+        let mut successor = entry.superseded_by.clone();
+        for _ in 0..self.entries.len() {
+            let Some(next) = successor else {
+                break;
+            };
+            current = next.clone();
+            successor = self
+                .entries
+                .iter()
+                .find(|e| e.id == next && e.project_id.as_deref() == self.project_id.as_deref())
+                .and_then(|e| e.superseded_by.clone());
+        }
+        current
+    }
+
+    /// Supersede the current entry `id` with `content`, linking the old entry
+    /// to its successor in one write and returning the current id. A current
+    /// entry in scope with exactly `content` is reused instead of storing a
+    /// duplicate; `content` equal to the entry itself changes nothing.
+    pub fn supersede(&mut self, id: &str, content: &str) -> Result<String, RuntimeError> {
+        let Some(old_idx) = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && e.project_id.as_deref() == self.project_id.as_deref())
+        else {
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.supersede: unknown id `{id}`"
+            )));
+        };
+        if !self.entries[old_idx].is_current() {
+            let current = self.current_successor_id(&self.entries[old_idx]);
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.supersede: entry `{id}` is already superseded; current id is `{current}`"
+            )));
+        }
+
+        let existing = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| {
+                e.is_current()
+                    && e.project_id.as_deref() == self.project_id.as_deref()
+                    && e.content == content
+            })
+            .map(|(idx, e)| (idx, e.id.clone()));
+
+        let previous_entries = self.entries.clone();
+        let (link_to, new_entry) = match existing {
+            Some((existing_idx, existing_id)) => {
+                if existing_idx == old_idx {
+                    return Ok(id.to_string());
+                }
+                (existing_id, None)
+            }
+            None => {
+                let new_id = Uuid::new_v4().to_string();
+                let entry = KnowledgeEntry {
+                    id: new_id.clone(),
+                    content: content.to_string(),
+                    source: KnowledgeSource::Direct,
+                    confidence: 1.0,
+                    category: self.entries[old_idx].category.clone(),
+                    superseded_by: None,
+                    project_id: self.project_id.clone(),
+                    created_at: Utc::now(),
+                    last_accessed: Utc::now(),
+                    access_count: 0,
+                    success_associations: 0,
+                };
+                (new_id, Some(entry))
+            }
+        };
+
+        // Link before eviction so the old entry counts as superseded and is
+        // evicted first; the new entry is pushed after eviction and survives.
+        self.entries[old_idx].superseded_by = Some(link_to.clone());
+        if let Some(new_entry) = new_entry {
+            while self.entries.len() >= self.max_entries && !self.entries.is_empty() {
+                let _ = self.evict_lru();
+            }
+            self.entries.push(new_entry);
+        }
+
+        if let Err(err) = self.save() {
+            self.entries = previous_entries;
+            self.rebuild_index();
+            return Err(err);
+        }
+        self.rebuild_index();
+        Ok(link_to)
     }
 
     fn tfidf_score(&self, query_terms: &[String], doc_idx: usize) -> f32 {
@@ -981,9 +1107,13 @@ impl KnowledgeStore {
 
     fn rebuild_index(&mut self) {
         self.tf_index.clear();
-        self.doc_count = self.entries.len();
+        self.doc_count = 0;
 
         for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.is_current() {
+                continue;
+            }
+            self.doc_count += 1;
             let terms = tokenize(&entry.content);
             let total = terms.len() as f32;
             if total == 0.0 {
@@ -1008,8 +1138,11 @@ impl KnowledgeStore {
     /// Incrementally index a single newly-appended entry.
     /// O(1) per entry vs O(N) for `rebuild_index`.
     fn index_entry(&mut self, idx: usize) {
-        self.doc_count = self.entries.len();
+        self.doc_count = self.entries.iter().filter(|e| e.is_current()).count();
         let entry = &self.entries[idx];
+        if !entry.is_current() {
+            return;
+        }
         let terms = tokenize(&entry.content);
         let total = terms.len() as f32;
         if total == 0.0 {
@@ -1044,27 +1177,31 @@ impl KnowledgeStore {
             return None;
         }
 
-        let mut oldest_idx = 0;
-        let mut oldest_time = self.entries[0].last_accessed;
-
-        for (i, entry) in self.entries.iter().enumerate().skip(1) {
-            if entry.last_accessed < oldest_time {
-                oldest_time = entry.last_accessed;
-                oldest_idx = i;
-            }
-        }
+        // Superseded entries first (false sorts before true), then oldest
+        // access among the entries in that group.
+        let oldest_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| (e.is_current(), e.last_accessed))
+            .map(|(idx, _)| idx)
+            .expect("non-empty entries");
 
         Some((oldest_idx, self.entries.remove(oldest_idx)))
     }
 
     pub fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.entries.iter().filter(|e| e.is_current()).count()
     }
 
     // ── Portability ───────────────────────────────────────
 
     pub fn export_entries(&self) -> Vec<KnowledgeEntry> {
-        self.entries.clone()
+        self.entries
+            .iter()
+            .filter(|e| e.is_current())
+            .cloned()
+            .collect()
     }
 
     pub fn export_filtered(
@@ -1073,7 +1210,7 @@ impl KnowledgeStore {
     ) -> Vec<KnowledgeEntry> {
         self.entries
             .iter()
-            .filter(|e| predicate(e))
+            .filter(|e| e.is_current() && predicate(e))
             .cloned()
             .collect()
     }
@@ -1090,12 +1227,24 @@ impl KnowledgeStore {
         let mut existing: std::collections::HashSet<(String, Option<String>)> = self
             .entries
             .iter()
+            .filter(|e| e.is_current())
             .map(|e| (e.content.clone(), e.project_id.clone()))
+            .collect();
+        let superseded_ids: std::collections::HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_current())
+            .map(|e| e.id.clone())
             .collect();
         let previous_entries = self.entries.clone();
 
         let mut added = 0;
         for entry in entries {
+            // A transferred entry that this store already replaced is skipped
+            // so the replacement stays in force and the id is not stored twice.
+            if superseded_ids.contains(&entry.id) {
+                continue;
+            }
             let key = (entry.content.clone(), entry.project_id.clone());
             if !existing.insert(key) {
                 continue;
@@ -1374,6 +1523,7 @@ mod tests {
                 source: KnowledgeSource::Direct,
                 confidence: 1.0,
                 category: None,
+                superseded_by: None,
                 project_id: None,
                 created_at: Utc::now(),
                 last_accessed: Utc::now(),
@@ -1386,6 +1536,7 @@ mod tests {
                 source: KnowledgeSource::Direct,
                 confidence: 1.0,
                 category: None,
+                superseded_by: None,
                 project_id: None,
                 created_at: Utc::now(),
                 last_accessed: Utc::now(),
@@ -2023,6 +2174,7 @@ mod tests {
             source: KnowledgeSource::Direct,
             confidence: 1.0,
             category: None,
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),
@@ -3394,5 +3546,624 @@ agent keeper
             matches!(&err, RuntimeError::Storage { .. }),
             "expected Storage error, got: {err:?}"
         );
+    }
+
+    // ── supersede (#604) ───────────────────────────────────
+
+    #[test]
+    fn knowledge_supersede_replaces_text_and_ranks_like_a_fresh_store() {
+        let tmp = TempDir::new().unwrap();
+        let path_a = tmp.path().join("a").to_string_lossy().to_string();
+        let path_b = tmp.path().join("b").to_string_lossy().to_string();
+        let mut a = KnowledgeStore::new(&path_a, Some(100), None).unwrap();
+        let mut b = KnowledgeStore::new(&path_b, Some(100), None).unwrap();
+
+        a.learn_direct("OLDONLY alpha beta").unwrap();
+        for content in ["alpha gamma", "alpha delta"] {
+            a.learn_direct(content).unwrap();
+            b.learn_direct(content).unwrap();
+        }
+        let old_id = a
+            .export_entries()
+            .into_iter()
+            .find(|e| e.content.contains("OLDONLY"))
+            .unwrap()
+            .id;
+        let replacement = "alpha beta NEWONLY";
+        let new_id = a.supersede(&old_id, replacement).unwrap();
+        b.learn_direct(replacement).unwrap();
+
+        assert_eq!(a.entry_count(), 3);
+        assert_eq!(a.entry_count(), b.entry_count());
+
+        let recall_a = a.recall("alpha", 1000);
+        let recall_b = b.recall("alpha", 1000);
+        assert_eq!(format!("{}", recall_a.value), format!("{}", recall_b.value));
+        assert_eq!(recall_a.confidence, recall_b.confidence);
+        assert_eq!(a.recall("OLDONLY", 1000).confidence, 0.0);
+        assert!(
+            a.recall("NEWONLY", 1000).confidence > 0.0,
+            "new text must be recallable"
+        );
+
+        let list_a = a.list("alpha", 10);
+        let list_b = b.list("alpha", 10);
+        assert_eq!(list_a.confidence, list_b.confidence);
+        let content_of = |store: &KnowledgeStore| -> HashMap<String, String> {
+            store
+                .export_entries()
+                .into_iter()
+                .map(|e| (e.id, e.content))
+                .collect()
+        };
+        let contents_a = content_of(&a);
+        let contents_b = content_of(&b);
+        let ordered_a: Vec<&str> = listed_records(&list_a)
+            .iter()
+            .map(|r| contents_a.get(record_text(r, "id")).unwrap().as_str())
+            .collect();
+        let ordered_b: Vec<&str> = listed_records(&list_b)
+            .iter()
+            .map(|r| contents_b.get(record_text(r, "id")).unwrap().as_str())
+            .collect();
+        assert_eq!(ordered_a, ordered_b);
+        assert!(listed_records(&a.list("OLDONLY", 5)).is_empty());
+        let listed_new = a.list("NEWONLY", 5);
+        let records = listed_records(&listed_new);
+        assert_eq!(records.len(), 1);
+        assert_eq!(record_text(records[0], "id"), new_id);
+    }
+
+    #[test]
+    fn knowledge_supersede_inherits_category_and_scope_as_direct_entry() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new_scoped(&root, Some("pkg-a"), Some(100), None).unwrap();
+        store
+            .learn_direct_categorized("old scope fact", "FACTS")
+            .unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+
+        let new_id = store.supersede(&old_id, "new scope fact").unwrap();
+        assert_ne!(new_id, old_id);
+
+        let exported = store.export_entries();
+        assert_eq!(exported.len(), 1);
+        let new = &exported[0];
+        assert_eq!(new.id, new_id);
+        assert_eq!(new.content, "new scope fact");
+        assert!(matches!(new.source, KnowledgeSource::Direct));
+        assert_eq!(new.confidence, 1.0);
+        assert_eq!(new.category.as_deref(), Some("FACTS"));
+        assert_eq!(new.project_id.as_deref(), Some("pkg-a"));
+        assert!(new.superseded_by.is_none());
+
+        let old = store.entries.iter().find(|e| e.id == old_id).unwrap();
+        assert_eq!(old.superseded_by.as_deref(), Some(new_id.as_str()));
+        assert_eq!(
+            format!("{}", store.open(&new_id, 100).unwrap().value),
+            "new scope fact"
+        );
+    }
+
+    #[test]
+    fn knowledge_open_of_superseded_entry_errors_with_current_id() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("first revision").unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        let new_id = store.supersede(&old_id, "second revision").unwrap();
+
+        let err = store
+            .open(&old_id, 100)
+            .expect_err("opening a superseded entry must fail");
+        match err {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains("superseded"), "{message}");
+                assert!(message.contains(&new_id), "{message}");
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn knowledge_supersede_chain_of_three_and_twice_name_current_id() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("rev one").unwrap();
+        let id_a = store.export_entries()[0].id.clone();
+        let id_b = store.supersede(&id_a, "rev two").unwrap();
+        let id_c = store.supersede(&id_b, "rev three").unwrap();
+
+        for old in [&id_a, &id_b] {
+            let open_err = store
+                .open(old, 100)
+                .expect_err("all chain predecessors are superseded");
+            assert!(
+                matches!(&open_err, RuntimeError::FlowError(m) if m.contains(&id_c)),
+                "open must name the current id {id_c}: {open_err:?}"
+            );
+            let supersede_err = store
+                .supersede(old, "rev four")
+                .expect_err("superseding a superseded entry must fail");
+            match supersede_err {
+                RuntimeError::FlowError(message) => {
+                    assert!(message.contains("superseded"), "{message}");
+                    assert!(message.contains(&id_c), "{message}");
+                }
+                other => panic!("expected FlowError, got: {other:?}"),
+            }
+        }
+
+        let id_d = store.supersede(&id_c, "rev four").unwrap();
+        assert_eq!(store.entry_count(), 1);
+        assert_eq!(
+            format!("{}", store.open(&id_d, 100).unwrap().value),
+            "rev four"
+        );
+    }
+
+    #[test]
+    fn knowledge_supersede_unknown_id_and_other_scope_are_errors() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store_a =
+            KnowledgeStore::new_scoped(&root, Some("pkg-a"), Some(100), None).unwrap();
+        store_a.learn_direct("scope a fact").unwrap();
+        let id_a = store_a.export_entries()[0].id.clone();
+        let mut store_b =
+            KnowledgeStore::new_scoped(&root, Some("pkg-b"), Some(100), None).unwrap();
+        store_b.learn_direct("scope b fact").unwrap();
+
+        for (store, id, expected) in [
+            (&mut store_a, "missing-id", "missing-id"),
+            (&mut store_b, id_a.as_str(), id_a.as_str()),
+        ] {
+            let err = store
+                .supersede(id, "replacement")
+                .expect_err("unknown or out-of-scope id must fail");
+            match err {
+                RuntimeError::FlowError(message) => {
+                    assert!(message.contains("unknown"), "{message}");
+                    assert!(message.contains(expected), "{message}");
+                }
+                other => panic!("expected FlowError, got: {other:?}"),
+            }
+        }
+        assert_eq!(
+            format!("{}", store_a.open(&id_a, 100).unwrap().value),
+            "scope a fact"
+        );
+    }
+
+    #[test]
+    fn knowledge_supersede_same_text_as_itself_changes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("same text").unwrap();
+        let id = store.export_entries()[0].id.clone();
+        let before = fs::read(store_dir.join("knowledge.json")).unwrap();
+
+        assert_eq!(store.supersede(&id, "same text").unwrap(), id);
+
+        assert_eq!(fs::read(store_dir.join("knowledge.json")).unwrap(), before);
+        assert_eq!(store.entry_count(), 1);
+        assert_eq!(store.entries.len(), 1);
+        assert!(store.entries[0].is_current());
+        assert_eq!(store.export_entries()[0].id, id);
+    }
+
+    #[test]
+    fn knowledge_supersede_same_text_as_another_current_entry_links_to_it() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha fact").unwrap();
+        store.learn_direct("beta fact").unwrap();
+        let id_alpha = store.export_entries()[0].id.clone();
+        let id_beta = store.export_entries()[1].id.clone();
+
+        assert_eq!(store.supersede(&id_alpha, "beta fact").unwrap(), id_beta);
+
+        assert_eq!(store.entries.len(), 2, "no third entry is stored");
+        assert_eq!(store.entry_count(), 1);
+        let exported = store.export_entries();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].id, id_beta);
+        assert_eq!(
+            store
+                .entries
+                .iter()
+                .find(|e| e.id == id_alpha)
+                .unwrap()
+                .superseded_by
+                .as_deref(),
+            Some(id_beta.as_str())
+        );
+        assert_eq!(store.recall("alpha", 1000).confidence, 0.0);
+        assert!(listed_records(&store.list("alpha", 5)).is_empty());
+        assert!(format!("{}", store.open(&id_beta, 100).unwrap().value).contains("beta fact"));
+        assert!(matches!(
+            store.open(&id_alpha, 100),
+            Err(RuntimeError::FlowError(m)) if m.contains(&id_beta)
+        ));
+    }
+
+    #[test]
+    fn knowledge_supersede_same_text_as_superseded_entry_stores_it_anew() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha fact").unwrap();
+        store.learn_direct("beta fact").unwrap();
+        let id_alpha = store.export_entries()[0].id.clone();
+        let id_beta = store.export_entries()[1].id.clone();
+        assert_eq!(store.supersede(&id_alpha, "beta fact").unwrap(), id_beta);
+        store.learn_direct("gamma fact").unwrap();
+        let id_gamma = store
+            .export_entries()
+            .into_iter()
+            .find(|e| e.content == "gamma fact")
+            .unwrap()
+            .id;
+
+        let new_id = store.supersede(&id_gamma, "alpha fact").unwrap();
+        assert_ne!(new_id, id_alpha);
+        let exported = store.export_entries();
+        let alpha = exported
+            .iter()
+            .find(|e| e.content == "alpha fact")
+            .expect("new alpha entry must be current");
+        assert_eq!(alpha.id, new_id);
+        assert_ne!(alpha.id, id_alpha);
+        let gamma = store.entries.iter().find(|e| e.id == id_gamma).unwrap();
+        assert_eq!(gamma.superseded_by.as_deref(), Some(new_id.as_str()));
+        assert!(format!("{}", store.recall("alpha", 1000).value).contains("alpha fact"));
+    }
+
+    #[test]
+    fn knowledge_learn_of_superseded_text_stores_it_anew() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("old fact").unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        store.supersede(&old_id, "new fact").unwrap();
+        assert_eq!(store.entry_count(), 1);
+
+        store.learn_direct("old fact").unwrap();
+        assert_eq!(store.entry_count(), 2);
+        let exported = store.export_entries();
+        assert!(exported.iter().any(|e| e.content == "new fact"));
+        assert!(exported.iter().any(|e| e.content == "old fact"));
+        assert!(format!("{}", store.recall("old", 1000).value).contains("old fact"));
+    }
+
+    #[test]
+    fn knowledge_supersede_at_capacity_evicts_old_and_keeps_new_entry() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(2), None).unwrap();
+        store.learn_direct("first fact").unwrap();
+        store.learn_direct("second fact").unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+
+        let new_id = store.supersede(&old_id, "replacement fact").unwrap();
+
+        assert_eq!(store.entries.len(), 2);
+        assert_eq!(store.entry_count(), 2);
+        let exported = store.export_entries();
+        assert!(!exported.iter().any(|e| e.id == old_id));
+        assert!(exported.iter().any(|e| e.id == new_id));
+        assert!(exported.iter().any(|e| e.content == "second fact"));
+        assert!(store.open(&old_id, 100).is_err());
+        assert!(format!("{}", store.recall("replacement", 1000).value).contains("replacement"));
+    }
+
+    #[test]
+    fn evict_lru_prefers_superseded_entries_oldest_access_first() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(10), None).unwrap();
+        let now = Utc::now();
+        let mut superseded_newer = entry("superseded newer");
+        superseded_newer.last_accessed = now;
+        superseded_newer.superseded_by = Some("next-1".to_string());
+        let mut superseded_oldest = entry("superseded oldest");
+        superseded_oldest.last_accessed = now - chrono::Duration::seconds(10);
+        superseded_oldest.superseded_by = Some("next-2".to_string());
+        let mut current_oldest = entry("current oldest");
+        current_oldest.last_accessed = now - chrono::Duration::seconds(20);
+        let id_superseded_newer = superseded_newer.id.clone();
+        let id_superseded_oldest = superseded_oldest.id.clone();
+        let id_current_oldest = current_oldest.id.clone();
+        store.entries = vec![superseded_newer, superseded_oldest, current_oldest];
+
+        assert_eq!(store.evict_lru().unwrap().1.id, id_superseded_oldest);
+        assert_eq!(store.evict_lru().unwrap().1.id, id_superseded_newer);
+        assert_eq!(store.evict_lru().unwrap().1.id, id_current_oldest);
+    }
+
+    #[test]
+    fn knowledge_failed_supersede_preserves_entries_link_and_index() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(2), None).unwrap();
+        store.learn_direct("alpha fact").unwrap();
+        store.learn_direct("beta fact").unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        let before_entries: Vec<String> = store
+            .export_entries()
+            .into_iter()
+            .map(|e| e.content)
+            .collect();
+
+        let json_path = store_dir.join("knowledge.json");
+        let original_permissions = fs::metadata(&json_path).unwrap().permissions();
+        let mut readonly_permissions = fs::metadata(&json_path).unwrap().permissions();
+        readonly_permissions.set_readonly(true);
+        fs::set_permissions(&json_path, readonly_permissions).unwrap();
+
+        let err = store
+            .supersede(&old_id, "gamma fact")
+            .expect_err("supersede on a read-only target must fail");
+        assert!(
+            matches!(&err, RuntimeError::Storage { .. }),
+            "expected Storage error, got: {err:?}"
+        );
+
+        let after_entries: Vec<String> = store
+            .export_entries()
+            .into_iter()
+            .map(|e| e.content)
+            .collect();
+        assert_eq!(after_entries, before_entries);
+        assert_eq!(store.entry_count(), 2);
+        let old = store.entries.iter().find(|e| e.id == old_id).unwrap();
+        assert!(old.superseded_by.is_none());
+        assert!(!store.tf_index.contains_key("gamma"));
+        assert_eq!(store.doc_count, 2);
+
+        fs::set_permissions(&json_path, original_permissions).unwrap();
+        let new_id = store
+            .supersede(&old_id, "gamma fact")
+            .expect("retry once writable should succeed");
+        assert_eq!(store.entry_count(), 2);
+        let exported = store.export_entries();
+        assert!(exported
+            .iter()
+            .any(|e| e.id == new_id && e.content == "gamma fact"));
+        assert!(!exported.iter().any(|e| e.content == "alpha fact"));
+    }
+
+    #[test]
+    fn knowledge_supersede_persists_and_reloads() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store
+            .learn_direct_categorized("old reload fact", "FACTS")
+            .unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        let new_id = store.supersede(&old_id, "new reload fact").unwrap();
+
+        let raw = fs::read_to_string(store_dir.join("knowledge.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entries = json.as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let old_json = entries.iter().find(|e| e["id"] == old_id.as_str()).unwrap();
+        assert_eq!(old_json["superseded_by"], new_id.as_str());
+        let new_json = entries.iter().find(|e| e["id"] == new_id.as_str()).unwrap();
+        assert!(new_json.get("superseded_by").is_none());
+
+        let mut reloaded = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        assert_eq!(reloaded.entry_count(), 1);
+        let exported = reloaded.export_entries();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].id, new_id);
+        assert_eq!(exported[0].content, "new reload fact");
+        assert_eq!(exported[0].category.as_deref(), Some("FACTS"));
+        assert_eq!(reloaded.recall("old", 1000).confidence, 0.0);
+        assert!(
+            format!("{}", reloaded.recall("new reload", 1000).value).contains("new reload fact")
+        );
+        assert!(listed_records(&reloaded.list("old", 5)).is_empty());
+        assert!(matches!(
+            reloaded.open(&old_id, 100),
+            Err(RuntimeError::FlowError(m)) if m.contains(&new_id)
+        ));
+    }
+
+    #[test]
+    fn knowledge_loads_old_file_without_superseded_by_field() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        fs::create_dir_all(&store_dir).unwrap();
+        let legacy = vec![entry("legacy fact")];
+        let raw = serde_json::to_string_pretty(&legacy).unwrap();
+        assert!(!raw.contains("superseded_by"));
+        fs::write(store_dir.join("knowledge.json"), &raw).unwrap();
+
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        assert_eq!(store.entry_count(), 1);
+        let id = store.export_entries()[0].id.clone();
+        assert!(store.export_entries()[0].is_current());
+        assert!(format!("{}", store.recall("legacy", 1000).value).contains("legacy fact"));
+        let new_id = store.supersede(&id, "modern fact").unwrap();
+        assert_ne!(new_id, id);
+        assert_eq!(store.entry_count(), 1);
+    }
+
+    #[test]
+    fn knowledge_supersede_damaged_cycle_and_missing_successor_terminate() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("cycle");
+        fs::create_dir_all(&store_dir).unwrap();
+        let mut a = entry("cycle a");
+        let mut b = entry("cycle b");
+        let id_a = a.id.clone();
+        let id_b = b.id.clone();
+        a.superseded_by = Some(id_b.clone());
+        b.superseded_by = Some(id_a.clone());
+        fs::write(
+            store_dir.join("knowledge.json"),
+            serde_json::to_string_pretty(&vec![a, b]).unwrap(),
+        )
+        .unwrap();
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+
+        let open_err = store
+            .open(&id_a, 100)
+            .expect_err("a cycle still names a superseded entry");
+        match open_err {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains("superseded"), "{message}");
+                assert!(
+                    message.contains(&id_a) || message.contains(&id_b),
+                    "{message}"
+                );
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+        let supersede_err = store
+            .supersede(&id_a, "replacement")
+            .expect_err("a cycle still refuses superseding twice");
+        match supersede_err {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains("superseded"), "{message}");
+                assert!(
+                    message.contains(&id_a) || message.contains(&id_b),
+                    "{message}"
+                );
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+
+        let missing_dir = tmp.path().join("missing-successor");
+        fs::create_dir_all(&missing_dir).unwrap();
+        let mut dangling = entry("dangling");
+        let dangling_id = dangling.id.clone();
+        dangling.superseded_by = Some("gone-id".to_string());
+        fs::write(
+            missing_dir.join("knowledge.json"),
+            serde_json::to_string_pretty(&vec![dangling]).unwrap(),
+        )
+        .unwrap();
+        let dangling_path = missing_dir.to_string_lossy().to_string();
+        let mut dangling_store = KnowledgeStore::new(&dangling_path, Some(100), None).unwrap();
+        match dangling_store.open(&dangling_id, 100).unwrap_err() {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains("gone-id"), "{message}");
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+        match dangling_store
+            .supersede(&dangling_id, "replacement")
+            .unwrap_err()
+        {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains("gone-id"), "{message}");
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn knowledge_export_filters_only_current_entries() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct_categorized("old A fact", "CAT").unwrap();
+        store
+            .learn_direct_categorized("keep B fact", "CAT")
+            .unwrap();
+        store
+            .learn_from_interaction("low question", "low answer", 0.4)
+            .unwrap();
+        let old_id = store
+            .export_entries()
+            .into_iter()
+            .find(|e| e.content == "old A fact")
+            .unwrap()
+            .id;
+        let new_id = store.supersede(&old_id, "new A fact").unwrap();
+
+        let all = store.export_entries();
+        assert_eq!(all.len(), 3);
+        assert!(!all.iter().any(|e| e.id == old_id));
+        assert!(all.iter().any(|e| e.id == new_id));
+
+        let filtered = store.export_filtered(|e| e.content.contains(" A fact"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, new_id);
+
+        let by_category = store.export_by_category("CAT");
+        assert_eq!(by_category.len(), 2);
+        assert!(by_category.iter().any(|e| e.id == new_id));
+        assert!(!by_category.iter().any(|e| e.id == old_id));
+
+        let above = store.export_above_confidence(0.5);
+        assert_eq!(above.len(), 2);
+        assert!(!above.iter().any(|e| e.id == old_id));
+        assert!(above.iter().any(|e| e.id == new_id));
+    }
+
+    #[test]
+    fn merge_imported_ignores_superseded_entries_for_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha fact").unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        store.supersede(&old_id, "beta fact").unwrap();
+
+        let added = store
+            .merge_imported(vec![entry("alpha fact"), entry("beta fact")])
+            .unwrap();
+        assert_eq!(
+            added, 1,
+            "alpha is stored anew; beta is a current duplicate"
+        );
+        assert_eq!(store.entry_count(), 2);
+        let exported = store.export_entries();
+        assert_eq!(exported.len(), 2);
+        assert!(exported.iter().any(|e| e.content == "beta fact"));
+        assert!(exported.iter().any(|e| e.content == "alpha fact"));
+        assert!(format!("{}", store.recall("alpha", 1000).value).contains("alpha fact"));
+    }
+
+    #[test]
+    fn merge_imported_skips_entries_whose_id_is_stored_as_superseded() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha fact").unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        let new_id = store.supersede(&old_id, "beta fact").unwrap();
+
+        let mut incoming = entry("alpha fact");
+        incoming.id = old_id.clone();
+        let added = store.merge_imported(vec![incoming]).unwrap();
+
+        assert_eq!(added, 0, "a superseded id transfer is skipped");
+        assert_eq!(store.entries.len(), 2, "the id is not stored twice");
+        assert_eq!(store.entry_count(), 1);
+        assert!(format!("{}", store.recall("alpha", 1000).value).is_empty());
+        assert!(matches!(
+            store.open(&old_id, 100),
+            Err(RuntimeError::FlowError(message)) if message.contains(&new_id)
+        ));
+        assert!(matches!(
+            store.supersede(&old_id, "gamma fact"),
+            Err(RuntimeError::FlowError(message)) if message.contains(&new_id)
+        ));
     }
 }

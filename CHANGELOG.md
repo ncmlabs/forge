@@ -57,6 +57,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   information-flow walking). Interaction confidence is normalized to a finite
   value in 0..1 (non-finite values become 0) when learned and when
   `knowledge.list` or `knowledge.open` reads older entries.
+- Knowledge superseding (#604): `knowledge.supersede(id: "...", content: "...")`
+  stores a new immutable revision and marks the old entry with its successor's
+  id in one write, returning the current id as exact `Text`. The new entry has
+  source `direct`, confidence `1.0`, the old entry's category, and the store's
+  scope. Matching the entry's own text changes nothing; matching another
+  current in-scope entry links to it without a new entry; matching only a
+  superseded entry stores the text anew. Unknown ids (including another scope)
+  and already-superseded entries fail with errors catchable by `try ... or`;
+  `knowledge.open` of a superseded id also fails naming the current id. The
+  call is an effect like `learn`, not an oracle: rejected in `pure`, flagged in
+  `requires`, its arguments are not information-flow sinks, and its result
+  needs no confidence dispatch. Superseded entries are skipped by `recall`,
+  `knowledge.query`, `knowledge.list`, and `knowledge.open`, excluded from
+  ranking, entry counts, duplicate checks, export/filtered/category export,
+  transfer, `forge export`, and the server mastery view, and evicted first when
+  the store is full; a transfer skips an incoming entry whose id is already
+  stored as superseded, a failed write leaves entries and links unchanged, and
+  stores written before this field loads current. `knowledge.supersede` joins
+  the no-store error naming all five knowledge operations, and endpoint/webhook
+  executors use their standalone store or fail with an error.
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per
@@ -487,6 +507,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worktree while the session is still live (#753). Resumed sessions now share
   the run owner created before resuming, so a run that ends after the budget is
   used up cancels a resumed session exactly once (#753).
+- The uncertain checker now treats an element taken by index (`r[0]`, `r[0].id`)
+  and a `for` loop binding over an uncertain iterable (name, field, index, or
+  direct oracle call) as tainted, so they need a confidence dispatch before
+  `give`. The loop variable is clean when the iterable is dispatched first, does
+  not leak taint past the loop, and a shadowed outer name keeps its pre-loop
+  state (#799).
 - Servers built with `forge build` now share the `forge serve` wiring for
   `correlate` blocks, `webhook` triggers, the shared agent lifecycle,
   wake-secret storage, cost/task-history aggregators and server introspection

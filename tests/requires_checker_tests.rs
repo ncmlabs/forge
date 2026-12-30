@@ -238,6 +238,10 @@ fn knowledge_list_and_open_in_requires_are_warnings() {
             "knowledge.open(id: \"x\", max_tokens: 10)",
             "knowledge.open",
         ),
+        (
+            "knowledge.supersede(id: \"x\", content: \"y\")",
+            "knowledge.supersede",
+        ),
     ] {
         let source = format!(
             "agent room\n  on move(player: Text, cell: Number)\n    requires {call} == \"\"\n    say \"ok\"\n"
@@ -248,4 +252,24 @@ fn knowledge_list_and_open_in_requires_are_warnings() {
         assert!(warns[0].message.contains(name), "{name}: {diags:?}");
         assert!(warns[0].message.contains("knowledge"));
     }
+}
+
+#[test]
+fn knowledge_supersede_in_requires_is_flagged_as_an_effect() {
+    let source = "\
+agent room
+  on move(player: Text, cell: Number)
+    requires knowledge.supersede(id: \"x\", content: \"new\") == \"x\"
+    say \"ok\"
+";
+    let diags = check(source);
+    let warns = warnings(&diags);
+    assert_eq!(warns.len(), 1, "{diags:?}");
+    assert_eq!(warns[0].code, "W073");
+    assert!(warns[0].message.contains("knowledge.supersede"));
+    assert!(
+        warns[0].label.contains("side effect"),
+        "{:?}",
+        warns[0].label
+    );
 }
