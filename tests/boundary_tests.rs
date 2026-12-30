@@ -708,6 +708,32 @@ task use_it
 }
 
 #[test]
+fn knowledge_list_and_open_argument_references_are_checked_across_boundaries() {
+    let server = "\
+#! boundary: server
+
+task secret
+  needs n: Number
+  gives Text
+  do
+    give \"s\"
+";
+    for call in [
+        "knowledge.list(query: \"{secret(1)}\", limit: 5)",
+        "knowledge.open(id: \"{secret(1)}\", max_tokens: 10)",
+    ] {
+        let client = format!(
+            "#! boundary: client\n\ntask use_it\n  gives Text\n  do\n    x = {call}\n    give x\n"
+        );
+        let diags = check_boundary(&[(server, "server.forge"), (&client, "client.forge")]);
+        let errs = errors(&diags);
+        assert_eq!(errs.len(), 1, "{call}: got: {diags:?}");
+        assert!(errs[0].message.contains("secret"));
+        assert!(errs[0].message.contains("server"));
+    }
+}
+
+#[test]
 fn knowledge_identifier_still_works_as_variable_parameter_and_field() {
     let source = "\
 type Note

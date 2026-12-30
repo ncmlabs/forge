@@ -55,7 +55,7 @@ Current FORGE surfaces to account for include:
 - template-string escapes: `\n`, `\r`, `\t`, `\"`, `\\`, `\{`, `\}` — the brace escapes carry literal `{` / `}` past the parser, required when passing placeholder text (e.g. `"\{issue_id\}"`) to runtime helpers like `text.replace`
 - `session`, `on progress`/`on complete` hooks, `isolate worktree`, and `gives AgentResult`
 - `AgentResult` fields and `metadata.verification`
-- `knowledge store`, `recall` (default 2000-token bound), `knowledge.query(query: ..., max_tokens: ...)`, `learn`
+- `knowledge store`, `recall` (default 2000-token bound), `knowledge.query(query: ..., max_tokens: ...)`, `knowledge.list(query: ..., limit: ...)`, `knowledge.open(id: ..., max_tokens: ...)`, `learn`
 - `spawn`, `find`, `retire`, `exportable agent`
 - project skills via `forge.project.toml` and `skill.<namespace>.<capability>(...)`
 - `schedule` blocks with `mode: spawn` (prompt-driven stateless turn) and `mode: wake` (memory rehydration + event emit); both modes are runtime-dispatched via `WakeService`/`CronDriver`

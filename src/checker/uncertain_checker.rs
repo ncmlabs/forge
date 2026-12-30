@@ -414,7 +414,7 @@ fn expr_is_oracle(expr: &Spanned<Expr>) -> bool {
             | Expr::Session(_)
             | Expr::CommandMethod(_, _)
             | Expr::SessionMethod(_, _)
-    ) || expr.node.knowledge_query_args().is_some()
+    ) || expr.node.knowledge_call().is_some()
 }
 
 /// If the expression references a tainted variable (directly, via field/glob
@@ -615,6 +615,17 @@ task t
     }
 
     #[test]
+    fn knowledge_list_and_open_inline_give_are_e021() {
+        for src in [
+            "task t\n  gives Text\n  do\n    give knowledge.list(query: \"q\", limit: 5)\n",
+            "task t\n  gives Text\n  do\n    give knowledge.open(id: \"x\", max_tokens: 10)\n",
+        ] {
+            let ds = diags(src);
+            assert!(ds.iter().any(|d| d.code == "E021"), "{src}: {ds:?}");
+        }
+    }
+
+    #[test]
     fn recall_result_needs_dispatch_after_binding() {
         let msgs =
             uncertain_errors("task t\n  gives Text\n  do\n    r = recall \"q\"\n    give r\n");
@@ -643,6 +654,60 @@ task t
             "task t\n  gives Text\n  do\n    r = knowledge.query(query: \"q\", max_tokens: 10)\n    when r.sure -> give r\n    else -> give \"\"\n",
         );
         assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    #[test]
+    fn knowledge_list_and_open_results_need_dispatch_and_clear_it() {
+        let needs_dispatch = [
+            "task t\n  gives Text\n  do\n    r = knowledge.list(query: \"q\", limit: 5)\n    give r\n",
+            "task t\n  gives Text\n  do\n    r = knowledge.open(id: \"x\", max_tokens: 10)\n    give r\n",
+        ];
+        for src in needs_dispatch {
+            let msgs = uncertain_errors(src);
+            assert_eq!(msgs.len(), 1, "{src}: {msgs:?}");
+        }
+        let dispatched = [
+            "task t\n  gives Text\n  do\n    r = knowledge.list(query: \"q\", limit: 5)\n    when r.sure -> give \"{r}\"\n    else -> give \"\"\n",
+            "task t\n  gives Text\n  do\n    r = knowledge.open(id: \"x\", max_tokens: 10)\n    when r.sure -> give r\n    else -> give \"\"\n",
+        ];
+        for src in dispatched {
+            let msgs = uncertain_errors(src);
+            assert!(msgs.is_empty(), "{src}: {msgs:?}");
+        }
+    }
+
+    #[test]
+    fn knowledge_list_loop_open_requires_dispatch() {
+        let clean = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    found = knowledge.list(query: "q", limit: 5)
+    say "count: {found.length}"
+    for ref in found
+      entry = knowledge.open(id: ref.id, max_tokens: 10)
+      when entry.sure -> say entry
+      else -> say "no"
+    give "done"
+"#,
+        );
+        assert!(clean.is_empty(), "{clean:?}");
+
+        let tainted = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    found = knowledge.list(query: "q", limit: 5)
+    for ref in found
+      entry = knowledge.open(id: ref.id, max_tokens: 10)
+      give entry
+    give "done"
+"#,
+        );
+        assert_eq!(tainted.len(), 1, "{tainted:?}");
+        assert!(tainted[0].contains("`entry`"), "{tainted:?}");
     }
 
     #[test]

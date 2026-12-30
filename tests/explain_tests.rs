@@ -29,7 +29,7 @@ fn explain_prints_title_and_snippets() {
 }
 
 #[test]
-fn explain_w073_covers_recall_and_knowledge_query() {
+fn explain_w073_covers_recall_and_knowledge_calls() {
     let output = forge(&["explain", "W073"]);
     assert!(
         output.status.success(),
@@ -39,6 +39,8 @@ fn explain_w073_covers_recall_and_knowledge_query() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("recall"), "stdout: {stdout}");
     assert!(stdout.contains("knowledge.query"), "stdout: {stdout}");
+    assert!(stdout.contains("knowledge.list"), "stdout: {stdout}");
+    assert!(stdout.contains("knowledge.open"), "stdout: {stdout}");
 }
 
 #[test]

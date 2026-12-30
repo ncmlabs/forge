@@ -354,6 +354,21 @@ impl CapabilityRegistry {
                 output: ForgeType::Text,
             },
         );
+        // knowledge.list(query:, limit:) -> List of references; knowledge.open(id:, max_tokens:) -> Text.
+        caps.insert(
+            "knowledge.list".into(),
+            CapabilitySignature {
+                inputs: vec![ForgeType::Text, ForgeType::Number],
+                output: ForgeType::Named("List".into()),
+            },
+        );
+        caps.insert(
+            "knowledge.open".into(),
+            CapabilitySignature {
+                inputs: vec![ForgeType::Text, ForgeType::Number],
+                output: ForgeType::Text,
+            },
+        );
 
         // command.status / command.output / command.cancel — issue #162
         caps.insert(
@@ -904,6 +919,8 @@ mod tests {
         assert!(registry.resolve("data.get").is_some());
         assert!(registry.resolve("data.list").is_some());
         assert!(registry.resolve("knowledge.query").is_some());
+        assert!(registry.resolve("knowledge.list").is_some());
+        assert!(registry.resolve("knowledge.open").is_some());
         assert!(registry.resolve("data.delete").is_some());
         assert!(registry.resolve("data.embed").is_some());
         assert!(registry.resolve("data.search").is_some());

@@ -37,6 +37,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   boundary/allow-list/information-flow walking; `knowledge` is now a built-in
   capability namespace while remaining valid as a variable, parameter, or
   field name.
+- Knowledge references (#604): `knowledge.list(query: "...", limit: 5)` returns
+  at most `limit` matching references, best match first, as an uncertain list
+  of records carrying `id`, `source` (`direct`, `interaction`, `document`, or
+  `transfer`), `created_at`, `confidence` (stored), and `tokens` (estimated
+  size). It never exposes entry text or an interaction's question, uses the
+  same scoring, scope filter, and match confidence as `knowledge.query`, returns
+  an empty list with confidence 0 when `limit: 0` or nothing matches, updates no
+  access counter, and saves nothing. `knowledge.open(id: "...", max_tokens:
+  512)` returns one entry's whole text in scope with its stored confidence as an
+  uncertain value, updating access metadata and saving like `recall`; it fails
+  with an error catchable by `try ... or` for an unknown in-scope id (another
+  project scope is reported as unknown) or when the entry exceeds `max_tokens`
+  (naming both sizes). Both calls validate their named arguments like
+  `knowledge.query` (`knowledge.list`: `query: Text`, `limit: Number`;
+  `knowledge.open`: `id: Text`, `max_tokens: Number`), cost no model tokens,
+  and are treated as oracles everywhere `knowledge.query` is (pure rejection,
+  confidence dispatch, requires warnings, and boundary/allow-list/
+  information-flow walking). Interaction confidence is normalized to a finite
+  value in 0..1 (non-finite values become 0) when learned and when
+  `knowledge.list` or `knowledge.open` reads older entries.
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per
@@ -520,6 +540,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A flow stage that outlives its wave (for example, held in a synchronous call
   past the drain limit) now starts no further statement and publishes nothing
   after the flow returns; a publish already begun is delivered once (#741).
+- A flow stage held past its wave ends each held statement at the held
+  expression: when the expression returns after the wave ended, the refusal
+  replaces its result, so no `say` is printed, no `retire` is carried out,
+  `learn`, `data.store` and persistent-memory writes do not happen, a `spawn`,
+  `session` or pool call does not create, store, register or start work, and
+  `try ... or` does not evaluate its fallback after a late-stage refusal; the
+  gate check runs when expression evaluation returns and only inside a stage
+  gate scope; a correlated `emit` can still wake its target before its refused
+  publish (#777).
 - Records and skill arguments render in field-name order instead of random
   `HashMap` order (#764): templates, `say`, prompts, persisted JSON and skill
   prompts (positional `_0`..`_10` numerically); type errors print values with

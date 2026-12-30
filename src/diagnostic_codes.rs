@@ -140,8 +140,8 @@ agent a
     },
     CodeInfo {
         code: "E014",
-        title: "invalid knowledge.query argument",
-        explain: r#"`knowledge.query` requires the named arguments `query: Text` and `max_tokens: Number` (a non-negative whole number). Both are required exactly once.
+        title: "invalid knowledge argument",
+        explain: r#"Knowledge calls take named arguments, all required exactly once: `knowledge.query` takes `query: Text` and `max_tokens: Number`; `knowledge.list` takes `query: Text` and `limit: Number`; `knowledge.open` takes `id: Text` and `max_tokens: Number`. Number arguments must be non-negative whole numbers.
 
 Wrong:
 task bad
@@ -728,8 +728,8 @@ agent a
     },
     CodeInfo {
         code: "W073",
-        title: "requires clause uses a knowledge operation (`recall` or `knowledge.query`)",
-        explain: r#"Knowledge retrieval (`recall` or `knowledge.query`) is non-deterministic; preconditions should be deterministic.
+        title: "requires clause uses a knowledge operation (`recall` or `knowledge.*`)",
+        explain: r#"Knowledge retrieval (`recall`, `knowledge.query`, `knowledge.list`, or `knowledge.open`) is non-deterministic; preconditions should be deterministic.
 
 Wrong:
 agent a
@@ -740,6 +740,11 @@ Wrong:
 agent a
   on verify(msg: Text)
     requires knowledge.query(query: "{msg}", max_tokens: 100)
+
+Wrong:
+agent a
+  on verify(msg: Text)
+    requires knowledge.list(query: "{msg}", limit: 5) == ""
 
 Right:
 agent a
