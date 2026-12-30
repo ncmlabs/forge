@@ -419,7 +419,10 @@ fn expr_is_oracle(expr: &Spanned<Expr>) -> bool {
             | Expr::Session(_)
             | Expr::CommandMethod(_, _)
             | Expr::SessionMethod(_, _)
-    ) || expr.node.knowledge_call().is_some()
+    ) || expr
+        .node
+        .knowledge_call()
+        .is_some_and(|(spec, _)| spec.oracle)
 }
 
 /// If the expression references a tainted variable (directly, via field/glob
@@ -627,6 +630,20 @@ task t
         ] {
             let ds = diags(src);
             assert!(ds.iter().any(|d| d.code == "E021"), "{src}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn knowledge_supersede_is_effect_not_oracle_and_needs_no_dispatch() {
+        for src in [
+            "task t\n  gives Text\n  do\n    give knowledge.supersede(id: \"x\", content: \"y\")\n",
+            "task t\n  gives Text\n  do\n    r = knowledge.supersede(id: \"x\", content: \"y\")\n    give r\n",
+        ] {
+            let ds = diags(src);
+            assert!(
+                ds.is_empty(),
+                "knowledge.supersede is an effect, not an oracle: {src}: {ds:?}"
+            );
         }
     }
 

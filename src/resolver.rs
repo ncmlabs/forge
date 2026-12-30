@@ -354,7 +354,8 @@ impl CapabilityRegistry {
                 output: ForgeType::Text,
             },
         );
-        // knowledge.list(query:, limit:) -> List of references; knowledge.open(id:, max_tokens:) -> Text.
+        // knowledge.list(query:, limit:) -> List of references; knowledge.open(id:, max_tokens:) -> Text;
+        // knowledge.supersede(id:, content:) -> Text (the current id, exact data).
         caps.insert(
             "knowledge.list".into(),
             CapabilitySignature {
@@ -366,6 +367,13 @@ impl CapabilityRegistry {
             "knowledge.open".into(),
             CapabilitySignature {
                 inputs: vec![ForgeType::Text, ForgeType::Number],
+                output: ForgeType::Text,
+            },
+        );
+        caps.insert(
+            "knowledge.supersede".into(),
+            CapabilitySignature {
+                inputs: vec![ForgeType::Text, ForgeType::Text],
                 output: ForgeType::Text,
             },
         );
@@ -921,6 +929,7 @@ mod tests {
         assert!(registry.resolve("knowledge.query").is_some());
         assert!(registry.resolve("knowledge.list").is_some());
         assert!(registry.resolve("knowledge.open").is_some());
+        assert!(registry.resolve("knowledge.supersede").is_some());
         assert!(registry.resolve("data.delete").is_some());
         assert!(registry.resolve("data.embed").is_some());
         assert!(registry.resolve("data.search").is_some());

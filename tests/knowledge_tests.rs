@@ -4,6 +4,7 @@
 use tempfile::TempDir;
 
 use forge::ast::{Expr, TemplatePart, TopLevel};
+use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::knowledge_store::KnowledgeStore;
 
 // ── Knowledge Store Unit-Level Integration ──────────────────────────
@@ -491,6 +492,7 @@ fn recall_filters_entries_with_mismatched_project_id() {
         source: KnowledgeSource::Direct,
         confidence: 1.0,
         category: None,
+        superseded_by: None,
         project_id: Some("repo-b".to_string()),
         created_at: chrono::Utc::now(),
         last_accessed: chrono::Utc::now(),
@@ -600,6 +602,9 @@ agent keeper
   on ask
     r = knowledge.query(query: "fact", max_tokens: 10)
     say r
+  on replace
+    r = knowledge.supersede(id: "x", content: "y")
+    say r
 "#;
     let program = forge::parser::parse(source).expect("parse failed");
     let decl = program
@@ -629,15 +634,87 @@ agent keeper
         .dispatch("ask", std::collections::HashMap::new())
         .await
         .expect_err("knowledge.query without a store must error");
+    let supersede_err = agent
+        .dispatch("replace", std::collections::HashMap::new())
+        .await
+        .expect_err("knowledge.supersede without a store must error");
     assert_eq!(recall_err.to_string(), query_err.to_string());
+    assert_eq!(recall_err.to_string(), supersede_err.to_string());
     assert!(
         recall_err
             .to_string()
             .contains(
-                "recall, knowledge.query, knowledge.list and knowledge.open require an agent with a knowledge store"
+                "recall, knowledge.query, knowledge.list, knowledge.open and knowledge.supersede require an agent with a knowledge store"
             ),
         "unexpected error: {recall_err}"
     );
+}
+
+#[tokio::test]
+async fn endpoint_knowledge_supersede_uses_standalone_store_and_requires_one() {
+    let tmp = TempDir::new().unwrap();
+    let store_arg = tmp.path().join("ks").to_string_lossy().replace('\\', "/");
+    let source = "\
+endpoint save(existing: Text, replacement: Text) -> Text
+  give knowledge.supersede(id: existing, content: replacement)
+";
+    let program = forge::parser::parse(source).expect("parse failed");
+
+    let mut store = KnowledgeStore::new(&store_arg, Some(100), None).unwrap();
+    store.learn_direct("OLDONLY endpoint fact").unwrap();
+    let old_id = store.export_entries()[0].id.clone();
+    let args = std::collections::HashMap::from([
+        (
+            "existing".to_string(),
+            ConfidentValue::deterministic(Value::Text(old_id.clone())),
+        ),
+        (
+            "replacement".to_string(),
+            ConfidentValue::deterministic(Value::Text("NEWONLY endpoint fact".to_string())),
+        ),
+    ]);
+
+    let no_store =
+        forge::runtime::executor::TaskExecutor::new(program.clone(), mock_registry(), None)
+            .with_stdout_echo(false);
+    let err = no_store
+        .exec_endpoint("save", args.clone(), None)
+        .await
+        .expect_err("supersede without a store must error, not silently succeed");
+    assert!(
+        matches!(
+            &err,
+            forge::runtime::executor::RuntimeError::FlowError(message)
+                if message.contains("knowledge.supersede")
+                    && message.contains("knowledge store")
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let executor = forge::runtime::executor::TaskExecutor::new(program, mock_registry(), None)
+        .with_stdout_echo(false)
+        .with_knowledge_store(store);
+    let result = executor
+        .exec_endpoint("save", args, None)
+        .await
+        .expect("supersede with a standalone store must succeed");
+    let new_id = match &result.value.value {
+        Value::Text(id) => id.clone(),
+        other => panic!("expected Text id, got: {other:?}"),
+    };
+    assert_ne!(new_id, old_id);
+
+    let mut reloaded = KnowledgeStore::new(&store_arg, Some(100), None).unwrap();
+    assert_eq!(reloaded.entry_count(), 1);
+    assert_eq!(
+        reloaded.export_entries()[0].content,
+        "NEWONLY endpoint fact"
+    );
+    assert!(matches!(
+        reloaded.open(&old_id, 100),
+        Err(forge::runtime::executor::RuntimeError::FlowError(message))
+            if message.contains(&new_id)
+    ));
 }
 
 fn mock_registry() -> std::sync::Arc<forge::llm::registry::ProviderRegistry> {

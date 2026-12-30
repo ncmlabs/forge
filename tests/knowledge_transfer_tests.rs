@@ -8,6 +8,8 @@ use tempfile::TempDir;
 
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
+use forge::portability::{build_package, prepare_imported_entries, AgentSchema};
+use forge::runtime::confidence::Value;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::knowledge_store::{KnowledgeEntry, KnowledgeSource, KnowledgeStore};
 
@@ -20,6 +22,7 @@ fn make_entry(content: &str, confidence: f32, category: &str) -> KnowledgeEntry 
         source: KnowledgeSource::Direct,
         confidence,
         category: Some(category.to_string()),
+        superseded_by: None,
         project_id: None,
         created_at: chrono::Utc::now(),
         last_accessed: chrono::Utc::now(),
@@ -320,4 +323,144 @@ async fn spawn_knowledge_filter_non_text_is_a_type_error() {
         ),
         "expected a Text type error, got: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn second_spawn_skips_a_transferred_entry_the_child_superseded() {
+    let tmp = TempDir::new().unwrap();
+    let parent_path = tmp
+        .path()
+        .join("parent")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let child_path = tmp
+        .path()
+        .join("child")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut parent_store = KnowledgeStore::new(&parent_path, Some(100), None).unwrap();
+    parent_store
+        .learn_direct_categorized("OLDONLY transferred fact", "TASKS")
+        .unwrap();
+    let old_id = parent_store.export_entries()[0].id.clone();
+    drop(parent_store);
+
+    let source = format!(
+        r#"
+event ChildReady
+  n: Number
+
+agent child
+  knowledge store: "{child_path}"
+  on start
+    old_refs = knowledge.list(query: "OLDONLY", limit: 5)
+    new_refs = knowledge.list(query: "NEWONLY", limit: 5)
+    say "CHILD-OLD:{{old_refs.length}}:NEW:{{new_refs.length}}"
+    if old_refs.length > 0
+      old_id = old_refs[0].id
+      current = knowledge.supersede(id: old_id, content: "NEWONLY transferred fact")
+      say "SUPERSEDED:{{current}}"
+      emit ChildReady(n: 1)
+
+agent parent
+  knowledge store: "{parent_path}"
+  subscribe ChildReady
+  on start
+    spawn child as "kid_1"
+      with knowledge where category == "TASKS"
+  on ChildReady(n: Number)
+    spawn child as "kid_2"
+      with knowledge where category == "TASKS"
+    retire
+
+system transfer
+  use
+    p: parent
+"#
+    );
+    let program = forge::parser::parse(&source).expect("parse failed");
+    let mock = MockProvider::new("mock").with_default("mock response");
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register("mock", Arc::new(mock));
+    let executor = TaskExecutor::new(program, Arc::new(registry), None).with_stdout_echo(false);
+    executor.run().await.expect("program should run");
+
+    let outputs = executor.outputs();
+    assert!(
+        outputs.iter().any(|line| line == "CHILD-OLD:0:NEW:1"),
+        "the second spawn must see only the new text: {outputs:?}"
+    );
+
+    let mut child = KnowledgeStore::new(&child_path, Some(100), None).unwrap();
+    let exported = child.export_entries();
+    assert_eq!(
+        exported.len(),
+        1,
+        "only the replacement may be current: {:?}",
+        exported
+            .iter()
+            .map(|e| (&e.id, &e.content))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(exported[0].content, "NEWONLY transferred fact");
+    let current_id = exported[0].id.clone();
+    match child.list("OLDONLY", 5).value {
+        Value::List(items) => assert!(items.is_empty(), "old text must not be listed: {items:?}"),
+        other => panic!("expected a list, got: {other:?}"),
+    }
+    assert_eq!(child.recall("OLDONLY", 1000).confidence, 0.0);
+    match child.open(&old_id, 100).unwrap_err() {
+        forge::runtime::executor::RuntimeError::FlowError(message) => {
+            assert!(message.contains(&current_id), "{message}");
+        }
+        other => panic!("expected FlowError, got: {other:?}"),
+    }
+    match child.supersede(&old_id, "another fact").unwrap_err() {
+        forge::runtime::executor::RuntimeError::FlowError(message) => {
+            assert!(message.contains(&current_id), "{message}");
+        }
+        other => panic!("expected FlowError, got: {other:?}"),
+    }
+}
+
+#[test]
+fn transfer_export_and_merge_skip_superseded_entries() {
+    let tmp = TempDir::new().unwrap();
+    let parent_path = tmp.path().join("parent").to_string_lossy().to_string();
+    let mut parent = KnowledgeStore::new(&parent_path, Some(100), None).unwrap();
+    parent
+        .learn_direct_categorized("OLDONLY task fact", "TASKS")
+        .unwrap();
+    let old_id = parent.export_entries()[0].id.clone();
+    parent.supersede(&old_id, "NEWONLY task fact").unwrap();
+
+    let transferred = parent.export_by_category("TASKS");
+    assert_eq!(transferred.len(), 1);
+    assert_eq!(transferred[0].content, "NEWONLY task fact");
+
+    let child_path = tmp.path().join("child").to_string_lossy().to_string();
+    let mut child = KnowledgeStore::new(&child_path, Some(100), None).unwrap();
+    assert_eq!(child.merge_imported(transferred).unwrap(), 1);
+    assert_eq!(child.entry_count(), 1);
+    assert_eq!(child.recall("OLDONLY", 1000).confidence, 0.0);
+    assert!(format!("{}", child.recall("NEWONLY", 1000).value).contains("NEWONLY task fact"));
+}
+
+#[test]
+fn prepare_imported_entries_clears_superseded_links_and_assigns_new_ids() {
+    let mut source = make_entry("imported text", 0.9, "TASKS");
+    let source_id = source.id.clone();
+    source.superseded_by = Some("dangling-id".to_string());
+    let schema = AgentSchema {
+        fields: vec![],
+        knowledge_config: None,
+    };
+    let pkg = build_package("a", "a-001", None, schema, vec![source]);
+
+    let prepared = prepare_imported_entries(&pkg, 1.0);
+    assert_eq!(prepared.len(), 1);
+    assert_ne!(prepared[0].id, source_id);
+    assert_ne!(prepared[0].id, "dangling-id");
+    assert!(prepared[0].superseded_by.is_none());
+    assert!(prepared[0].is_current());
 }

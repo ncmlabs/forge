@@ -1,6 +1,6 @@
-# Knowledge retrieval and references (#604): `knowledge.query` shares the
-# retrieval path with `recall`, `knowledge.list` returns references, and
-# `knowledge.open` opens one by id.
+# Knowledge retrieval, references and superseding (#604): `knowledge.query`
+# shares the retrieval path with `recall`, `knowledge.list` returns references,
+# `knowledge.open` opens one by id, and `knowledge.supersede` replaces an entry.
 task retrieve
   needs question: Text, max_tokens: Number
   gives Text
@@ -23,6 +23,15 @@ agent librarian
       entry = knowledge.open(id: ref.id, max_tokens: 512)
       when entry.sure -> say entry
       else -> say "unreadable {ref.id}"
+      updated = knowledge.supersede(id: ref.id, content: "Tasks can call oracle primitives and effects")
+      say "superseded: {updated}"
+      old = try knowledge.open(id: ref.id, max_tokens: 512) or "superseded"
+      say "old: {old}"
+      current = knowledge.open(id: updated, max_tokens: 512)
+      when current.sure -> say current
+      else -> say "unreadable {updated}"
+      again = try knowledge.supersede(id: ref.id, content: "another revision") or "already superseded"
+      say "again: {again}"
     missing = try knowledge.open(id: "missing", max_tokens: 10) or "not found"
     say "missing: {missing}"
     retire

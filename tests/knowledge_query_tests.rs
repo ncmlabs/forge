@@ -613,6 +613,16 @@ fn runtime_reports_dynamic_knowledge_list_and_open_argument_errors() {
             "fn main\n  n = \"ten\"\n  r = knowledge.open(id: \"x\", max_tokens: n)\n  say r\n",
             "max_tokens",
         ),
+        (
+            "supersede non-Text id",
+            "fn main\n  i = 42\n  r = knowledge.supersede(id: i, content: \"c\")\n  say r\n",
+            "id",
+        ),
+        (
+            "supersede non-Text content",
+            "fn main\n  c = 42\n  r = knowledge.supersede(id: \"x\", content: c)\n  say r\n",
+            "content",
+        ),
     ];
 
     for (name, source, needle) in cases {
@@ -741,6 +751,36 @@ fn check_reports_knowledge_list_and_open_argument_errors_naming_the_argument() {
             "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 0 / 0)\n  give r\n",
             "max_tokens",
         ),
+        (
+            "supersede missing id",
+            "fn main\n  r = knowledge.supersede(content: \"c\")\n  give r\n",
+            "id",
+        ),
+        (
+            "supersede missing content",
+            "fn main\n  r = knowledge.supersede(id: \"x\")\n  give r\n",
+            "content",
+        ),
+        (
+            "supersede unknown argument",
+            "fn main\n  r = knowledge.supersede(id: \"x\", content: \"c\", foo: 1)\n  give r\n",
+            "foo",
+        ),
+        (
+            "supersede duplicate argument",
+            "fn main\n  r = knowledge.supersede(id: \"x\", id: \"y\", content: \"c\")\n  give r\n",
+            "duplicate",
+        ),
+        (
+            "supersede non-Text id",
+            "fn main\n  r = knowledge.supersede(id: 1, content: \"c\")\n  give r\n",
+            "`id`",
+        ),
+        (
+            "supersede non-Text content",
+            "fn main\n  r = knowledge.supersede(id: \"x\", content: 1)\n  give r\n",
+            "`content`",
+        ),
     ];
 
     for (name, source, needle) in cases {
@@ -774,4 +814,150 @@ fn check_reports_knowledge_list_and_open_argument_errors_naming_the_argument() {
             "{name}: expected E014: {diags:?}"
         );
     }
+}
+
+// ── knowledge.supersede (#604) ──────────────────────────────────────────────
+
+#[test]
+fn knowledge_supersede_works_with_try_or_and_returns_exact_id() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    seed_store(Path::new(&store), None, &["OLDONLY alpha beta"]);
+
+    let handler = r#"    refs = knowledge.list(query: "OLDONLY", limit: 1)
+    old_id = refs[0].id
+    new_id = knowledge.supersede(id: old_id, content: "NEWONLY alpha beta")
+    say "NEW:{new_id}"
+    same = knowledge.supersede(id: new_id, content: "NEWONLY alpha beta")
+    say "SAME:{same}"
+    stale = try knowledge.open(id: old_id, max_tokens: 100) or "SUPERSEDED"
+    say "OPENOLD:{stale}"
+    again = try knowledge.supersede(id: old_id, content: "THIRD") or "ALREADY"
+    say "AGAIN:{again}"
+    missing = try knowledge.supersede(id: "no-such-id", content: "X") or "UNKNOWN"
+    say "MISSING:{missing}"
+    remaining = knowledge.list(query: "OLDONLY", limit: 5)
+    say "LIST:{remaining.length}"
+    found = recall "NEWONLY"
+    when found.sure -> say "RECALL:{found}"
+    else -> say "RECALL_ELSE:{found}"
+    queried = knowledge.query(query: "NEWONLY", max_tokens: 100)
+    when queried.sure -> say "QUERY:{queried}"
+    else -> say "QUERY_ELSE:{queried}"
+    old_query = knowledge.query(query: "OLDONLY", max_tokens: 100)
+    when old_query.unreliable -> say "OLDQUERY:EMPTY:{old_query}"
+    else -> say "OLDQUERY:UNEXPECTED:{old_query}"
+"#;
+    let output = run_program(
+        dir.path(),
+        "supersede.forge",
+        &agent_source(&store, None, handler),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "forge run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = parse_json(&output);
+    assert_eq!(doc["status"], "success", "unexpected envelope: {doc}");
+    let lines = say_lines(&doc);
+    let new_id = line_starting(&lines, "NEW:").strip_prefix("NEW:").unwrap();
+    assert!(
+        !new_id.is_empty(),
+        "supersede must return the new id: {lines:?}"
+    );
+    assert_eq!(line_starting(&lines, "SAME:"), format!("SAME:{new_id}"));
+    assert_eq!(line_starting(&lines, "OPENOLD:"), "OPENOLD:SUPERSEDED");
+    assert_eq!(line_starting(&lines, "AGAIN:"), "AGAIN:ALREADY");
+    assert_eq!(line_starting(&lines, "MISSING:"), "MISSING:UNKNOWN");
+    assert_eq!(line_starting(&lines, "LIST:"), "LIST:0");
+    assert_eq!(
+        line_starting(&lines, "RECALL:"),
+        "RECALL:NEWONLY alpha beta"
+    );
+    assert_eq!(line_starting(&lines, "QUERY:"), "QUERY:NEWONLY alpha beta");
+    assert_eq!(line_starting(&lines, "OLDQUERY:"), "OLDQUERY:EMPTY:");
+    assert!(
+        lines.iter().all(|line| !line.contains("OLDONLY")),
+        "superseded text must not be returned: {lines:?}"
+    );
+}
+
+#[test]
+fn knowledge_supersede_export_and_import_see_only_current_entries() {
+    let dir = TempDir::new().unwrap();
+    let store_path = dir.path().join("source-store");
+    let store = shell_path(&store_path);
+    let mut ks = KnowledgeStore::new_scoped(&store, None, Some(100), None).unwrap();
+    ks.learn_direct("OLDONLY superseded export fact").unwrap();
+    let old_id = ks.export_entries()[0].id.clone();
+    let new_id = ks
+        .supersede(&old_id, "NEWONLY current export fact")
+        .unwrap();
+
+    let program = write_program(
+        dir.path(),
+        "export-agent.forge",
+        &format!(
+            "agent keeper\n  knowledge store: \"{store}\"\n  on start\n    retire\n\nfn main\n"
+        ),
+    );
+    let pkg = dir.path().join("keeper.forgepkg.json");
+    let mut export = Command::new(env!("CARGO_BIN_EXE_forge"));
+    export
+        .arg("export")
+        .arg("--json")
+        .arg(&program)
+        .arg("--output")
+        .arg(&pkg);
+    clean_env(&mut export, dir.path());
+    let exported = export.output().expect("run forge export");
+    assert_eq!(
+        exported.status.code(),
+        Some(0),
+        "forge export failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&exported.stdout),
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let pkg_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg).unwrap()).unwrap();
+    let exported_entries = pkg_json["knowledge"].as_array().unwrap();
+    assert_eq!(exported_entries.len(), 1, "package: {pkg_json}");
+    assert_eq!(exported_entries[0]["id"], new_id.as_str());
+    assert_eq!(
+        exported_entries[0]["content"],
+        "NEWONLY current export fact"
+    );
+
+    let target = dir.path().join("target-store");
+    let mut import = Command::new(env!("CARGO_BIN_EXE_forge"));
+    import
+        .arg("import")
+        .arg("--json")
+        .arg(&pkg)
+        .arg("--into")
+        .arg(&target);
+    clean_env(&mut import, dir.path());
+    let imported = import.output().expect("run forge import");
+    assert_eq!(
+        imported.status.code(),
+        Some(0),
+        "forge import failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&imported.stdout),
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let doc = parse_json(&imported);
+    assert_eq!(doc["data"]["imported"], 1, "unexpected envelope: {doc}");
+
+    let mut reloaded = KnowledgeStore::new(&shell_path(&target), Some(100), None).unwrap();
+    assert_eq!(reloaded.entry_count(), 1);
+    assert_eq!(
+        reloaded.export_entries()[0].content,
+        "NEWONLY current export fact"
+    );
+    assert_eq!(reloaded.recall("OLDONLY", 1000).confidence, 0.0);
+    assert!(format!("{}", reloaded.recall("NEWONLY", 1000).value)
+        .contains("NEWONLY current export fact"));
 }

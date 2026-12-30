@@ -696,8 +696,9 @@ impl TaskExecutor {
         })
     }
 
-    /// `knowledge.query`, `knowledge.list`, `knowledge.open` — validate named
-    /// arguments, evaluate them in source order, and run the store operation.
+    /// `knowledge.query`, `knowledge.list`, `knowledge.open`,
+    /// `knowledge.supersede` — validate named arguments, evaluate them in
+    /// source order, and run the store operation.
     /// Kept out of line and heap-pinned from `eval_expr` for the same Windows
     /// stack-size reason as `dispatch_structured_intrinsic`.
     #[inline(never)]
@@ -735,10 +736,14 @@ impl TaskExecutor {
             let query = knowledge_text_arg(&mut values, spec, "query")?;
             let limit = knowledge_whole_number_arg(&mut values, spec, "limit")?;
             self.knowledge_list(&query, limit)
-        } else {
+        } else if spec.name == "knowledge.open" {
             let id = knowledge_text_arg(&mut values, spec, "id")?;
             let max_tokens = knowledge_whole_number_arg(&mut values, spec, "max_tokens")?;
             self.knowledge_open(&id, max_tokens)
+        } else {
+            let id = knowledge_text_arg(&mut values, spec, "id")?;
+            let content = knowledge_text_arg(&mut values, spec, "content")?;
+            self.knowledge_supersede(&id, &content)
         }
     }
 
@@ -1033,10 +1038,11 @@ impl TaskExecutor {
         self.knowledge_store.clone()
     }
 
-    /// Shared store path for `recall`, `knowledge.query`, `knowledge.list` and
-    /// `knowledge.open`: agent store first, then a standalone endpoint/webhook
-    /// store. `Ok(None)` means no store is attached; an agent without a store
-    /// is an error for all knowledge operations.
+    /// Shared store path for `recall`, `knowledge.query`, `knowledge.list`,
+    /// `knowledge.open` and `knowledge.supersede`: agent store first, then a
+    /// standalone endpoint/webhook store. `Ok(None)` means no store is
+    /// attached; an agent without a store is an error for all knowledge
+    /// operations.
     fn resolve_knowledge_store(
         &self,
     ) -> Result<Option<crate::runtime::knowledge_store::SharedKnowledgeStore>, RuntimeError> {
@@ -1045,7 +1051,7 @@ impl TaskExecutor {
             match ks_arc {
                 Some(ks_arc) => Ok(Some(ks_arc)),
                 None => Err(RuntimeError::Unsupported(
-                    "recall, knowledge.query, knowledge.list and knowledge.open require an agent with a knowledge store".into(),
+                    "recall, knowledge.query, knowledge.list, knowledge.open and knowledge.supersede require an agent with a knowledge store".into(),
                 )),
             }
         } else {
@@ -1094,6 +1100,18 @@ impl TaskExecutor {
             Err(RuntimeError::FlowError(format!(
                 "knowledge.open: unknown id `{id}`"
             )))
+        }
+    }
+
+    fn knowledge_supersede(&self, id: &str, content: &str) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ks_arc) = self.resolve_knowledge_store()? {
+            let mut ks = ks_arc.lock().unwrap();
+            let new_id = ks.supersede(id, content)?;
+            Ok(ConfidentValue::deterministic(Value::Text(new_id)))
+        } else {
+            Err(RuntimeError::FlowError(
+                "knowledge.supersede: no knowledge store is attached".into(),
+            ))
         }
     }
 
@@ -3380,9 +3398,9 @@ impl TaskExecutor {
                 }
 
                 Expr::MethodCall(obj_expr, method, args) => {
-                    // knowledge.query / knowledge.list / knowledge.open —
-                    // capability calls parsed as method calls on the
-                    // contextual namespace.
+                    // knowledge.query / knowledge.list / knowledge.open /
+                    // knowledge.supersede — capability calls parsed as method
+                    // calls on the contextual namespace.
                     if let Some((spec, call_args)) = expr.node.knowledge_call() {
                         return Box::pin(
                             self.dispatch_knowledge_call(spec, call_args, expr.span, env),
