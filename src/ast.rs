@@ -149,6 +149,72 @@ pub fn reserved_event_fields(name: &str) -> Option<&'static [(&'static str, Type
         .map(|(_, fields)| *fields)
 }
 
+/// Fields the runtime publishes for `ApprovalResponse` from the approval
+/// webhook (`src/runtime/http_server.rs`).
+pub const APPROVAL_RESPONSE_RUNTIME_FIELDS: &[(&str, TypeName)] = &[
+    ("request_id", TypeName::Text),
+    ("approved", TypeName::Bool),
+    ("comment", TypeName::Text),
+];
+
+/// Whether a schedule dispatches its own name as a spawn event.
+pub fn schedule_spawns(schedule: &ScheduleField) -> bool {
+    schedule
+        .mode
+        .as_ref()
+        .is_none_or(|mode| mode.node == ScheduleMode::Spawn)
+}
+
+/// Names of schedules that dispatch in spawn mode. The runtime treats an
+/// omitted mode as spawn (`src/runtime/wake_service.rs`).
+pub fn spawn_schedule_names(program: &Program) -> std::collections::HashSet<&str> {
+    program
+        .items
+        .iter()
+        .filter_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent),
+            _ => None,
+        })
+        .flat_map(|agent| {
+            agent
+                .schedules
+                .iter()
+                .filter(|schedule| schedule_spawns(&schedule.node))
+                .map(|schedule| schedule.node.name.node.as_str())
+        })
+        .collect()
+}
+
+/// Fields the runtime itself adds to an event payload, beyond the event
+/// declaration: `prompt: Text` for a schedule's spawn event and the approval
+/// webhook's fields for `ApprovalResponse`. The `event` declaration stays the
+/// contract for every other field.
+pub fn runtime_event_fields(
+    event: &str,
+    spawn_schedules: &std::collections::HashSet<&str>,
+) -> Vec<(&'static str, TypeName)> {
+    let mut fields = Vec::new();
+    if spawn_schedules.contains(event) {
+        fields.push(("prompt", TypeName::Text));
+    }
+    if event == "ApprovalResponse" {
+        fields.extend(APPROVAL_RESPONSE_RUNTIME_FIELDS.iter().cloned());
+    }
+    fields
+}
+
+/// Event-bus positional argument name (`arg0`, `arg1`, ...).
+pub fn is_event_arg_name(name: &str) -> bool {
+    name.strip_prefix("arg")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Pool positional argument name (`arg_0`, `arg_1`, ...).
+pub fn is_pool_arg_name(name: &str) -> bool {
+    name.strip_prefix("arg_")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Named typed field — used in events, type defs, and memory blocks.
 #[derive(Debug, Clone)]
 pub struct FieldDef {

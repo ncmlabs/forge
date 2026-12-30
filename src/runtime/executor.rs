@@ -1531,12 +1531,49 @@ impl TaskExecutor {
     }
 
     fn coerce_session_result_to_text(&self, result: ConfidentValue) -> ConfidentValue {
-        match result.value {
-            Value::Text(_) => result,
-            other => {
-                ConfidentValue::from_skill(Value::Text(format!("{}", other)), result.confidence)
+        let ConfidentValue {
+            value,
+            confidence,
+            source,
+        } = result;
+        match value {
+            Value::Text(_) => ConfidentValue {
+                value,
+                confidence,
+                source,
+            },
+            Value::Record(fields) => {
+                let text = match Self::non_empty_text_field(&fields, "plan")
+                    .or_else(|| Self::non_empty_text_field(&fields, "patch_summary"))
+                {
+                    Some(text) => text,
+                    None if Self::is_agent_result_record(&fields) => String::new(),
+                    None => format!("{}", Value::Record(fields)),
+                };
+                ConfidentValue {
+                    value: Value::Text(text),
+                    confidence,
+                    source,
+                }
             }
+            other => ConfidentValue::from_skill(Value::Text(format!("{}", other)), confidence),
         }
+    }
+
+    fn non_empty_text_field(
+        fields: &HashMap<String, ConfidentValue>,
+        name: &str,
+    ) -> Option<String> {
+        match fields.get(name).map(|cv| &cv.value) {
+            Some(Value::Text(text)) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_agent_result_record(fields: &HashMap<String, ConfidentValue>) -> bool {
+        crate::types::agent_result_fields()
+            .iter()
+            .all(|(name, _)| fields.contains_key(*name))
     }
 
     fn coerce_session_result_to_agent_result(
@@ -6274,6 +6311,150 @@ fn main
             stats.llm_calls(),
             1,
             "the spawned child's LLM call must be counted"
+        );
+    }
+
+    // ── #779: session text coercion ────────────────────────────────────────
+
+    fn test_executor() -> TaskExecutor {
+        let program = parser::parse("fn main\n  say \"x\"\n").expect("parse failed");
+        let mut registry = ProviderRegistry::new("mock");
+        registry.register(
+            "mock",
+            Arc::new(MockProvider::new("mock").with_default("mock")),
+        );
+        TaskExecutor::new(program, Arc::new(registry), None)
+    }
+
+    fn text_confident(text: &str, confidence: f32) -> ConfidentValue {
+        ConfidentValue::from_skill(Value::Text(text.to_string()), confidence)
+    }
+
+    fn agent_result_with_fields(
+        plan: &str,
+        patch_summary: &str,
+        confidence: f64,
+    ) -> ConfidentValue {
+        let mut fields = HashMap::new();
+        fields.insert("plan".to_string(), text_confident(plan, 0.7));
+        fields.insert(
+            "patch_summary".to_string(),
+            text_confident(patch_summary, 0.7),
+        );
+        fields.insert(
+            "confidence".to_string(),
+            ConfidentValue::deterministic(Value::Number(confidence)),
+        );
+        ConfidentValue::from_agent_result(fields)
+    }
+
+    fn agent_result_with_verification(
+        status: VerificationStatus,
+        risk_class: RiskClass,
+    ) -> ConfidentValue {
+        let verification = VerificationResult {
+            status,
+            claims: Vec::new(),
+            evidence: Vec::new(),
+            contradictions: Vec::new(),
+            risk_class,
+        };
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "verification".to_string(),
+            ConfidentValue::deterministic(verification.to_value()),
+        );
+        let mut fields = HashMap::new();
+        fields.insert("plan".to_string(), text_confident("done", 0.7));
+        fields.insert(
+            "confidence".to_string(),
+            ConfidentValue::deterministic(Value::Number(0.9)),
+        );
+        fields.insert(
+            "metadata".to_string(),
+            ConfidentValue::deterministic(Value::Record(metadata)),
+        );
+        ConfidentValue::from_agent_result(fields)
+    }
+
+    #[test]
+    fn coerce_session_result_to_text_uses_plan_for_agent_result() {
+        let result = agent_result_with_fields("done", "patched", 0.9);
+        let coerced = test_executor().coerce_session_result_to_text(result);
+        assert_eq!(coerced.value.to_string(), "done");
+        assert_eq!(coerced.confidence, 0.9);
+        assert!(matches!(coerced.value, Value::Text(_)));
+    }
+
+    #[test]
+    fn coerce_session_result_to_text_falls_back_to_patch_summary() {
+        let result = agent_result_with_fields("", "patched", 0.9);
+        let coerced = test_executor().coerce_session_result_to_text(result);
+        assert_eq!(coerced.value.to_string(), "patched");
+        assert_eq!(coerced.confidence, 0.9);
+    }
+
+    #[test]
+    fn coerce_session_result_to_text_is_empty_when_agent_result_has_no_answer() {
+        let result = agent_result_with_fields("", "", 0.9);
+        let coerced = test_executor().coerce_session_result_to_text(result);
+        assert_eq!(coerced.value.to_string(), "");
+        assert_eq!(coerced.confidence, 0.9);
+    }
+
+    #[test]
+    fn coerce_session_result_to_text_formats_other_records() {
+        let mut fields = HashMap::new();
+        fields.insert("alpha".to_string(), text_confident("one", 0.7));
+        fields.insert("beta".to_string(), text_confident("two", 0.7));
+        let result = ConfidentValue::from_skill(Value::Record(fields), 0.75);
+        let coerced = test_executor().coerce_session_result_to_text(result);
+        assert_eq!(coerced.value.to_string(), "one\ntwo");
+        assert_eq!(coerced.confidence, 0.75);
+    }
+
+    #[test]
+    fn coerce_session_result_to_text_keeps_text_and_other_values() {
+        let executor = test_executor();
+        let text = text_confident("already text", 0.85);
+        let coerced_text = executor.coerce_session_result_to_text(text);
+        assert_eq!(coerced_text.value.to_string(), "already text");
+        assert_eq!(coerced_text.confidence, 0.85);
+        assert!(matches!(
+            coerced_text.source,
+            ConfidenceSource::SkillInvocation(_)
+        ));
+
+        let number = ConfidentValue::from_skill(Value::Number(42.5), 0.85);
+        let coerced_number = executor.coerce_session_result_to_text(number);
+        assert_eq!(coerced_number.value.to_string(), "42.5");
+        assert_eq!(coerced_number.confidence, 0.85);
+    }
+
+    #[test]
+    fn verification_gate_is_unchanged_for_record_and_text_forms() {
+        let executor = test_executor();
+
+        let contradicted =
+            agent_result_with_verification(VerificationStatus::Contradicted, RiskClass::FileSystem);
+        assert!(TaskExecutor::check_verification_gate(
+            &contradicted,
+            RiskClass::ExternalSideEffect
+        )
+        .is_err());
+        let contradicted_text = executor.coerce_session_result_to_text(contradicted);
+        assert!(TaskExecutor::check_verification_gate(
+            &contradicted_text,
+            RiskClass::ExternalSideEffect
+        )
+        .is_ok());
+
+        let verified =
+            agent_result_with_verification(VerificationStatus::Verified, RiskClass::Informational);
+        assert!(TaskExecutor::check_verification_gate(&verified, RiskClass::FileSystem).is_ok());
+        let verified_text = executor.coerce_session_result_to_text(verified);
+        assert!(
+            TaskExecutor::check_verification_gate(&verified_text, RiskClass::FileSystem).is_ok()
         );
     }
 }
