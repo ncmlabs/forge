@@ -361,12 +361,11 @@ impl ForgeServer {
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
-        self.print_banner();
-
         let addr: SocketAddr = format!("{}:{}", self.host, self.port).parse()?;
         let router = self.build_router();
 
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        self.print_banner();
         let stop_tx = self.stop_tx.clone();
         let (fired_tx, mut fired_rx) = watch::channel(false);
         let server_shutdown = async move {

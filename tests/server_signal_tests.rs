@@ -668,6 +668,10 @@ mod signal_tests {
                 "bind error must not report a clean stop: {stdout}"
             );
             assert!(
+                !stdout.contains("Listening on"),
+                "bind error must not announce the server: {stdout}"
+            );
+            assert!(
                 stderr.contains("Address already in use") || stderr.contains("Error"),
                 "bind error missing: {stderr}"
             );
