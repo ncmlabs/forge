@@ -72,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `knowledge.query`, `knowledge.list`, and `knowledge.open`, excluded from
   ranking, entry counts, duplicate checks, export/filtered/category export,
   transfer, `forge export`, and the server mastery view, and evicted first when
-  the store is full; a failed write leaves entries and links unchanged, and
+  the store is full; a transfer skips an incoming entry whose id is already
+  stored as superseded, a failed write leaves entries and links unchanged, and
   stores written before this field loads current. `knowledge.supersede` joins
   the no-store error naming all five knowledge operations, and endpoint/webhook
   executors use their standalone store or fail with an error.

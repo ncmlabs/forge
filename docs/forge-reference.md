@@ -3478,6 +3478,9 @@ among them) and the new entry itself is never evicted. A failed write leaves
 the entries and link as they were; a store file written before this field
 existed loads with all entries current.
 
+A transfer skips an incoming entry whose id is already stored as superseded,
+so the replacement stays in force when a parent transfers the old entry again.
+
 ```forge
 task supersede_fact
   needs old_id: Text, fact: Text

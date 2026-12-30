@@ -1177,29 +1177,15 @@ impl KnowledgeStore {
             return None;
         }
 
-        // Superseded entries are evicted first, oldest access among them;
-        // otherwise the oldest access among all entries.
-        let oldest_superseded = self
+        // Superseded entries first (false sorts before true), then oldest
+        // access among the entries in that group.
+        let oldest_idx = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| !e.is_current())
-            .min_by_key(|(_, e)| e.last_accessed)
-            .map(|(idx, _)| idx);
-        let oldest_idx = match oldest_superseded {
-            Some(idx) => idx,
-            None => {
-                let mut oldest_idx = 0;
-                let mut oldest_time = self.entries[0].last_accessed;
-                for (i, entry) in self.entries.iter().enumerate().skip(1) {
-                    if entry.last_accessed < oldest_time {
-                        oldest_time = entry.last_accessed;
-                        oldest_idx = i;
-                    }
-                }
-                oldest_idx
-            }
-        };
+            .min_by_key(|(_, e)| (e.is_current(), e.last_accessed))
+            .map(|(idx, _)| idx)
+            .expect("non-empty entries");
 
         Some((oldest_idx, self.entries.remove(oldest_idx)))
     }
@@ -1244,10 +1230,21 @@ impl KnowledgeStore {
             .filter(|e| e.is_current())
             .map(|e| (e.content.clone(), e.project_id.clone()))
             .collect();
+        let superseded_ids: std::collections::HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_current())
+            .map(|e| e.id.clone())
+            .collect();
         let previous_entries = self.entries.clone();
 
         let mut added = 0;
         for entry in entries {
+            // A transferred entry that this store already replaced is skipped
+            // so the replacement stays in force and the id is not stored twice.
+            if superseded_ids.contains(&entry.id) {
+                continue;
+            }
             let key = (entry.content.clone(), entry.project_id.clone());
             if !existing.insert(key) {
                 continue;
@@ -4141,5 +4138,32 @@ agent keeper
         assert!(exported.iter().any(|e| e.content == "beta fact"));
         assert!(exported.iter().any(|e| e.content == "alpha fact"));
         assert!(format!("{}", store.recall("alpha", 1000).value).contains("alpha fact"));
+    }
+
+    #[test]
+    fn merge_imported_skips_entries_whose_id_is_stored_as_superseded() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha fact").unwrap();
+        let old_id = store.export_entries()[0].id.clone();
+        let new_id = store.supersede(&old_id, "beta fact").unwrap();
+
+        let mut incoming = entry("alpha fact");
+        incoming.id = old_id.clone();
+        let added = store.merge_imported(vec![incoming]).unwrap();
+
+        assert_eq!(added, 0, "a superseded id transfer is skipped");
+        assert_eq!(store.entries.len(), 2, "the id is not stored twice");
+        assert_eq!(store.entry_count(), 1);
+        assert!(format!("{}", store.recall("alpha", 1000).value).is_empty());
+        assert!(matches!(
+            store.open(&old_id, 100),
+            Err(RuntimeError::FlowError(message)) if message.contains(&new_id)
+        ));
+        assert!(matches!(
+            store.supersede(&old_id, "gamma fact"),
+            Err(RuntimeError::FlowError(message)) if message.contains(&new_id)
+        ));
     }
 }
