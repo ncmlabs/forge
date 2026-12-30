@@ -280,8 +280,8 @@
       "additionalProperties": false,
       "properties": {
         "type": {
-          "description": "Error taxonomy. `io`, `parse`, `config` and `runtime` are classified from the failure; `usage` is an invalid command line, `check` is static diagnostics blocking execution, `unsupported` is a command without a JSON contract.",
-          "enum": ["io", "parse", "config", "runtime", "usage", "check", "unsupported"]
+          "description": "Error taxonomy. `io`, `parse`, `config` and `runtime` are classified from the failure; `usage` is an invalid command line, `check` is static diagnostics blocking execution, `unsupported` is a command without a JSON contract, `interrupted` is a run stopped by SIGINT or SIGTERM.",
+          "enum": ["io", "parse", "config", "runtime", "usage", "check", "unsupported", "interrupted"]
         },
         "code": {
           "description": "Diagnostic code (`E020`) when the failure carries one.",

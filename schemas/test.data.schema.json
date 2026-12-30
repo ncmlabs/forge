@@ -35,6 +35,22 @@
       }
     },
     {
+      "title": "replay interrupted",
+      "description": "Stopped by SIGINT or SIGTERM (#643): `error.type` is `interrupted`, `output` and `summary` hold what the replay produced so far, and the exit code is 130 or 143.",
+      "required": ["file", "output", "result", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "output": {
+          "description": "Every `say` line produced before the stop.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "result": { "type": "null" },
+        "summary": { "$ref": "#/$defs/run_summary" }
+      }
+    },
+    {
       "title": "replay with --expect",
       "description": "The comparison runs the replay in a child process in human mode; its stdout is this `output`.",
       "required": ["file", "fixtures", "expect", "matched", "output"],
@@ -55,6 +71,23 @@
         },
         "output": {
           "description": "The lines the replay printed.",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    {
+      "title": "replay with --expect interrupted",
+      "description": "Stopped by SIGINT or SIGTERM (#643) while the child replay ran: `error.type` is `interrupted`, `output` holds the child's stdout so far, `cost` is `null`, and the exit code is 130 or 143.",
+      "required": ["file", "fixtures", "expect", "matched", "output"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "fixtures": { "type": "string" },
+        "expect": { "type": "string" },
+        "matched": { "const": false },
+        "output": {
+          "description": "The lines the replay printed before the stop.",
           "type": "array",
           "items": { "type": "string" }
         }

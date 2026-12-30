@@ -3,6 +3,7 @@ pub mod build;
 pub mod checker;
 pub mod cli_output;
 pub mod cli_schema;
+pub mod cli_signal;
 pub mod compose;
 pub mod config;
 pub mod cost_estimator;
