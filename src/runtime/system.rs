@@ -268,6 +268,7 @@ impl SystemRuntime {
                     registry: providers.clone(),
                     tracer: tracer.clone(),
                     skill_executor: skill_executor.clone(),
+                    source: None,
                 },
             );
         }
@@ -474,6 +475,17 @@ impl SystemRuntime {
         self
     }
 
+    /// Carry source text into every system agent and warden restart (#821).
+    pub fn with_source(mut self, source: Option<crate::runtime::executor::SourceFiles>) -> Self {
+        for blueprint in self.blueprints.values_mut() {
+            blueprint.source = source.clone();
+        }
+        for warded in &mut self.warded_runtimes {
+            warded.set_source(source.clone());
+        }
+        self
+    }
+
     /// Inject a budget gate hook. Returns `Some(reason)` to skip a schedule
     /// fire (emitting `schedule_skipped_budget`), `None` to proceed. Defaults
     /// to no-op (all fires proceed).
@@ -675,6 +687,9 @@ impl SystemRuntime {
             None,
         )
         .with_inbox_capacity(self.inbox_capacity);
+        if let Some(source) = blueprint.source.clone() {
+            process = process.with_source_files(Some(source));
+        }
         if let Some(claim) = live_claim {
             process = process.with_live_claim(claim);
         }
@@ -1230,5 +1245,70 @@ impl SystemRuntime {
             }
         }
         Arc::new(tokio::sync::RwLock::new(map))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn system_agent_depth_error_names_file_and_local_line() {
+        // First file with a few lines, an empty file in between, then the
+        // recursive `f` in lib.forge: the depth error must name lib.forge
+        // and its own line, not a byte range into joined text.
+        let sources: [(&str, &str); 3] = [
+            (
+                "entry.forge",
+                "agent worker\n  on start\n    x = f(600)\n    say x\n\nsystem s\n  use\n    w: worker\n",
+            ),
+            ("empty.forge", ""),
+            (
+                "lib.forge",
+                "pure f\n  needs n: Number\n  gives Number\n  do\n    if n == 0\n      give 0\n    give 1 + f(n - 1)\n",
+            ),
+        ];
+        let program = crate::compose::parse_and_merge_sources(&sources).expect("must merge");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::System(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("system declaration");
+        let registry = Arc::new(
+            ProviderRegistry::from_config(crate::config::ForgeConfig::default_mock_config())
+                .expect("mock registry"),
+        );
+        let mut runtime = SystemRuntime::new(&decl, &program, registry, None, None)
+            .expect("system builds")
+            .with_source(Some(std::sync::Arc::from(
+                sources
+                    .iter()
+                    .map(|(name, text)| (Arc::from(*name), Arc::from(*text)))
+                    .collect::<Vec<_>>(),
+            )));
+        let (gate_tx, gate_rx) = watch::channel(false);
+        gate_tx.send(true).unwrap();
+        runtime.spawn_unsupervised("w", &gate_rx).await.unwrap();
+        let mut agent = runtime
+            .unsupervised_agents
+            .remove("w")
+            .expect("agent spawned");
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), &mut agent.handle)
+            .await
+            .expect("agent must finish")
+            .expect("agent task must join")
+            .expect_err("handler must hit the depth limit");
+        match err {
+            RuntimeError::CallDepthExceeded {
+                function, location, ..
+            } => {
+                assert_eq!(function, "f");
+                assert_eq!(location, " at lib.forge: line 7, column 14", "{location}");
+            }
+            other => panic!("expected call depth error, got: {other:?}"),
+        }
     }
 }

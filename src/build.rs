@@ -542,8 +542,8 @@ const SOURCES: &[(&str, &str)] = &[
 
 {config}
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {{
+fn main() -> anyhow::Result<()> {{
+    forge::run_on_big_stack(async {{
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
     let config = resolve_config()?;
@@ -575,7 +575,8 @@ async fn main() -> anyhow::Result<()> {{
     }}
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
-    ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker).with_run_owner(run_owner);
+    ).with_sources(SOURCES)
+    .with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker).with_run_owner(run_owner);
     if let Some(storage) = storage {{
         executor = executor.with_storage(Arc::new(storage));
     }}
@@ -597,6 +598,7 @@ async fn main() -> anyhow::Result<()> {{
             std::process::exit(1);
         }}
     }}
+    }})
 }}
 "#,
         sources = sources_array,
@@ -957,8 +959,8 @@ fn parse_args(s: &str) -> Vec<String> {{
     args
 }}
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {{
+fn main() -> anyhow::Result<()> {{
+    forge::run_on_big_stack(async {{
     let cli = Cli::parse();
     {server_url_code}
     let program = forge::compose::parse_and_merge_sources(SOURCES)
@@ -995,6 +997,7 @@ async fn main() -> anyhow::Result<()> {{
         Some(instance_registry),
         None,
     )
+    .with_sources(SOURCES)
     .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
 
@@ -1002,6 +1005,7 @@ async fn main() -> anyhow::Result<()> {{
 {match_arms}
     }}
     Ok(())
+    }})
 }}
 "#,
         sources = sources_array,
@@ -1134,8 +1138,8 @@ fn run_service_subcommand(cli: &Cli) -> anyhow::Result<()> {{
     }}
 }}
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {{
+fn main() -> anyhow::Result<()> {{
+    forge::run_on_big_stack(async {{
     let cli = Cli::parse();
 
     // Service management subcommands short-circuit the server boot.
@@ -1213,7 +1217,8 @@ async fn main() -> anyhow::Result<()> {{
         .await;
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), tracer.clone(),
-    ).with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
+    ).with_sources(SOURCES)
+    .with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
     .with_cost_tracker(cost_tracker);
 
     let event_bus = forge::runtime::event_bus::EventBus::new_shared_with_capacity(
@@ -1307,6 +1312,7 @@ async fn main() -> anyhow::Result<()> {{
         }}
         Err(e) => Err(e),
     }}
+    }})
 }}
 "#,
         sources = sources_array,
@@ -1456,5 +1462,29 @@ mod tests {
             main_rs.contains("Err(forge::runtime::executor::RuntimeError::RetireSignal) => break,"),
             "generated REPL must leave the loop when the agent retires"
         );
+    }
+
+    #[test]
+    fn generated_mains_run_on_the_big_stack_helper() {
+        let agent = AgentInfo {
+            name: "a".to_string(),
+            version: "0.1.0".to_string(),
+            handlers: vec![],
+            client_boundary: false,
+        };
+        for main_rs in [
+            generate_executable_main(&[], None),
+            generate_agent_cli_main(&[], None, &agent),
+            generate_server_main(&[], None),
+        ] {
+            assert!(
+                main_rs.contains("forge::run_on_big_stack(async"),
+                "generated main must use the big-stack runner"
+            );
+            assert!(
+                !main_rs.contains("#[tokio::main]"),
+                "generated main must not use #[tokio::main]"
+            );
+        }
     }
 }

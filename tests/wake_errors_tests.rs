@@ -49,6 +49,7 @@ fn blueprint_from(program: &Program, agent: &str, tracer: Option<Tracer>) -> Age
         registry: mock_providers(),
         tracer,
         skill_executor: None,
+        source: None,
     }
 }
 

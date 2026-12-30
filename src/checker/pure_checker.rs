@@ -480,7 +480,12 @@ fn check_pure_expr(
                 check_pure_expr(fn_name, p, ctx, errors);
             }
         }
-        Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
+        Expr::BinOp(..) => {
+            crate::ast::walk_binop_operands(expr, &mut |child| {
+                check_pure_expr(fn_name, child, ctx, errors);
+            });
+        }
+        Expr::Index(a, b) => {
             check_pure_expr(fn_name, a, ctx, errors);
             check_pure_expr(fn_name, b, ctx, errors);
         }

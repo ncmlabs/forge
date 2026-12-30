@@ -61,6 +61,7 @@ fn blueprint_from(
         registry: providers,
         tracer: Some(tracer.clone()),
         skill_executor: None,
+        source: None,
     }
 }
 
