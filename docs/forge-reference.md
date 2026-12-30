@@ -394,7 +394,19 @@ The `give` statement:
 - Can appear anywhere in the function body
 - Works inside `if/else`, `match`, and `for` blocks
 - Immediately returns the specified value
-- Type must match the declared `gives` type
+- Type must match the declared `gives` type. This is checked at check time
+  (`E171`): the resolution checker compares every `give` in a `pure`, `task`
+  (including an `is` body and `if_fails`), flow stage or endpoint with its
+  declared `gives`, but only when the given value's type is certain —
+  literals, templates, comparisons and boolean operators, arithmetic on
+  certain numbers, array literals of certain elements, record and event
+  constructors, `needs` parameters, results of calls with a declared
+  `gives`, and local names bound to the same certain type on every path.
+  Anything else (fields of unknown records, capabilities,
+  `reason`/`classify`/`session`/`exec` results, names bound differently on
+  different paths, loop variables of unknown arrays) is unknown and gives no
+  diagnostic: a false error is worse than a missed one. There is no
+  run-time check — the runtime hands a `give` value to the caller unchecked.
 
 ### Example with Multiple Returns
 
@@ -3217,6 +3229,27 @@ The rules `compose::merge_programs` applies across files also hold inside one fi
 |------|------|
 | `E170` | A top-level declaration repeats a name already declared in the same file, or a second `system`/`fn main` appears. Reported on the later declaration's name span (`fn main`: its header), with the first declaration's kind and line; three equal declarations give two errors |
 
+### Give Checks (E171)
+
+`give` must match the declared `gives`, and the resolution checker enforces
+that where the given value's type is certain. The runtime never checks it:
+a `give` value is handed to the caller verbatim, so a certain mismatch is a
+broken promise the checker rejects instead. A declaration without `gives`
+is not checked, and agent handlers have no declared result type.
+
+| Code | Rule |
+|------|------|
+| `E171` | A `give` (or an `is`-bodied task's expression, or an `if_fails` `give`) whose type is certain and cannot be the declared `gives` type. Certain: number, boolean and string literals, templates (`Text`), comparisons and boolean operators (`Bool`), arithmetic on certain numbers, array literals of certain elements, record and event constructors of declared types, constructor values of a declared `A or B` result, `needs` parameters, results of calls to a `pure`/`task`/`flow` with a declared `gives`, and local names certain on every path. Array sizes are ignored — the runtime never enforces one — and `Text` is accepted for the oracle-text types `Intent`, `Classification` and `Summary`, whose producers return `Text`. A no-argument uppercase call (`Player()`) is a string tag (`Text`), not a record. Unknown values give no diagnostic |
+
+```forge
+pure f
+  gives Text
+  do
+    give 42
+```
+
+is an `E171` (`` `give` value of type `Number` does not match declared `gives Text` ``); `give "42"` is not.
+
 ---
 
 ## 18. Command, Exec, and Process Handles
@@ -3903,6 +3936,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge se
 | `E168` | resolution checker (undeclared name read) |
 | `E169` | emit checker (handler parameter does not match its declared event) |
 | `E170` | duplicate checker (duplicate top-level declaration) |
+| `E171` | resolution checker (`give` whose certain type cannot be the declared `gives`) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 
