@@ -2317,7 +2317,7 @@ async fn normal_run_end_leaves_resumed_session_running() {
     );
 }
 
-// Guards: #753 — `resume_default_sessions_if_present` resumes under the given
+// Guards: #753 — opening and resuming the default sessions shares the given
 // run owner, so ending the run after the budget is used up cancels the resumed
 // session once.
 #[cfg(unix)]
@@ -2365,13 +2365,18 @@ args = []
     let tracker = CostTracker::new(Some(1.0), 100);
     let tracer = Tracer::with_capture();
     let owner = RunOwner::new();
-    let manager = forge::runtime::executor::resume_default_sessions_if_present(
-        Some(tracer.clone()),
-        Some(tracker.clone()),
-        owner.clone(),
+    let manager = forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()))
+        .expect("stored sessions directory exists");
+    forge::runtime::executor::resume_default_sessions(
+        &manager,
+        SessionRunContext::new(
+            None,
+            Some(tracker.clone()),
+            Some(tracer.clone()),
+            Some(owner.clone()),
+        ),
     )
-    .await
-    .expect("stored sessions directory exists");
+    .await;
 
     let ready = root.join(".forge-data").join("script-ready");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);

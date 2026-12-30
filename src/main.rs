@@ -2505,12 +2505,20 @@ async fn run_program(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
-        Some(tracer.clone()),
-        Some(cost_tracker.clone()),
-        run_owner.clone(),
-    )
-    .await;
+    let session_mgr =
+        forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()));
+    if let Some(session_mgr) = session_mgr.as_ref() {
+        forge::runtime::executor::resume_default_sessions(
+            session_mgr,
+            forge::runtime::session_manager::SessionRunContext::new(
+                None,
+                Some(cost_tracker.clone()),
+                Some(tracer.clone()),
+                Some(run_owner.clone()),
+            ),
+        )
+        .await;
+    }
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program,
@@ -2706,12 +2714,20 @@ async fn run_manifest(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
-        Some(tracer.clone()),
-        Some(cost_tracker.clone()),
-        run_owner.clone(),
-    )
-    .await;
+    let session_mgr =
+        forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()));
+    if let Some(session_mgr) = session_mgr.as_ref() {
+        forge::runtime::executor::resume_default_sessions(
+            session_mgr,
+            forge::runtime::session_manager::SessionRunContext::new(
+                None,
+                Some(cost_tracker.clone()),
+                Some(tracer.clone()),
+                Some(run_owner.clone()),
+            ),
+        )
+        .await;
+    }
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
