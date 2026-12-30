@@ -759,7 +759,9 @@ async fn wait_for_http(child: &mut tokio::process::Child, port: u16) {
             if let Ok(Some(status)) = child.try_wait() {
                 panic!("forge serve exited before listening: {status}");
             }
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            // Wait for an answer, not only a connection: a child that another
+            // test is spawning can still hold the probe listener of `free_port`.
+            if reqwest::get(format!("http://127.0.0.1:{port}/health"))
                 .await
                 .is_ok()
             {
