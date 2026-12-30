@@ -329,6 +329,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Computations keep at most the lowest confidence of their inputs: value
+  methods, pure built-ins (`text.to_number`, `text.replace`, `toml.parse`,
+  `json.parse`), `pure` calls, templates, comparisons, `not` and record
+  constructors, with computed lists/arrays/records capping fields and elements
+  too, while containers built from parts keep each part's confidence (#827).
 - A `POST` with `Content-Type: application/json` and a non-empty body that is
   not valid JSON now gets HTTP `400` (#821); an empty or whitespace-only body
   still runs the endpoint without parameters.

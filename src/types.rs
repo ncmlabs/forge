@@ -74,7 +74,7 @@ pub struct CapabilitySignature {
 /// Tags how a value's confidence was determined.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConfidenceSource {
-    /// Pure function — always 1.0
+    /// Deterministic value — 1.0 before any cap from arguments (#827)
     Deterministic,
     /// From model heuristic
     LLMDirect(f32),
