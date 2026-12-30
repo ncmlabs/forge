@@ -267,22 +267,26 @@ fn check_stmt(
             // shortcut: nested loops are solved again on every outer pass, slow for
             // dozens of names shifted through two loops; cache per loop as in
             // `command_gate_checker` if a real program needs it.
-            let pre_loop = state.clone();
             let binding = f.binding.node.as_str();
             let iterable = strip_parens(&f.iterable);
             let binding_uncertain =
                 expr_is_oracle(iterable) || expr_tainted_name(iterable, state).is_some();
+            // Hide any outer name the loop binding shadows under a unique name
+            // no source can spell, so the outer value still joins, dispatches
+            // and splits normally while the body sees the loop variable.
+            let hidden = format!("{binding}\0{}", stmt.span.start);
+            rename_name(state, binding, &hidden);
+            let pre_loop = state.clone();
             let mut head = pre_loop.clone();
             loop {
                 let mut iteration = head.clone();
                 set_loop_binding(&mut iteration, binding, binding_uncertain);
                 let leaves = check_body(&f.body, &mut iteration, "", &mut Vec::new());
-                let mut next_head = if leaves {
+                let next_head = if leaves {
                     pre_loop.clone()
                 } else {
                     join_states(&[pre_loop.clone(), iteration])
                 };
-                restore_shadowed_outer(&mut next_head, &pre_loop, binding);
                 if next_head == head {
                     break;
                 }
@@ -291,6 +295,8 @@ fn check_stmt(
             let mut iteration = head.clone();
             set_loop_binding(&mut iteration, binding, binding_uncertain);
             check_body(&f.body, &mut iteration, file, diagnostics);
+            remove_name(&mut head, binding);
+            rename_name(&mut head, &hidden, binding);
             *state = head;
             false
         }
@@ -361,17 +367,22 @@ fn set_loop_binding(state: &mut State, name: &str, uncertain: bool) {
     state.command_bound.remove(name);
 }
 
-/// A loop binding is scoped to the loop: afterwards remove its taint if the
-/// name is new, or restore the outer name's pre-loop state when shadowed.
-fn restore_shadowed_outer(state: &mut State, pre_loop: &State, name: &str) {
+/// Remove a name from the taint groups and from `command_bound`.
+fn remove_name(state: &mut State, name: &str) {
     state.leave_group(name);
-    if pre_loop.is_tainted(name) {
-        state.taint_new(name);
+    state.command_bound.remove(name);
+}
+
+/// Move a name in the taint groups and `command_bound`, keeping its group link.
+fn rename_name(state: &mut State, from: &str, to: &str) {
+    if let Some(mut group) = state.group_of(from).cloned() {
+        state.groups.remove(&group);
+        group.remove(from);
+        group.insert(to.to_owned());
+        state.groups.insert(group);
     }
-    if pre_loop.command_bound.contains(name) {
-        state.command_bound.insert(name.to_owned());
-    } else {
-        state.command_bound.remove(name);
+    if state.command_bound.remove(from) {
+        state.command_bound.insert(to.to_owned());
     }
 }
 
@@ -1783,6 +1794,118 @@ fn main
             msgs.len(),
             1,
             "loop variable r must not be gated as the outer command result: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn shadowed_outer_alias_stays_linked_after_loop() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = a
+    for a in [1]
+      say "hi"
+    when b.sure -> say "ok"
+    else -> say "no"
+    give a
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "dispatch on b must still clear its alias a after the loop: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn checking_alias_only_inside_loop_does_not_clear_shadowed_outer() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = a
+    for a in [1]
+      when b.sure -> say "ok"
+      else -> say "no"
+    give a
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "loop may run zero times, so give a must stay refused: {msgs:?}"
+        );
+        assert!(msgs[0].contains("`a`"), "expected E020 on a: {msgs:?}");
+    }
+
+    #[test]
+    fn rebound_alias_in_loop_does_not_clear_shadowed_outer() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = a
+    for a in [1]
+      b = reason "y"
+    when b.sure -> say "ok"
+    else -> say "no"
+    give a
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "rebound b is a new value, so dispatch on b must not clear a: {msgs:?}"
+        );
+        assert!(msgs[0].contains("`a`"), "expected E020 on a: {msgs:?}");
+    }
+
+    #[test]
+    fn for_binding_shadowing_uncertain_iterable_restores_outer() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    for a in a
+      give a
+    give a
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            2,
+            "loop binding and restored outer a must both stay tainted: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn nested_loops_same_name_preserve_uncertain_outer_alias() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    a = reason "outer"
+    b = a
+    for a in reason "outer list"
+      for a in [1]
+        say "inner"
+    when b.sure -> say "ok"
+    else -> say "no"
+    give a
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "nested loops with the same name must preserve outer a and its alias b: {msgs:?}"
         );
     }
 }
