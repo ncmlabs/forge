@@ -13,7 +13,7 @@ use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, ProgramStop, RuntimeError, TaskExecutor};
-use crate::runtime::instance_registry::SharedProcessState;
+use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
@@ -741,16 +741,14 @@ impl AgentProcess {
         let cmd_mgr = Arc::new(Mutex::new(
             crate::runtime::command_manager::CommandManager::new(),
         ));
+        let instance_registry = instance_registry
+            .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())));
         let mut executor = TaskExecutor::new(program, registry, tracer)
             .with_identity(identity.clone())
             .with_agent_context(context.clone())
             .with_timer_engine(timer_engine.clone())
-            .with_command_manager(cmd_mgr);
-
-        // Wire instance registry into executor (issue #82)
-        if let Some(ir) = instance_registry {
-            executor = executor.with_instance_registry(ir);
-        }
+            .with_command_manager(cmd_mgr)
+            .with_instance_registry(instance_registry);
 
         // Wire storage for data.store/data.get operations (#140)
         if let Some(ref store) = storage {
@@ -1003,13 +1001,6 @@ impl AgentProcess {
     /// (#643), so `outputs()` and the cost tracker stay readable.
     pub fn stop_handle(&self) -> ProgramStop {
         self.executor.stop_handle_without_system()
-    }
-
-    /// Shut down this agent's background commands without dropping it (#643).
-    pub fn shutdown_command_manager(&self) {
-        if let Some(mgr) = self.executor.command_manager() {
-            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
-        }
     }
 
     /// Attach a warden signal channel for reporting stuck status.
@@ -1560,9 +1551,8 @@ impl AgentProcess {
         // Two-phase startup (#545): wait for the system to finish subscribing
         // every agent before `on start` dispatches. `wait_for` returns at once
         // when the flag already reads `true`, so a warden restart after the
-        // gate opened — and any agent without a gate — never waits. A dropped
-        // sender means no one will open the gate; treat it as open rather than
-        // hanging the agent.
+        // gate opened — and any agent without a gate — never waits. A sender
+        // dropped before opening the gate refuses the agent: no `on start`.
         if let Some(gate) = self.start_gate.as_mut() {
             if gate.wait_for(|open| *open).await.is_err() {
                 self.cleanup_resources();
@@ -1571,7 +1561,7 @@ impl AgentProcess {
             }
         }
         // Partial-startup teardown seals the owner while the gate is still
-        // closed; a dropped gate reads as open, so the stop wins here (#640).
+        // closed, so a stopped owner also refuses here (#640).
         if self
             .run_owner
             .as_ref()

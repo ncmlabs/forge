@@ -217,9 +217,10 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A run future the stop may drop (#643); boxed so `fn main`, an agent and a
-/// system run share one stop path.
-pub type RunFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+/// A run future the stop ends (#643): `Ok(())` means it returned before the
+/// deadline; a `JoinError` (for example an aborted system task) is not clean.
+pub type RunFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), tokio::task::JoinError>> + Send + 'a>>;
 
 /// One owner, registry and bus that a program stop seals and awaits (#643).
 #[derive(Clone)]
@@ -239,54 +240,16 @@ pub struct ProgramStop {
     pub sessions: Option<SessionStop>,
 }
 
-impl ProgramStop {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_owner(
-        mut self,
-        owner: RunOwner,
-        registry: SharedInstanceRegistry,
-        bus: Option<crate::runtime::event_bus::SharedEventBus>,
-    ) -> Self {
-        self.owners.push(ProgramOwner {
-            owner,
-            registry,
-            bus,
-        });
-        self
-    }
-
-    pub fn with_command_manager(mut self, manager: SharedCommandManager) -> Self {
-        self.commands.push(manager);
-        self
-    }
-
-    pub fn with_system(mut self, system: SystemShutdownHandle) -> Self {
-        self.system = Some(system);
-        self
-    }
-
-    pub fn with_sessions(mut self, sessions: SessionStop) -> Self {
-        self.sessions = Some(sessions);
-        self
-    }
-}
-
-fn empty_registry() -> SharedInstanceRegistry {
-    Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()))
-}
-
 /// End a program's work from outside within one limit (#643): seal every
-/// owner, end the run future (or stop and join a system), shut down the command
-/// managers, await the owners and stop the sessions. True when everything
-/// ended in time. Calling it twice, before the run began or after it ended, is
-/// harmless.
+/// owner, end the run future (dropped for `fn main`, awaited for a system),
+/// shut down the command managers, await the owners and stop the sessions.
+/// True when the future returned before the deadline, no owner has outstanding
+/// work and the sessions stopped. Calling it twice, before the run began or
+/// after it ended, is harmless.
 pub async fn stop_program_work<'a>(
     stop: &ProgramStop,
     within: std::time::Duration,
-    run: Option<&mut Option<RunFuture<'a>>>,
+    run: &mut Option<RunFuture<'a>>,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + within;
     let mut clean = true;
@@ -295,36 +258,21 @@ pub async fn stop_program_work<'a>(
     }
     if let Some(system) = stop.system.as_ref() {
         system.request_stop(deadline);
-        if let Some(run) = run {
-            if let Some(future) = run.take() {
-                if tokio::time::timeout_at(deadline, future).await.is_err() {
-                    clean = false;
-                }
-            }
+        match run.take() {
+            Some(future) => match tokio::time::timeout_at(deadline, future).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => clean = false,
+            },
+            None => clean = false,
         }
-        if !system.wait_stopped(deadline).await {
-            clean = false;
-        }
-    } else if let Some(run) = run {
-        if let Some(future) = run.take() {
-            drop(future);
-        }
+    } else if let Some(future) = run.take() {
+        drop(future);
     }
     for manager in &stop.commands {
-        let watchers = {
-            let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
-            manager.shutdown_all();
-            manager.take_watchers()
-        };
-        for mut watcher in watchers {
-            if tokio::time::timeout_at(deadline, &mut watcher)
-                .await
-                .is_err()
-            {
-                watcher.abort();
-                clean = false;
-            }
-        }
+        manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_all();
     }
     for owner in &stop.owners {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1064,13 +1012,8 @@ impl TaskExecutor {
         self.run_owner.as_ref()
     }
 
-    /// The instance registry this executor registers in, if configured.
-    pub fn instance_registry(&self) -> Option<&SharedInstanceRegistry> {
-        self.instance_registry.as_ref()
-    }
-
     /// True when `run()` starts the program's system declaration (#643).
-    pub fn runs_system(&self) -> bool {
+    fn runs_system(&self) -> bool {
         !self
             .program
             .items
@@ -1083,26 +1026,44 @@ impl TaskExecutor {
                 .any(|item| matches!(item.node, TopLevel::System(_)))
     }
 
-    /// A stop target for this executor's run (#643).
-    pub fn stop_handle(&self) -> ProgramStop {
+    /// Set the owner, registry and bus this executor's run uses when they are
+    /// missing, then return the prepared executor with the stop target that
+    /// names exactly those handles (#643).
+    pub fn prepare_run(mut self) -> (Self, ProgramStop) {
+        if self.run_owner.is_none() {
+            self.run_owner = Some(RunOwner::new());
+        }
+        if self.instance_registry.is_none() {
+            self.instance_registry =
+                Some(Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())));
+        }
+        if self.event_bus.is_none() {
+            self.event_bus = Some(crate::runtime::event_bus::EventBus::new_shared(
+                self.tracer.clone(),
+            ));
+        }
         let mut stop = self.stop_handle_without_system();
         if self.runs_system() {
-            stop = stop.with_system(self.system_shutdown.clone());
+            stop.system = Some(self.system_shutdown.clone());
         }
-        stop
+        (self, stop)
     }
 
     pub(crate) fn stop_handle_without_system(&self) -> ProgramStop {
-        let mut stop = ProgramStop::new();
+        let mut stop = ProgramStop::default();
         if let Some(owner) = self.run_owner.clone() {
             let registry = self
                 .instance_registry
                 .clone()
-                .unwrap_or_else(empty_registry);
-            stop = stop.with_owner(owner, registry, self.event_bus.clone());
+                .expect("a run owner always has its instance registry");
+            stop.owners.push(ProgramOwner {
+                owner,
+                registry,
+                bus: self.event_bus.clone(),
+            });
         }
         if let Some(manager) = self.command_manager.clone() {
-            stop = stop.with_command_manager(manager);
+            stop.commands.push(manager);
         }
         stop
     }
@@ -2120,15 +2081,22 @@ impl TaskExecutor {
     /// Normal completion never
     /// calls this — only a terminal exit seals the owner (plan decision 12).
     async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
-        let mut stop =
-            ProgramStop::new().with_owner(owner.clone(), registry.clone(), self.event_bus.clone());
+        let mut stop = ProgramStop {
+            owners: vec![ProgramOwner {
+                owner: owner.clone(),
+                registry: registry.clone(),
+                bus: self.event_bus.clone(),
+            }],
+            ..ProgramStop::default()
+        };
         if let Some(ref manager) = self.command_manager {
-            stop = stop.with_command_manager(manager.clone());
+            stop.commands.push(manager.clone());
         }
         // Decision 3: work that has not ended is reported, never presented as
         // stopped. A task inside a synchronous call cannot be aborted, so the
         // stop is bounded and this is the honest record of what it left.
-        if !stop_program_work(&stop, DETACHED_STOP_LIMIT, None).await {
+        let mut no_run = None;
+        if !stop_program_work(&stop, DETACHED_STOP_LIMIT, &mut no_run).await {
             eprintln!("warning: run stopped with task(s) or instance(s) still outstanding");
         }
     }
@@ -2406,6 +2374,13 @@ impl TaskExecutor {
                 system_runtime = system_runtime.with_run_owner(owner.clone());
             }
             system_runtime = system_runtime.with_shutdown_handle(self.system_shutdown.clone());
+            if let Some(registry) = self.instance_registry.clone() {
+                let bus = self
+                    .event_bus
+                    .clone()
+                    .unwrap_or_else(|| system_runtime.event_bus().clone());
+                system_runtime = system_runtime.with_shared_infrastructure(bus, registry);
+            }
             if let Some(ref storage) = self.storage {
                 system_runtime = system_runtime.with_shared_storage(storage.clone());
             }

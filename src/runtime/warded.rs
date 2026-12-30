@@ -958,6 +958,9 @@ impl WardedRuntime {
                                 self.update_shared_snapshot().await;
                                 return Err(runtime_err);
                             }
+                            if Self::is_stop_refusal(&runtime_err) {
+                                return Ok(());
+                            }
                             if is_fatal_state_error(&runtime_err) {
                                 return self.terminal_storage_error(runtime_err).await;
                             }
@@ -1138,13 +1141,10 @@ impl WardedRuntime {
         Ok(())
     }
 
-    /// A refused spawn caused by a stopped owner is the stop, not a failure.
-    fn is_stop_refusal(&self, err: &RuntimeError) -> bool {
+    /// A refused spawn is the stop, not a failure, even with an open owner
+    /// (a dropped start gate).
+    fn is_stop_refusal(err: &RuntimeError) -> bool {
         matches!(err, RuntimeError::FlowError(message) if message == SPAWN_REFUSED)
-            && self
-                .run_owner
-                .as_ref()
-                .is_some_and(|owner| owner.is_stopped())
     }
 
     /// A wrapped signal survives only when its origin is still the instance
@@ -1324,7 +1324,7 @@ impl WardedRuntime {
                             cause: action.failure_type.as_str(),
                             retry_count: action.retry_count,
                         }),
-                        Err(err) if self.is_stop_refusal(&err) => return Ok(()),
+                        Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
                         Err(err) if is_fatal_state_error(&err) => {
                             return self.terminal_storage_error(err).await;
                         }
@@ -1412,7 +1412,7 @@ impl WardedRuntime {
                             cause: "scope",
                             retry_count: 0,
                         }),
-                        Err(err) if self.is_stop_refusal(&err) => return Ok(()),
+                        Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
                         Err(err) if is_fatal_state_error(&err) => {
                             return self.terminal_storage_error(err).await;
                         }

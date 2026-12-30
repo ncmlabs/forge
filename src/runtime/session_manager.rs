@@ -777,12 +777,11 @@ impl SessionManager {
                 let session_id = session_id.clone();
                 failed_kills.insert(session_id.clone());
                 kills.spawn(async move {
-                    let result =
-                        match tokio::time::timeout_at(deadline, live.controller.force_kill()).await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err("timed out".to_string()),
-                        };
+                    let result = tokio::select! {
+                        biased;
+                        result = live.controller.force_kill() => result,
+                        _ = tokio::time::sleep_until(deadline) => Err("timed out".to_string()),
+                    };
                     (session_id, result)
                 });
             }
@@ -797,28 +796,20 @@ impl SessionManager {
         }
 
         let mut clean = true;
-        loop {
-            match tokio::time::timeout_at(deadline, kills.join_next()).await {
-                Ok(Some(joined)) => match joined {
-                    Ok((session_id, result)) => match result {
-                        Ok(()) => {
-                            failed_kills.remove(&session_id);
-                        }
-                        Err(error) => {
-                            clean = false;
-                            eprintln!("session {}: force kill failed: {}", session_id, error);
-                        }
-                    },
+        while let Some(joined) = kills.join_next().await {
+            match joined {
+                Ok((session_id, result)) => match result {
+                    Ok(()) => {
+                        failed_kills.remove(&session_id);
+                    }
                     Err(error) => {
                         clean = false;
-                        eprintln!("session force kill failed: {}", error);
+                        eprintln!("session {}: force kill failed: {}", session_id, error);
                     }
                 },
-                Ok(None) => break,
-                Err(_) => {
-                    kills.abort_all();
+                Err(error) => {
                     clean = false;
-                    break;
+                    eprintln!("session force kill failed: {}", error);
                 }
             }
         }

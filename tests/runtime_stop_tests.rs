@@ -22,7 +22,7 @@ use forge::runtime::clock::Clock;
 use forge::runtime::command_manager::CommandManager;
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{
-    stop_program_work, ProgramStop, RunFuture, RuntimeError, TaskExecutor,
+    stop_program_work, ProgramOwner, ProgramStop, RunFuture, RuntimeError, TaskExecutor,
 };
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
 use forge::runtime::storage::ForgeStorage;
@@ -58,13 +58,15 @@ fn empty_registry() -> SharedInstanceRegistry {
 }
 
 fn system_stop(runtime: &SystemRuntime) -> ProgramStop {
-    ProgramStop::new()
-        .with_owner(
-            runtime.run_owner().clone(),
-            runtime.instance_registry().clone(),
-            Some(runtime.event_bus().clone()),
-        )
-        .with_system(runtime.shutdown_handle())
+    ProgramStop {
+        owners: vec![ProgramOwner {
+            owner: runtime.run_owner().clone(),
+            registry: runtime.instance_registry().clone(),
+            bus: Some(runtime.event_bus().clone()),
+        }],
+        system: Some(runtime.shutdown_handle()),
+        ..ProgramStop::default()
+    }
 }
 
 enum Probe {
@@ -197,14 +199,15 @@ async fn stop_ends_a_long_command_in_fn_main() {
     let owner = RunOwner::new();
     let registry = empty_registry();
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
-    let executor = TaskExecutor::new(parse_program(&src), mock_providers(), None)
+    let (executor, stop) = TaskExecutor::new(parse_program(&src), mock_providers(), None)
         .with_stdout_echo(false)
         .with_run_owner(owner.clone())
         .with_instance_registry(registry.clone())
-        .with_command_manager(cmd_mgr);
-    let stop = executor.stop_handle();
+        .with_command_manager(cmd_mgr)
+        .prepare_run();
     let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
         let _ = executor.run().await;
+        Ok(())
     }));
 
     let pid = tokio::select! {
@@ -212,7 +215,7 @@ async fn stop_ends_a_long_command_in_fn_main() {
         _ = run.as_mut().unwrap() => panic!("fn main ended before the stop"),
         pid = async { wait_for_text(&pid_file).await.parse::<i32>().expect("pid") } => pid,
     };
-    let clean = stop_program_work(&stop, Duration::from_secs(10), Some(&mut run)).await;
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
     assert!(clean, "the stop must end cleanly within its limit");
     wait_process_gone(pid).await;
     assert!(run.is_none(), "the run future must have been consumed");
@@ -223,34 +226,36 @@ async fn stop_is_harmless_before_begin_twice_and_after_end() {
     let src = "fn main\n  say \"done\"\n";
     let owner = RunOwner::new();
     let registry = empty_registry();
-    let executor = TaskExecutor::new(parse_program(src), mock_providers(), None)
+    let (executor, stop) = TaskExecutor::new(parse_program(src), mock_providers(), None)
         .with_stdout_echo(false)
         .with_run_owner(owner.clone())
         .with_instance_registry(registry.clone())
-        .with_command_manager(Arc::new(Mutex::new(CommandManager::new())));
-    let stop = executor.stop_handle();
+        .with_command_manager(Arc::new(Mutex::new(CommandManager::new())))
+        .prepare_run();
     let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
         let _ = executor.run().await;
+        Ok(())
     }));
-    assert!(stop_program_work(&stop, Duration::from_secs(5), Some(&mut run)).await);
-    assert!(stop_program_work(&stop, Duration::from_secs(5), Some(&mut run)).await);
+    assert!(stop_program_work(&stop, Duration::from_secs(5), &mut run).await);
+    assert!(stop_program_work(&stop, Duration::from_secs(5), &mut run).await);
     assert_eq!(owner.admission(), Admission::Stopped);
     assert_eq!(owner.running(), 0);
 
     let owner = RunOwner::new();
     let registry = empty_registry();
-    let executor = TaskExecutor::new(parse_program(src), mock_providers(), None)
+    let (executor, stop) = TaskExecutor::new(parse_program(src), mock_providers(), None)
         .with_stdout_echo(false)
         .with_run_owner(owner.clone())
         .with_instance_registry(registry.clone())
-        .with_command_manager(Arc::new(Mutex::new(CommandManager::new())));
-    let stop = executor.stop_handle();
+        .with_command_manager(Arc::new(Mutex::new(CommandManager::new())))
+        .prepare_run();
     let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
         let _ = executor.run().await;
+        Ok(())
     }));
-    run.as_mut().unwrap().await;
-    assert!(stop_program_work(&stop, Duration::from_secs(5), Some(&mut run)).await);
-    assert!(stop_program_work(&stop, Duration::from_secs(5), Some(&mut run)).await);
+    let _ = run.as_mut().unwrap().await;
+    assert!(stop_program_work(&stop, Duration::from_secs(5), &mut run).await);
+    assert!(stop_program_work(&stop, Duration::from_secs(5), &mut run).await);
 }
 
 // ── AgentProcess ─────────────────────────────────────────────────────────────
@@ -281,7 +286,8 @@ agent worker
             _ => None,
         })
         .expect("agent declaration");
-    let (providers, _events) = ProbeProvider::providers(vec![("probe", Probe::Reply)], Some((2.0, 2.0)));
+    let (providers, _events) =
+        ProbeProvider::providers(vec![("probe", Probe::Reply)], Some((2.0, 2.0)));
     let tracker = CostTracker::new(None, 100);
     let agent = AgentProcess::new(decl, None, providers, None, program, None, None, None)
         .with_cost_tracker_opt(Some(tracker.clone()));
@@ -292,7 +298,8 @@ agent worker
     let pid = wait_for_text(&pid_file).await.parse::<i32>().expect("pid");
 
     let stop = agent.stop_handle();
-    let clean = stop_program_work(&stop, Duration::from_secs(10), None).await;
+    let mut run = None;
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
     assert!(clean, "the agent stop must end cleanly");
     wait_process_gone(pid).await;
     assert!(
@@ -348,7 +355,8 @@ async fn nothing_is_spawned_after_the_stop() {
         .expect("dispatch");
     let pid = wait_for_text(&pid_file).await.parse::<i32>().expect("pid");
     let stop = agent.stop_handle();
-    assert!(stop_program_work(&stop, Duration::from_secs(10), None).await);
+    let mut run = None;
+    assert!(stop_program_work(&stop, Duration::from_secs(10), &mut run).await);
     wait_process_gone(pid).await;
 
     let owner = stop.owners[0].owner.clone();
@@ -378,7 +386,8 @@ agent first
             _ => None,
         })
         .expect("agent declaration");
-    let (providers, mut events) = ProbeProvider::providers(vec![("first on start", Probe::Reply)], None);
+    let (providers, mut events) =
+        ProbeProvider::providers(vec![("first on start", Probe::Reply)], None);
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let mut agent = AgentProcess::new(decl, None, providers, None, program, None, None, None)
         .with_start_gate(gate_rx);
@@ -424,6 +433,11 @@ system busy
     let bus = runtime.event_bus().clone();
     let stop = system_stop(&runtime);
     let system = tokio::spawn(async move { runtime.start().await });
+    let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let result = system.await.expect("system join");
+        assert!(result.is_ok(), "stopped system returned {result:?}");
+        Ok(())
+    }));
 
     wait_until!(bus.read().await.subscriber_count("Go") > 0);
     let mut fields = HashMap::new();
@@ -443,16 +457,11 @@ system busy
         });
     wait_for_event(&mut events, "busy call").await;
 
-    let clean = stop_program_work(&stop, Duration::from_secs(10), None).await;
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
     assert!(clean, "the system stop must end cleanly");
     assert_eq!(owner.running(), 0);
     assert!(owner.owned_instances().is_empty());
     assert!(registry.read().await.find_all().is_empty());
-    let result = tokio::time::timeout(Duration::from_secs(10), system)
-        .await
-        .expect("stopped system must return")
-        .expect("system join");
-    assert!(result.is_ok(), "stopped system returned {result:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -486,7 +495,8 @@ system restarted
   use
     w: worker
 "#;
-    let (providers, mut events) = ProbeProvider::providers(vec![("worker boot", Probe::Reply)], None);
+    let (providers, mut events) =
+        ProbeProvider::providers(vec![("worker boot", Probe::Reply)], None);
     let program = parse_program(src);
     let runtime =
         SystemRuntime::new(&system_decl(&program), &program, providers, None, None).unwrap();
@@ -502,6 +512,11 @@ system restarted
         .expect("worker signal sender");
     let stop = system_stop(&runtime);
     let system = tokio::spawn(async move { runtime.start().await });
+    let run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let result = system.await.expect("system join");
+        assert!(result.is_ok(), "stopped system returned {result:?}");
+        Ok(())
+    }));
     wait_for_event(&mut events, "worker boot").await;
     wait_until!(
         registry.read().await.find_by_name("worker").len() == 1
@@ -519,7 +534,8 @@ system restarted
 
     let stop_for_task = stop.clone();
     let stop_task = tokio::spawn(async move {
-        stop_program_work(&stop_for_task, Duration::from_secs(10), None).await
+        let mut run = run;
+        stop_program_work(&stop_for_task, Duration::from_secs(10), &mut run).await
     });
     wait_until!(owner.is_stopped());
     drop(bus_guard);
@@ -529,11 +545,6 @@ system restarted
         .expect("stop task returned")
         .expect("stop task join");
     assert!(clean, "the mid-restart stop must end cleanly");
-    let result = tokio::time::timeout(Duration::from_secs(10), system)
-        .await
-        .expect("system returned")
-        .expect("system join");
-    assert!(result.is_ok(), "stopped system returned {result:?}");
     assert_eq!(owner.running(), 0);
     assert!(registry.read().await.find_all().is_empty());
     assert!(
@@ -586,7 +597,8 @@ system scheduled
   use
     w: worker
 "#;
-    let (providers, mut events) = ProbeProvider::providers(vec![("worker boot", Probe::Reply)], None);
+    let (providers, mut events) =
+        ProbeProvider::providers(vec![("worker boot", Probe::Reply)], None);
     let tracer = Tracer::with_capture();
     let clock = TestClock::new();
     let dir = tempfile::tempdir().unwrap();
@@ -606,6 +618,11 @@ system scheduled
     let bus = runtime.event_bus().clone();
     let stop = system_stop(&runtime);
     let system = tokio::spawn(async move { runtime.start().await });
+    let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let result = system.await.expect("system join");
+        assert!(result.is_ok(), "stopped system returned {result:?}");
+        Ok(())
+    }));
     wait_for_event(&mut events, "worker boot").await;
 
     let fired = |tracer: &Tracer| {
@@ -620,13 +637,8 @@ system scheduled
     wait_until!(fired(&tracer) > 0);
     let before_stop = fired(&tracer);
 
-    let clean = stop_program_work(&stop, Duration::from_secs(10), None).await;
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
     assert!(clean, "the wake service stop must end cleanly");
-    let result = tokio::time::timeout(Duration::from_secs(10), system)
-        .await
-        .expect("system returned")
-        .expect("system join");
-    assert!(result.is_ok(), "stopped system returned {result:?}");
     assert_eq!(owner.running(), 0);
     assert_eq!(bus.read().await.subscriber_count("Beat"), 0);
 
@@ -678,6 +690,7 @@ system partial
     let stop = system_stop(&runtime);
     let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
         let _ = runtime.start().await;
+        Ok(())
     }));
 
     let guard = registry.write().await;
@@ -690,7 +703,7 @@ system partial
     let stop_for_task = stop.clone();
     let stop_task = tokio::spawn(async move {
         let mut run = run;
-        stop_program_work(&stop_for_task, Duration::from_secs(10), Some(&mut run)).await
+        stop_program_work(&stop_for_task, Duration::from_secs(10), &mut run).await
     });
     wait_until!(owner.is_stopped());
     drop(guard);
@@ -751,6 +764,11 @@ system tree
     let bus = runtime.event_bus().clone();
     let stop = system_stop(&runtime);
     let system = tokio::spawn(async move { runtime.start().await });
+    let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let result = system.await.expect("system join");
+        assert!(result.is_ok(), "stopped system returned {result:?}");
+        Ok(())
+    }));
 
     let publish = |event: &'static str| {
         let bus = bus.clone();
@@ -778,14 +796,9 @@ system tree
     publish("Next").await;
     wait_for_event(&mut events, "grandchild probe").await;
 
-    let clean = stop_program_work(&stop, Duration::from_secs(10), None).await;
+    let clean = stop_program_work(&stop, Duration::from_secs(10), &mut run).await;
     assert!(clean, "the tree stop must end cleanly");
     assert_eq!(owner.running(), 0);
     assert!(owner.owned_instances().is_empty());
     assert!(registry.read().await.find_all().is_empty());
-    let result = tokio::time::timeout(Duration::from_secs(10), system)
-        .await
-        .expect("system returned")
-        .expect("system join");
-    assert!(result.is_ok(), "stopped system returned {result:?}");
 }
