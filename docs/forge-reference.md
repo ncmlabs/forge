@@ -2098,7 +2098,7 @@ Use `schedule` when the cadence is **orthogonal to any session**: "every morning
 
 ### Handlers
 
-Handlers are the core of agent behavior. Each handler responds to a named event and may declare parameters and a return type.
+Handlers are the core of agent behavior. Each handler responds to a named event and may declare parameters and a return type. A handler for a declared event may take only that event's fields as parameters in any order with matching types (`E169`); a pool or dispatch handler is checked when its name is a declared event, and handlers whose event name is not declared (`start`, timer `.expired`, undeclared pool and dispatch names) are not checked. The `event` declaration is the contract: fields that only happen to arrive (webhook body, an undeclared `emit` label, extra inbound `correlate` fields, a `forge send` argument) must be declared before a handler can take them as parameters, while runtime-added `prompt: Text` for a spawn schedule, `request_id: Text`/`approved: Bool`/`comment: Text` for a declared `ApprovalResponse`, and `argN`/`arg_N` are allowed without a declaration.
 
 ```forge
 on <event>(<param>: <Type>, <param>: <Type>): <ReturnType>
@@ -3138,7 +3138,7 @@ Renaming `Buy` to `BUY` here is an `E162` (``pattern `BUY` never matches `"Buy"`
 
 **Limitation:** `classify` returns the model's text. The checker treats the declared label list as the value set, so a program whose model answers off-list is still a runtime honesty problem, not a compile-time one.
 
-### Emit Checks (E165–E167)
+### Emit Checks (E165–E167, E169)
 
 `emit` publishes to the system event bus, which only exists inside an agent handler or an endpoint. An `emit` statement in `fn main` — including one nested in an `if`/`else`, `for`, `when` or `match` body, and a session's `on progress -> emit` / `on complete -> emit` hook — is dead on arrival, so `forge check` rejects it instead of letting `forge run` fail with `emit outside agent`.
 
@@ -3147,6 +3147,7 @@ Renaming `Buy` to `BUY` here is an `E162` (``pattern `BUY` never matches `"Buy"`
 | `E165` | `emit` in `fn main`: there is no event bus there. Emit from an agent's `on` handler or from an endpoint. A `task` or `flow` is never flagged — a task called from an agent handler emits correctly at runtime |
 | `E166` | A reserved warden event name, `WardenRestarted` or `WardenEscalated`, declared or emitted by the program. The runtime publishes them; subscribe to them and handle them with `on` |
 | `E167` | A handler for a reserved warden event uses an unknown field, the wrong field type or a repeated field. Fields must be a subset of the event schema with exact types and no duplicates |
+| `E169` | A handler for a declared `event` has a parameter that the event does not declare, or that has another type; repeated parameters are also reported. One error per parameter, on the parameter's span; the help lists the event's fields and says to declare the field in `event X` or remove the parameter. A subset in any order stays valid. The `event` declaration is the contract: fields that only arrive (webhook body, an undeclared `emit` label, extra inbound `correlate` fields, `forge send`) stay errors unless declared, while runtime-added `prompt: Text` for a spawn schedule, `request_id: Text`/`approved: Bool`/`comment: Text` for a declared `ApprovalResponse`, and `argN`/`arg_N` are allowed. A pool or dispatch handler is checked when its name is a declared event; handlers whose event name is not declared (`start`, timer `.expired`, undeclared pool and dispatch names) are not checked. Reserved warden events stay `E167` only |
 
 ```forge
 event Kickoff
@@ -3289,6 +3290,12 @@ Supported modifiers:
 | `on progress -> emit Event(...)` | Emits progress events |
 | `on complete -> emit Event(...)` | Emits completion events |
 | `isolate worktree "branch-name"` | Runs the session in an isolated git worktree |
+
+Without `gives AgentResult`, a `session` expression is `Text`: its text is the
+result's `plan` field, or `patch_summary` when `plan` is missing or empty; when
+both are missing or empty, an `AgentResult` record yields empty text and any
+other record yields its formatted fields. The confidence of the whole result is
+kept, and `gives AgentResult` keeps returning the typed `AgentResult`.
 
 ### Hooks
 
@@ -3728,6 +3735,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build` and `forge
 | `E166` | emit checker (reserved warden event name declared or emitted) |
 | `E167` | emit checker (invalid handler for a reserved warden event) |
 | `E168` | resolution checker (undeclared name read) |
+| `E169` | emit checker (handler parameter does not match its declared event) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 

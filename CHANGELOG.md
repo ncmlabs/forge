@@ -279,6 +279,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Handler parameters are now checked against the fields of their declared
+  event (`E169`): `forge check` reports one error per parameter that the event
+  does not declare or that has another type, plus repeated parameters, on the
+  parameter's span, naming the event and the parameter; the help lists the
+  event's fields and says to declare the field in `event X` or remove the
+  parameter. A subset in any order stays valid. The `event` declaration is the
+  contract: fields that only arrive from a webhook body, an undeclared `emit`
+  label, extra inbound `correlate` fields or `forge send` must be declared,
+  while runtime-added `prompt: Text` for a spawn schedule,
+  `request_id: Text`/`approved: Bool`/`comment: Text` for a declared
+  `ApprovalResponse`, and `argN`/`arg_N` are allowed without a declaration. A
+  pool or dispatch handler is checked when its name is a declared event;
+  handlers whose event name is not declared (`start`, timer `.expired`,
+  undeclared pool and dispatch names) are not checked. Works across files with a
+  manifest, and reserved warden events stay `E167` only. Programs that passed
+  the check before may now be refused (#787).
 - `correlate ... emit: E` is now checked by `forge check`: an undeclared `E`
   is `E138`, an emitted event without an `on E` handler in the agent is
   `E135` for both `mode: wake` and `mode: spawn`, a correlate without `emit:`
@@ -436,6 +452,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wake-secret storage, cost/task-history aggregators and server introspection
   hooks, so correlated events route and signed `/wake/{agent}/{trigger}`
   requests are accepted (#789).
+- A `session` expression without `gives AgentResult` now returns the result's
+  `plan` text, falling back to `patch_summary` and then to empty text for an
+  `AgentResult` record, instead of the newline-joined text of every result
+  field; other record and non-record values keep their old text, the confidence
+  stays, and `gives AgentResult` is unchanged (#779).
 - A handler that ends with `retire` now traces exactly one `HandlerCompleted`
   with status `success` after its state is saved; a failed save still traces
   `error` (#780).

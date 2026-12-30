@@ -390,3 +390,39 @@ fn manifest_cross_state_source_alone_does_not_report_lifecycle_names() {
         "lifecycle names must not be suggested as missing names: {stderr}"
     );
 }
+
+#[test]
+fn manifest_check_reports_handler_parameter_in_the_agent_source_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("events.forge"), "event Order\n  id: Text\n")
+        .expect("write events");
+    std::fs::write(
+        tmp.path().join("main.forge"),
+        "agent a\n  subscribe Order\n  on Order(id: Number)\n    say id\n",
+    )
+    .expect("write main");
+    std::fs::write(
+        tmp.path().join("forge.project.toml"),
+        "[project]\nname = \"handler-params\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"main.forge\"\nsources = [\"events.forge\"]\n",
+    )
+    .expect("write manifest");
+
+    let output = forge_in(
+        tmp.path(),
+        &["check", "--manifest", "forge.project.toml"],
+        &[],
+    );
+    assert_exit(&output, 1);
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("[E169]") && stderr.contains("handler `on Order` parameter `id`"),
+        "expected E169 for the handler parameter: {stderr}"
+    );
+    let diagnostic = &stderr[stderr
+        .find("[E169]")
+        .unwrap_or_else(|| panic!("no E169: {stderr}"))..];
+    assert!(
+        diagnostic.contains("main.forge") && !diagnostic.contains("events.forge"),
+        "diagnostic must name the agent source file: {stderr}"
+    );
+}
