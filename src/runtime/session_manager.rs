@@ -483,7 +483,6 @@ impl Drop for BudgetCancelGuard {
 }
 
 struct SessionManagerInner {
-    base_dir: PathBuf,
     sessions: HashMap<SessionId, SessionEntry>,
     listeners: HashMap<ListenerId, SessionListener>,
     drivers: HashMap<String, Arc<dyn SessionDriver>>,
@@ -497,7 +496,7 @@ struct SessionManagerInner {
 /// manager is never kept alive, and the exit stop flag so a manager created
 /// after the stop begins refuses new sessions too.
 struct SessionManagerList {
-    managers: Vec<Weak<Mutex<SessionManagerInner>>>,
+    managers: Vec<(PathBuf, Weak<Mutex<SessionManagerInner>>)>,
     stopping: bool,
 }
 
@@ -509,16 +508,17 @@ impl SessionManagerList {
         }
     }
 
-    fn enter(&mut self, inner: &Arc<Mutex<SessionManagerInner>>) {
-        self.managers.retain(|manager| manager.strong_count() > 0);
-        self.managers.push(Arc::downgrade(inner));
+    fn enter(&mut self, base_dir: PathBuf, inner: &Arc<Mutex<SessionManagerInner>>) {
+        self.managers
+            .retain(|(_, manager)| manager.strong_count() > 0);
+        self.managers.push((base_dir, Arc::downgrade(inner)));
     }
 
-    fn begin_stop(&mut self) -> Vec<Arc<Mutex<SessionManagerInner>>> {
+    fn begin_stop(&mut self) -> Vec<(PathBuf, Arc<Mutex<SessionManagerInner>>)> {
         self.stopping = true;
         self.managers
             .drain(..)
-            .filter_map(|manager| manager.upgrade())
+            .filter_map(|(base_dir, manager)| manager.upgrade().map(|inner| (base_dir, inner)))
             .collect()
     }
 }
@@ -528,6 +528,7 @@ static SESSION_MANAGERS: LazyLock<Mutex<SessionManagerList>> =
 
 #[derive(Clone)]
 pub struct SessionManager {
+    base_dir: PathBuf,
     tracer: Option<Tracer>,
     event_bus: Arc<Mutex<Option<SharedEventBus>>>,
     /// Warden signal channel for reporting contradiction failures (issue #205).
@@ -546,7 +547,6 @@ impl SessionManager {
         let base_dir = base_dir.into();
         let _ = fs::create_dir_all(&base_dir);
         let inner = Arc::new(Mutex::new(SessionManagerInner {
-            base_dir,
             sessions: HashMap::new(),
             listeners: HashMap::new(),
             drivers: HashMap::new(),
@@ -557,9 +557,10 @@ impl SessionManager {
             if managers.stopping {
                 inner.lock().unwrap().stopping_for_exit = true;
             }
-            managers.enter(&inner);
+            managers.enter(base_dir.clone(), &inner);
         }
         Self {
+            base_dir,
             tracer: None,
             event_bus: Arc::new(Mutex::new(None)),
             warden_signal_tx: Arc::new(Mutex::new(None)),
@@ -703,10 +704,10 @@ impl SessionManager {
     /// unless its process could not be killed; other stored state stays as it
     /// was and worktrees stay.
     pub async fn stop_for_exit(&self) {
-        Self::stop_inner(self.inner.clone()).await;
+        Self::stop_inner(self.base_dir.clone(), self.inner.clone()).await;
     }
 
-    async fn stop_inner(inner: Arc<Mutex<SessionManagerInner>>) {
+    async fn stop_inner(base_dir: PathBuf, inner: Arc<Mutex<SessionManagerInner>>) {
         let mut entries = {
             let mut guard = inner.lock().unwrap();
             guard.stopping_for_exit = true;
@@ -750,8 +751,7 @@ impl SessionManager {
             }
         }
 
-        let guard = inner.lock().unwrap();
-        let base_dir = guard.base_dir.clone();
+        let _inner = inner.lock().unwrap();
         for (session_id, mut entry) in entries {
             if entry.state.status.is_terminal()
                 || (entry.stop.is_some() && !failed_kills.contains(&session_id))
@@ -1175,8 +1175,7 @@ impl SessionManager {
         if self.stopping_for_exit() {
             return resumed;
         }
-        let base_dir = self.inner.lock().unwrap().base_dir.clone();
-        let Ok(entries) = fs::read_dir(&base_dir) else {
+        let Ok(entries) = fs::read_dir(&self.base_dir) else {
             return resumed;
         };
 
@@ -2183,18 +2182,22 @@ impl SessionManager {
         }
     }
 
-    #[cfg(test)]
     fn state_path(&self, session_id: &str) -> PathBuf {
-        let base_dir = self.inner.lock().unwrap().base_dir.clone();
-        base_dir.join(format!("{}.json", session_id))
+        self.base_dir.join(format!("{}.json", session_id))
     }
 
     fn persist_state(&self, state: &SessionState) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap();
-        if guard.stopping_for_exit {
+        let inner = self.inner.lock().unwrap();
+        if inner.stopping_for_exit {
             return Ok(());
         }
-        write_state_in(&guard.base_dir, state)
+        self.write_state(state)
+    }
+
+    fn write_state(&self, state: &SessionState) -> Result<(), String> {
+        fs::create_dir_all(&self.base_dir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+        fs::write(self.state_path(&state.id), json).map_err(|e| e.to_string())
     }
 
     fn dispatch_event(&self, event: SessionEvent) {
@@ -2427,8 +2430,8 @@ pub async fn stop_all_for_exit() {
         list.begin_stop()
     };
     let mut stops = tokio::task::JoinSet::new();
-    for inner in managers {
-        stops.spawn(SessionManager::stop_inner(inner));
+    for (base_dir, inner) in managers {
+        stops.spawn(SessionManager::stop_inner(base_dir, inner));
     }
     while let Some(joined) = stops.join_next().await {
         if let Err(error) = joined {
