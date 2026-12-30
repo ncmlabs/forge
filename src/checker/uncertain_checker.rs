@@ -268,21 +268,28 @@ fn check_stmt(
             // dozens of names shifted through two loops; cache per loop as in
             // `command_gate_checker` if a real program needs it.
             let pre_loop = state.clone();
+            let binding = f.binding.node.as_str();
+            let iterable = strip_parens(&f.iterable);
+            let binding_uncertain =
+                expr_is_oracle(iterable) || expr_tainted_name(iterable, state).is_some();
             let mut head = pre_loop.clone();
             loop {
                 let mut iteration = head.clone();
+                set_loop_binding(&mut iteration, binding, binding_uncertain);
                 let leaves = check_body(&f.body, &mut iteration, "", &mut Vec::new());
-                let next_head = if leaves {
+                let mut next_head = if leaves {
                     pre_loop.clone()
                 } else {
                     join_states(&[pre_loop.clone(), iteration])
                 };
+                restore_shadowed_outer(&mut next_head, &pre_loop, binding);
                 if next_head == head {
                     break;
                 }
                 head = next_head;
             }
             let mut iteration = head.clone();
+            set_loop_binding(&mut iteration, binding, binding_uncertain);
             check_body(&f.body, &mut iteration, file, diagnostics);
             *state = head;
             false
@@ -343,6 +350,31 @@ fn strip_parens(mut expr: &Spanned<Expr>) -> &Spanned<Expr> {
     expr
 }
 
+/// Set the `for` binding at the start of an iteration: tainted on its own when
+/// the iterable is uncertain, clean otherwise, and never command-bound.
+fn set_loop_binding(state: &mut State, name: &str, uncertain: bool) {
+    if uncertain {
+        state.taint_new(name);
+    } else {
+        state.leave_group(name);
+    }
+    state.command_bound.remove(name);
+}
+
+/// A loop binding is scoped to the loop: afterwards remove its taint if the
+/// name is new, or restore the outer name's pre-loop state when shadowed.
+fn restore_shadowed_outer(state: &mut State, pre_loop: &State, name: &str) {
+    state.leave_group(name);
+    if pre_loop.is_tainted(name) {
+        state.taint_new(name);
+    }
+    if pre_loop.command_bound.contains(name) {
+        state.command_bound.insert(name.to_owned());
+    } else {
+        state.command_bound.remove(name);
+    }
+}
+
 /// The name bound by a plain (possibly parenthesised) identifier, if any.
 fn plain_name(expr: &Spanned<Expr>) -> Option<&str> {
     match &strip_parens(expr).node {
@@ -385,10 +417,11 @@ fn expr_is_oracle(expr: &Spanned<Expr>) -> bool {
     ) || expr.node.knowledge_query_args().is_some()
 }
 
-/// If the expression references a tainted variable (directly or via
-/// field access), return that variable's name.
+/// If the expression references a tainted variable (directly, via field/glob
+/// access, or by indexing a list), return that variable's name.
 fn expr_tainted_name(expr: &Spanned<Expr>, state: &State) -> Option<String> {
     match &expr.node {
+        Expr::Paren(inner) => expr_tainted_name(inner, state),
         Expr::Ident(name) => {
             if state.is_tainted(name) {
                 Some(name.clone())
@@ -396,7 +429,9 @@ fn expr_tainted_name(expr: &Spanned<Expr>, state: &State) -> Option<String> {
                 None
             }
         }
-        Expr::FieldAccess(inner, _) | Expr::GlobAccess(inner) => expr_tainted_name(inner, state),
+        Expr::FieldAccess(inner, _) | Expr::GlobAccess(inner) | Expr::Index(inner, _) => {
+            expr_tainted_name(inner, state)
+        }
         _ => None,
     }
 }
@@ -1434,6 +1469,255 @@ task terminal
         assert!(
             msgs.is_empty(),
             "unreachable give must not report E020: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn give_indexed_element_of_uncertain_list_is_e020() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = search "forge"
+    give r[0]
+"#,
+        );
+        assert_eq!(msgs.len(), 1, "give r[0] must be refused: {msgs:?}");
+        assert!(msgs[0].contains("`r`"), "expected E020 on r: {msgs:?}");
+    }
+
+    #[test]
+    fn give_field_of_indexed_uncertain_element_is_e020() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = reason "x"
+    give r[0].id
+"#,
+        );
+        assert_eq!(msgs.len(), 1, "give r[0].id must be refused: {msgs:?}");
+    }
+
+    #[test]
+    fn for_binding_over_uncertain_list_is_tainted() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = search "forge"
+    for item in r
+      give item
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "loop variable over uncertain list must be tainted: {msgs:?}"
+        );
+        assert!(
+            msgs[0].contains("`item`"),
+            "expected E020 on item: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn field_of_tainted_for_binding_is_tainted() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = search "forge"
+    for item in r
+      give item.id
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "field of tainted loop variable must be tainted: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn for_binding_over_direct_oracle_call_is_tainted() {
+        for iterable in [r#"search "forge""#, r#"(search "forge")"#] {
+            let src = format!(
+                r#"
+task t
+  gives Text
+  do
+    for item in {iterable}
+      give item
+"#
+            );
+            let msgs = uncertain_errors(&src);
+            assert_eq!(
+                msgs.len(),
+                1,
+                "direct oracle iterable `{iterable}` must taint item: {msgs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_on_list_before_loop_makes_binding_clean() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = search "forge"
+    when r.sure -> say "ok"
+    for item in r
+      give item
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "dispatch on list before loop must clean binding: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn dispatch_on_element_inside_loop_makes_give_clean() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = search "forge"
+    for item in r
+      when item.sure -> give item
+      else -> give "no"
+"#,
+        );
+        assert!(
+            msgs.is_empty(),
+            "dispatch on element inside loop must clean give: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn shadowed_outer_tainted_name_survives_clean_loop_binding() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    x = reason "outer"
+    for x in [1]
+      if true
+        give x
+    give x
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "clean loop binding must shadow outer taint and restore it after: {msgs:?}"
+        );
+        assert!(
+            msgs[0].contains("`x`"),
+            "expected E020 on outer x: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn shadowed_outer_clean_name_survives_tainted_loop_binding() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    x = "clean"
+    r = reason "list"
+    for x in r
+      if true
+        give x
+    give x
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "tainted loop binding must shadow clean outer and restore it after: {msgs:?}"
+        );
+        assert!(
+            msgs[0].contains("`x`"),
+            "expected E020 inside loop: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn nested_loops_taint_inner_binding_and_restore_shadowed_name() {
+        let propagated = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    outer = search "outer"
+    for a in outer
+      for b in a
+        give b
+"#,
+        );
+        assert_eq!(
+            propagated.len(),
+            1,
+            "nested loop binding must stay tainted: {propagated:?}"
+        );
+        assert!(
+            propagated[0].contains("`b`"),
+            "expected E020 on b: {propagated:?}"
+        );
+
+        let shadowed = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    for x in [1]
+      for x in reason "list"
+        give x
+      give x
+"#,
+        );
+        assert_eq!(
+            shadowed.len(),
+            1,
+            "inner tainted binding must not leak to outer loop binding: {shadowed:?}"
+        );
+    }
+
+    #[test]
+    fn loop_binding_is_not_a_command_gate_for_outer_result() {
+        let msgs = uncertain_errors(
+            r#"
+task t
+  gives Text
+  do
+    r = command ["true"]
+    for r in reason "list"
+      if r.success
+        give r
+    if r.success
+      give r.stdout
+    else
+      give "no"
+
+fn main
+  say t()
+"#,
+        );
+        assert_eq!(
+            msgs.len(),
+            1,
+            "loop variable r must not be gated as the outer command result: {msgs:?}"
         );
     }
 }
