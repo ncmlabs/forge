@@ -1910,21 +1910,23 @@ fn end_run_with_exit(
     out.done_with_code(&env.with_warnings(warnings), code)
 }
 
-type DispatchSlot = Arc<Mutex<Option<Result<Option<ConfidentValue>, RuntimeError>>>>;
+type RecordSnapshot = Option<(PathBuf, Option<Vec<u8>>)>;
 
 /// Race `work` against the first signal (#643 slice 2). On the signal,
 /// `stop_program_work` ends the work within `STOP_LIMIT` (dropped for
-/// `fn main`, awaited for a system) and the signal kind is returned with
-/// `result` empty; on completion the result is in `result`.
-async fn guarded<'a, T: Send + 'a>(
-    work: impl std::future::Future<Output = T> + Send + 'a,
+/// `fn main`, awaited for a system). A signal that arrived during setup is
+/// seen before the work is polled; after that the work is polled first.
+async fn guarded<T: Send>(
+    work: impl std::future::Future<Output = T> + Send,
     stop: &forge::runtime::executor::ProgramStop,
-    result: Arc<Mutex<Option<T>>>,
-) -> Result<(), forge::cli_signal::SignalKind> {
-    // A signal that arrived during setup, before this work started, wins
-    // over the work even if the work would finish at once.
-    if let Some(kind) = forge::cli_signal::first_signal() {
-        let mut no_run: Option<forge::runtime::executor::RunFuture<'a>> = None;
+) -> Result<T, forge::cli_signal::SignalKind> {
+    let mut signal = std::pin::pin!(forge::cli_signal::wait_first());
+    if let Some(kind) = tokio::select! {
+        biased;
+        kind = &mut signal => Some(kind),
+        _ = std::future::ready(()) => None,
+    } {
+        let mut no_run: Option<forge::runtime::executor::RunFuture<'_>> = None;
         let _ = forge::runtime::executor::stop_program_work(
             stop,
             forge::cli_signal::STOP_LIMIT,
@@ -1933,15 +1935,15 @@ async fn guarded<'a, T: Send + 'a>(
         .await;
         return Err(kind);
     }
-    let slot = result.clone();
-    let mut run: Option<forge::runtime::executor::RunFuture<'a>> = Some(Box::pin(async move {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(work.await);
+    let mut result = None;
+    let mut run: Option<forge::runtime::executor::RunFuture<'_>> = Some(Box::pin(async {
+        result = Some(work.await);
         Ok(())
     }));
-    tokio::select! {
+    let outcome = tokio::select! {
         biased;
         _ = run.as_mut().unwrap() => Ok(()),
-        kind = forge::cli_signal::wait_first() => {
+        kind = &mut signal => {
             let _ = forge::runtime::executor::stop_program_work(
                 stop,
                 forge::cli_signal::STOP_LIMIT,
@@ -1950,7 +1952,9 @@ async fn guarded<'a, T: Send + 'a>(
             .await;
             Err(kind)
         }
-    }
+    };
+    drop(run);
+    outcome.map(|()| result.take().expect("guarded work completed"))
 }
 
 /// The common stop for a prepared run, at a normal or error end: owners,
@@ -1965,49 +1969,124 @@ async fn stop_run_for_exit(stop: &forge::runtime::executor::ProgramStop) {
     .await;
 }
 
-/// Restore the fixture file snapshot taken at the start of a `--record`
-/// run, so an interrupted recording leaves no partial file behind.
-fn restore_record_snapshot(snapshot: &Option<(PathBuf, Option<Vec<u8>>)>) {
-    if let Some((path, prior)) = snapshot {
-        match prior {
-            Some(bytes) => {
-                let _ = std::fs::write(path, bytes);
-            }
-            None => {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+/// One interrupted CLI entry point: one `--json` document (`error.type`
+/// `interrupted`, `data` from the entry point, `cost` when known) or one
+/// stderr line, then exit with the signal's code.
+fn interrupted(
+    out: &forge::cli_output::OutputMode,
+    command: &str,
+    data: serde_json::Value,
+    cost: Option<f64>,
+    kind: forge::cli_signal::SignalKind,
+) -> ! {
+    if out.json {
+        let reason = format!("interrupted by {}", kind.name());
+        let env = forge::cli_output::Envelope::error(
+            command,
+            forge::cli_output::ErrorInfo::new("interrupted", reason.clone()),
+            format!("{command} {reason}"),
+        )
+        .with_data(data);
+        let env = match cost {
+            Some(cost) => env.with_cost(cost),
+            None => env.with_unknown_cost(),
+        };
+        out.done_with_code(&env, kind.code())
+    } else {
+        eprintln!("interrupted by {}: {command} stopped", kind.name());
+        std::process::exit(kind.code())
     }
 }
 
-/// One interrupted `run`/`trace`/`test` report: exactly one `--json`
-/// document (`error.type` `interrupted`, output and cost so far) or one
-/// stderr line, then exit 130 or 143.
+/// Restore the `--record` snapshot, so an interrupted recording leaves no
+/// partial file behind, and report the run's output and cost so far.
 fn report_run_interrupted(
     out: &forge::cli_output::OutputMode,
     command: &str,
     file: &str,
     output: Vec<String>,
-    summary: &forge::cli_output::RunSummary,
+    tracer: &forge::tracer::Tracer,
+    snapshot: &RecordSnapshot,
     kind: forge::cli_signal::SignalKind,
 ) -> ! {
-    let env = forge::cli_output::Envelope::error(
+    if let Some((path, prior)) = snapshot {
+        let _ = match prior {
+            Some(bytes) => std::fs::write(path, bytes),
+            None => std::fs::remove_file(path),
+        };
+    }
+    let summary = run_summary(tracer);
+    interrupted(
+        out,
         command,
-        forge::cli_output::ErrorInfo::new("interrupted", format!("interrupted by {}", kind.name())),
-        format!("{command} interrupted by {}", kind.name()),
+        serde_json::json!({
+            "file": file,
+            "output": output,
+            "result": serde_json::Value::Null,
+            "summary": summary,
+        }),
+        Some(summary.cost_usd),
+        kind,
     )
-    .with_data(serde_json::json!({
-        "file": file,
-        "output": output,
-        "result": serde_json::Value::Null,
-        "summary": summary,
-    }))
-    .with_cost(summary.cost_usd);
-    if out.json {
-        out.done_with_code(&env, kind.code())
-    } else {
-        eprintln!("interrupted by {}: {command} stopped", kind.name());
-        std::process::exit(kind.code())
+}
+
+/// Open the default session manager and resume its sessions under the first
+/// signal; reports and exits when the signal arrives during the resume.
+async fn resume_sessions(
+    out: &forge::cli_output::OutputMode,
+    command: &str,
+    file: &str,
+    tracer: &forge::tracer::Tracer,
+    cost_tracker: &forge::llm::cost_tracker::CostTracker,
+    run_owner: &forge::runtime::task_owner::RunOwner,
+    snapshot: &RecordSnapshot,
+) -> Option<forge::runtime::session_manager::SharedSessionManager> {
+    let manager = forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()))?;
+    let stop = forge::runtime::executor::ProgramStop {
+        sessions: true,
+        ..Default::default()
+    };
+    if let Err(kind) = guarded(
+        forge::runtime::executor::resume_default_sessions(
+            &manager,
+            forge::runtime::session_manager::SessionRunContext::new(
+                None,
+                Some(cost_tracker.clone()),
+                Some(tracer.clone()),
+                Some(run_owner.clone()),
+            ),
+        ),
+        &stop,
+    )
+    .await
+    {
+        report_run_interrupted(out, command, file, Vec::new(), tracer, snapshot, kind);
+    }
+    Some(manager)
+}
+
+/// Run the prepared executor under the first signal; reports and exits with
+/// the output and cost so far when the signal arrives.
+async fn run_executor(
+    executor: &forge::runtime::executor::TaskExecutor,
+    stop: &forge::runtime::executor::ProgramStop,
+    out: &forge::cli_output::OutputMode,
+    command: &str,
+    file: &str,
+    tracer: &forge::tracer::Tracer,
+    snapshot: &RecordSnapshot,
+) -> Result<forge::runtime::confidence::ConfidentValue, forge::runtime::executor::RuntimeError> {
+    match guarded(executor.run(), stop).await {
+        Ok(result) => result,
+        Err(kind) => report_run_interrupted(
+            out,
+            command,
+            file,
+            executor.outputs(),
+            tracer,
+            snapshot,
+            kind,
+        ),
     }
 }
 
@@ -2388,9 +2467,6 @@ async fn check_expected_output(
     expect: &Path,
     out: &forge::cli_output::OutputMode,
 ) -> anyhow::Result<()> {
-    // Deferred second signal: this function forwards each signal to the
-    // child and gives it 1 s after the second before killing its group,
-    // instead of the signal thread exiting at once (#643 slice 2).
     forge::cli_signal::install_deferred();
     let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
     cmd.arg("test")
@@ -2402,162 +2478,69 @@ async fn check_expected_output(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
-    unsafe {
-        // Own process group, so one Ctrl-C reaches the child once, via the
-        // forwarding below, and not through the parent's group.
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to run forge test: {e}"))?;
-    let pid = child.id().unwrap_or(0);
-    let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-    let stderr_text = Arc::new(Mutex::new(String::new()));
-    let stdout_task = {
-        let lines = stdout_lines.clone();
-        let mut stdout = child.stdout.take().expect("child stdout piped");
-        tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(&mut stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => lines
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(line.trim_end_matches(['\n', '\r']).to_string()),
-                }
-            }
-        })
-    };
-    let stderr_task = {
-        let text = stderr_text.clone();
-        let mut stderr = child.stderr.take().expect("child stderr piped");
-        tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf).await;
-            *text.lock().unwrap_or_else(|e| e.into_inner()) = buf;
-        })
-    };
+    let pid = child.id().expect("spawned child has a pid");
+    let stdout_task = read_pipe(child.stdout.take().expect("child stdout piped"));
+    let stderr_task = read_pipe(child.stderr.take().expect("child stderr piped"));
 
-    // Forward each signal to the child's group (Unix). Windows has no
-    // process groups or signal forwarding here; the child is killed by
-    // the 1 s deadline path below through the same loop.
-    fn forward_signal(kind: forge::cli_signal::SignalKind, pid: u32) {
-        #[cfg(unix)]
-        unsafe {
-            let signo = match kind {
-                forge::cli_signal::SignalKind::Interrupt => libc::SIGINT,
-                forge::cli_signal::SignalKind::Terminate => libc::SIGTERM,
-            };
-            libc::kill(-(pid as libc::pid_t), signo);
-        }
-        #[cfg(windows)]
-        let _ = (kind, pid);
-    }
-    fn kill_child_group(pid: u32) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-        #[cfg(windows)]
-        let _ = pid;
-    }
-
-    let mut signal_wait: std::pin::Pin<
+    let mut signal: std::pin::Pin<
         Box<dyn std::future::Future<Output = forge::cli_signal::SignalKind> + Send>,
     > = Box::pin(forge::cli_signal::wait_first());
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(86400));
+    tokio::pin!(deadline);
     let mut first: Option<forge::cli_signal::SignalKind> = None;
     let mut second: Option<forge::cli_signal::SignalKind> = None;
-    let mut kill_deadline: Option<tokio::time::Instant> = None;
-    let mut status = None;
-    while status.is_none() {
-        if let Some(code) = child.try_wait()? {
-            status = Some(code);
-            break;
-        }
-        if let Some(deadline) = kill_deadline {
-            if tokio::time::Instant::now() >= deadline {
-                kill_child_group(pid);
-                // Reap after the kill; SIGKILL ends the group at once.
-                while status.is_none() {
-                    status = child.try_wait()?;
-                    if status.is_none() {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                }
-                break;
-            }
-        }
+    let status = loop {
         tokio::select! {
             biased;
-            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-            kind = &mut signal_wait => {
+            status = child.wait() => break status?,
+            kind = &mut signal => {
+                forward_signal(pid, Some(kind));
                 if first.is_none() {
                     first = Some(kind);
-                    forward_signal(kind, pid);
-                    signal_wait = Box::pin(forge::cli_signal::wait_for_next(1));
-                } else if second.is_none() {
+                    signal = Box::pin(forge::cli_signal::wait_second());
+                } else {
                     second = Some(kind);
-                    forward_signal(kind, pid);
-                    kill_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
-                    // Never poll the completed future again.
-                    signal_wait = Box::pin(std::future::pending::<forge::cli_signal::SignalKind>());
+                    deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                    signal = Box::pin(std::future::pending());
                 }
             }
+            _ = &mut deadline => {
+                #[cfg(unix)]
+                forward_signal(pid, None);
+                #[cfg(windows)]
+                child.kill().await?;
+                break child.wait().await?;
+            }
         }
-    }
-    let status = status.unwrap();
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
-    if let Some(first_kind) = first {
-        let output: Vec<String> = stdout_lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let code = second.unwrap_or(first_kind).code();
-        if out.json {
-            let env = forge::cli_output::Envelope::error(
-                "test",
-                forge::cli_output::ErrorInfo::new(
-                    "interrupted",
-                    format!("interrupted by {}", first_kind.name()),
-                ),
-                format!("test interrupted by {}", first_kind.name()),
-            )
-            .with_data(serde_json::json!({
+    };
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    if let Some(kind) = first {
+        let text = String::from_utf8_lossy(&stdout);
+        interrupted(
+            out,
+            "test",
+            serde_json::json!({
                 "file": file.display().to_string(),
                 "fixtures": fixtures.display().to_string(),
                 "expect": expect.display().to_string(),
                 "matched": false,
-                "output": output,
-            }))
-            .with_unknown_cost();
-            out.done_with_code(&env, code);
-        } else {
-            eprintln!("interrupted by {}: test stopped", first_kind.name());
-            std::process::exit(code);
-        }
+                "output": text.lines().collect::<Vec<_>>(),
+            }),
+            None,
+            second.unwrap_or(kind),
+        );
     }
     if !status.success() {
         let reason = match status.code() {
             Some(code) => format!("replay exited with code {code}"),
             None => "replay terminated by a signal".to_string(),
         };
-        let stderr = stderr_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .trim()
-            .to_string();
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
         let message = if stderr.is_empty() {
             reason
         } else {
@@ -2573,14 +2556,7 @@ async fn check_expected_output(
         }
         anyhow::bail!("forge test failed: {message}");
     }
-    let stdout_lines = stdout_lines
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let mut actual = stdout_lines.join("\n");
-    if !stdout_lines.is_empty() {
-        actual.push('\n');
-    }
+    let actual = raw_stdout(&stdout);
     if !out.json {
         print!("{actual}");
     }
@@ -2600,7 +2576,7 @@ async fn check_expected_output(
         "fixtures": fixtures.display().to_string(),
         "expect": expect.display().to_string(),
         "matched": matched,
-        "output": stdout_lines,
+        "output": actual.lines().map(|l| l.to_string()).collect::<Vec<_>>(),
     });
     let env = if matched {
         forge::cli_output::Envelope::success(
@@ -2624,6 +2600,40 @@ async fn check_expected_output(
         .with_data(data)
     };
     out.done(&env);
+}
+
+/// The child replay's stdout as the comparison has always seen it: raw bytes
+/// decoded lossily, without adding a newline or dropping `\r`.
+fn raw_stdout(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+fn read_pipe(
+    mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes).await;
+        bytes
+    })
+}
+
+/// Forward a signal to the child's process group on Unix; `None` kills it.
+/// Windows shares the console, so the child gets Ctrl-C itself and nothing is
+/// forwarded; `child.kill()` handles the deadline there.
+fn forward_signal(pid: u32, kind: Option<forge::cli_signal::SignalKind>) {
+    #[cfg(unix)]
+    unsafe {
+        let sig = match kind {
+            Some(forge::cli_signal::SignalKind::Interrupt) => libc::SIGINT,
+            Some(forge::cli_signal::SignalKind::Terminate) => libc::SIGTERM,
+            None => libc::SIGKILL,
+        };
+        libc::kill(-(pid as libc::pid_t), sig);
+    }
+    #[cfg(windows)]
+    let _ = (pid, kind);
 }
 
 /// `--expect` equality: trailing whitespace is ignored, and so is the line
@@ -2670,12 +2680,12 @@ async fn run_program(
     // interrupted `--record` run would leave a partial recording behind.
     // Snapshot it (or its absence) so the interrupted report restores
     // what was there before this run wrote nothing new.
-    let record_snapshot = match forge::llm::fixtures::mode() {
-        Some(forge::llm::fixtures::FixtureMode::Record(path)) => {
+    let snapshot: RecordSnapshot = forge::llm::fixtures::mode().and_then(|mode| match mode {
+        forge::llm::fixtures::FixtureMode::Record(path) => {
             Some((path.clone(), std::fs::read(path).ok()))
         }
         _ => None,
-    };
+    });
     let source = read_source(file)?;
     let program = parse_or_exit(&source, file, command, out);
     let fname = file.display().to_string();
@@ -2779,40 +2789,16 @@ async fn run_program(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr =
-        forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()));
-    if let Some(session_mgr) = session_mgr.as_ref() {
-        let resume_stop = forge::runtime::executor::ProgramStop {
-            sessions: true,
-            ..Default::default()
-        };
-        let resume_slot: Arc<Mutex<Option<()>>> = Arc::new(Mutex::new(None));
-        if let Err(kind) = guarded(
-            forge::runtime::executor::resume_default_sessions(
-                session_mgr,
-                forge::runtime::session_manager::SessionRunContext::new(
-                    None,
-                    Some(cost_tracker.clone()),
-                    Some(tracer.clone()),
-                    Some(run_owner.clone()),
-                ),
-            ),
-            &resume_stop,
-            resume_slot,
-        )
-        .await
-        {
-            restore_record_snapshot(&record_snapshot);
-            report_run_interrupted(
-                out,
-                command,
-                &fname,
-                Vec::new(),
-                &run_summary(&tracer),
-                kind,
-            );
-        }
-    }
+    let session_mgr = resume_sessions(
+        out,
+        command,
+        &fname,
+        &tracer,
+        &cost_tracker,
+        &run_owner,
+        &snapshot,
+    )
+    .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program,
@@ -2836,25 +2822,7 @@ async fn run_program(
 
     let (executor, mut stop) = executor.prepare_run();
     stop.sessions = true;
-    let run_slot: Arc<
-        Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>,
-    > = Arc::new(Mutex::new(None));
-    if let Err(kind) = guarded(executor.run(), &stop, run_slot.clone()).await {
-        restore_record_snapshot(&record_snapshot);
-        report_run_interrupted(
-            out,
-            command,
-            &fname,
-            executor.outputs(),
-            &run_summary(&tracer),
-            kind,
-        );
-    }
-    let run_result = run_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .expect("guarded run completed without a result");
+    let run_result = run_executor(&executor, &stop, out, command, &fname, &tracer, &snapshot).await;
     let mut cached_result = serde_json::Value::Null;
     match run_result {
         Ok(value) => {
@@ -3031,39 +2999,17 @@ async fn run_manifest(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr =
-        forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()));
-    if let Some(session_mgr) = session_mgr.as_ref() {
-        let resume_stop = forge::runtime::executor::ProgramStop {
-            sessions: true,
-            ..Default::default()
-        };
-        let resume_slot: Arc<Mutex<Option<()>>> = Arc::new(Mutex::new(None));
-        if let Err(kind) = guarded(
-            forge::runtime::executor::resume_default_sessions(
-                session_mgr,
-                forge::runtime::session_manager::SessionRunContext::new(
-                    None,
-                    Some(cost_tracker.clone()),
-                    Some(tracer.clone()),
-                    Some(run_owner.clone()),
-                ),
-            ),
-            &resume_stop,
-            resume_slot,
-        )
-        .await
-        {
-            report_run_interrupted(
-                out,
-                command,
-                &fname,
-                Vec::new(),
-                &run_summary(&tracer),
-                kind,
-            );
-        }
-    }
+    let snapshot: RecordSnapshot = None;
+    let session_mgr = resume_sessions(
+        out,
+        command,
+        &fname,
+        &tracer,
+        &cost_tracker,
+        &run_owner,
+        &snapshot,
+    )
+    .await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
@@ -3087,24 +3033,7 @@ async fn run_manifest(
 
     let (executor, mut stop) = executor.prepare_run();
     stop.sessions = true;
-    let run_slot: Arc<
-        Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>,
-    > = Arc::new(Mutex::new(None));
-    if let Err(kind) = guarded(executor.run(), &stop, run_slot.clone()).await {
-        report_run_interrupted(
-            out,
-            command,
-            &fname,
-            executor.outputs(),
-            &run_summary(&tracer),
-            kind,
-        );
-    }
-    let run_result = run_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .expect("guarded run completed without a result");
+    let run_result = run_executor(&executor, &stop, out, command, &fname, &tracer, &snapshot).await;
     let mut cached_result = serde_json::Value::Null;
     match run_result {
         Ok(value) => {
@@ -3695,37 +3624,21 @@ async fn stop_agent_for_exit(agent: &forge::runtime::agent::AgentProcess) {
     stop_run_for_exit(&stop).await;
 }
 
-/// One interrupted `send` report: exactly one `--json` document
-/// (`error.type` `interrupted`, output and cost so far) or one stderr
-/// line, then exit 130 or 143.
-fn report_send_interrupted(
-    out: &forge::cli_output::OutputMode,
+fn agent_interrupted(
     file: &Path,
-    agent_name: &str,
-    event: &str,
-    output: Vec<String>,
-    cost: f64,
+    agent: &forge::runtime::agent::AgentProcess,
     kind: forge::cli_signal::SignalKind,
 ) -> ! {
-    let env = forge::cli_output::Envelope::error(
-        "send",
-        forge::cli_output::ErrorInfo::new("interrupted", format!("interrupted by {}", kind.name())),
-        format!("send interrupted by {}", kind.name()),
+    interrupted(
+        &forge::cli_output::OutputMode::human(),
+        "agent",
+        serde_json::json!({
+            "file": file.display().to_string(),
+            "output": agent.outputs(),
+        }),
+        None,
+        kind,
     )
-    .with_data(serde_json::json!({
-        "file": file.display().to_string(),
-        "agent": agent_name,
-        "event": event,
-        "result": serde_json::Value::Null,
-        "output": output,
-    }))
-    .with_cost(cost);
-    if out.json {
-        out.done_with_code(&env, kind.code())
-    } else {
-        eprintln!("interrupted by {}: send stopped", kind.name());
-        std::process::exit(kind.code())
-    }
 }
 
 async fn run_agent(file: &Path) -> anyhow::Result<()> {
@@ -3857,18 +3770,10 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
 
         let mut recv_stop = agent.stop_handle();
         recv_stop.sessions = true;
-        let recv_slot: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
-        if let Err(kind) = guarded(line_rx.recv(), &recv_stop, recv_slot.clone()).await {
-            eprintln!("interrupted by {}: agent stopped", kind.name());
-            std::process::exit(kind.code());
-        }
-        let Some(line) = recv_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .flatten()
-        else {
-            break;
+        let line = match guarded(line_rx.recv(), &recv_stop).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(kind) => agent_interrupted(file, &agent, kind),
         };
 
         let trimmed = line.trim();
@@ -3901,22 +3806,11 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
 
         let mut dispatch_stop = agent.stop_handle();
         dispatch_stop.sessions = true;
-        let dispatch_slot: DispatchSlot = Arc::new(Mutex::new(None));
-        if let Err(kind) = guarded(
-            agent.dispatch(event_name, params),
-            &dispatch_stop,
-            dispatch_slot.clone(),
-        )
-        .await
-        {
-            eprintln!("interrupted by {}: agent stopped", kind.name());
-            std::process::exit(kind.code());
-        }
-        let dispatch_result = dispatch_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .expect("guarded dispatch completed without a result");
+        let dispatch_result =
+            match guarded(agent.dispatch(event_name, params), &dispatch_stop).await {
+                Ok(result) => result,
+                Err(kind) => agent_interrupted(file, &agent, kind),
+            };
         match dispatch_result {
             Ok(Some(val)) => println!("→ {}", val.value),
             Ok(None) => {}
@@ -4251,23 +4145,22 @@ async fn send_to_agent(
 
     let mut stop = agent.stop_handle();
     stop.sessions = true;
-    let dispatch_slot: DispatchSlot = Arc::new(Mutex::new(None));
-    if let Err(kind) = guarded(agent.dispatch(event, params), &stop, dispatch_slot.clone()).await {
-        report_send_interrupted(
+    let dispatch_result = match guarded(agent.dispatch(event, params), &stop).await {
+        Ok(result) => result,
+        Err(kind) => interrupted(
             out,
-            file,
-            &agent_decl.name.node,
-            event,
-            agent.outputs(),
-            cost_tracker.summary().total_cost_usd as f64,
+            "send",
+            serde_json::json!({
+                "file": file.display().to_string(),
+                "agent": agent_decl.name.node,
+                "event": event,
+                "result": serde_json::Value::Null,
+                "output": agent.outputs(),
+            }),
+            Some(cost_tracker.summary().total_cost_usd as f64),
             kind,
-        );
-    }
-    let dispatch_result = dispatch_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .expect("guarded dispatch completed without a result");
+        ),
+    };
     let result = match dispatch_result {
         Err(RuntimeError::RetireSignal) => Ok(None),
         Err(RuntimeError::Exit(0)) => Ok(None),
@@ -4330,5 +4223,14 @@ async fn send_to_agent(
                 None => out.done(&env),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn raw_stdout_keeps_carriage_returns_and_missing_newlines() {
+        assert_eq!(super::raw_stdout(b"a\r"), "a\r");
+        assert_eq!(super::raw_stdout(b"no newline"), "no newline");
     }
 }

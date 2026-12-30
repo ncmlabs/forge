@@ -2,7 +2,8 @@
 //!
 //! Every child is started in a process group of its own (`setpgid`), so a
 //! signal sent to its pid never reaches the test runner. Conditions are
-//! polled, never fixed sleeps.
+//! polled, never fixed sleeps, except where a signal has to settle before a
+//! setup gate is released.
 
 #![cfg(unix)]
 
@@ -56,6 +57,10 @@ fn signal(pid: u32, sig: libc::c_int) {
 }
 
 fn spawn_forge(args: &[&str], cwd: &Path, stdin: bool) -> Child {
+    spawn_forge_env(args, cwd, stdin, &[])
+}
+
+fn spawn_forge_env(args: &[&str], cwd: &Path, stdin: bool, envs: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
     cmd.args(args)
         .current_dir(cwd)
@@ -68,6 +73,9 @@ fn spawn_forge(args: &[&str], cwd: &Path, stdin: bool) -> Child {
         .env_remove("OPENAI_API_KEY")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     if stdin {
         cmd.stdin(Stdio::piped());
     } else {
@@ -387,44 +395,31 @@ fn first_signal_with_hanging_stop_still_reports_interrupted() {
 fn signal_before_the_program_starts() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("main.forge"), "fn main\n  say \"hi\"\n").unwrap();
-    // Many skills slow the setup after the gate is released, so the
-    // signal is recorded before the program itself starts.
-    let skills = dir.path().join("skills");
-    std::fs::create_dir(&skills).unwrap();
-    for i in 0..200 {
-        std::fs::create_dir(skills.join(format!("skill{i}"))).unwrap();
-        std::fs::write(
-            skills.join(format!("skill{i}/SKILL.md")),
-            format!("---\nname: skill{i}\ndescription: x\ncapabilities:\n  - name: cap{i}\n    inputs: [Text]\n    output: Text\n---\n\nBody.\n"),
-        )
-        .unwrap();
-    }
-    // Gate setup: config loading blocks opening this FIFO, so the child
-    // is provably in setup (handlers registered, program not started)
-    // when the signal arrives. The test then releases the gate.
-    let fifo = dir.path().join("forge.config.toml");
-    let fifo_cstr = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+    // Loading the configuration blocks opening this FIFO, so the child is
+    // in setup (handlers registered, program parsed but not started) when
+    // the signal arrives. The test then releases the gate.
+    let config = dir.path().join("forge.config.toml");
+    let made = Command::new("mkfifo")
+        .arg(&config)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
     let mut child = spawn_forge(&["run", "--json", "main.forge"], dir.path(), false);
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    eprintln!("DBG poll={:?}", child.try_wait());
-    wait_for("child blocked opening config", || {
-        std::fs::read_dir(format!("/proc/{}/task", child.id()))
-            .map(|tasks| {
-                tasks.flatten().any(|task| {
-                    std::fs::read_to_string(task.path().join("wchan"))
-                        .map(|wchan| wchan.starts_with("wait_for_partner"))
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = config.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&path));
     });
+    let mut writer = rx
+        .recv_timeout(LIMIT)
+        .expect("child opened the config FIFO")
+        .expect("open config FIFO");
     signal(child.id(), libc::SIGINT);
-    // Release the gate with a valid mock config.
-    use std::io::Write as _;
-    let mut writer = std::fs::File::create(&fifo).expect("open config FIFO");
+    // Give the signal thread time to publish the signal before the gate is
+    // released, so it is recorded before the run starts.
+    std::thread::sleep(Duration::from_millis(200));
     writer
-        .write_all(b"[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n\n[skills]\nskill_dirs = [\"skills\"]\n")
+        .write_all(b"[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n")
         .unwrap();
     drop(writer);
     let (status, stdout, _stderr) = collect(&mut child);
@@ -432,6 +427,126 @@ fn signal_before_the_program_starts() {
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
     assert_eq!(doc["error"]["type"], "interrupted");
     assert_eq!(doc["command"], "run");
+    assert_eq!(
+        doc["data"]["output"],
+        serde_json::json!([]),
+        "the program must not have run: {doc}"
+    );
+}
+
+#[test]
+fn signals_while_every_tokio_worker_is_blocked() {
+    // Worker-blocked case: a synchronous `file.read` on a held-open FIFO
+    // occupies the only tokio worker.
+    fn blocked_program(gate: &Path) -> String {
+        format!(
+            "#! boundary: server\nfn main\n  say \"blocked\"\n  contents = file.read(\"{}\")\n  wait = command \"sleep 60\"\n  say \"after\"\n",
+            gate.display()
+        )
+    }
+
+    fn spawn_blocked(dir: &Path, gate: &Path) -> (Child, std::fs::File, Arc<Mutex<String>>) {
+        let made = Command::new("mkfifo")
+            .arg(gate)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo failed");
+        std::fs::write(dir.join("main.forge"), blocked_program(gate)).unwrap();
+        let mut child = spawn_forge_env(
+            &["run", "main.forge"],
+            dir,
+            false,
+            &[("TOKIO_WORKER_THREADS", "1")],
+        );
+        // The blocking open returns once the child has opened the FIFO for
+        // reading; holding the writer keeps it blocked in `file.read`.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = gate.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&path));
+        });
+        let gate_handle = rx
+            .recv_timeout(LIMIT)
+            .expect("child opened the gate FIFO")
+            .expect("open gate FIFO");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_reader = seen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen_reader
+                        .lock()
+                        .unwrap()
+                        .push_str(&String::from_utf8_lossy(&buf[..n])),
+                }
+            }
+        });
+        wait_for("blocked worker started", || {
+            seen.lock().unwrap().contains("blocked")
+        });
+        (child, gate_handle, seen)
+    }
+
+    // First signal: recorded while the worker is blocked, then the program
+    // is unblocked and the run stops with the interrupted report.
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let (mut child, gate_handle, seen) = spawn_blocked(dir.path(), &gate);
+    let pid = child.id();
+    signal(pid, libc::SIGINT);
+    drop(gate_handle);
+    let status = wait_exit(&mut child);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(130), "stderr: {stderr}");
+    assert!(stderr.contains("interrupted by SIGINT"), "stderr: {stderr}");
+    assert!(
+        !seen.lock().unwrap().contains("after"),
+        "program ran past the signal: {}",
+        seen.lock().unwrap()
+    );
+
+    // Second signal: the signal thread exits at once even though every
+    // tokio worker is still blocked.
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let (mut child, gate_handle, seen) = spawn_blocked(dir.path(), &gate);
+    let pid = child.id();
+    let start = Instant::now();
+    signal(pid, libc::SIGTERM);
+    // One signal must not end the run while the worker is blocked: the
+    // stop runs on the blocked runtime, not on the signal thread.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "the run ended on one signal while every worker was blocked"
+    );
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(
+            start.elapsed() < LIMIT,
+            "second signal must exit while the tokio workers are blocked"
+        );
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(143));
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "second signal must not wait for the blocked worker"
+    );
+    assert!(!seen.lock().unwrap().contains("after"));
+    drop(gate_handle);
 }
 
 #[test]

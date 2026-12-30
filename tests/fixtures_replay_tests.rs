@@ -253,6 +253,52 @@ fn test_expect_accepts_the_recorded_output() {
 }
 
 #[test]
+fn test_expect_keeps_raw_carriage_returns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("raw.forge"),
+        r#"fn main
+  say "a\r\r\nb"
+"#,
+    )
+    .expect("write program");
+    std::fs::write(
+        dir.path().join("fixtures.json"),
+        "{\"version\":1,\"calls\":[]}\n",
+    )
+    .expect("write fixtures");
+
+    let direct = forge(&mock_config(), dir.path())
+        .args(["test", "raw.forge", "--fixtures", "fixtures.json"])
+        .output()
+        .expect("direct replay");
+    assert!(direct.status.success(), "{}", stderr_of(&direct));
+    let raw = String::from_utf8_lossy(&direct.stdout);
+    assert!(
+        raw.contains("a\r\r"),
+        "raw carriage returns must reach stdout: {raw:?}"
+    );
+
+    std::fs::write(dir.path().join("expected.txt"), &direct.stdout).expect("write expected");
+    let checked = forge(&mock_config(), dir.path())
+        .args([
+            "test",
+            "raw.forge",
+            "--fixtures",
+            "fixtures.json",
+            "--expect",
+            "expected.txt",
+        ])
+        .output()
+        .expect("expect run");
+    assert!(checked.status.success(), "{}", stderr_of(&checked));
+    assert_eq!(
+        checked.stdout, direct.stdout,
+        "--expect prints the raw output byte for byte"
+    );
+}
+
+#[test]
 fn test_expect_mismatch_exits_nonzero_with_a_diff() {
     let dir = tempfile::tempdir().expect("tempdir");
     stage_program(dir.path());

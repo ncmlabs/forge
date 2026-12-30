@@ -1,17 +1,15 @@
 //! First- and second-signal handling for the CLI entry points (#643 slice 2).
 //!
-//! [`install`] is called before the first spawn or session resume. On Unix a
-//! dedicated `std::thread` owns the dispositions: a signal handler only writes
-//! one byte to a pipe, and the thread records the signal and, on a second
-//! one, exits at once — so a second signal works even when every tokio
-//! worker is blocked. The first signal is reported to the async side through
-//! shared state plus a `Notify`; [`wait_first`] checks that state before
-//! waiting, so a signal that arrived during synchronous setup still counts.
+//! One `std::thread` owns a current-thread tokio runtime and the OS signal
+//! handlers, so blocked runtime workers do not stop it. It reports
+//! registration, counts signals on a watch channel, and on the second one
+//! exits at once unless second-signal handling is deferred (`test --expect`).
 
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Once, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 /// One of the two signals this slice handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,196 +21,151 @@ pub enum SignalKind {
 }
 
 impl SignalKind {
-    /// The process exit code for this signal: 128 + signal number.
+    /// 128 + the signal number.
     pub fn code(self) -> i32 {
-        match self {
-            SignalKind::Interrupt => 130,
-            SignalKind::Terminate => 143,
+        if self == Self::Interrupt {
+            130
+        } else {
+            143
         }
     }
 
-    /// The signal's name as printed on the interrupted line.
+    /// The name printed on the interrupted line.
     pub fn name(self) -> &'static str {
-        match self {
-            SignalKind::Interrupt => "SIGINT",
-            SignalKind::Terminate => "SIGTERM",
+        if self == Self::Interrupt {
+            "SIGINT"
+        } else {
+            "SIGTERM"
         }
     }
 }
 
-/// How long the common stop gets after the first signal before the
-/// interrupted report is printed (the second signal exits sooner).
+/// How long the common stop gets after the first signal.
 pub const STOP_LIMIT: Duration = Duration::from_secs(3);
 
-#[derive(Default)]
-struct SignalState {
-    count: u64,
-    first: Option<SignalKind>,
-    last: Option<SignalKind>,
+type Seen = (u64, Option<SignalKind>);
+
+fn signals() -> &'static watch::Sender<Seen> {
+    static SIGNALS: OnceLock<watch::Sender<Seen>> = OnceLock::new();
+    SIGNALS.get_or_init(|| watch::Sender::new((0, None)))
 }
 
-struct Shared {
-    state: Mutex<SignalState>,
-    notify: Notify,
+async fn wait_from(count: u64) -> SignalKind {
+    let mut rx = signals().subscribe();
+    let seen = rx
+        .wait_for(|seen| seen.0 >= count)
+        .await
+        .expect("signal channel stays open");
+    seen.1.expect("counted signal has a kind")
 }
 
-fn shared() -> Arc<Shared> {
-    static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            Arc::new(Shared {
-                state: Mutex::new(SignalState::default()),
-                notify: Notify::new(),
-            })
-        })
-        .clone()
+/// Wait until the first signal arrives (at once if it already has).
+pub async fn wait_first() -> SignalKind {
+    wait_from(1).await
 }
 
-fn lock_state(shared: &Shared) -> std::sync::MutexGuard<'_, SignalState> {
-    shared.state.lock().unwrap_or_else(|e| e.into_inner())
+/// Wait until a second signal arrives (at once if it already has).
+pub async fn wait_second() -> SignalKind {
+    wait_from(2).await
 }
 
-/// Whether a second signal is recorded and notified instead of exiting at
-/// once. Only `test --expect` sets this: it forwards each signal to its
-/// child and gives the child a second after the second one before killing it.
-#[cfg(unix)]
-static DEFER_SECOND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Called on the signal thread before a second signal exits at once.
+/// Slice 5 fills this with the synchronous kill of process groups.
+pub fn kill_process_groups_sync() {}
 
-/// Register SIGINT and SIGTERM (Ctrl-C on Windows). Idempotent.
+static DEFER_SECOND: AtomicBool = AtomicBool::new(false);
+
+/// Register SIGINT and SIGTERM (Ctrl-C on Windows). Idempotent; returns only
+/// after the handlers are registered or a warning is printed on stderr.
 pub fn install() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        #[cfg(unix)]
-        install_unix();
-        #[cfg(windows)]
-        let _ = ();
+        let (ready, registered) = mpsc::channel();
+        let result = std::thread::Builder::new()
+            .name("forge-signals".to_string())
+            .spawn(move || signal_thread(ready));
+        let outcome = match result {
+            Ok(_) => match registered.recv() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("signal thread ended before registering".to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = outcome {
+            eprintln!("warning: signal handlers not installed: {e}");
+        }
     });
 }
 
-/// [`install`], with a second signal recorded and notified instead of
-/// exiting at once (see `DEFER_SECOND`).
+/// [`install`] with a second signal recorded and notified instead of exiting.
 pub fn install_deferred() {
+    DEFER_SECOND.store(true, Ordering::SeqCst);
     install();
-    #[cfg(unix)]
-    DEFER_SECOND.store(true, std::sync::atomic::Ordering::SeqCst);
-    #[cfg(windows)]
-    let _ = ();
 }
 
-/// The kind of the first signal, if one has arrived.
-pub fn first_signal() -> Option<SignalKind> {
-    lock_state(&shared()).first
-}
-
-/// How many signals have arrived.
-pub fn signal_count() -> u64 {
-    lock_state(&shared()).count
-}
-
-/// Wait until the first signal arrives.
-pub async fn wait_first() -> SignalKind {
-    loop {
-        let shared = shared();
-        let notified = shared.notify.notified();
-        tokio::pin!(notified);
-        if let Some(kind) = first_signal() {
-            return kind;
+fn signal_thread(ready: mpsc::Sender<std::io::Result<()>>) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
         }
-        notified.await;
-    }
-}
-
-/// Wait until a signal arrives after `after` signals have been counted.
-/// Returns that signal's kind.
-pub async fn wait_for_next(after: u64) -> SignalKind {
-    loop {
-        let shared = shared();
-        let notified = shared.notify.notified();
-        tokio::pin!(notified);
-        {
-            let state = lock_state(&shared);
-            if state.count > after {
-                return state.last.expect("count > 0 implies a signal was recorded");
-            }
-        }
-        notified.await;
-    }
-}
-
-/// Called synchronously on the second signal, before exiting at once.
-/// Slice 5 fills this with the synchronous kill of process groups; the
-/// hook exists now so the second signal has one place to go.
-pub fn kill_process_groups_sync() {}
-
-#[cfg(unix)]
-static WRITE_END: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-
-#[cfg(unix)]
-extern "C" fn handle_signal(signo: libc::c_int) {
-    // Async-signal-safe only: one write to the pipe.
-    let fd = WRITE_END.load(std::sync::atomic::Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = signo as u8;
-        unsafe {
-            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn install_unix() {
-    let mut pipe_fds = [0 as libc::c_int; 2];
-    let flags = libc::O_CLOEXEC;
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), flags) } != 0 {
-        // Without the pipe there is no second-signal path; the async
-        // `wait_first` would never fire either. Keep the default action
-        // rather than install a half-working handler.
-        return;
-    }
-    WRITE_END.store(pipe_fds[1], std::sync::atomic::Ordering::Relaxed);
-    for signo in [libc::SIGINT, libc::SIGTERM] {
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
-        action.sa_flags = libc::SA_RESTART;
-        unsafe {
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(signo, &action, std::ptr::null_mut());
-        }
-    }
-    let shared = shared();
-    let read_fd = pipe_fds[0];
-    std::thread::Builder::new()
-        .name("forge-signals".to_string())
-        .spawn(move || loop {
-            let mut byte = 0u8;
-            let read = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
-            if read <= 0 {
-                if read < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
+    };
+    runtime.block_on(async move {
+        #[cfg(unix)]
+        let (mut interrupt, mut terminate) = {
+            use tokio::signal::unix::{signal, SignalKind as UnixSignal};
+            match (
+                signal(UnixSignal::interrupt()),
+                signal(UnixSignal::terminate()),
+            ) {
+                (Ok(interrupt), Ok(terminate)) => (interrupt, terminate),
+                (Err(e), _) | (_, Err(e)) => {
+                    let _ = ready.send(Err(e));
+                    return;
                 }
+            }
+        };
+        #[cfg(windows)]
+        let mut ctrl_c = match tokio::signal::windows::ctrl_c() {
+            Ok(ctrl_c) => ctrl_c,
+            Err(e) => {
+                let _ = ready.send(Err(e));
                 return;
             }
-            let kind = match byte as libc::c_int {
-                libc::SIGINT => SignalKind::Interrupt,
-                libc::SIGTERM => SignalKind::Terminate,
-                _ => continue,
-            };
-            let second = {
-                let mut state = lock_state(&shared);
-                state.count += 1;
-                if state.first.is_none() {
-                    state.first = Some(kind);
+        };
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
+        loop {
+            let kind = {
+                #[cfg(unix)]
+                {
+                    tokio::select! {
+                        _ = interrupt.recv() => SignalKind::Interrupt,
+                        _ = terminate.recv() => SignalKind::Terminate,
+                    }
                 }
-                state.last = Some(kind);
-                state.count >= 2
+                #[cfg(windows)]
+                {
+                    ctrl_c.recv().await;
+                    SignalKind::Interrupt
+                }
             };
-            if second && !DEFER_SECOND.load(std::sync::atomic::Ordering::SeqCst) {
+            signals().send_modify(|seen| {
+                seen.0 += 1;
+                seen.1 = Some(kind);
+            });
+            if signals().borrow().0 >= 2 && !DEFER_SECOND.load(Ordering::SeqCst) {
                 kill_process_groups_sync();
                 std::process::exit(kind.code());
             }
-            shared.notify.notify_waiters();
-        })
-        .ok();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -228,10 +181,9 @@ mod tests {
     }
 
     #[test]
-    fn install_is_idempotent_and_records_nothing_yet() {
+    fn install_is_idempotent() {
         install();
         install();
-        assert_eq!(signal_count(), 0);
-        assert!(first_signal().is_none());
+        assert_eq!(signals().borrow().0, 0);
     }
 }
