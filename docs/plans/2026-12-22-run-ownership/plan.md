@@ -105,7 +105,7 @@ cargo test
 bash scripts/proof-engineering-team.sh
 ```
 
-Real-world validation in `forge-verify` against Bercastle: a system whose detached agent runs
+Real-world validation against a real provider: a system whose detached agent runs
 `command ["sleep", "60"]` (argv form, so `sleep` is the direct child) beside an agent that crosses
 the budget. Expect exit 1 and no `sleep` left.
 
