@@ -262,7 +262,7 @@ tokio::task_local! {
 
 /// Refuses if any gate of the current stage scope has closed (#741). Each
 /// guard is dropped at once: the caller only checks and publishes nothing.
-pub(crate) fn check_publish_gates() -> Result<(), RuntimeError> {
+fn check_publish_gates() -> Result<(), RuntimeError> {
     ACTIVE_PUBLISH_GATES
         .try_with(|gates| {
             for gate in gates {
@@ -1370,10 +1370,6 @@ impl TaskExecutor {
             }
             None => None,
         };
-        let isolate_branch = match &session.isolate {
-            Some(iso) => Some(format!("{}", self.eval_expr(&iso.branch, env).await?.value)),
-            None => None,
-        };
 
         let mut config = SessionConfig::new(name, agent);
         config.prompt = prompt;
@@ -1388,9 +1384,6 @@ impl TaskExecutor {
             .as_ref()
             .map(|gives| Self::type_name_to_string(&gives.node));
 
-        // #777: a late stage starts no session, stores none and makes no worktree.
-        check_publish_gates()?;
-
         // Admission before any worktree, stored session or driver start (#617).
         let context = SessionRunContext::new(
             self.identity.clone(),
@@ -1402,7 +1395,9 @@ impl TaskExecutor {
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
         let mut worktree: Option<(String, String)> = None;
-        if let Some(branch) = isolate_branch {
+        if let Some(ref iso) = session.isolate {
+            let branch_val = self.eval_expr(&iso.branch, env).await?;
+            let branch = format!("{}", branch_val.value);
             let dir = crate::runtime::sandbox::create_worktree(&branch)
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
             let working_dir = dir.to_string_lossy().to_string();
@@ -2697,6 +2692,7 @@ impl TaskExecutor {
                     let mut confidence_cap: Option<f32> = None;
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
                     let mut isolate_branch: Option<String> = None;
+                    let mut isolate_dir: Option<std::path::PathBuf> = None;
                     let mut worktree_guard = WorktreeGuard::new(owner.as_ref());
 
                     for opt in &spawn.options {
@@ -2735,20 +2731,16 @@ impl TaskExecutor {
                             }
                             SpawnOption::Isolate(iso) => {
                                 let branch_val = self.eval_expr(&iso.branch, env).await?;
-                                isolate_branch = Some(format!("{}", branch_val.value));
+                                let branch = format!("{}", branch_val.value);
+                                let dir = crate::runtime::sandbox::create_worktree(&branch)
+                                    .map_err(|e| {
+                                        RuntimeError::FlowError(format!("isolate: {}", e))
+                                    })?;
+                                worktree_guard.arm(branch.clone());
+                                isolate_branch = Some(branch);
+                                isolate_dir = Some(dir);
                             }
                         }
-                    }
-
-                    // #777: a late stage starts no child, registers none and makes
-                    // no worktree.
-                    check_publish_gates()?;
-                    let mut isolate_dir: Option<std::path::PathBuf> = None;
-                    if let Some(ref branch) = isolate_branch {
-                        let dir = crate::runtime::sandbox::create_worktree(branch)
-                            .map_err(|e| RuntimeError::FlowError(format!("isolate: {}", e)))?;
-                        worktree_guard.arm(branch.clone());
-                        isolate_dir = Some(dir);
                     }
 
                     // 4. Create the child agent process.
@@ -3107,8 +3099,27 @@ impl TaskExecutor {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
     > {
+        let gated = ACTIVE_PUBLISH_GATES
+            .try_with(|gates| !gates.is_empty())
+            .unwrap_or(false);
+        if !gated {
+            return self.eval_expr_inner(expr, env);
+        }
         Box::pin(async move {
+            let value = self.eval_expr_inner(expr, env).await?;
             check_publish_gates()?;
+            Ok(value)
+        })
+    }
+
+    fn eval_expr_inner<'a>(
+        &'a self,
+        expr: &'a Spanned<Expr>,
+        env: &'a mut Env,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
             match &expr.node {
                 Expr::NumberLit(n) => Ok(ConfidentValue::deterministic(Value::Number(*n))),
 

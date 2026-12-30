@@ -13,7 +13,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
-use forge::runtime::agent::AgentProcess;
+use forge::runtime::agent::{AgentContext, AgentProcess};
 use forge::runtime::agent_lifecycle::AgentLifecycle;
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::correlation_driver::{CorrelationDriver, CorrelationRegistration};
@@ -1688,6 +1688,7 @@ async fn late_stage_try_or_does_not_evaluate_the_fallback() {
     assert!(said(&tracer, "fallback"));
 
     gates.release("held");
+    gates.release("child");
     wait_owner_running(&owner, 0).await;
 
     let labels = drained_started(&mut started);
@@ -1721,6 +1722,7 @@ async fn late_stage_emit_remaining_argument_starts_no_model_call() {
     assert!(said(&tracer, "fallback"));
 
     gates.release("held");
+    gates.release("child");
     wait_owner_running(&owner, 0).await;
 
     let labels = drained_started(&mut started);
@@ -1728,4 +1730,419 @@ async fn late_stage_emit_remaining_argument_starts_no_model_call() {
         !labels.contains("child"),
         "a remaining emit argument of a late stage started a model call: {labels:?}"
     );
+}
+
+struct FnMainFlowRun {
+    tracer: Tracer,
+    gates: ProviderGates,
+    _release: ReleaseGuard,
+    started: mpsc::UnboundedReceiver<String>,
+    owner: RunOwner,
+}
+
+async fn start_held_fn_main_flow(
+    src: &str,
+    labels: &[&str],
+    storage: Option<Arc<ForgeStorage>>,
+) -> FnMainFlowRun {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(src).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(labels);
+    let release = gates.guard();
+    let owner = RunOwner::new();
+    let mut executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+    if let Some(storage) = storage {
+        executor = executor.with_storage(storage);
+    }
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            wait_started(&mut started, &["fail", "held"]).await;
+            gates.release("fail");
+        };
+        tokio::join!(executor.run(), orchestrate)
+    })
+    .await
+    .expect("fn main must return while the stage is held");
+    assert!(outcome.is_ok(), "fn main failed: {outcome:?}");
+    assert!(said(&tracer, "fallback"));
+    FnMainFlowRun {
+        tracer,
+        gates,
+        _release: release,
+        started,
+        owner,
+    }
+}
+
+struct AgentFlowRun {
+    gates: ProviderGates,
+    _release: ReleaseGuard,
+    owner: RunOwner,
+    context: Arc<std::sync::Mutex<AgentContext>>,
+}
+
+async fn start_held_agent_flow(
+    src: &str,
+    labels: &[&str],
+    storage: Option<Arc<ForgeStorage>>,
+) -> AgentFlowRun {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(src).expect("parse");
+    let host_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) if agent.name.node == "host" => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("host agent declaration");
+    let (providers, mut started, gates) = late_emit_provider(labels);
+    let release = gates.guard();
+    let owner = RunOwner::new();
+    let agent = AgentProcess::new(
+        host_decl,
+        None,
+        providers,
+        Some(tracer.clone()),
+        program,
+        storage,
+        None,
+        None,
+    )
+    .with_run_owner(owner.clone());
+    let context = agent.context().clone();
+    let dispatch = tokio::spawn(async move { agent.dispatch("start", HashMap::new()).await });
+
+    wait_started(&mut started, &["fail", "held"]).await;
+    gates.release("fail");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), dispatch)
+        .await
+        .expect("the handler must return while the stage is held")
+        .expect("dispatch task");
+    outcome.expect("handler dispatch");
+    assert!(said(&tracer, "fallback"));
+    AgentFlowRun {
+        gates,
+        _release: release,
+        owner,
+        context,
+    }
+}
+
+enum HeldOperandCase {
+    ReasonInReason,
+    Exec,
+    Command,
+    Learn,
+    DataStore,
+    PersistentMemory,
+    Say,
+    Retire,
+}
+
+async fn run_held_operand_case(case: HeldOperandCase) {
+    match case {
+        HeldOperandCase::ReasonInReason => {
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = reason "outer {reason "held probe"}"
+    give result
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+            let mut run = start_held_fn_main_flow(src, &["fail", "held", "child"], None).await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            let labels = drained_started(&mut run.started);
+            assert!(
+                !labels.contains("child"),
+                "reason in reason started the outer model call: {labels:?}"
+            );
+        }
+        HeldOperandCase::Exec => {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let marker = temp.path().join("exec.marker");
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = exec "echo {reason "held probe"} > __MARKER__"
+    give result
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#
+            .replace("__MARKER__", marker.to_str().unwrap());
+            let run = start_held_fn_main_flow(&src, &["fail", "held", "child"], None).await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            assert!(
+                !run.tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, _)| name == "exec_call"),
+                "a held exec operand started the command"
+            );
+            assert!(!marker.exists(), "a held exec operand wrote its output");
+        }
+        HeldOperandCase::Command => {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let marker = temp.path().join("command.marker");
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = command "echo {reason "held probe"} > __MARKER__"
+    give result
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#
+            .replace("__MARKER__", marker.to_str().unwrap());
+            let run = start_held_fn_main_flow(&src, &["fail", "held", "child"], None).await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            assert!(
+                !run.tracer
+                    .captured_log()
+                    .iter()
+                    .any(|(name, _)| name == "command_call"),
+                "a held command operand started the command"
+            );
+            assert!(!marker.exists(), "a held command operand wrote its output");
+        }
+        HeldOperandCase::Learn => {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store_path = temp.path().join("knowledge");
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    learn "{reason "held probe"}"
+    give "late"
+
+agent host
+  knowledge store: "__STORE__"
+  on start
+    result = try twostage() or "fallback"
+    say result
+"#
+            .replace("__STORE__", store_path.to_str().unwrap());
+            let run = start_held_agent_flow(&src, &["fail", "held", "child"], None).await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            let entries = {
+                let ctx = run.context.lock().unwrap();
+                let store = ctx
+                    .knowledge_store
+                    .as_ref()
+                    .expect("host has a knowledge store")
+                    .clone();
+                drop(ctx);
+                let len = store.lock().unwrap().export_entries().len();
+                len
+            };
+            assert_eq!(entries, 0, "a held learn operand wrote an entry");
+            assert!(
+                !store_path.join("knowledge.json").exists(),
+                "a held learn operand persisted the knowledge store"
+            );
+        }
+        HeldOperandCase::DataStore => {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let storage =
+                Arc::new(ForgeStorage::open(&temp.path().join("late.redb")).expect("storage"));
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    data.store("late-key", "{reason "held probe"}")
+    give "late"
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+            let run =
+                start_held_fn_main_flow(src, &["fail", "held", "child"], Some(storage.clone()))
+                    .await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            assert!(
+                storage.get("late-key").expect("storage read").is_none(),
+                "a held data.store operand wrote the key"
+            );
+        }
+        HeldOperandCase::PersistentMemory => {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let storage =
+                Arc::new(ForgeStorage::open(&temp.path().join("memory.redb")).expect("storage"));
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    memory.note = "{reason "held probe"}"
+    give "late"
+
+agent host
+  memory persistent
+    note: Text
+  on start
+    result = try twostage() or "fallback"
+    say result
+"#;
+            let run =
+                start_held_agent_flow(src, &["fail", "held", "child"], Some(storage.clone())).await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            let stored = storage
+                .get("agent:host:memory")
+                .expect("storage read")
+                .expect("host memory persisted");
+            assert!(
+                !stored.contains("stage answer"),
+                "a held memory assignment updated persistent memory: {stored}"
+            );
+        }
+        HeldOperandCase::Say => {
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    say "{reason "held probe"}"
+    give "late"
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+            let run = start_held_fn_main_flow(src, &["fail", "held", "child"], None).await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            assert!(
+                !said(&run.tracer, "stage answer"),
+                "a held say printed its value"
+            );
+        }
+        HeldOperandCase::Retire => {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store_path = temp.path().join("knowledge");
+            let marker_prefix = temp.path().join("retire-");
+            let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    retire
+      with knowledge export: "__MARKER__{reason "held probe"}"
+    give "late"
+
+agent host
+  knowledge store: "__STORE__"
+  on start
+    result = try twostage() or "fallback"
+    say result
+"#
+            .replace("__MARKER__", marker_prefix.to_str().unwrap())
+            .replace("__STORE__", store_path.to_str().unwrap());
+            let run = start_held_agent_flow(&src, &["fail", "held", "child"], None).await;
+            run.gates.release("held");
+            run.gates.release("child");
+            wait_owner_running(&run.owner, 0).await;
+            let exported = fs::read_dir(temp.path())
+                .expect("read tempdir")
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("retire-"));
+            assert!(!exported, "a held retire carried out its export");
+        }
+    }
+}
+
+/// The held expression ends the statement: no outer model call, command,
+/// knowledge write, store write, persistent memory write, say or retire
+/// follows it after the wave has closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_stage_held_operand_ends_the_statement() {
+    for case in [
+        HeldOperandCase::ReasonInReason,
+        HeldOperandCase::Exec,
+        HeldOperandCase::Command,
+        HeldOperandCase::Learn,
+        HeldOperandCase::DataStore,
+        HeldOperandCase::PersistentMemory,
+        HeldOperandCase::Say,
+        HeldOperandCase::Retire,
+    ] {
+        run_held_operand_case(case).await;
+    }
 }

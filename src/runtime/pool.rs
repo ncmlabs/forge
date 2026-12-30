@@ -12,9 +12,7 @@ use crate::llm::cost_tracker::{BudgetError, CostTracker};
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::agent::{jaccard_similarity, AgentProcess};
 use crate::runtime::confidence::{ConfidentValue, Value};
-use crate::runtime::executor::{
-    check_publish_gates, is_fatal_state_error, RuntimeError, TaskExecutor,
-};
+use crate::runtime::executor::{is_fatal_state_error, RuntimeError, TaskExecutor};
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
@@ -174,7 +172,6 @@ impl PoolExecutor {
         {
             return Err(self.refused());
         }
-        check_publish_gates()?;
         self.check_budget()?;
         let strategy_name = strategy_label(&self.decl.strategy.node);
         let start = tokio::time::Instant::now();
