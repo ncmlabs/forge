@@ -97,13 +97,18 @@ fn check_requires_expr(
         }
         Expr::MethodCall(inner, _, args) => {
             if let Some((spec, _)) = expr.node.knowledge_call() {
+                let detail = if spec.oracle {
+                    "knowledge retrieval is non-deterministic — preconditions should be deterministic"
+                } else {
+                    "knowledge writes are side effects — preconditions should be deterministic"
+                };
                 diagnostics.push(
                     Diagnostic::warning(
                         "W073",
                         file,
                         format!("requires clause uses knowledge operation `{}`", spec.name),
                         expr.span.start..expr.span.end,
-                        "knowledge retrieval is non-deterministic — preconditions should be deterministic",
+                        detail,
                     )
                     .with_help("use a `pure` function instead"),
                 );

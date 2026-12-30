@@ -382,7 +382,10 @@ fn expr_is_oracle(expr: &Spanned<Expr>) -> bool {
             | Expr::Session(_)
             | Expr::CommandMethod(_, _)
             | Expr::SessionMethod(_, _)
-    ) || expr.node.knowledge_call().is_some()
+    ) || expr
+        .node
+        .knowledge_call()
+        .is_some_and(|(spec, _)| spec.oracle)
 }
 
 /// If the expression references a tainted variable (directly or via

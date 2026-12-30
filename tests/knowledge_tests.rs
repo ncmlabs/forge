@@ -635,7 +635,7 @@ agent keeper
         recall_err
             .to_string()
             .contains(
-                "recall, knowledge.query, knowledge.list and knowledge.open require an agent with a knowledge store"
+                "recall, knowledge.query, knowledge.list, knowledge.open and knowledge.supersede require an agent with a knowledge store"
             ),
         "unexpected error: {recall_err}"
     );

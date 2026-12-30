@@ -805,9 +805,10 @@ impl<'a> Checker<'a> {
                     direct: None,
                 }
             }
-            // Knowledge calls share `recall`'s information-flow rule: their
-            // arguments are not sinks, so a command result interpolated into
-            // the query id/bound text is allowed.
+            // Knowledge calls share `recall`'s and `learn`'s information-flow
+            // rule: their arguments are not sinks, so a command result
+            // interpolated into the query, id, bound or supersede text is
+            // allowed.
             Expr::MethodCall(recv, _, args) if expr.node.knowledge_call().is_some() => {
                 let _ = self.eval_expr(recv.as_ref(), state);
                 for arg in args {

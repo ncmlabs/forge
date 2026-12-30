@@ -781,9 +781,13 @@ pub enum KnowledgeArgKind {
 pub struct KnowledgeCallSpec {
     pub name: &'static str,
     pub args: &'static [(&'static str, KnowledgeArgKind)],
+    /// Whether the call is an oracle: its result is uncertain and needs
+    /// confidence dispatch. `false` for a write-like effect such as
+    /// `knowledge.supersede`, which returns exact data.
+    pub oracle: bool,
 }
 
-/// The three knowledge capability calls and their required named arguments.
+/// The four knowledge capability calls and their required named arguments.
 pub const KNOWLEDGE_CALLS: &[KnowledgeCallSpec] = &[
     KnowledgeCallSpec {
         name: "knowledge.query",
@@ -791,6 +795,7 @@ pub const KNOWLEDGE_CALLS: &[KnowledgeCallSpec] = &[
             ("query", KnowledgeArgKind::Text),
             ("max_tokens", KnowledgeArgKind::WholeNumber),
         ],
+        oracle: true,
     },
     KnowledgeCallSpec {
         name: "knowledge.list",
@@ -798,6 +803,7 @@ pub const KNOWLEDGE_CALLS: &[KnowledgeCallSpec] = &[
             ("query", KnowledgeArgKind::Text),
             ("limit", KnowledgeArgKind::WholeNumber),
         ],
+        oracle: true,
     },
     KnowledgeCallSpec {
         name: "knowledge.open",
@@ -805,6 +811,15 @@ pub const KNOWLEDGE_CALLS: &[KnowledgeCallSpec] = &[
             ("id", KnowledgeArgKind::Text),
             ("max_tokens", KnowledgeArgKind::WholeNumber),
         ],
+        oracle: true,
+    },
+    KnowledgeCallSpec {
+        name: "knowledge.supersede",
+        args: &[
+            ("id", KnowledgeArgKind::Text),
+            ("content", KnowledgeArgKind::Text),
+        ],
+        oracle: false,
     },
 ];
 
@@ -815,8 +830,9 @@ pub struct KnowledgeArgError {
 }
 
 impl Expr {
-    /// Spec and arguments of a `knowledge.query(...)`, `knowledge.list(...)`
-    /// or `knowledge.open(...)` capability call, if this is one.
+    /// Spec and arguments of a `knowledge.query(...)`, `knowledge.list(...)`,
+    /// `knowledge.open(...)` or `knowledge.supersede(...)` capability call,
+    /// if this is one.
     ///
     /// The grammar keeps `knowledge` as an ordinary identifier, so the call
     /// parses as a method call on that contextual namespace; no grammar rule
