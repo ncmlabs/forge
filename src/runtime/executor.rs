@@ -1038,9 +1038,12 @@ impl TaskExecutor {
                 Some(Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())));
         }
         if self.event_bus.is_none() {
-            self.event_bus = Some(crate::runtime::event_bus::EventBus::new_shared(
-                self.tracer.clone(),
-            ));
+            self.event_bus = Some(
+                crate::runtime::event_bus::EventBus::new_shared_with_capacity(
+                    self.tracer.clone(),
+                    self.inbox_capacity,
+                ),
+            );
         }
         let mut stop = self.stop_handle_without_system();
         if self.runs_system() {
