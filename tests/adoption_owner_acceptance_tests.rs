@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use forge::ast::{AgentDecl, Program, ScheduleMode, TopLevel};
@@ -889,10 +889,12 @@ async fn inline_agent_held_worktree_removal_is_outstanding_at_stop_deadline() {
         !worktree.exists(),
         "releasing the hold must let the removal finish"
     );
-    for _ in 0..100 {
-        if run_task.is_finished() {
-            break;
-        }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !run_task.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "run did not finish after the worktree removal was released"
+        );
         tokio::time::advance(Duration::from_millis(50)).await;
         tokio::task::yield_now().await;
     }
