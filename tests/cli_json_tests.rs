@@ -1065,7 +1065,13 @@ fn test_json_without_fixtures_exits_one() {
 
 #[test]
 fn cost_json_estimates_without_llm_calls() {
-    let output = forge(&["cost", "--json", "examples/errors/uncertain_error.forge"]);
+    // A checking-clean program with one `reason` operation: the faulty
+    // `examples/errors/uncertain_error.forge` no longer estimates, because
+    // `cost` now blocks on errors (#815).
+    let dir = temp_dir("cost-without-llm");
+    let program = dir.join("plan.forge");
+    std::fs::write(&program, DRY_RUN_PROGRAM).expect("write cost program");
+    let output = forge(&["cost", "--json", program.to_str().unwrap()]);
     assert_exit(&output, 0);
     let doc = parse_stdout(&output);
     assert_eq!(doc["status"], "success");
@@ -1358,7 +1364,11 @@ fn run_human_mode_says_when_the_run_is_blocked() {
 
 #[test]
 fn cost_json_keeps_every_field_and_adds_effects() {
-    let output = forge(&["cost", "--json", "examples/errors/uncertain_error.forge"]);
+    // As above: a checking-clean program, not the faulty error example (#815).
+    let dir = temp_dir("cost-fields");
+    let program = dir.join("plan.forge");
+    std::fs::write(&program, DRY_RUN_PROGRAM).expect("write cost program");
+    let output = forge(&["cost", "--json", program.to_str().unwrap()]);
     assert_exit(&output, 0);
     let doc = parse_stdout(&output);
     assert_eq!(doc["command"], "cost");
