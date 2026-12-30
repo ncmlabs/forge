@@ -649,6 +649,33 @@ mod signal_tests {
     }
 
     #[test]
+    fn output_closed_after_the_listening_line_keeps_the_server_up() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path());
+        let mut source = health_source().to_string();
+        for i in 0..300 {
+            source.push_str(&format!("\nendpoint e{i}() -> Text\n  give \"ok\"\n"));
+        }
+        write_program(dir.path(), &source);
+        let port = free_port();
+        let mut server = ServeProcess::spawn(dir.path(), port);
+        let mut lines = BufReader::new(server.child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().starts_with("Listening on")));
+        drop(lines);
+
+        std::thread::sleep(Duration::from_millis(300));
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("server is up");
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[test]
     fn port_in_use_exits_1_and_next_start_same_storage_works() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());

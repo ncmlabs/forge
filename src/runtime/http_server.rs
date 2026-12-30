@@ -339,7 +339,6 @@ impl ForgeServer {
 
     /// Print startup banner listing registered endpoints.
     fn print_banner(&self) {
-        println!("Listening on http://{}:{}", self.host, self.port);
         if self.state.events_tx.is_some() {
             println!("  SSE trace:    /__forge/events");
         }
@@ -353,6 +352,8 @@ impl ForgeServer {
         } else {
             print_endpoint_list(endpoints);
         }
+        // Last: a caller waiting for this line may close stdout after it.
+        println!("Listening on http://{}:{}", self.host, self.port);
     }
 
     /// Start the HTTP server and return once `shutdown` completes and the
