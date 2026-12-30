@@ -919,6 +919,10 @@ async fn run_repl(
             Ok(None) => {{}},
             // The agent retired: leave the REPL and end normally (#618).
             Err(forge::runtime::executor::RuntimeError::RetireSignal) => break,
+            Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
+                forge::runtime::executor::stop_sessions_for_exit().await;
+                std::process::exit(code);
+            }}
             Err(e) => eprintln!("error: {{}}", e),
         }}
     }}

@@ -1840,6 +1840,27 @@ fn run_error_envelope(
     .with_next_steps(vec![format!("forge trace {file}")])
 }
 
+/// End a `run`/`trace`/`test` that called `proc.exit(code)` (#747).
+async fn end_run_with_exit(
+    out: &forge::cli_output::OutputMode,
+    command: &str,
+    file: &str,
+    output: Vec<String>,
+    summary: &forge::cli_output::RunSummary,
+    warnings: Vec<String>,
+    code: i32,
+) -> ! {
+    summary.report(out);
+    let env = if code == 0 {
+        run_envelope(command, file, output, serde_json::Value::Null, summary)
+    } else {
+        let message = RuntimeError::Exit(code).to_string();
+        run_error_envelope(command, file, output, message, summary)
+    };
+    forge::runtime::executor::stop_sessions_for_exit().await;
+    out.done_with_code(&env.with_warnings(warnings), code)
+}
+
 /// Build a [`SkillExecutor`] and return skill capability signatures for compile-time validation.
 ///
 /// When a manifest with `[skills]` is provided, only declared skills are loaded (project-level).
@@ -2346,16 +2367,8 @@ async fn run_program(
         }
         Err(RuntimeError::Exit(code)) => {
             let summary = run_summary(&tracer);
-            summary.report(out);
-            let message = RuntimeError::Exit(code).to_string();
-            let env = if code == 0 {
-                run_envelope(command, &fname, executor.outputs(), cached_result, &summary)
-            } else {
-                run_error_envelope(command, &fname, executor.outputs(), message, &summary)
-            }
-            .with_warnings(warnings.clone());
-            forge::runtime::executor::stop_sessions_for_exit().await;
-            out.done_with_code(&env, code);
+            let output = executor.outputs();
+            end_run_with_exit(out, command, &fname, output, &summary, warnings, code).await;
         }
         Err(e) => {
             if !out.json {
@@ -2561,16 +2574,8 @@ async fn run_manifest(
         }
         Err(RuntimeError::Exit(code)) => {
             let summary = run_summary(&tracer);
-            summary.report(out);
-            let message = RuntimeError::Exit(code).to_string();
-            let env = if code == 0 {
-                run_envelope(command, &fname, executor.outputs(), cached_result, &summary)
-            } else {
-                run_error_envelope(command, &fname, executor.outputs(), message, &summary)
-            }
-            .with_warnings(warnings.clone());
-            forge::runtime::executor::stop_sessions_for_exit().await;
-            out.done_with_code(&env, code);
+            let output = executor.outputs();
+            end_run_with_exit(out, command, &fname, output, &summary, warnings, code).await;
         }
         Err(e) => {
             if !out.json {
