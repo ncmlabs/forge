@@ -460,6 +460,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The uncertain checker now treats an element taken by index (`r[0]`, `r[0].id`)
+  and a `for` loop binding over an uncertain iterable (name, field, index, or
+  direct oracle call) as tainted, so they need a confidence dispatch before
+  `give`. The loop variable is clean when the iterable is dispatched first, does
+  not leak taint past the loop, and a shadowed outer name keeps its pre-loop
+  state (#799).
 - The instance registry no longer keeps every ended instance: whenever an
   instance is registered, ended entries beyond the 1000 most recently
   registered ones are dropped, so the registry of a long-running server whose
