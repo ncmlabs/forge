@@ -942,6 +942,55 @@ async fn done_session_with_failing_complete_hook_returns_hook_error_and_removes_
     );
 }
 
+#[tokio::test]
+async fn failed_session_hook_paid_call_budget_error_wins_over_session_error_and_is_uncatchable() {
+    let program = parse_program(
+        r#"task review
+  gives Text
+  do
+    result = try session "s" agent "fake" prompt "p" on progress -> emit SessionProgress(reason "paid call") or "fallback"
+    give result
+
+fn main
+  say review()
+"#,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start(vec![
+            SessionDriverEvent::Progress {
+                payload: text_value("working"),
+                cost_delta_usd: 0.0,
+            },
+            SessionDriverEvent::Failed {
+                error: "adapter failed".to_string(),
+            },
+        ])),
+    );
+    let mock = MockProvider::new("mock")
+        .with_default("paid response")
+        .with_cost(Some(1.0), Some(1.0));
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register("mock", Arc::new(mock));
+    let tracker = CostTracker::new(Some(0.000001), 100);
+    let executor = TaskExecutor::new(program, Arc::new(registry), Some(Tracer::with_capture()))
+        .with_session_manager(manager)
+        .with_cost_tracker(tracker);
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("an uncatchable hook budget error must fail the expression");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());
+}
+
 // ── Cost accounting ─────────────────────────────────────────────────────────
 
 #[tokio::test]

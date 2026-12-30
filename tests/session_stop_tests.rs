@@ -2341,6 +2341,86 @@ fn main
     assert!(hook_rx.try_recv().is_err(), "completion hook must not run");
 }
 
+#[tokio::test]
+async fn progress_exhausting_run_budget_does_not_run_hook_while_stop_is_pending() {
+    let src = r#"
+task probe
+  gives Number
+  do
+    say "HOOK EVALUATED"
+    give 1
+
+task review
+  gives Text
+  do
+    result = session "s" agent "fake" prompt "p" on progress -> emit SessionProgress(probe())
+    give result
+
+fn main
+  say review()
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let controller = FakeController::new();
+    let cancel_gate = Gate::new();
+    *controller.cancel_gate.lock().unwrap() = Some(cancel_gate.clone());
+    let hub = DriverHub::new(controller.clone());
+    let hub_cancel = hub.clone();
+    *controller.on_cancel.lock().unwrap() = Some(Box::new(move || {
+        hub_cancel.send(SessionDriverEvent::Cancelled);
+    }));
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let mut events = capture_events(&manager);
+    let tracker = CostTracker::new(Some(0.25), 100);
+    let program = forge::parser::parse(src).unwrap();
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::with_capture()))
+        .with_event_bus(EventBus::new_shared(None))
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(tracker.clone());
+    let task = tokio::spawn(async move {
+        let result = executor.run().await.map(|_| ());
+        (result, executor.outputs())
+    });
+
+    let _id = wait_spawned(&mut events).await;
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            SessionEvent::StateChanged {
+                status: SessionStatus::Running,
+                ..
+            }
+        )
+    })
+    .await;
+    hub.send(SessionDriverEvent::Progress {
+        payload: text_value("working"),
+        cost_delta_usd: 0.25,
+    });
+    cancel_gate.entered().await;
+    assert!(tracker.is_latched_exhausted());
+    // Let the executor consume the progress event while the stop is still
+    // blocked in request_cancel and the session has not ended.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    cancel_gate.release();
+
+    let (result, outputs) = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("program timed out")
+        .unwrap();
+    let err = result.expect_err("a run budget stop must fail the session expression");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert!(
+        outputs.is_empty(),
+        "progress hook must not run after the run budget latch: {outputs:?}"
+    );
+}
+
 struct AlwaysContradicted;
 
 #[async_trait]

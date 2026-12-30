@@ -285,12 +285,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returning the empty default `AgentResult` and running `on complete`;
   `try session ... or ...` catches it, while the run budget stays uncatchable.
   Progress events that arrived before a failed or cancelled ending are still
-  delivered to `on progress` (a failing hook does not replace the session's
-  error), while after the run budget is used up no further progress is
-  delivered; a `done` session without output keeps the default result and a
-  done session with verification contradictions is unchanged. Programs that
-  relied on the empty result now get an error; use `try session ... or ...`
-  as the remedy.
+  delivered to `on progress` until the first failing hook, which ends delivery:
+  a catchable hook error does not replace the session's error, an uncatchable
+  one (`BudgetExceeded`, `InboxOverflow`) does, and after the run budget is
+  used up no further progress is delivered; a `done` session without output
+  keeps the default result and a done session with verification contradictions
+  is unchanged. Programs that relied on the empty result now get an error; use
+  `try session ... or ...` as the remedy.
 - Handler parameters are now checked against the fields of their declared
   event (`E169`): `forge check` reports one error per parameter that the event
   does not declare or that has another type, plus repeated parameters, on the

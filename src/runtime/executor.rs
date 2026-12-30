@@ -1297,6 +1297,27 @@ impl TaskExecutor {
             .await
     }
 
+    fn run_budget_latched(&self) -> bool {
+        self.cost_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.is_latched_exhausted())
+    }
+
+    async fn emit_session_progress_hook(
+        &self,
+        hook: Option<&Spanned<SessionHook>>,
+        payload: ConfidentValue,
+        env: &Env,
+    ) -> Result<(), RuntimeError> {
+        let Some(hook) = hook else {
+            return Ok(());
+        };
+        if self.run_budget_latched() {
+            return Ok(());
+        }
+        self.emit_session_hook(&hook.node, payload, env).await
+    }
+
     async fn deliver_queued_session_progress(
         &self,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
@@ -1305,9 +1326,7 @@ impl TaskExecutor {
     ) -> Result<(), RuntimeError> {
         while let Ok(event) = rx.try_recv() {
             if let SessionEvent::Progress { payload, .. } = event {
-                if let Some(hook) = hook {
-                    self.emit_session_hook(&hook.node, payload, env).await?;
-                }
+                self.emit_session_progress_hook(hook, payload, env).await?;
             }
         }
         Ok(())
@@ -1437,23 +1456,26 @@ impl TaskExecutor {
                 biased;
                 state = &mut run_fut => {
                     match state {
-                        Err(error @ SessionRunError::Budget(_)) => {
-                            // The run budget is uncatchable: deliver nothing
-                            // more, since hook arguments can start work (#775).
-                            break Err(Self::session_run_error_to_runtime(error));
-                        }
                         Err(error) => {
                             let session_error = Self::session_run_error_to_runtime(error);
                             // Deliver progress that arrived before the ending;
-                            // the session's own error wins over a hook failure.
-                            let _ = self
+                            // the session's own error wins over a catchable
+                            // hook failure, but an uncatchable one wins (#775).
+                            match self
                                 .deliver_queued_session_progress(
                                     &mut rx,
                                     session.on_progress.as_ref(),
                                     env,
                                 )
-                                .await;
-                            break Err(session_error);
+                                .await
+                            {
+                                Err(hook_error)
+                                    if Self::is_uncatchable_runtime_error(&hook_error) =>
+                                {
+                                    break Err(hook_error);
+                                }
+                                _ => break Err(session_error),
+                            }
                         }
                         Ok(state) => {
                             if let Err(error) = self
@@ -1488,9 +1510,12 @@ impl TaskExecutor {
                         continue;
                     };
                     if let SessionEvent::Progress { payload, .. } = event {
-                        if let Some(ref hook) = session.on_progress {
-                            self.emit_session_hook(&hook.node, payload, env).await?;
-                        }
+                        self.emit_session_progress_hook(
+                            session.on_progress.as_ref(),
+                            payload,
+                            env,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -1804,6 +1829,13 @@ impl TaskExecutor {
             SessionRunError::Budget(error) => Self::runtime_budget_error_from(error),
             SessionRunError::Other(error) => RuntimeError::FlowError(error),
         }
+    }
+
+    fn is_uncatchable_runtime_error(error: &RuntimeError) -> bool {
+        matches!(
+            error,
+            RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. }
+        )
     }
 
     /// Consume the detached registry while a `fn main` body runs (#623
@@ -4766,14 +4798,7 @@ impl TaskExecutor {
                     Ok(val) => Ok(val),
                     Err(e) => match self.emit_overflow.get() {
                         Some(overflow) => Err(overflow.clone()),
-                        None if matches!(
-                            e,
-                            RuntimeError::BudgetExceeded { .. }
-                                | RuntimeError::InboxOverflow { .. }
-                        ) =>
-                        {
-                            Err(e)
-                        }
+                        None if Self::is_uncatchable_runtime_error(&e) => Err(e),
                         None => self.eval_expr(fallback, env).await,
                     },
                 },
