@@ -295,7 +295,7 @@ fn check_stmt(
             let mut iteration = head.clone();
             set_loop_binding(&mut iteration, binding, binding_uncertain);
             check_body(&f.body, &mut iteration, file, diagnostics);
-            remove_name(&mut head, binding);
+            set_loop_binding(&mut head, binding, false);
             rename_name(&mut head, &hidden, binding);
             *state = head;
             false
@@ -364,12 +364,6 @@ fn set_loop_binding(state: &mut State, name: &str, uncertain: bool) {
     } else {
         state.leave_group(name);
     }
-    state.command_bound.remove(name);
-}
-
-/// Remove a name from the taint groups and from `command_bound`.
-fn remove_name(state: &mut State, name: &str) {
-    state.leave_group(name);
     state.command_bound.remove(name);
 }
 
