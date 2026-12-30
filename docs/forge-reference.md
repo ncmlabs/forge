@@ -518,8 +518,14 @@ success, error, early return or cancellation: once a flow call has returned, a
 stage of it that is still running (held in a synchronous call) starts no
 further statement and publishes nothing, and a publish that has already begun
 is delivered once (#741). The statement that was held may still finish its own
-work, for example a `say`, or a `spawn` whose alias was being evaluated. A child
-that a stage runs inline is part of the stage and stops with it.
+work, for example a `say`; a `spawn`, `session` or pool call whose expression
+was held is refused before it creates a worktree, stores or registers anything
+or starts a child, session or worker, remaining `emit` arguments start no model
+calls, and a `try ... or` fallback is not evaluated after that refusal (#777).
+A child that a stage runs inline is part of the stage and stops with it. A
+correlated `emit` that passed its first gate check can still wake its target if
+the wave ends before the publish, because the wake runs before the publish
+(#777).
 
 ### Dependency Declaration
 

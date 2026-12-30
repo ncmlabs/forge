@@ -478,6 +478,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A flow stage that outlives its wave (for example, held in a synchronous call
   past the drain limit) now starts no further statement and publishes nothing
   after the flow returns; a publish already begun is delivered once (#741).
+- A flow stage held past its wave no longer starts work after the flow returns:
+  a `spawn` is refused before its worktree, registry entry or child start, a
+  `session` before admission, storage or driver start, a pool call before its
+  workers, remaining `emit` arguments start no model calls, and `try ... or`
+  does not evaluate its fallback after a late-stage refusal; a correlated
+  `emit` can still wake its target before its refused publish (#777).
 - Records and skill arguments render in field-name order instead of random
   `HashMap` order (#764): templates, `say`, prompts, persisted JSON and skill
   prompts (positional `_0`..`_10` numerically); type errors print values with
