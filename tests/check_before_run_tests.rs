@@ -343,7 +343,7 @@ fn send_uses_the_working_directory_config_not_the_one_beside_the_program() {
 
     let config = |storage: &Path| {
         format!(
-            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n\n[storage]\nroot = \"{}\"\n",
+            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n\n[storage]\nroot = '{}'\n",
             storage.display()
         )
     };
@@ -488,7 +488,7 @@ fn skill_program_checks_through_cost_and_dry_run() {
     std::fs::write(
         dir.path().join("forge.config.toml"),
         format!(
-            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n\n[skills]\nskill_dirs = [\"{}\"]\n",
+            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n\n[skills]\nskill_dirs = ['{}']\n",
             skill_dirs.display()
         ),
     )
