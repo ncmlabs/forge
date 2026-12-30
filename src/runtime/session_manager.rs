@@ -1529,14 +1529,14 @@ impl SessionManager {
         }
     }
 
-    fn apply_run_budget_exceeded(&self, session_id: &str, error: BudgetError) -> bool {
-        let (snapshot, run_owner, accepted) = {
+    fn apply_run_budget_exceeded(&self, session_id: &str, error: BudgetError) {
+        let (snapshot, run_owner) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
-                return false;
+                return;
             };
             if entry.state.status.is_terminal() {
-                return false;
+                return;
             }
             let run_owner = entry.context.run_owner.clone();
             if entry.stop.is_none() && entry.budget_error.is_none() {
@@ -1545,9 +1545,9 @@ impl SessionManager {
                 entry.state.budget_exceeded = true;
                 entry.state.error = Some(error.to_string());
                 entry.state.updated_at = Utc::now();
-                (Some(entry.state.clone()), run_owner, true)
+                (Some(entry.state.clone()), run_owner)
             } else {
-                (None, run_owner, false)
+                (None, run_owner)
             }
         };
         if let Some(snapshot) = snapshot {
@@ -1556,7 +1556,6 @@ impl SessionManager {
         // A repeat call still ensures the stop task started before a
         // concurrent run stop can return (#753).
         self.ensure_stop_task(session_id, run_owner);
-        accepted
     }
 
     /// The one cost helper: raise the session's cost by `increase`, emit

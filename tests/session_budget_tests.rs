@@ -458,6 +458,15 @@ fn increment_event(kind: &str, value: f32) -> SessionDriverEvent {
     }
 }
 
+/// Scripted agent that records each interrupt. Perl, because a shell cannot trap
+/// a signal that was ignored when it started, as in a background test run.
+#[cfg(unix)]
+const CANCEL_COUNTING_AGENT: &str = r#"#!/usr/bin/env perl
+$SIG{INT} = sub { open(my $f, '>>', '.forge-data/cancel-count'); print $f "cancelled\n"; close($f); };
+open(my $r, '>', '.forge-data/script-ready'); close($r);
+sleep 1 while 1;
+"#;
+
 async fn wait_for_cleanup(owner: &RunOwner) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while owner.cleanup_running() > 0 {
@@ -1118,6 +1127,37 @@ async fn dropped_expression_removes_worktree_after_session_ends_and_frees_branch
         worktree.display()
     );
     assert_branch_reusable(branch);
+}
+
+// Guards: #753 — the worktree is gone when the expression returns, so the next
+// session can use the same branch at once, also with a run owner.
+#[tokio::test]
+async fn next_session_reuses_the_branch_directly() {
+    let _repo = TempRepo::new();
+    let program = parse_program(
+        r#"fn main
+  a = session "one" agent "fake" prompt "p" isolate worktree "feature/753-reuse"
+  b = session "two" agent "fake" prompt "p" isolate worktree "feature/753-reuse"
+"#,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(DriverHub::default_hub()).with_start(vec![
+                SessionDriverEvent::Completed {
+                    result: text_value("done"),
+                },
+            ]),
+        ),
+    );
+    TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager)
+        .with_run_owner(RunOwner::new())
+        .run()
+        .await
+        .expect("the second session must find the branch free");
 }
 
 // Guards: #753 — a failed start removes the worktree and frees the branch.
@@ -2288,11 +2328,7 @@ async fn resume_default_sessions_shares_the_run_owner_with_the_run() {
     let repo = TempRepo::new();
     let root = repo.path.clone();
     let script = root.join("fake-agent.sh");
-    fs::write(
-        &script,
-        "#!/bin/sh\ntrap 'echo cancelled >> .forge-data/cancel-count' INT\necho ready > .forge-data/script-ready\nwhile :; do sleep 0.2; done\n",
-    )
-    .expect("write scripted adapter");
+    fs::write(&script, CANCEL_COUNTING_AGENT).expect("write scripted adapter");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
         .expect("make scripted adapter executable");
     let adapter_dir = root.join("adapters").join("fake");
@@ -2412,11 +2448,7 @@ cost_per_1k_output = 1.0
     )
     .expect("write config");
     let script = root.join("fake-agent.sh");
-    fs::write(
-        &script,
-        "#!/bin/sh\ntrap 'echo cancelled >> .forge-data/cancel-count' INT\necho ready > .forge-data/script-ready\nwhile :; do sleep 0.2; done\n",
-    )
-    .expect("write scripted adapter");
+    fs::write(&script, CANCEL_COUNTING_AGENT).expect("write scripted adapter");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
         .expect("make scripted adapter executable");
     let adapter_dir = root.join("adapters").join("fake-agent");

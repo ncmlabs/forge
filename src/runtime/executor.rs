@@ -334,23 +334,24 @@ struct SessionWorktree {
 }
 
 impl SessionWorktree {
-    fn finish(&self, mark: impl FnOnce(&mut bool, &mut bool)) {
-        let branch = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (branch, expression_over, session_over) = &mut *state;
-            mark(expression_over, session_over);
-            if !(*expression_over && *session_over) {
-                return;
-            }
+    /// The branch to remove, for the caller that ended second.
+    fn finish(&self, expression: bool, session: bool) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (branch, expression_over, session_over) = &mut *state;
+        *expression_over |= expression;
+        *session_over |= session;
+        if *expression_over && *session_over {
             branch.take()
-        };
-        if let Some(branch) = branch {
-            WorktreeGuard::new(self.owner.as_ref()).arm(branch);
+        } else {
+            None
         }
     }
 
+    /// Called from the manager's event loop, so the owner takes the removal.
     fn session_over(&self) {
-        self.finish(|_, session| *session = true);
+        if let Some(branch) = self.finish(false, true) {
+            WorktreeGuard::new(self.owner.as_ref()).arm(branch);
+        }
     }
 }
 
@@ -364,13 +365,13 @@ struct SessionWorktreeGuard {
 
 impl Drop for SessionWorktreeGuard {
     fn drop(&mut self) {
-        self.worktree.finish(|expression, _| *expression = true);
-        // Never started, or ended without an event to the listener.
-        if !self
+        // Also true if it never started or ended without an event to the listener.
+        let session_over = !self
             .manager
-            .has_non_terminal_session_using(&self.working_dir)
-        {
-            self.worktree.session_over();
+            .has_non_terminal_session_using(&self.working_dir);
+        // Inline: the next expression may use the same branch at once.
+        if let Some(branch) = self.worktree.finish(true, session_over) {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
         }
     }
 }
