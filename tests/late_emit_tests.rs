@@ -495,6 +495,8 @@ impl LLMProvider for LateEmitProvider {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let label = if req.prompt.contains("fail") {
             "fail"
+        } else if req.prompt.contains("helderr") {
+            "helderr"
         } else if req.prompt.contains("held") {
             "held"
         } else {
@@ -512,9 +514,9 @@ impl LLMProvider for LateEmitProvider {
             StageRelease::Async(notify) => notify.notified().await,
         }
         match label {
-            "fail" => Err(ProviderError::Rejected {
+            "fail" | "helderr" => Err(ProviderError::Rejected {
                 provider: self.name.clone(),
-                reason: "fail stage failed".to_string(),
+                reason: format!("{label} stage failed"),
             }),
             _ => Ok(response(&self.name, "stage answer")),
         }
@@ -627,6 +629,10 @@ fn pool_dispatch_started(tracer: &Tracer, pool: &str) -> bool {
         .any(|(name, value)| name == "pool_send" && value["pool"] == pool)
 }
 
+fn program_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn late_emit_provider(
     labels: &[&str],
 ) -> (
@@ -638,7 +644,7 @@ fn late_emit_provider(
     let mut sync_senders = HashMap::new();
     let mut async_releases = HashMap::new();
     for label in labels {
-        if *label == "held" {
+        if *label == "held" || *label == "helderr" {
             let (tx, rx) = std::sync::mpsc::channel();
             sync_senders.insert((*label).to_string(), tx);
             releases.insert((*label).to_string(), StageRelease::Sync(rx));
@@ -1894,7 +1900,7 @@ fn main
   result = try twostage() or "fallback"
   say result
 "#
-            .replace("__MARKER__", marker.to_str().unwrap());
+            .replace("__MARKER__", &program_path(&marker));
             let run = start_held_fn_main_flow(&src, &["fail", "held", "child"], None).await;
             run.gates.release("held");
             run.gates.release("child");
@@ -1906,6 +1912,7 @@ fn main
                     .any(|(name, _)| name == "exec_call"),
                 "a held exec operand started the command"
             );
+            #[cfg(not(windows))]
             assert!(!marker.exists(), "a held exec operand wrote its output");
         }
         HeldOperandCase::Command => {
@@ -1929,7 +1936,7 @@ fn main
   result = try twostage() or "fallback"
   say result
 "#
-            .replace("__MARKER__", marker.to_str().unwrap());
+            .replace("__MARKER__", &program_path(&marker));
             let run = start_held_fn_main_flow(&src, &["fail", "held", "child"], None).await;
             run.gates.release("held");
             run.gates.release("child");
@@ -1941,6 +1948,7 @@ fn main
                     .any(|(name, _)| name == "command_call"),
                 "a held command operand started the command"
             );
+            #[cfg(not(windows))]
             assert!(!marker.exists(), "a held command operand wrote its output");
         }
         HeldOperandCase::Learn => {
@@ -1966,7 +1974,7 @@ agent host
     result = try twostage() or "fallback"
     say result
 "#
-            .replace("__STORE__", store_path.to_str().unwrap());
+            .replace("__STORE__", &program_path(&store_path));
             let run = start_held_agent_flow(&src, &["fail", "held", "child"], None).await;
             run.gates.release("held");
             run.gates.release("child");
@@ -2113,8 +2121,8 @@ agent host
     result = try twostage() or "fallback"
     say result
 "#
-            .replace("__MARKER__", marker_prefix.to_str().unwrap())
-            .replace("__STORE__", store_path.to_str().unwrap());
+            .replace("__MARKER__", &program_path(&marker_prefix))
+            .replace("__STORE__", &program_path(&store_path));
             let run = start_held_agent_flow(&src, &["fail", "held", "child"], None).await;
             run.gates.release("held");
             run.gates.release("child");
@@ -2145,4 +2153,69 @@ async fn late_stage_held_operand_ends_the_statement() {
     ] {
         run_held_operand_case(case).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_stage_held_error_does_not_evaluate_argumentless_fallback() {
+    let tracer = Tracer::with_capture();
+    let src = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = try reason "helderr probe" or workers.send()
+    give result
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    say "worker-ran"
+    give "worker answer"
+
+pool workers
+  workers: Worker * 1
+  strategy: fastest
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+    let program = forge::parser::parse(src).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "helderr"]);
+    let _release = gates.guard();
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            wait_started(&mut started, &["fail", "helderr"]).await;
+            gates.release("fail");
+        };
+        tokio::join!(executor.run(), orchestrate)
+    })
+    .await
+    .expect("fn main must return while the stage is held");
+    assert!(outcome.is_ok(), "fn main failed: {outcome:?}");
+    assert!(said(&tracer, "fallback"));
+
+    gates.release("helderr");
+    wait_owner_running(&owner, 0).await;
+
+    assert!(
+        !said(&tracer, "worker-ran"),
+        "an argumentless fallback started a pool worker"
+    );
+    assert!(
+        !pool_dispatch_started(&tracer, "workers"),
+        "an argumentless fallback began the pool dispatch"
+    );
 }

@@ -519,7 +519,7 @@ stage of it that is still running (held in a synchronous call) starts no
 further statement and publishes nothing, and a publish that has already begun
 is delivered once (#741). A held statement ends at the held expression: when
 that expression returns after the wave has ended, the refusal replaces its
-value, so the statement does not apply it — a `say` is not printed, a `retire`
+result, so the statement does not apply it — a `say` is not printed, a `retire`
 is not carried out, `learn`, `data.store` and persistent-memory writes do not
 happen, a `spawn`, `session` or pool call creates, stores, registers or starts
 nothing, remaining `emit` arguments start no model calls, and a `try ... or`

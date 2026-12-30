@@ -3106,9 +3106,15 @@ impl TaskExecutor {
             return self.eval_expr_inner(expr, env);
         }
         Box::pin(async move {
-            let value = self.eval_expr_inner(expr, env).await?;
-            check_publish_gates()?;
-            Ok(value)
+            match self.eval_expr_inner(expr, env).await {
+                result @ Err(
+                    RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. },
+                ) => result,
+                result => {
+                    check_publish_gates()?;
+                    result
+                }
+            }
         })
     }
 
