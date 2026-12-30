@@ -1891,7 +1891,7 @@ fn run_error_envelope(
 }
 
 /// End a `run`/`trace`/`test` that called `proc.exit(code)` (#747).
-async fn end_run_with_exit(
+fn end_run_with_exit(
     out: &forge::cli_output::OutputMode,
     command: &str,
     file: &str,
@@ -1907,8 +1907,98 @@ async fn end_run_with_exit(
         let message = RuntimeError::Exit(code).to_string();
         run_error_envelope(command, file, output, message, summary)
     };
-    forge::runtime::executor::stop_sessions_for_exit().await;
     out.done_with_code(&env.with_warnings(warnings), code)
+}
+
+/// Race `work` against the first signal (#643 slice 2). On the signal,
+/// `stop_program_work` ends the work within `STOP_LIMIT` (dropped for
+/// `fn main`, awaited for a system) and the signal kind is returned with
+/// `result` empty; on completion the result is in `result`.
+async fn guarded<'a, T: Send + 'a>(
+    work: impl std::future::Future<Output = T> + Send + 'a,
+    stop: &forge::runtime::executor::ProgramStop,
+    result: Arc<Mutex<Option<T>>>,
+) -> Result<(), forge::cli_signal::SignalKind> {
+    let slot = result.clone();
+    let mut run: Option<forge::runtime::executor::RunFuture<'a>> =
+        Some(Box::pin(async move {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(work.await);
+            Ok(())
+        }));
+    tokio::select! {
+        biased;
+        _ = run.as_mut().unwrap() => Ok(()),
+        kind = forge::cli_signal::wait_first() => {
+            let _ = forge::runtime::executor::stop_program_work(
+                stop,
+                forge::cli_signal::STOP_LIMIT,
+                &mut run,
+            )
+            .await;
+            Err(kind)
+        }
+    }
+}
+
+/// The common stop for a prepared run, at a normal or error end: owners,
+/// command managers and sessions, within `STOP_LIMIT`.
+async fn stop_run_for_exit(stop: &forge::runtime::executor::ProgramStop) {
+    let mut no_run: Option<forge::runtime::executor::RunFuture<'_>> = None;
+    let _ = forge::runtime::executor::stop_program_work(
+        stop,
+        forge::cli_signal::STOP_LIMIT,
+        &mut no_run,
+    )
+    .await;
+}
+
+/// Restore the fixture file snapshot taken at the start of a `--record`
+/// run, so an interrupted recording leaves no partial file behind.
+fn restore_record_snapshot(snapshot: &Option<(PathBuf, Option<Vec<u8>>)>) {
+    if let Some((path, prior)) = snapshot {
+        match prior {
+            Some(bytes) => {
+                let _ = std::fs::write(path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// One interrupted `run`/`trace`/`test` report: exactly one `--json`
+/// document (`error.type` `interrupted`, output and cost so far) or one
+/// stderr line, then exit 130 or 143.
+fn report_run_interrupted(
+    out: &forge::cli_output::OutputMode,
+    command: &str,
+    file: &str,
+    output: Vec<String>,
+    summary: &forge::cli_output::RunSummary,
+    kind: forge::cli_signal::SignalKind,
+) -> ! {
+    let env = forge::cli_output::Envelope::error(
+        command,
+        forge::cli_output::ErrorInfo::new(
+            "interrupted",
+            format!("interrupted by {}", kind.name()),
+        ),
+        format!("{command} interrupted by {}", kind.name()),
+    )
+    .with_data(serde_json::json!({
+        "file": file,
+        "output": output,
+        "result": serde_json::Value::Null,
+        "summary": summary,
+    }))
+    .with_cost(summary.cost_usd);
+    if out.json {
+        out.done_with_code(&env, kind.code())
+    } else {
+        eprintln!("interrupted by {}: {command} stopped", kind.name());
+        std::process::exit(kind.code())
+    }
 }
 
 /// Build a [`SkillExecutor`] and return skill capability signatures for compile-time validation.
@@ -2402,6 +2492,17 @@ async fn run_program(
     trace: bool,
     out: &forge::cli_output::OutputMode,
 ) -> anyhow::Result<()> {
+    forge::cli_signal::install();
+    // Recording writes the fixture file after each provider call, so an
+    // interrupted `--record` run would leave a partial recording behind.
+    // Snapshot it (or its absence) so the interrupted report restores
+    // what was there before this run wrote nothing new.
+    let record_snapshot = match forge::llm::fixtures::mode() {
+        Some(forge::llm::fixtures::FixtureMode::Record(path)) => {
+            Some((path.clone(), std::fs::read(path).ok()))
+        }
+        _ => None,
+    };
     let source = read_source(file)?;
     let program = parse_or_exit(&source, file, command, out);
     let fname = file.display().to_string();
@@ -2508,16 +2609,29 @@ async fn run_program(
     let session_mgr =
         forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()));
     if let Some(session_mgr) = session_mgr.as_ref() {
-        forge::runtime::executor::resume_default_sessions(
-            session_mgr,
-            forge::runtime::session_manager::SessionRunContext::new(
-                None,
-                Some(cost_tracker.clone()),
-                Some(tracer.clone()),
-                Some(run_owner.clone()),
+        let resume_stop = forge::runtime::executor::ProgramStop {
+            sessions: true,
+            ..Default::default()
+        };
+        let resume_slot: Arc<Mutex<Option<()>>> = Arc::new(Mutex::new(None));
+        if let Err(kind) = guarded(
+            forge::runtime::executor::resume_default_sessions(
+                session_mgr,
+                forge::runtime::session_manager::SessionRunContext::new(
+                    None,
+                    Some(cost_tracker.clone()),
+                    Some(tracer.clone()),
+                    Some(run_owner.clone()),
+                ),
             ),
+            &resume_stop,
+            resume_slot,
         )
-        .await;
+        .await
+        {
+            restore_record_snapshot(&record_snapshot);
+            report_run_interrupted(out, command, &fname, Vec::new(), &run_summary(&tracer), kind);
+        }
     }
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
@@ -2540,8 +2654,28 @@ async fn run_program(
         executor = executor.with_skill_executor(se);
     }
 
+    let (executor, mut stop) = executor.prepare_run();
+    stop.sessions = true;
+    let run_slot: Arc<Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>> =
+        Arc::new(Mutex::new(None));
+    if let Err(kind) = guarded(executor.run(), &stop, run_slot.clone()).await {
+        restore_record_snapshot(&record_snapshot);
+        report_run_interrupted(
+            out,
+            command,
+            &fname,
+            executor.outputs(),
+            &run_summary(&tracer),
+            kind,
+        );
+    }
+    let run_result = run_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .expect("guarded run completed without a result");
     let mut cached_result = serde_json::Value::Null;
-    match executor.run().await {
+    match run_result {
         Ok(value) => {
             if !matches!(value.value, Value::Unit) {
                 cached_result = forge::cli_output::value_json(&value.value);
@@ -2550,7 +2684,8 @@ async fn run_program(
         Err(RuntimeError::Exit(code)) => {
             let summary = run_summary(&tracer);
             let output = executor.outputs();
-            end_run_with_exit(out, command, &fname, output, &summary, warnings, code).await;
+            stop_run_for_exit(&stop).await;
+            end_run_with_exit(out, command, &fname, output, &summary, warnings, code);
         }
         Err(e) => {
             if !out.json {
@@ -2561,7 +2696,7 @@ async fn run_program(
             let env =
                 run_error_envelope(command, &fname, executor.outputs(), e.to_string(), &summary)
                     .with_warnings(warnings.clone());
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            stop_run_for_exit(&stop).await;
             out.done(&env);
         }
     }
@@ -2588,7 +2723,7 @@ async fn run_program(
     summary.report(out);
     let env = run_envelope(command, &fname, output, cached_result, &summary)
         .with_warnings(warnings.clone());
-    forge::runtime::executor::stop_sessions_for_exit().await;
+    stop_run_for_exit(&stop).await;
     out.done(&env);
 }
 
@@ -2717,16 +2852,28 @@ async fn run_manifest(
     let session_mgr =
         forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()));
     if let Some(session_mgr) = session_mgr.as_ref() {
-        forge::runtime::executor::resume_default_sessions(
-            session_mgr,
-            forge::runtime::session_manager::SessionRunContext::new(
-                None,
-                Some(cost_tracker.clone()),
-                Some(tracer.clone()),
-                Some(run_owner.clone()),
+        let resume_stop = forge::runtime::executor::ProgramStop {
+            sessions: true,
+            ..Default::default()
+        };
+        let resume_slot: Arc<Mutex<Option<()>>> = Arc::new(Mutex::new(None));
+        if let Err(kind) = guarded(
+            forge::runtime::executor::resume_default_sessions(
+                session_mgr,
+                forge::runtime::session_manager::SessionRunContext::new(
+                    None,
+                    Some(cost_tracker.clone()),
+                    Some(tracer.clone()),
+                    Some(run_owner.clone()),
+                ),
             ),
+            &resume_stop,
+            resume_slot,
         )
-        .await;
+        .await
+        {
+            report_run_interrupted(out, command, &fname, Vec::new(), &run_summary(&tracer), kind);
+        }
     }
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
@@ -2749,8 +2896,27 @@ async fn run_manifest(
         executor = executor.with_skill_executor(se);
     }
 
+    let (executor, mut stop) = executor.prepare_run();
+    stop.sessions = true;
+    let run_slot: Arc<Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>> =
+        Arc::new(Mutex::new(None));
+    if let Err(kind) = guarded(executor.run(), &stop, run_slot.clone()).await {
+        report_run_interrupted(
+            out,
+            command,
+            &fname,
+            executor.outputs(),
+            &run_summary(&tracer),
+            kind,
+        );
+    }
+    let run_result = run_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .expect("guarded run completed without a result");
     let mut cached_result = serde_json::Value::Null;
-    match executor.run().await {
+    match run_result {
         Ok(value) => {
             if !matches!(value.value, Value::Unit) {
                 cached_result = forge::cli_output::value_json(&value.value);
@@ -2759,7 +2925,8 @@ async fn run_manifest(
         Err(RuntimeError::Exit(code)) => {
             let summary = run_summary(&tracer);
             let output = executor.outputs();
-            end_run_with_exit(out, command, &fname, output, &summary, warnings, code).await;
+            stop_run_for_exit(&stop).await;
+            end_run_with_exit(out, command, &fname, output, &summary, warnings, code);
         }
         Err(e) => {
             if !out.json {
@@ -2770,7 +2937,7 @@ async fn run_manifest(
             let env =
                 run_error_envelope(command, &fname, executor.outputs(), e.to_string(), &summary)
                     .with_warnings(warnings.clone());
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            stop_run_for_exit(&stop).await;
             out.done(&env);
         }
     }
@@ -2779,7 +2946,7 @@ async fn run_manifest(
     summary.report(out);
     let env = run_envelope(command, &fname, executor.outputs(), cached_result, &summary)
         .with_warnings(warnings.clone());
-    forge::runtime::executor::stop_sessions_for_exit().await;
+    stop_run_for_exit(&stop).await;
     out.done(&env);
 }
 
