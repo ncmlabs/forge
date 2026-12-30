@@ -506,7 +506,7 @@ fn cost_output_matches_its_schema() {
     assert_validates(
         "cost",
         0,
-        &["cost", "--json", "examples/errors/uncertain_error.forge"],
+        &["cost", "--json", "examples/llm/classify.forge"],
         &[],
     );
     assert_validates(
@@ -519,6 +519,13 @@ fn cost_output_matches_its_schema() {
         "cost",
         1,
         &["cost", "--json", "examples/errors/nope.forge"],
+        &[],
+    );
+    // A faulty program blocks the estimate with exit 1, still in schema (#815).
+    assert_validates(
+        "cost",
+        1,
+        &["cost", "--json", "examples/errors/uncertain_error.forge"],
         &[],
     );
 }
@@ -750,6 +757,28 @@ fn send_output_matches_its_schema() {
         1,
         &["send", "--json", "tests/fixtures/echo_agent.forge", "nope"],
         &envs,
+    );
+    // A faulty program with an agent blocks before dispatch, with the
+    // diagnostics and `data.blocked` (#815).
+    let faulty = dir.join("faulty_agent.forge");
+    std::fs::write(
+        &faulty,
+        "pure price\n  needs total: Number\n  gives Text\n  do\n    give reason \"price for {total}?\"\n\nagent shop\n  on ask(q: Text)\n    say price(5)\n",
+    )
+    .expect("write faulty program");
+    let faulty_arg = faulty.to_string_lossy().to_string();
+    assert_validates(
+        "send",
+        1,
+        &["send", "--json", &faulty_arg, "ask", "hi"],
+        &envs,
+    );
+    let blocked = forge_env(&["send", "--json", &faulty_arg, "ask", "hi"], &envs);
+    assert_exit(&blocked, 1);
+    let doc = parse_stdout(&blocked);
+    assert_eq!(
+        doc["data"]["blocked"], true,
+        "send must report the blocked payload: {doc}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

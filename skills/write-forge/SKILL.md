@@ -113,7 +113,7 @@ Semantic in both modes — `--json` never changes them. These are FORGE's own me
 |------|---------|
 | `0` | success — clean check, completed run |
 | `1` | error — diagnostics, a blocked run, or an invalid command line |
-| `2` | warnings only — `check` (or `run --dry-run`) found warnings but no errors |
+| `2` | warnings only — `check`, `cost` or `run --dry-run` found warnings but no errors |
 
 `3` (partial), `10` (needs input) and `11` (async pending) are reserved. In a loop, treat `2` as
 "read `data.warnings`, then keep going".

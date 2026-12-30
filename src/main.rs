@@ -546,10 +546,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                 Some((m, bd)) => (Some(m), Some(bd.as_path())),
                 None => (None, None),
             };
-            let skill_sigs = match skills_config_for(&config, m, bd) {
-                Some(skills_cfg) => load_skill_registry(&skills_cfg, m, bd).capability_signatures(),
-                None => HashMap::new(),
-            };
+            let skill_sigs = skill_signatures(&config, m, bd);
 
             // A manifest project is one composed program (#516). Explicit files
             // compose only with `--merge`: without it each file stands alone, so
@@ -635,10 +632,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                     "check",
                     format!(
                         "{} error(s) in {} file(s)",
-                        all_diagnostics
-                            .iter()
-                            .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
-                            .count(),
+                        error_count(&all_diagnostics),
                         files.len()
                     ),
                 );
@@ -665,12 +659,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                         all_diagnostics.len()
                     ),
                 )
-                .with_warnings(
-                    all_diagnostics
-                        .iter()
-                        .map(|d| format!("{}: {}", d.code, d.message))
-                        .collect(),
-                )
+                .with_warnings(warning_messages(&all_diagnostics))
             };
 
             if !out.json {
@@ -862,23 +851,55 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
         Command::Cost { file } => {
             let source = read_source(&file)?;
             let program = parse_or_exit(&source, &file, "cost", out);
+            // Same static pass as `run --dry-run`: no provider is built, but
+            // skills resolve from the configuration found as usual plus the
+            // `forge.project.toml` beside the program when present.
             let config = forge::config::ForgeConfig::load_or_default()?;
+            let scope = match load_program_scope(&file, &config, true) {
+                Ok(scope) => scope,
+                Err(e) => report_skill_load_error("cost", e, out),
+            };
+            let diagnostics =
+                check_single_program(&program, &file.display().to_string(), &scope.signatures());
+            if error_count(&diagnostics) > 0 {
+                blocked_program(
+                    "cost",
+                    &file,
+                    &source,
+                    &diagnostics,
+                    serde_json::json!({}),
+                    false,
+                    out,
+                );
+            }
+            if !diagnostics.is_empty() && !out.json {
+                forge::diagnostic::render_diagnostics(&source, &diagnostics);
+            }
             let estimate = forge::cost_estimator::estimate(&program, &config);
             if !out.json {
                 print!("{}", estimate);
             }
             let data = plan_json(&file, &estimate);
+            let context = format!(
+                "estimated {} LLM operation(s) in {}",
+                estimate.operations.len(),
+                file.display()
+            );
             // `cost` estimates only: nothing is spent, so the envelope keeps its
             // default `cost: 0.0` (#528) and the estimate stays in `data`.
-            let env = forge::cli_output::Envelope::success(
-                "cost",
-                data,
-                format!(
-                    "estimated {} LLM operation(s) in {}",
-                    estimate.operations.len(),
-                    file.display()
-                ),
-            );
+            // Warnings do not block the estimate but keep `forge check`'s exit
+            // code 2, as with `run --dry-run`.
+            let env = if diagnostics.is_empty() {
+                forge::cli_output::Envelope::success("cost", data, context)
+            } else {
+                forge::cli_output::Envelope::new(
+                    "cost",
+                    forge::cli_output::Status::Warning,
+                    data,
+                    context,
+                )
+                .with_warnings(warning_messages(&diagnostics))
+            };
             out.done(&env);
         }
         Command::Serve {
@@ -1636,6 +1657,23 @@ fn parse_or_exit(
     }
 }
 
+/// Number of error diagnostics: the count every blocking decision uses.
+fn error_count(diagnostics: &[forge::diagnostic::Diagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
+        .count()
+}
+
+/// Envelope `warnings` entries: only diagnostics of kind Warning belong there.
+fn warning_messages(diagnostics: &[forge::diagnostic::Diagnostic]) -> Vec<String> {
+    diagnostics
+        .iter()
+        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Warning)
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect()
+}
+
 /// Envelope for a `run`/`trace` that was blocked by static diagnostics.
 fn blocked_run_envelope(
     command: &str,
@@ -1643,10 +1681,7 @@ fn blocked_run_envelope(
     diagnostics: &[forge::diagnostic::Diagnostic],
     data: serde_json::Value,
 ) -> forge::cli_output::Envelope {
-    let errors = diagnostics
-        .iter()
-        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
-        .count();
+    let errors = error_count(diagnostics);
     let warnings = diagnostics.len() - errors;
     let mut steps = forge::cli_output::explain_next_steps(diagnostics);
     steps.insert(0, check_hint.to_string());
@@ -1670,6 +1705,39 @@ fn blocked_run_envelope(
 /// naming what stopped it. `errors` is the count the blocking decision used.
 fn report_blocked_run(command: &str, errors: usize) {
     eprintln!("{command} blocked: {errors} error(s); nothing was executed");
+}
+
+/// Shared blocked-program response: diagnostics on stderr in human mode (plus
+/// the blocked line when the command prints one), or the blocked-run envelope
+/// in JSON mode. `data` carries only the command-specific keys; the shared
+/// `file`, `blocked` and `diagnostics` are filled in here, and `warnings`
+/// lists only diagnostics of kind Warning.
+fn blocked_program(
+    command: &str,
+    file: &Path,
+    source: &str,
+    diagnostics: &[forge::diagnostic::Diagnostic],
+    mut data: serde_json::Value,
+    human_blocked_line: bool,
+    out: &forge::cli_output::OutputMode,
+) -> ! {
+    if !out.json {
+        forge::diagnostic::render_diagnostics(source, diagnostics);
+        if human_blocked_line {
+            report_blocked_run(command, error_count(diagnostics));
+        }
+    }
+    data["file"] = serde_json::json!(file.display().to_string());
+    data["blocked"] = serde_json::json!(true);
+    data["diagnostics"] = serde_json::json!(diagnostics
+        .iter()
+        .map(|d| forge::cli_output::diagnostic_json(d, Some(source)))
+        .collect::<Vec<_>>());
+    let hint = format!("forge check --json {}", file.display());
+    out.done(
+        &blocked_run_envelope(command, &hint, diagnostics, data)
+            .with_warnings(warning_messages(diagnostics)),
+    );
 }
 
 /// The static plan `forge cost --json` and `forge run --dry-run --json` both
@@ -1708,47 +1776,34 @@ fn dry_run_program(file: &Path, out: &forge::cli_output::OutputMode) -> anyhow::
     let program = parse_or_exit(&source, file, "run", out);
     let fname = file.display().to_string();
 
-    // The same static pass `forge check` runs. Skill signatures are not
-    // resolved here: that path builds the provider registry.
-    let mut diagnostics = Vec::new();
-    let ctx = forge::resolver::CheckContext::new(&fname);
-    if let Err(errors) = ctx.check(&program) {
-        let registry = forge::resolver::CapabilityRegistry::builtin();
-        diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(&fname, &registry)));
-    }
-    diagnostics.extend(forge::checker::check_all(&program, &fname));
-    diagnostics.extend(forge::checker::boundary_checker::check(&[(
-        &program,
-        fname.as_str(),
-    )]));
+    // The same single-file check `forge run` blocks on. The dry run resolves
+    // skills from the configuration as `run` does, but leaves out the
+    // `forge.project.toml` beside the file: `run` itself does not accept those
+    // skills, so a dry run must not either.
+    let config = forge::config::ForgeConfig::load_or_default()?;
+    let scope = match load_program_scope(file, &config, false) {
+        Ok(scope) => scope,
+        Err(e) => report_skill_load_error("run", e, out),
+    };
+    let diagnostics = check_single_program(&program, &fname, &scope.signatures());
 
-    let errors = diagnostics
-        .iter()
-        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
-        .count();
-    if errors > 0 {
-        if !out.json {
-            forge::diagnostic::render_diagnostics(&source, &diagnostics);
-        }
-        let hint = format!("forge check --json {}", file.display());
-        let data = serde_json::json!({
-            "dry_run": true,
-            "file": fname,
-            "blocked": true,
-            "diagnostics": diagnostics
-                .iter()
-                .map(|d| forge::cli_output::diagnostic_json(d, Some(&source)))
-                .collect::<Vec<_>>(),
-        });
-        out.done(&blocked_run_envelope("run", &hint, &diagnostics, data));
+    if error_count(&diagnostics) > 0 {
+        blocked_program(
+            "run",
+            file,
+            &source,
+            &diagnostics,
+            serde_json::json!({"dry_run": true}),
+            false,
+            out,
+        );
     }
 
     if !diagnostics.is_empty() && !out.json {
         forge::diagnostic::render_diagnostics(&source, &diagnostics);
     }
 
-    let estimate =
-        forge::cost_estimator::estimate(&program, &forge::config::ForgeConfig::load_or_default()?);
+    let estimate = forge::cost_estimator::estimate(&program, &config);
     let mut data = plan_json(file, &estimate);
     data["dry_run"] = serde_json::Value::Bool(true);
 
@@ -1778,12 +1833,7 @@ fn dry_run_program(file: &Path, out: &forge::cli_output::OutputMode) -> anyhow::
         forge::cli_output::Envelope::success("run", data, context)
     } else {
         forge::cli_output::Envelope::new("run", forge::cli_output::Status::Warning, data, context)
-            .with_warnings(
-                diagnostics
-                    .iter()
-                    .map(|d| format!("{}: {}", d.code, d.message))
-                    .collect(),
-            )
+            .with_warnings(warning_messages(&diagnostics))
     };
     out.done(&env)
 }
@@ -1877,14 +1927,20 @@ fn build_skill_executor(
     HashMap<String, forge::types::CapabilitySignature>,
 ) {
     match skills_config_for(config, manifest, base_dir) {
-        Some(skills_cfg) => build_skill_executor_inner(
-            &skills_cfg,
-            providers,
-            tracer,
-            cost_tracker,
-            manifest,
-            base_dir,
-        ),
+        Some(skills_cfg) => {
+            let registry = load_skill_registry_or_exit(&skills_cfg, manifest, base_dir);
+            let signatures = registry.capability_signatures();
+            (
+                build_skill_executor_from_registry(
+                    &skills_cfg,
+                    registry,
+                    providers,
+                    tracer,
+                    cost_tracker,
+                ),
+                signatures,
+            )
+        }
         None => (None, HashMap::new()),
     }
 }
@@ -1911,19 +1967,13 @@ fn skills_config_for(
     }
 }
 
-fn build_skill_executor_inner(
+fn build_skill_executor_from_registry(
     skills_cfg: &forge::config::SkillsConfig,
+    registry: forge::runtime::skill_registry::SkillRegistry,
     providers: &Arc<forge::llm::registry::ProviderRegistry>,
     tracer: Option<&forge::tracer::Tracer>,
     cost_tracker: Option<&forge::llm::cost_tracker::CostTracker>,
-    manifest: Option<&forge::manifest::ProjectManifest>,
-    base_dir: Option<&Path>,
-) -> (
-    Option<Arc<forge::runtime::skill_executor::SkillExecutor>>,
-    HashMap<String, forge::types::CapabilitySignature>,
-) {
-    let registry = load_skill_registry(skills_cfg, manifest, base_dir);
-    let signatures = registry.capability_signatures();
+) -> Option<Arc<forge::runtime::skill_executor::SkillExecutor>> {
     let shared = Arc::new(Mutex::new(registry));
     let mut executor =
         forge::runtime::skill_executor::SkillExecutor::new(Arc::clone(providers), shared);
@@ -1936,54 +1986,48 @@ fn build_skill_executor_inner(
         // Skill LLM calls are billed like any other call (#479 review).
         executor = executor.with_cost_tracker(cost_tracker.clone());
     }
-    (Some(Arc::new(executor)), signatures)
+    Some(Arc::new(executor))
 }
 
 /// Skill registry a scope resolves to: a manifest's declared skills when
 /// present, else the config `skill_dirs` scan. Builds no executor, spawns
-/// nothing — suitable for static checking (#495).
+/// nothing — suitable for static checking (#495). A manifest whose declared
+/// skill folder is missing returns the error instead of exiting, so JSON
+/// commands can report it in their envelope.
 fn load_skill_registry(
     skills_cfg: &forge::config::SkillsConfig,
     manifest: Option<&forge::manifest::ProjectManifest>,
     base_dir: Option<&Path>,
-) -> forge::runtime::skill_registry::SkillRegistry {
+) -> anyhow::Result<forge::runtime::skill_registry::SkillRegistry> {
     let mut registry = forge::runtime::skill_registry::SkillRegistry::new();
 
     // Project-level skill resolution (authoritative when present)
     let has_project_skills = if let (Some(m), Some(bd)) = (manifest, base_dir) {
         if m.skills.is_some() {
             let global_dirs = skills_cfg.skill_dirs_or_default();
-            match m.resolve_skills(bd, &global_dirs) {
-                Ok(resolved) => {
-                    // Verify against lock file
-                    let lock_path = bd.join("skills-lock.json");
-                    if let Ok(Some(lock)) = forge::skill_lock::SkillLockFile::load(&lock_path) {
-                        let mismatched = lock.verify(&resolved);
-                        for name in &mismatched {
-                            eprintln!(
-                                "warning: skill '{}' has changed since lock. Run `npx skills add` to update skills-lock.json.",
-                                name
-                            );
-                        }
-                    }
-
-                    // Load each resolved skill
-                    for (_, skill_path) in &resolved {
-                        match forge::runtime::skill_loader::SkillLoader::parse_skill_md(skill_path)
-                        {
-                            Ok(skill) => registry.register(skill),
-                            Err(e) => {
-                                eprintln!("warning: failed to load {}: {}", skill_path.display(), e)
-                            }
-                        }
-                    }
-                    true
-                }
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    std::process::exit(1);
+            let resolved = m.resolve_skills(bd, &global_dirs)?;
+            // Verify against lock file
+            let lock_path = bd.join("skills-lock.json");
+            if let Ok(Some(lock)) = forge::skill_lock::SkillLockFile::load(&lock_path) {
+                let mismatched = lock.verify(&resolved);
+                for name in &mismatched {
+                    eprintln!(
+                        "warning: skill '{}' has changed since lock. Run `npx skills add` to update skills-lock.json.",
+                        name
+                    );
                 }
             }
+
+            // Load each resolved skill
+            for (_, skill_path) in &resolved {
+                match forge::runtime::skill_loader::SkillLoader::parse_skill_md(skill_path) {
+                    Ok(skill) => registry.register(skill),
+                    Err(e) => {
+                        eprintln!("warning: failed to load {}: {}", skill_path.display(), e)
+                    }
+                }
+            }
+            true
         } else {
             false
         }
@@ -2000,7 +2044,41 @@ fn load_skill_registry(
         }
     }
 
-    registry
+    Ok(registry)
+}
+
+/// Human-mode behavior for a skill registry that cannot be loaded, unchanged
+/// from before the JSON envelope existed: one `error:` line and exit 1.
+fn fail_skill_load_human(e: anyhow::Error) -> ! {
+    eprintln!("error: {e}");
+    forge::cli_output::exit(forge::cli_output::ExitCode::Error);
+}
+
+/// Load a skill registry for commands without a JSON envelope, preserving the
+/// existing human output and exit code.
+fn load_skill_registry_or_exit(
+    skills_cfg: &forge::config::SkillsConfig,
+    manifest: Option<&forge::manifest::ProjectManifest>,
+    base_dir: Option<&Path>,
+) -> forge::runtime::skill_registry::SkillRegistry {
+    load_skill_registry(skills_cfg, manifest, base_dir).unwrap_or_else(|e| fail_skill_load_human(e))
+}
+
+/// Report a skill-load failure from a command that may be in JSON mode: the
+/// envelope carries the error, while human mode keeps the existing text and
+/// exit code 1.
+fn report_skill_load_error(
+    command: &str,
+    e: anyhow::Error,
+    out: &forge::cli_output::OutputMode,
+) -> ! {
+    if out.json {
+        let info = forge::cli_output::classify_error(&e);
+        let env =
+            forge::cli_output::Envelope::error(command, info, format!("{command} failed: {e}"));
+        out.done(&env);
+    }
+    fail_skill_load_human(e)
 }
 
 /// Resolver diagnostics for one program, with the project's skills registered.
@@ -2028,6 +2106,114 @@ fn resolve_diagnostics(
                 .collect()
         }
     }
+}
+
+/// Diagnostics for one parsed file: the resolver with the given skill
+/// signatures, every checker, and the boundary check. The single-file check
+/// `run`, `trace`, `test`, `serve`, `send`, `agent` and `cost` block on;
+/// multi-file paths check per file plus a composed pass instead.
+fn check_single_program(
+    program: &forge::ast::Program,
+    file: &str,
+    skill_sigs: &HashMap<String, forge::types::CapabilitySignature>,
+) -> Vec<forge::diagnostic::Diagnostic> {
+    let mut diagnostics = resolve_diagnostics(program, file, skill_sigs);
+    diagnostics.extend(forge::checker::check_all(program, file));
+    diagnostics.extend(forge::checker::boundary_checker::check(&[(program, file)]));
+    diagnostics
+}
+
+/// Skill capability signatures for a scope, without building a provider or a
+/// skill executor: a manifest's declared skills when present, else the
+/// config `skill_dirs` scan. The check-only half of `build_skill_executor`.
+fn skill_signatures(
+    config: &forge::config::ForgeConfig,
+    manifest: Option<&forge::manifest::ProjectManifest>,
+    base_dir: Option<&Path>,
+) -> HashMap<String, forge::types::CapabilitySignature> {
+    match skills_config_for(config, manifest, base_dir) {
+        Some(skills_cfg) => {
+            load_skill_registry_or_exit(&skills_cfg, manifest, base_dir).capability_signatures()
+        }
+        None => HashMap::new(),
+    }
+}
+
+/// Skills in effect for a single-file command: the configuration found as
+/// usual, plus the `forge.project.toml` beside the program when that command
+/// uses it. Loaded before any storage, provider or agent starts.
+struct ProgramScope {
+    skills_cfg: Option<forge::config::SkillsConfig>,
+    registry: Option<forge::runtime::skill_registry::SkillRegistry>,
+}
+
+impl ProgramScope {
+    fn signatures(&self) -> HashMap<String, forge::types::CapabilitySignature> {
+        self.registry
+            .as_ref()
+            .map(|registry| registry.capability_signatures())
+            .unwrap_or_default()
+    }
+
+    fn into_executor(
+        self,
+        providers: &Arc<forge::llm::registry::ProviderRegistry>,
+        tracer: Option<&forge::tracer::Tracer>,
+        cost_tracker: Option<&forge::llm::cost_tracker::CostTracker>,
+    ) -> Option<Arc<forge::runtime::skill_executor::SkillExecutor>> {
+        match (self.skills_cfg, self.registry) {
+            (Some(skills_cfg), Some(registry)) => build_skill_executor_from_registry(
+                &skills_cfg,
+                registry,
+                providers,
+                tracer,
+                cost_tracker,
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve the skills for one file from `config` and, when the command uses
+/// it, the `forge.project.toml` beside `file`. The config itself is loaded by
+/// each command as before: a `forge.config.toml` beside the program is not
+/// used to select it.
+fn load_program_scope(
+    file: &Path,
+    config: &forge::config::ForgeConfig,
+    include_project_manifest: bool,
+) -> anyhow::Result<ProgramScope> {
+    let (manifest, base_dir) = if include_project_manifest {
+        match file.parent() {
+            Some(parent) => {
+                let candidate = parent.join("forge.project.toml");
+                if candidate.exists() {
+                    (
+                        Some(forge::manifest::ProjectManifest::load(&candidate)?),
+                        Some(parent.to_path_buf()),
+                    )
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let skills_cfg = skills_config_for(config, manifest.as_ref(), base_dir.as_deref());
+    let registry = match &skills_cfg {
+        Some(cfg) => Some(load_skill_registry(
+            cfg,
+            manifest.as_ref(),
+            base_dir.as_deref(),
+        )?),
+        None => None,
+    };
+    Ok(ProgramScope {
+        skills_cfg,
+        registry,
+    })
 }
 
 /// Cross-file boundary diagnostics for parsed sources.
@@ -2274,39 +2460,18 @@ async fn run_program(
     );
 
     // Validate before execution (with skill-aware capability registry)
-    let mut diagnostics = Vec::new();
-
-    let ctx = if skill_sigs.is_empty() {
-        forge::resolver::CheckContext::new(&fname)
-    } else {
-        forge::resolver::CheckContext::with_skills(&fname, skill_sigs)
-    };
-    if let Err(errors) = ctx.check(&program) {
-        let registry = forge::resolver::CapabilityRegistry::builtin();
-        diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(&fname, &registry)));
-    }
-
-    diagnostics.extend(forge::checker::check_all(&program, &fname));
-
     // Boundary checker (single-file only — catches endpoint placement and per-file rules;
     // cross-file checks require `forge check` with multiple files)
-    let boundary_refs = vec![(&program, fname.as_str())];
-    diagnostics.extend(forge::checker::boundary_checker::check(&boundary_refs));
+    let diagnostics = check_single_program(&program, &fname, &skill_sigs);
 
     // Only errors block a run (#547): a warning is not an error with the wrong
     // label (Principle I). Warnings are printed in human mode and listed in the
     // final envelope's `warnings` in JSON mode, and the run proceeds.
-    let errors = diagnostics
-        .iter()
-        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
-        .count();
+    let errors = error_count(&diagnostics);
     if !diagnostics.is_empty() && !out.json {
         forge::diagnostic::render_diagnostics(&source, &diagnostics);
     }
-    let warnings: Vec<String> = diagnostics
-        .iter()
-        .map(|d| format!("{}: {}", d.code, d.message))
-        .collect();
+    let warnings = warning_messages(&diagnostics);
     if errors > 0 {
         let data = serde_json::json!({
             "file": fname,
@@ -2485,10 +2650,7 @@ async fn run_manifest(
     let diagnostics =
         check_source_files(&source_files, &skill_sigs).map_err(|errs| compose_failure(&errs))?;
 
-    let errors = diagnostics
-        .iter()
-        .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
-        .count();
+    let errors = error_count(&diagnostics);
     if !diagnostics.is_empty() && !out.json {
         for diag in &diagnostics {
             if let Some(sf) = source_files.iter().find(|sf| sf.path == diag.file) {
@@ -2496,10 +2658,7 @@ async fn run_manifest(
             }
         }
     }
-    let warnings: Vec<String> = diagnostics
-        .iter()
-        .map(|d| format!("{}: {}", d.code, d.message))
-        .collect();
+    let warnings = warning_messages(&diagnostics);
     if errors > 0 {
         let data = serde_json::json!({
             "file": fname,
@@ -2814,23 +2973,7 @@ fn try_build_executor_multi(
     // Per-file resolver validation with skill-aware checker (#276)
     let mut diagnostics = Vec::new();
     for sf in &source_files {
-        let ctx = if skill_sigs.is_empty() {
-            forge::resolver::CheckContext::new(&sf.path)
-        } else {
-            forge::resolver::CheckContext::with_skills(&sf.path, skill_sigs.clone())
-        };
-        if let Err(errors) = ctx.check(&sf.program) {
-            let cap_registry = if skill_sigs.is_empty() {
-                forge::resolver::CapabilityRegistry::builtin()
-            } else {
-                forge::resolver::CapabilityRegistry::with_skills(skill_sigs.clone())
-            };
-            diagnostics.extend(
-                errors
-                    .iter()
-                    .map(|e| e.to_diagnostic(&sf.path, &cap_registry)),
-            );
-        }
+        diagnostics.extend(resolve_diagnostics(&sf.program, &sf.path, &skill_sigs));
     }
 
     // Cross-file boundary check (pre-merge, per-file)
@@ -2860,12 +3003,9 @@ fn try_build_executor_multi(
                 diag.render(&sf.source);
             }
         }
-        let error_count = diagnostics
-            .iter()
-            .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
-            .count();
-        if error_count > 0 {
-            return Err(anyhow::anyhow!("{} diagnostic error(s)", error_count));
+        let errors = error_count(&diagnostics);
+        if errors > 0 {
+            return Err(anyhow::anyhow!("{} diagnostic error(s)", errors));
         }
     }
 
@@ -2938,42 +3078,16 @@ fn try_build_executor(
     );
 
     // Validate with skill-aware capability registry (#276)
-    let mut diagnostics = Vec::new();
-
-    let ctx = if skill_sigs.is_empty() {
-        forge::resolver::CheckContext::new(&fname)
-    } else {
-        forge::resolver::CheckContext::with_skills(&fname, skill_sigs.clone())
-    };
-    if let Err(errors) = ctx.check(&program) {
-        let cap_registry = if skill_sigs.is_empty() {
-            forge::resolver::CapabilityRegistry::builtin()
-        } else {
-            forge::resolver::CapabilityRegistry::with_skills(skill_sigs.clone())
-        };
-        diagnostics.extend(
-            errors
-                .iter()
-                .map(|e| e.to_diagnostic(&fname, &cap_registry)),
-        );
-    }
-
-    diagnostics.extend(forge::checker::check_all(&program, &fname));
-
-    let boundary_refs = vec![(&program, fname.as_str())];
-    diagnostics.extend(forge::checker::boundary_checker::check(&boundary_refs));
+    let diagnostics = check_single_program(&program, &fname, &skill_sigs);
 
     // Render all diagnostics, but only fail on errors (not warnings).
     // Matches try_build_executor_multi behavior — warnings should never
     // block `forge serve` from starting.
     if !diagnostics.is_empty() {
         forge::diagnostic::render_diagnostics(&source, &diagnostics);
-        let error_count = diagnostics
-            .iter()
-            .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
-            .count();
-        if error_count > 0 {
-            return Err(anyhow::anyhow!("{} diagnostic error(s)", error_count));
+        let errors = error_count(&diagnostics);
+        if errors > 0 {
+            return Err(anyhow::anyhow!("{} diagnostic error(s)", errors));
         }
     }
 
@@ -3224,8 +3338,31 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         _ => None,
     });
 
+    // Check before storage, providers or anything starts, with the skills from
+    // the usual configuration plus the `forge.project.toml` beside the file.
     let config =
         forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let scope = match load_program_scope(file, &config, true) {
+        Ok(scope) => scope,
+        Err(e) => report_skill_load_error("agent", e, &forge::cli_output::OutputMode::human()),
+    };
+    let diagnostics =
+        check_single_program(&program, &file.display().to_string(), &scope.signatures());
+    if error_count(&diagnostics) > 0 {
+        blocked_program(
+            "agent",
+            file,
+            &source,
+            &diagnostics,
+            serde_json::json!({"output": [], "result": serde_json::Value::Null}),
+            true,
+            &forge::cli_output::OutputMode::human(),
+        );
+    }
+    if !diagnostics.is_empty() {
+        forge::diagnostic::render_diagnostics(&source, &diagnostics);
+    }
+
     let inbox_capacity = config.inbox_capacity();
     let storage = if agent_decl.memory_persistent {
         Some(open_forge_storage(&config)?)
@@ -3235,11 +3372,13 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
+    let providers = Arc::new(registry);
+    let skill_exec = scope.into_executor(&providers, None, Some(&cost_tracker));
 
-    let agent = AgentProcess::new(
+    let mut agent = AgentProcess::new(
         agent_decl.clone(),
         states_decl.as_ref(),
-        Arc::new(registry),
+        providers,
         None,
         program,
         storage,
@@ -3248,6 +3387,9 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     )
     .with_inbox_capacity(inbox_capacity)
     .with_cost_tracker_opt(Some(cost_tracker));
+    if let Some(se) = skill_exec {
+        agent = agent.with_skill_executor(se);
+    }
 
     // Print banner
     let handler_names: Vec<&str> = agent_decl
@@ -3558,8 +3700,32 @@ async fn send_to_agent(
         _ => None,
     });
 
+    // Check before storage, providers or anything starts, with the skills from
+    // the usual configuration plus the `forge.project.toml` beside the file.
     let config =
         forge::config::ForgeConfig::try_load_or_default().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let scope = match load_program_scope(file, &config, true) {
+        Ok(scope) => scope,
+        Err(e) => report_skill_load_error("send", e, out),
+    };
+    let diagnostics =
+        check_single_program(&program, &file.display().to_string(), &scope.signatures());
+    if error_count(&diagnostics) > 0 {
+        blocked_program(
+            "send",
+            file,
+            &source,
+            &diagnostics,
+            serde_json::json!({"output": [], "result": serde_json::Value::Null}),
+            true,
+            out,
+        );
+    }
+    if !diagnostics.is_empty() && !out.json {
+        forge::diagnostic::render_diagnostics(&source, &diagnostics);
+    }
+    let warnings = warning_messages(&diagnostics);
+
     let inbox_capacity = config.inbox_capacity();
     // Always open storage in CLI mode — even non-persistent agents need
     // memory to survive across forge-send invocations
@@ -3567,16 +3733,18 @@ async fn send_to_agent(
     let cost_tracker = config.cost_tracker();
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {}", e))?;
+    let providers = Arc::new(registry);
+    let skill_exec = scope.into_executor(&providers, None, Some(&cost_tracker));
 
     // Create instance registry for find/spawn support
     let instance_registry: forge::runtime::instance_registry::SharedInstanceRegistry = Arc::new(
         tokio::sync::RwLock::new(forge::runtime::instance_registry::InstanceRegistry::new()),
     );
 
-    let agent = AgentProcess::new(
+    let mut agent = AgentProcess::new(
         agent_decl.clone(),
         states_decl.as_ref(),
-        Arc::new(registry),
+        providers,
         None,
         program,
         storage,
@@ -3588,6 +3756,9 @@ async fn send_to_agent(
     // go into the envelope's `data.output` instead (#475).
     .with_stdout_echo(!out.json)
     .with_cost_tracker_opt(Some(cost_tracker.clone()));
+    if let Some(se) = skill_exec {
+        agent = agent.with_skill_executor(se);
+    }
 
     // Build params from positional args matching handler param names
     let handler = agent_decl
@@ -3646,6 +3817,7 @@ async fn send_to_agent(
                 format!("dispatched {event} to {}", agent_decl.name.node),
             )
             .with_cost(cost_tracker.summary().total_cost_usd as f64);
+            let env = env.with_warnings(warnings.clone());
             forge::runtime::executor::stop_sessions_for_exit().await;
             out.done(&env);
         }
@@ -3672,7 +3844,8 @@ async fn send_to_agent(
             // A failed dispatch may still have spent LLM tokens before it
             // failed; the tracker holds whatever it spent.
             .with_cost(cost_tracker.summary().total_cost_usd as f64)
-            .with_next_steps(vec![format!("forge agent-inspect {}", file.display())]);
+            .with_next_steps(vec![format!("forge agent-inspect {}", file.display())])
+            .with_warnings(warnings);
             forge::runtime::executor::stop_sessions_for_exit().await;
             match exit_code {
                 Some(code) => out.done_with_code(&env, code),

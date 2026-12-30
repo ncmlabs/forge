@@ -509,6 +509,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge send` and `forge agent` now run the same single-file static check
+  as `forge run` before storage is opened, a provider is asked or anything
+  starts: errors print the usual diagnostics and end with exit code `1`
+  (`<command> blocked: N error(s); nothing was executed`; `--json` reports
+  the blocked-run envelope), while warnings are shown and do not block and
+  only warning diagnostics appear in a `send` envelope's `warnings`
+  (failed handlers and `proc.exit` envelopes included). The configuration
+  is found as before (`FORGE_CONFIG`, `./forge.config.toml` or
+  `~/.forge/config.toml`); a `forge.config.toml` beside the program is not
+  used. Skills come from that configuration plus the `forge.project.toml`
+  beside the program when present, loaded once for both the check and the
+  executor; the agent can call the skills the check accepts — before, a
+  skill call in `forge send`/`forge agent` failed at runtime with no skill
+  executor. A missing skill folder declared by that manifest is reported
+  in the `send` and `cost` JSON envelopes, with the previous `error:` text
+  and exit code `1` in human mode. `forge cost` now runs the same static
+  check and resolves skills from the configuration plus the
+  `forge.project.toml` beside the program: errors exit `1`, warnings keep
+  exit code `2`, and no provider is built. `forge run --dry-run` resolves
+  configuration skills like `forge run`, without the beside-file manifest.
+  Single-file execution and estimation commands share one check; `forge
+  check` keeps its own path (#815).
 - `proc.exit(code)` now ends `forge run`, a task, a spawned agent or a system
   agent with that code instead of an empty runtime error and exit code `1`
   (#747). It is uncatchable by `try ... or`, pool strategy/`fallback` and
