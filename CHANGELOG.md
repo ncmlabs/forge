@@ -14,9 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   elements, record constructors, `needs` parameters, calls with a declared
   `gives`, and names certain on every path. Unknown values (oracle,
   capability, session and `exec` results, fields of unknown records,
-  path-dependent bindings) give no diagnostic, and there is no run-time
-  check. Applies to `pure`, `task`, flow stages and endpoints through the
-  shared check path.
+  path-dependent bindings, loop bodies after an earlier round, `if fails`
+  names assigned in the body, flow stage outputs, and built-in type names
+  without a runtime value of their own) give no diagnostic, and there is no
+  run-time check. Applies to `pure`, `task`, flow stages and endpoints
+  through the shared check path.
 - Checker (`E168`): `forge check` now rejects a plain name read before any path
   can bind it, with the closest in-scope name or runtime namespace as a
   suggestion. Assignment reads its right side first (`x = x + 1`); handlers and

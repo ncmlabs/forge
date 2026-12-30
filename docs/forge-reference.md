@@ -402,7 +402,15 @@ The `give` statement:
   certain numbers, array literals of certain elements, record and event
   constructors, `needs` parameters, results of calls with a declared
   `gives`, and local names bound to the same certain type on every path.
-  Anything else (fields of unknown records, capabilities,
+  A loop body treats every name assigned anywhere in it as unknown on entry
+  unless its type is the same on the pre-loop binding and on every
+  end-of-body path; an `if fails` body keeps only names never assigned in
+  the main body; a flow stage treats names of stages it `needs` as unknown.
+  Built-in type names with no runtime value of their own (`Results`,
+  `Report`, `Intent`, `Classification`, `Summary`, `Failure`,
+  `Conversation`, `Profile`, `SearchResults`, `Request`, `Response`,
+  `Headers`) are unknown too: a declared `gives` naming one accepts any
+  value. Anything else (fields of unknown records, capabilities,
   `reason`/`classify`/`session`/`exec` results, names bound differently on
   different paths, loop variables of unknown arrays) is unknown and gives no
   diagnostic: a false error is worse than a missed one. There is no
@@ -3239,7 +3247,7 @@ is not checked, and agent handlers have no declared result type.
 
 | Code | Rule |
 |------|------|
-| `E171` | A `give` (or an `is`-bodied task's expression, or an `if_fails` `give`) whose type is certain and cannot be the declared `gives` type. Certain: number, boolean and string literals, templates (`Text`), comparisons and boolean operators (`Bool`), arithmetic on certain numbers, array literals of certain elements, record and event constructors of declared types, constructor values of a declared `A or B` result, `needs` parameters, results of calls to a `pure`/`task`/`flow` with a declared `gives`, and local names certain on every path. Array sizes are ignored — the runtime never enforces one — and `Text` is accepted for the oracle-text types `Intent`, `Classification` and `Summary`, whose producers return `Text`. A no-argument uppercase call (`Player()`) is a string tag (`Text`), not a record. Unknown values give no diagnostic |
+| `E171` | A `give` (or an `is`-bodied task's expression, or an `if_fails` `give`) whose type is certain and cannot be the declared `gives` type. Certain: number, boolean and string literals, templates (`Text`), comparisons and boolean operators (`Bool`), arithmetic on certain numbers, array literals of certain elements, record and event constructors of declared types, constructor values of a declared `A or B` result, `needs` parameters, results of calls to a `pure`/`task`/`flow` with a declared `gives`, and local names certain on every path. Array sizes are ignored — the runtime never enforces one. Built-in type names without a runtime value of their own — `Results`, `Report`, `Intent`, `Classification`, `Summary`, `Failure`, `Conversation`, `Profile`, `SearchResults`, `Request`, `Response` and `Headers` — are unknown: a declared `gives` naming one accepts any value, and parameters or results of that type are unknown. Only `Text`, `Number`, `Bool` and `AgentResult` have their own runtime values. A loop body treats every name assigned anywhere in it as unknown on entry unless its type is the same on the pre-loop binding and on every end-of-body path; an `if fails` body keeps only names never assigned in the main body; a flow stage treats names of stages it `needs` as unknown. A no-argument uppercase call (`Player()`) is a string tag (`Text`), not a record. Unknown values give no diagnostic |
 
 ```forge
 pure f
