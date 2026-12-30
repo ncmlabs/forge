@@ -75,7 +75,8 @@ fn run_ok(dir: &Path, name: &str, source: &str) -> Vec<String> {
     assert_eq!(
         output.status.code(),
         Some(0),
-        "forge run failed: stderr={}",
+        "forge run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let doc = parse_json(&output);
@@ -479,6 +480,271 @@ fn runtime_reports_dynamic_knowledge_query_argument_errors_naming_the_argument()
         assert!(
             message.contains(needle),
             "{name}: runtime error must name `{needle}`: {message}"
+        );
+    }
+}
+
+// ── knowledge.list and knowledge.open (#604) ───────────────────────────────
+
+#[test]
+fn knowledge_list_and_open_work_in_a_loop_with_try_or_and_uncertainty() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    seed_store(Path::new(&store), None, &["alpha beta", "alpha gamma"]);
+
+    let handler = r#"    found = knowledge.list(query: "alpha", limit: 5)
+    say "COUNT:{found.length}"
+    for ref in found
+      say "REF:{ref.source}"
+      entry = knowledge.open(id: ref.id, max_tokens: 100)
+      when entry.sure -> say "OPEN:{entry}"
+      else -> say "LOW:{entry}"
+      small = try knowledge.open(id: ref.id, max_tokens: 1) or "TOO_SMALL"
+      say "SMALL:{small}"
+    missing = try knowledge.open(id: "no-such-id", max_tokens: 100) or "UNKNOWN"
+    say "MISSING:{missing}"
+    empty = knowledge.list(query: "alpha", limit: 0)
+    say "ZERO:{empty.length}:{empty}"
+"#;
+    let output = run_program(
+        dir.path(),
+        "list-open.forge",
+        &agent_source(&store, None, handler),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "forge run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = parse_json(&output);
+    assert_eq!(doc["status"], "success", "unexpected envelope: {doc}");
+    let lines = say_lines(&doc);
+    assert_eq!(
+        lines,
+        vec![
+            "COUNT:2",
+            "REF:direct",
+            "OPEN:alpha beta",
+            "SMALL:TOO_SMALL",
+            "REF:direct",
+            "OPEN:alpha gamma",
+            "SMALL:TOO_SMALL",
+            "MISSING:UNKNOWN",
+            "ZERO:0:[]",
+        ]
+    );
+    let summary = &doc["data"]["summary"];
+    assert_eq!(summary["cost_usd"], 0.0);
+    assert_eq!(summary["llm_calls"], 0);
+    assert_eq!(summary["tokens_in"], 0);
+    assert_eq!(summary["tokens_out"], 0);
+}
+
+#[test]
+fn runtime_reports_dynamic_knowledge_list_and_open_argument_errors() {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "list non-Text query",
+            "fn main\n  q = 1\n  r = knowledge.list(query: q, limit: 5)\n  say r\n",
+            "query",
+        ),
+        (
+            "list negative limit",
+            "fn main\n  n = -1\n  r = knowledge.list(query: \"q\", limit: n)\n  say r\n",
+            "limit",
+        ),
+        (
+            "list fractional limit",
+            "fn main\n  n = 1.5\n  r = knowledge.list(query: \"q\", limit: n)\n  say r\n",
+            "limit",
+        ),
+        (
+            "list non-number limit",
+            "fn main\n  n = \"ten\"\n  r = knowledge.list(query: \"q\", limit: n)\n  say r\n",
+            "limit",
+        ),
+        (
+            "open non-Text id",
+            "fn main\n  i = 42\n  r = knowledge.open(id: i, max_tokens: 10)\n  say r\n",
+            "id",
+        ),
+        (
+            "open negative max_tokens",
+            "fn main\n  n = -1\n  r = knowledge.open(id: \"x\", max_tokens: n)\n  say r\n",
+            "max_tokens",
+        ),
+        (
+            "open fractional max_tokens",
+            "fn main\n  n = 1.5\n  r = knowledge.open(id: \"x\", max_tokens: n)\n  say r\n",
+            "max_tokens",
+        ),
+        (
+            "open non-number max_tokens",
+            "fn main\n  n = \"ten\"\n  r = knowledge.open(id: \"x\", max_tokens: n)\n  say r\n",
+            "max_tokens",
+        ),
+    ];
+
+    for (name, source, needle) in cases {
+        let output = run_program(
+            dir.path(),
+            &format!("runtime-{}.forge", name.replace(' ', "-")),
+            source,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: expected runtime failure; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc = parse_json(&output);
+        assert_eq!(doc["status"], "error", "{name}: {doc}");
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(needle),
+            "{name}: runtime error must name `{needle}`: {message}"
+        );
+    }
+}
+
+#[test]
+fn check_reports_knowledge_list_and_open_argument_errors_naming_the_argument() {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "list missing limit",
+            "fn main\n  r = knowledge.list(query: \"q\")\n  give r\n",
+            "limit",
+        ),
+        (
+            "list missing query",
+            "fn main\n  r = knowledge.list(limit: 5)\n  give r\n",
+            "query",
+        ),
+        (
+            "list unknown argument",
+            "fn main\n  r = knowledge.list(query: \"q\", limit: 5, foo: 1)\n  give r\n",
+            "foo",
+        ),
+        (
+            "list duplicate argument",
+            "fn main\n  r = knowledge.list(query: \"q\", query: \"p\", limit: 5)\n  give r\n",
+            "duplicate",
+        ),
+        (
+            "list non-Text query",
+            "fn main\n  r = knowledge.list(query: 1, limit: 5)\n  give r\n",
+            "query",
+        ),
+        (
+            "list negative limit",
+            "fn main\n  r = knowledge.list(query: \"q\", limit: -1)\n  give r\n",
+            "limit",
+        ),
+        (
+            "list fractional limit",
+            "fn main\n  r = knowledge.list(query: \"q\", limit: 1.5)\n  give r\n",
+            "limit",
+        ),
+        (
+            "list non-number limit",
+            "fn main\n  r = knowledge.list(query: \"q\", limit: \"5\")\n  give r\n",
+            "limit",
+        ),
+        (
+            "list infinite limit",
+            "fn main\n  r = knowledge.list(query: \"q\", limit: 1 / 0)\n  give r\n",
+            "limit",
+        ),
+        (
+            "list NaN limit",
+            "fn main\n  r = knowledge.list(query: \"q\", limit: 0 / 0)\n  give r\n",
+            "limit",
+        ),
+        (
+            "open missing max_tokens",
+            "fn main\n  r = knowledge.open(id: \"x\")\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "open missing id",
+            "fn main\n  r = knowledge.open(max_tokens: 10)\n  give r\n",
+            "id",
+        ),
+        (
+            "open unknown argument",
+            "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 10, foo: 1)\n  give r\n",
+            "foo",
+        ),
+        (
+            "open duplicate argument",
+            "fn main\n  r = knowledge.open(id: \"x\", id: \"y\", max_tokens: 10)\n  give r\n",
+            "duplicate",
+        ),
+        (
+            "open non-Text id",
+            "fn main\n  r = knowledge.open(id: 1, max_tokens: 10)\n  give r\n",
+            "id",
+        ),
+        (
+            "open negative max_tokens",
+            "fn main\n  r = knowledge.open(id: \"x\", max_tokens: -1)\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "open fractional max_tokens",
+            "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 1.5)\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "open non-number max_tokens",
+            "fn main\n  r = knowledge.open(id: \"x\", max_tokens: \"10\")\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "open infinite max_tokens",
+            "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 1 / 0)\n  give r\n",
+            "max_tokens",
+        ),
+        (
+            "open NaN max_tokens",
+            "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 0 / 0)\n  give r\n",
+            "max_tokens",
+        ),
+    ];
+
+    for (name, source, needle) in cases {
+        let output = check_program(
+            dir.path(),
+            &format!("check-{}.forge", name.replace(' ', "-")),
+            source,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: expected forge check failure; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc = parse_json(&output);
+        assert_eq!(doc["status"], "error", "{name}: {doc}");
+        let diags = doc["data"]["diagnostics"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: no diagnostics: {doc}"));
+        let messages = diags
+            .iter()
+            .filter_map(|d| d["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            messages.contains(needle),
+            "{name}: diagnostics must name `{needle}`: {messages}"
+        );
+        assert!(
+            diags.iter().any(|d| d["code"] == "E014"),
+            "{name}: expected E014: {diags:?}"
         );
     }
 }
