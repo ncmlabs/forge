@@ -1559,9 +1559,12 @@ declaration that is already live.
 
 ##### Dry run: `forge run --dry-run <file>`
 
-`--dry-run` parses the program, runs the same static checks as `forge check`,
-prints the execution plan, and stops. Nothing is executed: no provider is built
-or called, no process is spawned, and no agent starts.
+`--dry-run` parses the program, runs the same single-file static checks as
+`forge run` (resolver, every checker and the boundary check), prints the
+execution plan, and stops. Skills resolve from the configuration found as
+usual, but not from a `forge.project.toml` beside the file, because `forge run`
+itself does not use that manifest. Nothing is executed: no provider is built or
+called, no process is spawned, and no agent starts.
 
 ```bash
 forge run --dry-run program.forge
@@ -1580,23 +1583,28 @@ blocked it (the diagnostics are printed, and `--json` reports the `check` error
 envelope), `2` for warnings only. `--dry-run` conflicts with `--record`
 (recording needs a provider), and `--manifest` is refused for now — a dry run
 plans one `.forge` file. `forge cost <file>` reports the same estimate — the
-same LLM operations and totals — and runs the same checks: errors are reported
-and exit `1`, warnings do not block. It builds no provider and does not need
-skills to resolve, exactly like the dry run; only its JSON `data` carries
-`effects`.
+same LLM operations and totals — and runs the same static check: skills resolve
+from the configuration found as usual plus the `forge.project.toml` beside the
+program when present; errors are reported and exit `1`, warnings keep exit code
+`2` without blocking. It builds no provider, exactly like the dry run; only its
+JSON `data` carries `effects`.
 
 #### `forge send` and `forge agent`
 
 `forge send <file> <event> [args...]` dispatches one event to an agent and
 exits; `forge agent <file>` opens a REPL for the same dispatch. Both run the
-same static checks as `forge run` before storage is opened, a provider is
-asked or anything starts: errors print the diagnostics and end with
+same single-file static check as `forge run` before storage is opened, a
+provider is asked or anything starts: errors print the diagnostics and end with
 `<command> blocked: N error(s); nothing was executed` and exit code `1`
 (`--json` for `send` reports the blocked-run envelope with `data.blocked` and
 the diagnostics); warnings are shown and do not block, listed in the `send`
-envelope's `warnings`. The check knows the skills declared in the
-`forge.project.toml` or `forge.config.toml` beside the file, and the agent
-can call the skills the check accepts.
+envelope's `warnings`. Skills resolve from the configuration found as usual
+(`FORGE_CONFIG`, `./forge.config.toml` or `~/.forge/config.toml`) plus the
+`forge.project.toml` beside the program when present; a `forge.config.toml`
+beside the program is not used to select the configuration. The agent can call
+the skills the check accepts. A skill-loading error from that manifest (a
+declared skill folder missing) is reported in the `send` and `cost` JSON
+envelopes as an error, and in human mode as `error: ...` with exit code `1`.
 
 #### `forge trace <file>`
 Execute a FORGE program and emit a detailed JSON trace to stderr for debugging.
@@ -3973,7 +3981,7 @@ including `2` or `3`.
 |------|------|---------|
 | `0` | success | command completed |
 | `1` | error | command failed, a run was blocked by errors, or the command line was invalid |
-| `2` | warning | `check` or `run --dry-run` found warnings but no errors |
+| `2` | warning | `check`, `cost` or `run --dry-run` found warnings but no errors |
 | `3` | partial | reserved for partially completed work |
 | `10` | needs input | reserved for approval / needs-input paths |
 | `11` | async pending | reserved for async work that is still running |
@@ -4012,13 +4020,13 @@ A command line clap cannot parse exits `1` in both modes — never clap's defaul
 | `check` | `{files, diagnostics:[{code, severity, file, line, col, end_line, end_col, message, label, help}]}` — `line`/`col` are `null` when the diagnostic names a file that was not parsed (no span to translate), never a fake `1:1` |
 | `explain` | `{code, title, explain}` or `{codes:[{code, title}]}` with `--list` |
 | `run`, `trace`, `test` | `{file, output:[say lines], result, summary}` — `say` never writes to stdout in JSON mode, wherever it runs: `fn main`, a spawned agent, a pool worker, or a `system`'s agents (their lines join the same `output`). `cost` covers the whole run, spawned children, pool workers and system agents included. `summary` is the end-of-run summary below. `test` replays recorded fixtures (#478) and adds `{fixtures, expect, matched}` with `--expect` |
-| `cost` | `{file, operations:[{kind, location, estimated_tokens_in, estimated_tokens_out, estimated_cost_usd}], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — the same estimate as `run --dry-run` (#477), but `cost` runs no checker and never blocks, so there is no `blocked`/`diagnostics`/`warnings` case; its human output stays the cost table. The envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd` |
-| `run --dry-run` | `{dry_run: true, file, operations:[…], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — nothing is executed, so there is no `output`/`result`; the envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd` |
+| `cost` | `{file, operations:[{kind, location, estimated_tokens_in, estimated_tokens_out, estimated_cost_usd}], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — the same estimate and static check as `run --dry-run` (#477); warnings keep exit code `2` without blocking. When static checks fail the payload is `{file, blocked: true, diagnostics:[…]}` (`error.type` `check`, exit `1`). Its human output stays the cost table. The envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd` |
+| `run --dry-run` | `{dry_run: true, file, operations:[…], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — nothing is executed, so there is no `output`/`result`; the envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd`. A blocked plan is `{dry_run: true, file, blocked: true, diagnostics:[…]}` |
 | `build` | `{path, output_name, binary_path, program_kind, release, dry_run, built}` |
 | `export` | `{agent, layers, output, entries}` |
 | `import` | `{package, into, imported, confidence_cap, project_id}` (`project_id` is `null` when `--project-id` is absent) |
 | `inspect` | `{package, inspection}` |
-| `send` | `{file, agent, event, result, output}` — the handler's `say` lines are in `output`, never on stdout, and `cost` is the dispatch's measured LLM spend (`0.0` when the handler made no LLM call) |
+| `send` | `{file, agent, event, result, output}` — the handler's `say` lines are in `output`, never on stdout, and `cost` is the dispatch's measured LLM spend (`0.0` when the handler made no LLM call). A blocked program is `{file, blocked: true, output: [], result: null, diagnostics:[…]}` |
 | `wake` | `{action, ...}` per subcommand (`rotate` includes the one-time `secret`) |
 | `store recover` | `{action, root, dry_run, healthy, broken, stores:[...]}` |
 | `init` | `{dir, template, dry_run, files}` |
