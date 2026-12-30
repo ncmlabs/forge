@@ -6,6 +6,7 @@
 // E163: `{!expr}` raw interpolation, removed in v0.3 (#485).
 // E164: the `Html` type, removed in v0.3 (#485).
 // E168: a plain name that is read before any path can bind it.
+// E171: a `give` whose type is certain and cannot be the declared `gives`.
 //
 // Scrutinees with unknown value sets are never flagged: the checker only
 // reasons about values it can prove statically (classify labels, all-literal
@@ -17,6 +18,7 @@ use std::sync::OnceLock;
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
 use crate::resolver::CapabilityRegistry;
+use crate::types::{agent_result_fields, from_type_name, ForgeType};
 
 /// Bare `Call` targets the runtime dispatches itself — see `Expr::Call` in
 /// `src/runtime/executor.rs`.
@@ -81,6 +83,8 @@ struct Index {
     callable: HashSet<String>,
     /// Declared `type` names plus [`BUILTIN_TYPES`].
     types: HashSet<String>,
+    /// Declared `gives` (or endpoint return type) by task/pure/flow name.
+    gives: HashMap<String, Vec<ForgeType>>,
     /// Pure/task names whose every `give` is a Text literal → those literals.
     literal_gives: HashMap<String, Vec<String>>,
     /// The file is one source of a multi-file project (it imports a package or
@@ -112,6 +116,7 @@ impl Index {
         let mut index = Self {
             callable: HashSet::new(),
             types: BUILTIN_TYPES.iter().map(|s| s.to_string()).collect(),
+            gives: HashMap::new(),
             literal_gives: HashMap::new(),
             composed: program.boundary.is_some()
                 || program
@@ -126,18 +131,27 @@ impl Index {
             match &item.node {
                 TopLevel::Task(d) => {
                     index.callable.insert(d.name.node.clone());
+                    if let Some(types) = declared_types(&d.gives) {
+                        index.gives.insert(d.name.node.clone(), types);
+                    }
                     if let Some(vals) = task_literal_gives(d) {
                         index.literal_gives.insert(d.name.node.clone(), vals);
                     }
                 }
                 TopLevel::Pure(d) => {
                     index.callable.insert(d.name.node.clone());
+                    if let Some(types) = declared_types(&d.gives) {
+                        index.gives.insert(d.name.node.clone(), types);
+                    }
                     if let Some(vals) = literal_gives_in(&d.body) {
                         index.literal_gives.insert(d.name.node.clone(), vals);
                     }
                 }
                 TopLevel::Flow(d) => {
                     index.callable.insert(d.name.node.clone());
+                    if let Some(types) = declared_types(&d.gives) {
+                        index.gives.insert(d.name.node.clone(), types);
+                    }
                 }
                 TopLevel::Pool(d) => {
                     index.callable.insert(d.name.node.clone());
@@ -215,6 +229,11 @@ impl Index {
 /// the current point, the diagnostics sink, and whether E168 applies.
 struct Ctx<'a> {
     bindings: HashMap<String, Values>,
+    /// Certain type of each visible name, on every path to this point. A name
+    /// whose binding differs on some path is absent: unknown, never flagged.
+    types: HashMap<String, ForgeType>,
+    /// The enclosing declaration's declared `gives`, when it has one.
+    expected: Option<Vec<ForgeType>>,
     names: HashSet<String>,
     reported: HashSet<String>,
     check_names: bool,
@@ -235,6 +254,8 @@ impl<'a> Ctx<'a> {
     ) -> Self {
         Ctx {
             bindings: HashMap::new(),
+            types: HashMap::new(),
+            expected: None,
             names,
             reported: HashSet::new(),
             check_names,
@@ -251,6 +272,8 @@ impl<'a> Ctx<'a> {
     fn fork(&mut self) -> Ctx<'_> {
         Ctx {
             bindings: self.bindings.clone(),
+            types: self.types.clone(),
+            expected: self.expected.clone(),
             names: self.names.clone(),
             reported: self.reported.clone(),
             check_names: self.check_names,
@@ -275,6 +298,23 @@ impl<'a> Ctx<'a> {
         self.reported.extend(reported);
         names
     }
+
+    /// Run a branch in a forked context, merging its reported names back and
+    /// returning the branch's end-of-branch names and certain types. The
+    /// caller intersects the type maps of every path, so a name keeps a type
+    /// only when it is bound to that type on every path.
+    fn branch(&mut self, run: impl FnOnce(&mut Ctx<'_>)) -> (HashSet<String>, HashMap<String, ForgeType>) {
+        let mut child = self.fork();
+        run(&mut child);
+        let Ctx {
+            names,
+            types,
+            reported,
+            ..
+        } = child;
+        self.reported.extend(reported);
+        (names, types)
+    }
 }
 
 /// Run the resolution checker over every statement body in `program`.
@@ -285,32 +325,74 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         match &item.node {
             TopLevel::Task(d) => {
                 let initial = param_names(&d.needs);
+                let initial_types = param_types(&d.needs);
+                let expected = index.gives.get(&d.name.node).cloned();
                 let mut body_names = initial.clone();
+                let mut body_types = initial_types.clone();
                 match &d.body.node {
                     TaskBody::Do(stmts) => {
-                        body_names = index.run_body(stmts, initial, true, file, &mut diagnostics);
+                        let (names, types) = index.run_body(
+                            stmts,
+                            initial,
+                            initial_types.clone(),
+                            expected.clone(),
+                            true,
+                            file,
+                            &mut diagnostics,
+                        );
+                        body_names = names;
+                        body_types = types;
                     }
                     TaskBody::Is(expr) => {
                         let mut ctx = Ctx::new(initial, true, false, false, file, &mut diagnostics);
+                        ctx.types = initial_types.clone();
+                        ctx.expected = expected.clone();
                         index.expr_with(expr, &mut ctx);
+                        index.check_return(expr, &mut ctx);
                     }
                 }
                 if let Some(if_fails) = &d.if_fails {
-                    index.run_body(if_fails, body_names, true, file, &mut diagnostics);
+                    index.run_body(
+                        if_fails,
+                        body_names,
+                        body_types,
+                        expected,
+                        true,
+                        file,
+                        &mut diagnostics,
+                    );
                 }
             }
             TopLevel::Pure(d) => {
                 let initial = param_names(&d.needs);
-                index.run_body(&d.body, initial, true, file, &mut diagnostics);
+                index.run_body(
+                    &d.body,
+                    initial,
+                    param_types(&d.needs),
+                    index.gives.get(&d.name.node).cloned(),
+                    true,
+                    file,
+                    &mut diagnostics,
+                );
             }
             TopLevel::Flow(d) => {
                 let flow_params = param_names(&d.needs);
+                let flow_types = param_types(&d.needs);
+                let expected = index.gives.get(&d.name.node).cloned();
                 for stage in &d.stages {
                     let mut initial = flow_params.clone();
                     for needs in &stage.node.needs {
                         initial.insert(needs.node.stage.clone());
                     }
-                    index.run_body(&stage.node.body, initial, true, file, &mut diagnostics);
+                    index.run_body(
+                        &stage.node.body,
+                        initial,
+                        flow_types.clone(),
+                        expected.clone(),
+                        true,
+                        file,
+                        &mut diagnostics,
+                    );
                 }
             }
             TopLevel::Agent(d) => {
@@ -384,10 +466,26 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
             TopLevel::Endpoint(d) => {
                 let mut initial = param_names(&d.params);
                 initial.insert("request".to_string());
-                index.run_body(&d.body, initial, true, file, &mut diagnostics);
+                index.run_body(
+                    &d.body,
+                    initial,
+                    param_types(&d.params),
+                    declared_types(&d.return_type),
+                    true,
+                    file,
+                    &mut diagnostics,
+                );
             }
             TopLevel::FnMain(d) => {
-                index.run_body(&d.body, HashSet::new(), true, file, &mut diagnostics);
+                index.run_body(
+                    &d.body,
+                    HashSet::new(),
+                    HashMap::new(),
+                    None,
+                    true,
+                    file,
+                    &mut diagnostics,
+                );
             }
             TopLevel::Import(d) => {
                 index.run_expr_no_names(&d.source, file, &mut diagnostics);
@@ -482,13 +580,17 @@ impl Index {
         &self,
         stmts: &[Spanned<Stmt>],
         names: HashSet<String>,
+        initial_types: HashMap<String, ForgeType>,
+        expected: Option<Vec<ForgeType>>,
         check_names: bool,
         file: &str,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> HashSet<String> {
+    ) -> (HashSet<String>, HashMap<String, ForgeType>) {
         let mut ctx = Ctx::new(names, check_names, false, false, file, diagnostics);
+        ctx.types = initial_types;
+        ctx.expected = expected;
         self.stmts_with(stmts, &mut ctx);
-        ctx.names
+        (ctx.names, ctx.types)
     }
 
     fn run_expr_no_names(
@@ -499,6 +601,38 @@ impl Index {
     ) {
         let mut ctx = Ctx::new(HashSet::new(), false, false, false, file, diagnostics);
         self.expr_with(expr, &mut ctx);
+    }
+
+    /// E171 — a return value whose type is certain and cannot be the
+    /// declaration's `gives`. Unknown types never flag: a false error is
+    /// worse than a missed one.
+    fn check_return(&self, expr: &Spanned<Expr>, ctx: &mut Ctx) {
+        let Some(expected) = &ctx.expected else {
+            return;
+        };
+        let Some(actual) = infer_type(expr, ctx, self) else {
+            return;
+        };
+        if expected.iter().any(|declared| type_accepted(&actual, declared)) {
+            return;
+        }
+        let declared = expected
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        ctx.diagnostics.push(
+            Diagnostic::error(
+                "E171",
+                ctx.file,
+                format!("`give` value of type `{actual}` does not match declared `gives {declared}`"),
+                expr.span.start..expr.span.end,
+                "value given does not match `gives`",
+            )
+            .with_help(format!(
+                "change the `give` value to a `{declared}` or change the declared `gives` type"
+            )),
+        );
     }
 
     fn stmts_with(&self, stmts: &[Spanned<Stmt>], ctx: &mut Ctx) {
@@ -519,10 +653,19 @@ impl Index {
                     Some(values) => ctx.bindings.insert(name.node.clone(), values),
                     None => ctx.bindings.remove(&name.node),
                 };
+                match infer_type(expr, ctx, self) {
+                    Some(ty) => {
+                        ctx.types.insert(name.node.clone(), ty);
+                    }
+                    None => {
+                        ctx.types.remove(&name.node);
+                    }
+                }
                 ctx.names.insert(name.node.clone());
             }
             Stmt::Give(e, metas) => {
                 self.expr_with(e, ctx);
+                self.check_return(e, ctx);
                 // `give x with key: value` — metadata values are ordinary
                 // expressions, so `{!y}` there must be rejected as well.
                 for meta in metas {
@@ -561,37 +704,72 @@ impl Index {
             Stmt::Match(m) => {
                 self.expr_with(&m.subject, ctx);
                 let values = scrutinee_values(&m.subject, &ctx.bindings);
+                let subject_type = infer_type(&m.subject, ctx, self);
+                let exhaustive = m.arms.iter().any(|arm| {
+                    matches!(
+                        &arm.node.pattern.node,
+                        Pattern::Wildcard | Pattern::Binding(_)
+                    )
+                });
                 let mut after = ctx.names.clone();
+                let mut maps = Vec::new();
                 for arm in &m.arms {
                     self.pattern(&arm.node.pattern, values.as_ref(), &m.subject, ctx);
-                    let names = ctx.scoped(|inner| {
+                    let (names, types) = ctx.branch(|inner| {
                         collect_pattern_bindings(&arm.node.pattern, &mut inner.names);
+                        // A bare binding arm binds the subject itself.
+                        if let Pattern::Binding(name) = &arm.node.pattern.node {
+                            if let Some(ty) = &subject_type {
+                                inner.types.insert(name.clone(), ty.clone());
+                            }
+                        }
                         self.stmt(&arm.node.body, inner);
                     });
                     after.extend(names);
+                    maps.push(types);
+                }
+                if !exhaustive {
+                    // A no-match path keeps the pre-match state.
+                    maps.push(ctx.types.clone());
                 }
                 ctx.names = after;
+                ctx.types = intersect_types(maps);
             }
             Stmt::IfElse(ie) => {
                 self.expr_with(&ie.condition, ctx);
                 let mut after = ctx.names.clone();
-                let names = ctx.scoped(|branch| self.stmts_with(&ie.then_body, branch));
+                let mut maps = Vec::new();
+                let (names, types) = ctx.branch(|branch| self.stmts_with(&ie.then_body, branch));
                 after.extend(names);
+                maps.push(types);
                 for (cond, body) in &ie.else_ifs {
                     self.expr_with(cond, ctx);
-                    let names = ctx.scoped(|branch| self.stmts_with(body, branch));
+                    let (names, types) = ctx.branch(|branch| self.stmts_with(body, branch));
                     after.extend(names);
+                    maps.push(types);
                 }
                 if let Some(body) = &ie.else_body {
-                    let names = ctx.scoped(|branch| self.stmts_with(body, branch));
+                    let (names, types) = ctx.branch(|branch| self.stmts_with(body, branch));
                     after.extend(names);
+                    maps.push(types);
+                } else {
+                    maps.push(ctx.types.clone());
                 }
                 ctx.names = after;
+                ctx.types = intersect_types(maps);
             }
             Stmt::For(f) => {
                 self.expr_with(&f.iterable, ctx);
-                let names = ctx.scoped(|body| {
+                let elem_type = match infer_type(&f.iterable, ctx, self) {
+                    Some(ForgeType::Array(inner, _)) => Some(*inner),
+                    _ => None,
+                };
+                let (names, types) = ctx.branch(|body| {
                     body.bindings.remove(&f.binding.node);
+                    body.types.remove(&f.binding.node);
+                    if let Some(ty) = &elem_type {
+                        body.types.insert(f.binding.node.clone(), ty.clone());
+                    }
                     body.names.insert(f.binding.node.clone());
                     // The body runs for each item; a binding anywhere in the body
                     // can be present from an earlier iteration.
@@ -599,20 +777,29 @@ impl Index {
                     self.stmts_with(&f.body, body);
                 });
                 ctx.names.extend(names);
+                // The loop may run zero times, so only types certain both
+                // before the loop and after the body survive.
+                ctx.types = intersect_types(vec![types, ctx.types.clone()]);
             }
             Stmt::When(w) => {
                 let mut after = ctx.names.clone();
+                let mut maps = Vec::new();
                 for clause in &w.clauses {
                     let subject = &clause.node.predicate.node.subject;
                     self.check_name_read(&subject.node, subject.span, ctx);
-                    let names = ctx.scoped(|body| self.stmt(&clause.node.body, body));
+                    let (names, types) = ctx.branch(|body| self.stmt(&clause.node.body, body));
                     after.extend(names);
+                    maps.push(types);
                 }
                 if let Some(else_clause) = &w.else_body {
-                    let names = ctx.scoped(|body| self.stmt(&else_clause.node.body, body));
+                    let (names, types) = ctx.branch(|body| self.stmt(&else_clause.node.body, body));
                     after.extend(names);
+                    maps.push(types);
+                } else {
+                    maps.push(ctx.types.clone());
                 }
                 ctx.names = after;
+                ctx.types = intersect_types(maps);
             }
             Stmt::StartTimer { context, .. } | Stmt::CancelTimer { context, .. } => {
                 if let Some(c) = context {
@@ -638,6 +825,7 @@ impl Index {
                 }
                 if let Some(binding) = &s.binding {
                     ctx.bindings.remove(&binding.node);
+                    ctx.types.remove(&binding.node);
                     ctx.names.insert(binding.node.clone());
                 }
             }
@@ -1071,6 +1259,230 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
                 _ => None,
             }
         }
+        _ => None,
+    }
+}
+
+/// The declared type of a `gives` or endpoint return slot, or `None` when
+/// the declaration has none. `Boolean` is the reference's spelling of the
+/// `Bool` value (the parser keeps it a custom name), so it is normalised
+/// here and in [`param_types`].
+fn declared_types(ot: &Option<Spanned<OutputType>>) -> Option<Vec<ForgeType>> {
+    let ot = ot.as_ref()?;
+    // A removed type (`Html`, E164) already rejects the declaration; do not
+    // pile a `gives` mismatch on top of it.
+    if ot.node
+        .types
+        .iter()
+        .any(|t| contains_removed_type(&t.node))
+    {
+        return None;
+    }
+    Some(ot.node.types.iter().map(|t| forge_type_of(&t.node)).collect())
+}
+
+fn contains_removed_type(ty: &TypeName) -> bool {
+    match ty {
+        TypeName::Custom(name) => REMOVED_TYPES.iter().any(|(removed, _)| *removed == name),
+        TypeName::Array(inner, _) => contains_removed_type(inner),
+        _ => false,
+    }
+}
+
+fn forge_type_of(ty: &TypeName) -> ForgeType {
+    match from_type_name(ty) {
+        ForgeType::Named(name) if name == "Boolean" => ForgeType::Bool,
+        other => other,
+    }
+}
+
+fn param_types(params: &[Spanned<Param>]) -> HashMap<String, ForgeType> {
+    params
+        .iter()
+        .filter(|param| !contains_removed_type(&param.node.type_name.node))
+        .map(|param| {
+            (
+                param.node.name.clone(),
+                forge_type_of(&param.node.type_name.node),
+            )
+        })
+        .collect()
+}
+
+/// Type equality ignoring array sizes: the runtime never enforces a declared
+/// size on a value (`winning_lines` reads any array, `memory` defaults
+/// aside), so `Text[9]` and `Text[]` are the same certain type here.
+fn same_ignoring_size(a: &ForgeType, b: &ForgeType) -> bool {
+    match (a, b) {
+        (ForgeType::Array(inner_a, _), ForgeType::Array(inner_b, _)) => {
+            same_ignoring_size(inner_a, inner_b)
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether a certain value type can be handed over for a declared type.
+/// Only the distinctions the runtime actually carries are enforced: `Text`,
+/// `Number` and `Bool` are distinct `Value` variants, arrays match on
+/// element type, and a record matches its own name. `Text` is accepted for
+/// the oracle-text types `Intent`, `Classification` and `Summary`, whose
+/// producers (`reason`, `classify`) return `Value::Text` and whose corpus
+/// examples give string literals. Everything else is same-type only.
+fn type_accepted(actual: &ForgeType, declared: &ForgeType) -> bool {
+    if same_ignoring_size(actual, declared) {
+        return true;
+    }
+    if let (ForgeType::Array(inner_a, _), ForgeType::Array(inner_b, _)) = (actual, declared) {
+        return type_accepted(inner_a, inner_b);
+    }
+    matches!(
+        (actual, declared),
+        (ForgeType::Text, ForgeType::Intent | ForgeType::Classification | ForgeType::Summary)
+    )
+}
+
+/// The types of the end-of-branch maps that hold on every path: a name
+/// keeps its type only when every path binds it to that same type.
+fn intersect_types(maps: Vec<HashMap<String, ForgeType>>) -> HashMap<String, ForgeType> {
+    let mut iter = maps.into_iter();
+    let Some(mut acc) = iter.next() else {
+        return HashMap::new();
+    };
+    for map in iter {
+        acc.retain(|name, ty| map.get(name) == Some(ty));
+    }
+    acc
+}
+
+/// The certain type of an expression, if the runtime can only hand over one.
+/// Mirrors [`static_type`]'s operator rules but yields full `ForgeType`s and
+/// follows bindings, parameters and calls with a declared `gives`. Anything
+/// whose value depends on an oracle, a capability, a field of an unknown
+/// record or a path-dependent binding is unknown (`None`).
+fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeType> {
+    match &expr.node {
+        Expr::Paren(inner) => infer_type(inner, ctx, index),
+        Expr::NumberLit(_) => Some(ForgeType::Number),
+        Expr::BoolLit(_) => Some(ForgeType::Bool),
+        Expr::Template(_) => Some(ForgeType::Text),
+        // An unbound uppercase name is a variant tag: the runtime hands over
+        // `Value::Text(name)`.
+        Expr::Ident(name) => ctx
+            .types
+            .get(name)
+            .cloned()
+            .or_else(|| name.starts_with(|c: char| c.is_uppercase()).then_some(ForgeType::Text)),
+        Expr::ArrayLit(elems) => {
+            let mut iter = elems.iter();
+            let first = infer_type(iter.next()?, ctx, index)?;
+            if iter.all(|elem| {
+                infer_type(elem, ctx, index).is_some_and(|ty| same_ignoring_size(&ty, &first))
+            }) {
+                Some(ForgeType::Array(Box::new(first), None))
+            } else {
+                None
+            }
+        }
+        Expr::UnaryOp(op, inner) => match op.node {
+            // `not` falls back to truthiness at runtime, so it is always Bool.
+            UnaryOp::Not => Some(ForgeType::Bool),
+            UnaryOp::Neg => {
+                (infer_type(inner, ctx, index) == Some(ForgeType::Number)).then_some(ForgeType::Number)
+            }
+        },
+        Expr::BinOp(a, op, b) => match op.node {
+            // Comparisons and boolean operators always produce `Value::Bool`.
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Gt
+            | BinOp::Le
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or => Some(ForgeType::Bool),
+            BinOp::Add => match (infer_type(a, ctx, index), infer_type(b, ctx, index)) {
+                (Some(ForgeType::Number), Some(ForgeType::Number)) => Some(ForgeType::Number),
+                (Some(ForgeType::Text), Some(ForgeType::Text)) => Some(ForgeType::Text),
+                (Some(ForgeType::Array(inner, _)), Some(ForgeType::Array(other, _)))
+                    if same_ignoring_size(&inner, &other) =>
+                {
+                    Some(ForgeType::Array(inner, None))
+                }
+                _ => None,
+            },
+            BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                (infer_type(a, ctx, index) == Some(ForgeType::Number)
+                    && infer_type(b, ctx, index) == Some(ForgeType::Number))
+                .then_some(ForgeType::Number)
+            }
+        },
+        // A constructor always builds a record of its named type, including
+        // the built-in record types (`AgentResult`, `Failure`, ...).
+        Expr::Constructor(c) => Some(forge_type_of(&c.type_name.node)),
+        Expr::Call(c) => {
+            if let Some(gives) = index.gives.get(&c.name.node) {
+                // A union `gives` hands over one member, but which one is
+                // not certain.
+                return (gives.len() == 1).then(|| gives[0].clone());
+            }
+            if c.name.node.starts_with(|ch: char| ch.is_uppercase()) {
+                // No-arg uppercase call: a string tag. With args: a tagged
+                // record of that name.
+                return Some(if c.args.is_empty() {
+                    ForgeType::Text
+                } else {
+                    ForgeType::Named(c.name.node.clone())
+                });
+            }
+            if c.name.node == "winning_lines" {
+                return Some(ForgeType::Array(
+                    Box::new(ForgeType::Array(Box::new(ForgeType::Text), None)),
+                    None,
+                ));
+            }
+            None
+        }
+        Expr::TypeAccess(type_name, variant) => Some(if matches!(type_name.node, TypeName::AgentResult)
+            && variant.node == "default"
+        {
+            ForgeType::AgentResult
+        } else {
+            // `Intent.unknown` and friends hand over the variant name as Text.
+            ForgeType::Text
+        }),
+        Expr::FieldAccess(base, field) => match infer_type(base, ctx, index) {
+            Some(ForgeType::Array(_, _)) | Some(ForgeType::Text)
+                if matches!(field.node.as_str(), "len" | "length" | "count") =>
+            {
+                Some(ForgeType::Number)
+            }
+            Some(ForgeType::AgentResult) => agent_result_fields()
+                .into_iter()
+                .find(|(name, _)| *name == field.node.as_str())
+                .map(|(_, ty)| ty),
+            _ => None,
+        },
+        Expr::Index(base, _) => match infer_type(base, ctx, index) {
+            Some(ForgeType::Array(inner, _)) => Some(*inner),
+            _ => None,
+        },
+        Expr::TryOr(a, b) => {
+            let (left, right) = (infer_type(a, ctx, index)?, infer_type(b, ctx, index)?);
+            same_ignoring_size(&left, &right).then_some(left)
+        }
+        Expr::Compose(parts) => parts.last().and_then(|last| infer_type(last, ctx, index)),
+        Expr::FanOut(parts) => {
+            let mut iter = parts.iter();
+            let first = infer_type(iter.next()?, ctx, index)?;
+            if iter.all(|part| {
+                infer_type(part, ctx, index).is_some_and(|ty| same_ignoring_size(&ty, &first))
+            }) {
+                Some(ForgeType::Array(Box::new(first), None))
+            } else {
+                None
+            }
+        }
+        Expr::GlobAccess(inner) => infer_type(inner, ctx, index),
         _ => None,
     }
 }
@@ -2742,5 +3154,233 @@ fn main
     fn resolution_accepts_valid_knowledge_supersede_arguments() {
         let src = "fn main\n  r = knowledge.supersede(id: \"x\", content: \"new\")\n  give r\n";
         assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
+    }
+
+    // ── E171 — `give` against declared `gives` ─────────────────
+
+    fn e171_count(src: &str) -> usize {
+        diags(src).iter().filter(|d| d.code == "E171").count()
+    }
+
+    fn assert_e171(src: &str) {
+        assert_eq!(e171_count(src), 1, "expected one E171 for:\n{src}\n{:?}", diags(src));
+    }
+
+    fn assert_no_e171(src: &str) {
+        assert_eq!(e171_count(src), 0, "expected no E171 for:\n{src}\n{:?}", diags(src));
+    }
+
+    #[test]
+    fn e171_flags_literal_mismatches_and_accepts_matches() {
+        assert_no_e171("pure f\n  gives Number\n  do\n    give 42\n");
+        assert_e171("pure f\n  gives Text\n  do\n    give 42\n");
+        assert_no_e171("pure f\n  gives Bool\n  do\n    give true\n");
+        assert_e171("pure f\n  gives Text\n  do\n    give true\n");
+        // `Boolean` is the reference's spelling of `Bool`.
+        assert_no_e171("pure f\n  gives Boolean\n  do\n    give false\n");
+        assert_e171("pure f\n  gives Boolean\n  do\n    give 42\n");
+        assert_no_e171("pure f\n  needs name: Text\n  gives Text\n  do\n    give \"hi {name}\"\n");
+        assert_e171("pure f\n  gives Number\n  do\n    give \"hi\"\n");
+        assert_e171("task g\n  gives Number\n  do\n    give \"abc\"\n");
+    }
+
+    #[test]
+    fn e171_flags_comparison_and_arithmetic_mismatches() {
+        assert_no_e171("pure f\n  gives Bool\n  do\n    give 1 < 2\n");
+        assert_e171("pure f\n  gives Text\n  do\n    give 1 < 2\n");
+        assert_no_e171(
+            "pure f\n  needs a: Bool, b: Bool\n  gives Bool\n  do\n    give a and b\n",
+        );
+        assert_e171("pure f\n  gives Text\n  do\n    give not true\n");
+        assert_no_e171("pure f\n  gives Number\n  do\n    give 1 + 2 * 3\n");
+        assert_e171("pure f\n  gives Text\n  do\n    give 1 + 2\n");
+        // Text + Text is Text at runtime, so it mismatches a Number gives.
+        assert_e171("pure f\n  gives Number\n  do\n    give \"a\" + \"b\"\n");
+        // `"a" - 1` has no certain type (the runtime errors), so it is unknown.
+        assert_no_e171("pure f\n  gives Number\n  do\n    give \"a\" - 1\n");
+    }
+
+    #[test]
+    fn e171_flags_array_literal_mismatches() {
+        assert_no_e171("pure f\n  gives Text[]\n  do\n    give [\"a\", \"b\"]\n");
+        assert_e171("pure f\n  gives Number[]\n  do\n    give [\"a\"]\n");
+        // Array sizes are never enforced at runtime.
+        assert_no_e171("pure f\n  gives Text[9]\n  do\n    give [\"a\", \"b\"]\n");
+        // Mixed and empty literals have no certain element type.
+        assert_no_e171("pure f\n  gives Bool\n  do\n    give [1, \"a\"]\n");
+        assert_no_e171("pure f\n  gives Bool\n  do\n    give []\n");
+    }
+
+    #[test]
+    fn e171_flags_constructor_and_union_mismatches() {
+        assert_no_e171(
+            "type Player\n  name: Text\n\npure f\n  gives Player\n  do\n    give Player(name: \"ada\")\n",
+        );
+        assert_e171(
+            "type Player\n  name: Text\n\npure f\n  gives Text\n  do\n    give Player(name: \"ada\")\n",
+        );
+        assert_no_e171(
+            "pure f\n  gives AgentResult\n  do\n    give AgentResult(plan: \"x\", confidence: 0.5)\n",
+        );
+        assert_e171(
+            "pure f\n  gives Text\n  do\n    give AgentResult(plan: \"x\")\n",
+        );
+        assert_no_e171(
+            "pure f\n  gives Ok or Err\n  do\n    give Ok(1)\n",
+        );
+        assert_e171("pure f\n  gives Ok or Err\n  do\n    give Nope(1)\n");
+        assert_e171("pure f\n  gives Ok or Err\n  do\n    give 42\n");
+        // A no-arg uppercase call is a string tag at runtime.
+        assert_no_e171("pure f\n  gives Text\n  do\n    give Player()\n");
+        assert_e171("pure f\n  gives Player\n  do\n    give Player()\n");
+        assert_no_e171("pure f\n  gives Text\n  do\n    give Continue\n");
+        assert_no_e171("pure f\n  gives Text\n  do\n    give Intent.unknown\n");
+        assert_e171("pure f\n  gives Number\n  do\n    give Intent.unknown\n");
+    }
+
+    #[test]
+    fn e171_follows_needs_parameters_and_calls() {
+        assert_no_e171("pure f\n  needs x: Number\n  gives Number\n  do\n    give x\n");
+        assert_e171("pure f\n  needs x: Number\n  gives Text\n  do\n    give x\n");
+        // Array sizes are ignored when a parameter is given back.
+        assert_no_e171("pure f\n  needs scores: Text[9]\n  gives Text[]\n  do\n    give scores\n");
+        assert_e171("pure f\n  needs scores: Text[9]\n  gives Text\n  do\n    give scores\n");
+        assert_no_e171(
+            "pure inner\n  gives Text\n  do\n    give \"x\"\n\npure outer\n  gives Text\n  do\n    give inner()\n",
+        );
+        assert_e171(
+            "pure inner\n  gives Text\n  do\n    give \"x\"\n\npure outer\n  gives Number\n  do\n    give inner()\n",
+        );
+        assert_e171(
+            "flow f\n  gives Text\n\n  stage s\n    give 42\n",
+        );
+        assert_no_e171(
+            "flow f\n  gives Text\n\n  stage s\n    give \"x\"\n",
+        );
+        assert_e171("endpoint health() -> Text\n  give 42\n");
+        assert_no_e171("endpoint health() -> Text\n  give \"ok\"\n");
+        // A union `gives` on the callee hands over one member, not a certain one.
+        assert_no_e171(
+            "pure inner\n  gives Text or Number\n  do\n    give \"x\"\n\npure outer\n  gives Text\n  do\n    give inner()\n",
+        );
+    }
+
+    #[test]
+    fn e171_follows_certain_bindings_and_rebindings() {
+        assert_no_e171("pure f\n  gives Number\n  do\n    x = 42\n    give x\n");
+        assert_e171("pure f\n  gives Text\n  do\n    x = 42\n    give x\n");
+        // The last binding wins.
+        assert_no_e171("pure f\n  gives Text\n  do\n    x = 42\n    x = \"s\"\n    give x\n");
+        assert_e171("pure f\n  gives Number\n  do\n    x = 42\n    x = \"s\"\n    give x\n");
+        // Binding from an unknown source makes the name unknown.
+        assert_no_e171(
+            "task f\n  needs q: Text\n  gives Number\n  do\n    x = reason \"{q}\"\n    give x\n",
+        );
+    }
+
+    #[test]
+    fn e171_accepts_text_for_oracle_text_types() {
+        // `reason`/`classify` return `Value::Text` at runtime.
+        assert_no_e171("pure f\n  gives Intent\n  do\n    give \"buy\"\n");
+        assert_no_e171("pure f\n  gives Classification\n  do\n    give \"buy\"\n");
+        assert_e171("pure f\n  gives Intent\n  do\n    give 42\n");
+    }
+
+    #[test]
+    fn e171_unknown_forms_give_no_diagnostic() {
+        assert_no_e171("task f\n  gives Number\n  do\n    give reason \"hi\"\n");
+        assert_no_e171(
+            "task f\n  needs q: Text\n  gives Number\n  do\n    give classify q into [\"a\"]\n",
+        );
+        assert_no_e171("task f\n  gives Number\n  do\n    give exec \"ls\"\n");
+        assert_no_e171(
+            "task f\n  gives Number\n  do\n    give session \"x\" agent \"claude\" prompt \"p\"\n",
+        );
+        // Capabilities are unknown.
+        assert_no_e171("task f\n  gives Number\n  do\n    give data.get(\"k\")\n");
+        // Fields of records whose schema this checker does not know.
+        assert_no_e171(
+            "type Player\n  name: Text\n\npure f\n  needs p: Player\n  gives Number\n  do\n    give p.name\n",
+        );
+        // A loop variable of an unknown array.
+        assert_no_e171(
+            "task f\n  gives Number\n  do\n    for item in data.get(\"k\")\n      give item\n",
+        );
+        // A call with no declared `gives`.
+        assert_no_e171(
+            "pure inner\n  do\n    give \"x\"\n\npure outer\n  gives Number\n  do\n    give inner()\n",
+        );
+        // No declared `gives` at all.
+        assert_no_e171("pure f\n  do\n    give 42\n");
+    }
+
+    #[test]
+    fn e171_flags_index_len_and_pattern_bindings() {
+        assert_no_e171(
+            "pure f\n  needs board: Text[9]\n  gives Text\n  do\n    give board[0]\n",
+        );
+        assert_e171(
+            "pure f\n  needs board: Text[9]\n  gives Number\n  do\n    give board[0]\n",
+        );
+        assert_no_e171(
+            "pure f\n  needs name: Text\n  gives Number\n  do\n    give name.len\n",
+        );
+        assert_e171(
+            "pure f\n  needs name: Text\n  gives Text\n  do\n    give name.len\n",
+        );
+        assert_no_e171(
+            "pure f\n  needs x: Text\n  gives Text\n  do\n    match x\n      v -> give v\n",
+        );
+        assert_e171(
+            "pure f\n  needs x: Text\n  gives Number\n  do\n    match x\n      v -> give v\n",
+        );
+    }
+
+    #[test]
+    fn e171_paths_require_certainty_on_every_path() {
+        // Bound to different types on different paths: unknown after the join.
+        assert_no_e171(
+            "pure f\n  needs c: Bool\n  gives Text\n  do\n    x = 42\n    if c\n      x = \"s\"\n    else\n      x = \"t\"\n    give x\n",
+        );
+        // No `else`: the fall-through path keeps the old binding.
+        assert_no_e171(
+            "pure f\n  needs c: Bool\n  gives Number\n  do\n    x = 42\n    if c\n      x = \"s\"\n    give x\n",
+        );
+        // Shadowing inside a branch is checked against the branch binding.
+        assert_e171(
+            "pure f\n  needs c: Bool\n  gives Number\n  do\n    x = 42\n    if c\n      x = \"s\"\n      give x\n    give x\n",
+        );
+        // Same type bound on every path stays certain.
+        assert_e171(
+            "pure f\n  needs c: Bool\n  gives Number\n  do\n    x = 42\n    if c\n      x = \"s\"\n    else\n      x = \"t\"\n    give x\n",
+        );
+        // Nested blocks: the mismatch is inside an if inside a for.
+        assert_e171(
+            "pure f\n  needs c: Bool\n  gives Number\n  do\n    for item in [1, 2]\n      if c\n        give \"x\"\n",
+        );
+        // A `when` branch is a path too.
+        assert_e171(
+            "task f\n  needs q: Text\n  gives Number\n  do\n    r = reason \"{q}\"\n    when r.sure -> give \"ok\"\n    else -> give 1\n",
+        );
+        // A loop may run zero times: the body binding is not certain after it.
+        assert_no_e171(
+            "pure f\n  gives Number\n  do\n    for item in [1]\n      x = \"s\"\n    give x\n",
+        );
+        // Loop variable of a certain array is certain in the body.
+        assert_e171(
+            "pure f\n  gives Text\n  do\n    for item in [1, 2]\n      give item\n",
+        );
+        assert_no_e171(
+            "pure f\n  gives Number\n  do\n    for item in [1, 2]\n      give item\n",
+        );
+    }
+
+    #[test]
+    fn e171_message_names_actual_and_declared_types() {
+        let ds = diags("pure f\n  gives Text\n  do\n    give 42\n");
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, "E171");
+        assert!(ds[0].message.contains("`Number`"), "{}", ds[0].message);
+        assert!(ds[0].message.contains("`gives Text`"), "{}", ds[0].message);
     }
 }

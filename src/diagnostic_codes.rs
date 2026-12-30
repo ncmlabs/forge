@@ -25,6 +25,7 @@
 //! | E168        | resolution checker    |
 //! | E169        | emit checker          |
 //! | E170        | duplicate checker     |
+//! | E171        | resolution checker    |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -1860,6 +1861,23 @@ event Ping
 Right:
 event Ping
   n: Number"#,
+    },
+    CodeInfo {
+        code: "E171",
+        title: "give does not match gives",
+        explain: r#"A `give` whose type is certain and cannot be the declared `gives` type. The runtime hands a `give` value to the caller unchecked, so the checker rejects the shapes it can prove: literals, templates, comparisons and boolean operators, arithmetic on certain numbers, array literals of certain elements, record and event constructors, constructor values of a declared `A or B` result, `needs` parameters, results of calls to a `pure`/`task`/`flow` with a declared `gives`, and local names bound to the same certain type on every path. Anything else — fields of unknown records, capabilities, `reason`/`classify`/`session`/`exec` results, names bound differently on different paths, loop variables of unknown arrays — is unknown and gives no diagnostic; a false error is worse than a missed one. There is no run-time check.
+
+Wrong:
+pure f
+  gives Text
+  do
+    give 42
+
+Right:
+pure f
+  gives Text
+  do
+    give "42""#,
     },
 ];
 
