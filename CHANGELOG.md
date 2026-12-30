@@ -500,6 +500,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Wake blocks take effect only when a `system` binds the agent (#776): the
+  `webhook-bot` template gains a `system` block that binds `triage_bot`, so both
+  `POST /wake/triage_bot/inbound` and `POST /webhook/inbound` reach its handler
+  while `fn main` stays the `forge run` entry point. `forge serve` and generated
+  servers print one warning line per agent and block kind (`webhook`,
+  `schedule`, `correlate`) that no system uses; a failed system runtime build
+  keeps only its existing warning. The reference documents the rule.
 - A session's isolated worktree is now removed once both the session has ended
   and its expression, including hooks, is done. After a failed progress hook or
   a dropped expression the worktree goes when the session ends; it stays if the
