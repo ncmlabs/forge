@@ -598,7 +598,7 @@ fn main() -> anyhow::Result<()> {{
             std::process::exit(1);
         }}
     }}
-    }})
+    }})?
 }}
 "#,
         sources = sources_array,
@@ -1005,7 +1005,7 @@ fn main() -> anyhow::Result<()> {{
 {match_arms}
     }}
     Ok(())
-    }})
+    }})?
 }}
 "#,
         sources = sources_array,
@@ -1286,7 +1286,7 @@ fn main() -> anyhow::Result<()> {{
     forge::runtime::executor::stop_sessions_for_exit().await;
     drop(declared_stores);
     result
-    }})
+    }})?
 }}
 "#,
         sources = sources_array,

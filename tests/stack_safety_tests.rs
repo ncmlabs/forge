@@ -1038,3 +1038,109 @@ fn cli_refuses_one_past_the_limits_with_e001_not_an_abort() {
         );
     }
 }
+
+// ── Startup under a low address-space limit (#833) ──────────────────────
+
+#[cfg(target_os = "linux")]
+fn run_under_address_limit(args: &[&str], limit_bytes: u64) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stdout_path = dir.path().join("stdout");
+    let stderr_path = dir.path().join("stderr");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_forge"));
+    command
+        .args(args)
+        .env("FORGE_MOCK", "1")
+        .env_remove("RUST_MIN_STACK")
+        .stdout(Stdio::from(
+            std::fs::File::create(&stdout_path).expect("stdout file"),
+        ))
+        .stderr(Stdio::from(
+            std::fs::File::create(&stderr_path).expect("stderr file"),
+        ));
+    #[allow(unsafe_code)]
+    unsafe {
+        command.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: limit_bytes as libc::rlim_t,
+                rlim_max: limit_bytes as libc::rlim_t,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("spawn forge under RLIMIT_AS");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait forge") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("forge {args:?} hung under RLIMIT_AS {limit_bytes}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    std::process::Output {
+        status,
+        stdout: std::fs::read(&stdout_path).expect("stdout read"),
+        stderr: std::fs::read(&stderr_path).expect("stderr read"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_under_low_address_space_limits_is_a_clean_error() {
+    const MIB: u64 = 1024 * 1024;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Below the 256 MiB forge thread; below the first 64 MiB runtime worker;
+    // and partway through the worker stacks. The last limit follows the
+    // machine's worker count so a smaller CI runner gets the same shape.
+    let partial_workers = (workers / 2).max(1) as u64;
+    let partial_limit = if workers > 1 {
+        (384 + 64 * partial_workers) * MIB
+    } else {
+        400 * MIB
+    };
+    let limits = [
+        (150 * MIB, "failed to start the forge thread"),
+        (400 * MIB, "runtime worker threads"),
+        (partial_limit, "runtime worker threads"),
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(&dir, "one.forge", "fn main\n  say 1\n");
+    let path = file.to_str().unwrap();
+    for (limit, expected) in limits {
+        for args in [vec!["--version"], vec!["run", path]] {
+            let start = std::time::Instant::now();
+            let output = run_under_address_limit(&args, limit);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "forge {args:?} under {limit} bytes took too long"
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "forge {args:?} under {limit} bytes: status={:?} stdout={} stderr={}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(expected),
+                "forge {args:?} under {limit} bytes: stderr={stderr}"
+            );
+            assert!(
+                !stderr.contains("panicked"),
+                "forge {args:?} under {limit} bytes panicked: {stderr}"
+            );
+        }
+    }
+}
