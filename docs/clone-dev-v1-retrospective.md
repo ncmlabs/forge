@@ -2,7 +2,7 @@
 
 > **Moved (v0.3, #505):** the clone-dev workflows, tests and config loader now live in ncmlabs/forge-clone-dev. The paths below describe the v1 tree as it sat in this repository at the time of writing, and are kept as history.
 
-**Date:** 2026-09-03 · **Author:** Claude (Hermes agent, on behalf of Marci) · **Scope:** the clone-developer track, epic #292, proof run #372 (T11.3), retro #373 (this document).
+**Date:** 2026-09-03 · **Author:** Claude · **Scope:** the clone-developer track, epic #292, proof run #372 (T11.3), retro #373 (this document).
 
 ## Summary
 
@@ -105,9 +105,9 @@ Each halt produced filed, fixed defects — the track's real output:
 | Split Slack approval blocks | #428/#429 | Card size limits are real; block splitting is mandatory |
 | **Tester let a failed `test_cmd` become `AcceptanceMet` via LLM acceptance classification** | #431 → fixed by #451 | **The single most important finding:** deterministic command failure must hard-block; an LLM must never be able to overrule a red test |
 | Gate-3 `channel_not_found` on the GitHub-wake path (empty event channel) | #430 → fixed by #433 | Trust path bugs cluster at approval boundaries |
-| Provider `model` field didn't env-expand (found in the 05-25 BERCASTLE rerun) | → fixed by #458 | Config secrets/models must be deployable without editing committed files |
+| Provider `model` field didn't env-expand (found in the 05-25 rerun) | → fixed by #458 | Config secrets/models must be deployable without editing committed files |
 
-The 2026-05-25 BERCASTLE rerun also validated FORGE against a non-Anthropic,
+The 2026-05-25 rerun also validated FORGE against a non-Anthropic,
 OpenAI-compatible provider through classify and plan phases — the same provider
 pattern later adopted for the Daily Frame pipeline and the surface-audit rework
 (#449).
@@ -122,7 +122,7 @@ pattern later adopted for the Daily Frame pipeline and the surface-audit rework
 3. **Run identity and storage isolation from day one** (`FORGE_STORAGE_ROOT` +
    `FORGE_PROOF_RUN_ID` came mid-track; they should have been T1 flags).
 4. **Provider-agnostic runs as a first-class test matrix** (Anthropic,
-   OpenAI-compat, local vLLM) — the BERCASTLE rerun surfaced the env-expansion
+   OpenAI-compat, local vLLM) — the 2026-05-25 rerun surfaced the env-expansion
    gap only by accident.
 5. **Metrics capture as a harness, not a manual step** — the T11.3 JSON/chart
    deliverables depend on it, and manual capture is why they slipped.

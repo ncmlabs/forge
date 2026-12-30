@@ -45,7 +45,7 @@ The current repository already establishes several important reliability primiti
 
 ### 2.1 Uncertainty is explicit
 
-The FORGE reference defines uncertain value handling as a core language invariant: oracle outputs are tainted, and tainted values cannot be given directly without passing through `when` or `match` ([forge-reference.md](/Users/claudiu/Work/ncmlabs/forge/docs/forge-reference.md)). This is a better default than most Python or TypeScript agent libraries, which usually rely on developer discipline rather than compiler rules.
+The FORGE reference defines uncertain value handling as a core language invariant: oracle outputs are tainted, and tainted values cannot be given directly without passing through `when` or `match` ([forge-reference.md](forge-reference.md)). This is a better default than most Python or TypeScript agent libraries, which usually rely on developer discipline rather than compiler rules.
 
 ### 2.2 Deterministic and stochastic logic are separated
 
@@ -58,11 +58,11 @@ That boundary is one of the strongest ideas in the language today.
 
 ### 2.3 Supervision is already part of the model
 
-FORGE wardens already define failure types including `hallucination`, `stuck`, `timeout`, `budget`, and `crash`, plus escalation ladders and scoped responses ([forge-reference.md](/Users/claudiu/Work/ncmlabs/forge/docs/forge-reference.md)). That is exactly the right place to attach future contradiction and verification failures.
+FORGE wardens already define failure types including `hallucination`, `stuck`, `timeout`, `budget`, and `crash`, plus escalation ladders and scoped responses ([forge-reference.md](forge-reference.md)). That is exactly the right place to attach future contradiction and verification failures.
 
 ### 2.4 Confidence is first-class
 
-Every runtime value carries confidence metadata via `ConfidentValue` in [`confidence.rs`](/Users/claudiu/Work/ncmlabs/forge/src/runtime/confidence.rs). The predicates are simple and explicit:
+Every runtime value carries confidence metadata via `ConfidentValue` in [`confidence.rs`](../src/runtime/confidence.rs). The predicates are simple and explicit:
 
 - `sure`: confidence `>= 0.8`
 - `sure_above(threshold)`: confidence `>= threshold`
@@ -83,7 +83,7 @@ Today, `when result.sure(above: 0.85)` means only this:
 - the `ConfidentValue.confidence` field is at least `0.85`, and
 - that field is whatever confidence the runtime attached to the upstream oracle result.
 
-For `reason` and `classify`, the runtime path is in [`executor.rs`](/Users/claudiu/Work/ncmlabs/forge/src/runtime/executor.rs). Both operations call `CompletionResponse::estimate_confidence()` from [`llm/mod.rs`](/Users/claudiu/Work/ncmlabs/forge/src/llm/mod.rs), then wrap the result with `ConfidentValue::from_llm(...)`.
+For `reason` and `classify`, the runtime path is in [`executor.rs`](../src/runtime/executor.rs). Both operations call `CompletionResponse::estimate_confidence()` from [`llm/mod.rs`](../src/llm/mod.rs), then wrap the result with `ConfidentValue::from_llm(...)`.
 
 ### 3.2 Where the score comes from
 
@@ -405,10 +405,10 @@ That is stronger than “hallucination detection.” It is a programming model f
 
 ## References
 
-- FORGE language reference: [docs/forge-reference.md](/Users/claudiu/Work/ncmlabs/forge/docs/forge-reference.md)
-- Current confidence implementation: [src/runtime/confidence.rs](/Users/claudiu/Work/ncmlabs/forge/src/runtime/confidence.rs)
-- Current LLM confidence heuristic: [src/llm/mod.rs](/Users/claudiu/Work/ncmlabs/forge/src/llm/mod.rs)
-- Current `reason` / `classify` execution path: [src/runtime/executor.rs](/Users/claudiu/Work/ncmlabs/forge/src/runtime/executor.rs)
+- FORGE language reference: [docs/forge-reference.md](forge-reference.md)
+- Current confidence implementation: [src/runtime/confidence.rs](../src/runtime/confidence.rs)
+- Current LLM confidence heuristic: [src/llm/mod.rs](../src/llm/mod.rs)
+- Current `reason` / `classify` execution path: [src/runtime/executor.rs](../src/runtime/executor.rs)
 - Kadavath et al., *Language Models (Mostly) Know What They Know*: https://arxiv.org/abs/2207.05221
 - Kuhn, Gal, Farquhar, *Semantic Uncertainty: Linguistic Invariances for Uncertainty Estimation in Natural Language Generation*: https://arxiv.org/abs/2302.09664
 - Liu et al., *Large Language Models have Intrinsic Self-Correction Ability*: https://arxiv.org/abs/2406.15673
