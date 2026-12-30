@@ -135,7 +135,7 @@ task increment_interactions
     raw = data.get("sensei:interactions")
     if raw == ""
       raw = "0"
-    current = try text.to_number(raw) or 0
+    current = text.to_number(raw)
     next = current + 1
     data.store("sensei:interactions", number_to_text(next))
     give number_to_text(next)
