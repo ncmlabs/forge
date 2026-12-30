@@ -580,6 +580,10 @@ async fn main() -> anyhow::Result<()> {{
             forge::runtime::executor::stop_sessions_for_exit().await;
             Ok(())
         }}
+        Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
+            forge::runtime::executor::stop_sessions_for_exit().await;
+            std::process::exit(code);
+        }}
         Err(e) => {{
             eprintln!("runtime error: {{}}", e);
             forge::runtime::executor::stop_sessions_for_exit().await;
@@ -1361,6 +1365,9 @@ mod tests {
                 && executable.contains("run_owner.clone()")
                 && executable.contains(".with_run_owner(run_owner)")
         );
+        let exit = "RuntimeError::Exit(code)) => {";
+        assert!(executable.contains(exit));
+        assert!(executable.find(exit) < executable.find("Err(e) => {"));
         assert!(
             main_rs.contains("SessionRunContext::with_tracker(") && !main_rs.contains("run_owner")
         );

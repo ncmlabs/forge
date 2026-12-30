@@ -21,11 +21,14 @@ use crate::tracer::Tracer;
 const ABORT_WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Terminal errors end the pool call instead of being treated as a failed
-/// worker answer (#602 decision 14, #615): budget exhaustion and fatal state
+/// worker answer (#602 decision 14, #615): budget exhaustion, an exit, and fatal
 /// errors (`Storage`, `DuplicateAgentState`), such as an agent worker whose
 /// knowledge store is damaged.
 pub fn is_terminal(err: &RuntimeError) -> bool {
-    matches!(err, RuntimeError::BudgetExceeded { .. }) || is_fatal_state_error(err)
+    matches!(
+        err,
+        RuntimeError::BudgetExceeded { .. } | RuntimeError::Exit(_)
+    ) || is_fatal_state_error(err)
 }
 
 fn budget_runtime_error(tracker: &CostTracker) -> RuntimeError {
@@ -232,7 +235,7 @@ impl PoolExecutor {
         };
         if self.has_budget() {
             if let Err(e) = self.check_budget() {
-                if !matches!(result, Err(RuntimeError::BudgetExceeded { .. })) {
+                if !matches!(&result, Err(err) if is_terminal(err)) {
                     result = Err(e);
                 }
             }

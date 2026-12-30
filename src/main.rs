@@ -2344,6 +2344,19 @@ async fn run_program(
                 cached_result = forge::cli_output::value_json(&value.value);
             }
         }
+        Err(RuntimeError::Exit(code)) => {
+            let summary = run_summary(&tracer);
+            summary.report(out);
+            let message = RuntimeError::Exit(code).to_string();
+            let env = if code == 0 {
+                run_envelope(command, &fname, executor.outputs(), cached_result, &summary)
+            } else {
+                run_error_envelope(command, &fname, executor.outputs(), message, &summary)
+            }
+            .with_warnings(warnings.clone());
+            forge::runtime::executor::stop_sessions_for_exit().await;
+            out.done_with_code(&env, code);
+        }
         Err(e) => {
             if !out.json {
                 eprintln!("runtime error: {}", e);
@@ -2545,6 +2558,19 @@ async fn run_manifest(
             if !matches!(value.value, Value::Unit) {
                 cached_result = forge::cli_output::value_json(&value.value);
             }
+        }
+        Err(RuntimeError::Exit(code)) => {
+            let summary = run_summary(&tracer);
+            summary.report(out);
+            let message = RuntimeError::Exit(code).to_string();
+            let env = if code == 0 {
+                run_envelope(command, &fname, executor.outputs(), cached_result, &summary)
+            } else {
+                run_error_envelope(command, &fname, executor.outputs(), message, &summary)
+            }
+            .with_warnings(warnings.clone());
+            forge::runtime::executor::stop_sessions_for_exit().await;
+            out.done_with_code(&env, code);
         }
         Err(e) => {
             if !out.json {
@@ -3282,6 +3308,10 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
             Ok(None) => {}
             // A retiring handler finishes the agent; leave the REPL like `exit`.
             Err(RuntimeError::RetireSignal) => break,
+            Err(RuntimeError::Exit(code)) => {
+                forge::runtime::executor::stop_sessions_for_exit().await;
+                std::process::exit(code);
+            }
             Err(e) => eprintln!("error: {}", e),
         }
         println!();
@@ -3577,6 +3607,7 @@ async fn send_to_agent(
 
     let result = match agent.dispatch(event, params).await {
         Err(RuntimeError::RetireSignal) => Ok(None),
+        Err(RuntimeError::Exit(0)) => Ok(None),
         result => result,
     };
     match result {
@@ -3605,7 +3636,11 @@ async fn send_to_agent(
             out.done(&env);
         }
         Err(e) => {
-            if !out.json {
+            let exit_code = match e {
+                RuntimeError::Exit(code) => Some(code),
+                _ => None,
+            };
+            if !out.json && exit_code.is_none() {
                 eprintln!("error: {}", e);
             }
             let env = forge::cli_output::Envelope::error(
@@ -3625,7 +3660,10 @@ async fn send_to_agent(
             .with_cost(cost_tracker.summary().total_cost_usd as f64)
             .with_next_steps(vec![format!("forge agent-inspect {}", file.display())]);
             forge::runtime::executor::stop_sessions_for_exit().await;
-            out.done(&env);
+            match exit_code {
+                Some(code) => out.done_with_code(&env, code),
+                None => out.done(&env),
+            }
         }
     }
 }

@@ -766,7 +766,8 @@ impl SystemRuntime {
                             e @ (RuntimeError::Storage { .. }
                             | RuntimeError::DuplicateAgentState { .. }
                             | RuntimeError::BudgetExceeded { .. }
-                            | RuntimeError::InboxOverflow { .. }) => {
+                            | RuntimeError::InboxOverflow { .. }
+                            | RuntimeError::Exit(_)) => {
                                 lifecycle.terminate();
                                 self.stop_system_work(&mut warded_handles, &mut wake_handle)
                                     .await;
