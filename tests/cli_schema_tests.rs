@@ -506,7 +506,7 @@ fn cost_output_matches_its_schema() {
     assert_validates(
         "cost",
         0,
-        &["cost", "--json", "examples/errors/uncertain_error.forge"],
+        &["cost", "--json", "examples/llm/classify.forge"],
         &[],
     );
     assert_validates(
@@ -519,6 +519,13 @@ fn cost_output_matches_its_schema() {
         "cost",
         1,
         &["cost", "--json", "examples/errors/nope.forge"],
+        &[],
+    );
+    // A faulty program blocks the estimate with exit 1, still in schema (#815).
+    assert_validates(
+        "cost",
+        1,
+        &["cost", "--json", "examples/errors/uncertain_error.forge"],
         &[],
     );
 }
@@ -749,6 +756,19 @@ fn send_output_matches_its_schema() {
         "send",
         1,
         &["send", "--json", "tests/fixtures/echo_agent.forge", "nope"],
+        &envs,
+    );
+    // A faulty program blocks before dispatch, with the diagnostics (#815).
+    assert_validates(
+        "send",
+        1,
+        &[
+            "send",
+            "--json",
+            "examples/errors/uncertain_error.forge",
+            "ask",
+            "hi",
+        ],
         &envs,
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -509,6 +509,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge send` and `forge agent` now run the same static checks as
+  `forge run` before storage is opened, a provider is asked or anything
+  starts: errors print the usual diagnostics and end with exit code `1`
+  (`<command> blocked: N error(s); nothing was executed`; `--json` reports
+  the blocked-run envelope), while warnings are shown and do not block.
+  The check knows the skills declared in the `forge.project.toml` or
+  `forge.config.toml` beside the file, and the agent can call the skills
+  the check accepts — before, a skill call in `forge send`/`forge agent`
+  failed at runtime with no skill executor. `forge cost` reports static
+  errors and exits `1` like `forge run --dry-run`, without building a
+  provider or needing skills to resolve. All single-file commands share
+  one check (#815).
 - `proc.exit(code)` now ends `forge run`, a task, a spawned agent or a system
   agent with that code instead of an empty runtime error and exit code `1`
   (#747). It is uncatchable by `try ... or`, pool strategy/`fallback` and

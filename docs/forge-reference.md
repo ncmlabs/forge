@@ -1580,8 +1580,23 @@ blocked it (the diagnostics are printed, and `--json` reports the `check` error
 envelope), `2` for warnings only. `--dry-run` conflicts with `--record`
 (recording needs a provider), and `--manifest` is refused for now — a dry run
 plans one `.forge` file. `forge cost <file>` reports the same estimate — the
-same LLM operations and totals — but runs no checker and never blocks; only its
-JSON `data` carries `effects`.
+same LLM operations and totals — and runs the same checks: errors are reported
+and exit `1`, warnings do not block. It builds no provider and does not need
+skills to resolve, exactly like the dry run; only its JSON `data` carries
+`effects`.
+
+#### `forge send` and `forge agent`
+
+`forge send <file> <event> [args...]` dispatches one event to an agent and
+exits; `forge agent <file>` opens a REPL for the same dispatch. Both run the
+same static checks as `forge run` before storage is opened, a provider is
+asked or anything starts: errors print the diagnostics and end with
+`<command> blocked: N error(s); nothing was executed` and exit code `1`
+(`--json` for `send` reports the blocked-run envelope with `data.blocked` and
+the diagnostics); warnings are shown and do not block, listed in the `send`
+envelope's `warnings`. The check knows the skills declared in the
+`forge.project.toml` or `forge.config.toml` beside the file, and the agent
+can call the skills the check accepts.
 
 #### `forge trace <file>`
 Execute a FORGE program and emit a detailed JSON trace to stderr for debugging.
@@ -3855,7 +3870,7 @@ When an example intentionally exercises a checker limitation, document the limit
 
 ## 26. Diagnostics and Error Codes
 
-Every diagnostic emitted by `forge check`, `forge run`, `forge build` and `forge serve` carries a stable code (`Exxx` for errors, `Wxxx` for warnings). The full registry lives in `src/diagnostic_codes.rs`.
+Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge serve`, `forge send`, `forge agent` and `forge cost` carries a stable code (`Exxx` for errors, `Wxxx` for warnings). The full registry lives in `src/diagnostic_codes.rs`.
 
 | Range | Source |
 |-------|--------|
