@@ -3497,7 +3497,52 @@ fn seed_content_recursive(
     }
 }
 
+/// The common stop for an `AgentProcess`, at a normal or error end: its
+/// command manager, its owners and the sessions, within `STOP_LIMIT`.
+async fn stop_agent_for_exit(agent: &forge::runtime::agent::AgentProcess) {
+    let mut stop = agent.stop_handle();
+    stop.sessions = true;
+    stop_run_for_exit(&stop).await;
+}
+
+/// One interrupted `send` report: exactly one `--json` document
+/// (`error.type` `interrupted`, output and cost so far) or one stderr
+/// line, then exit 130 or 143.
+fn report_send_interrupted(
+    out: &forge::cli_output::OutputMode,
+    file: &Path,
+    agent_name: &str,
+    event: &str,
+    output: Vec<String>,
+    cost: f64,
+    kind: forge::cli_signal::SignalKind,
+) -> ! {
+    let env = forge::cli_output::Envelope::error(
+        "send",
+        forge::cli_output::ErrorInfo::new(
+            "interrupted",
+            format!("interrupted by {}", kind.name()),
+        ),
+        format!("send interrupted by {}", kind.name()),
+    )
+    .with_data(serde_json::json!({
+        "file": file.display().to_string(),
+        "agent": agent_name,
+        "event": event,
+        "result": serde_json::Value::Null,
+        "output": output,
+    }))
+    .with_cost(cost);
+    if out.json {
+        out.done_with_code(&env, kind.code())
+    } else {
+        eprintln!("interrupted by {}: send stopped", kind.name());
+        std::process::exit(kind.code())
+    }
+}
+
 async fn run_agent(file: &Path) -> anyhow::Result<()> {
+    forge::cli_signal::install();
     let source = read_source(file)?;
     let program = parse_or_exit(
         &source,
@@ -3598,20 +3643,45 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     println!("  quit");
     println!();
 
-    // REPL loop
-    let stdin = io::stdin();
-    let mut reader = stdin.lock().lines();
+    // REPL loop. Input is read on its own thread so the wait for a line
+    // can race the first signal (#643); end of input closes the channel
+    // and the loop ends as before.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) => {
+                    if line_tx.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
 
     loop {
         print!("> ");
         if let Err(e) = io::stdout().flush() {
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            stop_agent_for_exit(&agent).await;
             return Err(e.into());
         }
 
-        let line = match reader.next() {
-            Some(Ok(line)) => line,
-            _ => break,
+        let mut recv_stop = agent.stop_handle();
+        recv_stop.sessions = true;
+        let recv_slot: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        if let Err(kind) = guarded(line_rx.recv(), &recv_stop, recv_slot.clone()).await {
+            eprintln!("interrupted by {}: agent stopped", kind.name());
+            std::process::exit(kind.code());
+        }
+        let Some(line) = recv_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .flatten()
+        else {
+            break;
         };
 
         let trimmed = line.trim();
@@ -3642,13 +3712,32 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
             }
         }
 
-        match agent.dispatch(event_name, params).await {
+        let mut dispatch_stop = agent.stop_handle();
+        dispatch_stop.sessions = true;
+        let dispatch_slot: Arc<Mutex<Option<Result<Option<ConfidentValue>, RuntimeError>>>> =
+            Arc::new(Mutex::new(None));
+        if let Err(kind) = guarded(
+            agent.dispatch(event_name, params),
+            &dispatch_stop,
+            dispatch_slot.clone(),
+        )
+        .await
+        {
+            eprintln!("interrupted by {}: agent stopped", kind.name());
+            std::process::exit(kind.code());
+        }
+        let dispatch_result = dispatch_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("guarded dispatch completed without a result");
+        match dispatch_result {
             Ok(Some(val)) => println!("→ {}", val.value),
             Ok(None) => {}
             // A retiring handler finishes the agent; leave the REPL like `exit`.
             Err(RuntimeError::RetireSignal) => break,
             Err(RuntimeError::Exit(code)) => {
-                forge::runtime::executor::stop_sessions_for_exit().await;
+                stop_agent_for_exit(&agent).await;
                 std::process::exit(code);
             }
             Err(e) => eprintln!("error: {}", e),
@@ -3656,7 +3745,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         println!();
     }
 
-    forge::runtime::executor::stop_sessions_for_exit().await;
+    stop_agent_for_exit(&agent).await;
     println!("bye!");
     Ok(())
 }
@@ -3866,6 +3955,7 @@ async fn send_to_agent(
     args: Vec<String>,
     out: &forge::cli_output::OutputMode,
 ) -> anyhow::Result<()> {
+    forge::cli_signal::install();
     let source = read_source(file)?;
     let program = parse_or_exit(&source, file, "send", out);
 
@@ -3973,7 +4063,28 @@ async fn send_to_agent(
         }
     }
 
-    let result = match agent.dispatch(event, params).await {
+    let mut stop = agent.stop_handle();
+    stop.sessions = true;
+    let dispatch_slot: Arc<Mutex<Option<Result<Option<ConfidentValue>, RuntimeError>>>> =
+        Arc::new(Mutex::new(None));
+    if let Err(kind) = guarded(agent.dispatch(event, params), &stop, dispatch_slot.clone()).await
+    {
+        report_send_interrupted(
+            out,
+            file,
+            &agent_decl.name.node,
+            event,
+            agent.outputs(),
+            cost_tracker.summary().total_cost_usd as f64,
+            kind,
+        );
+    }
+    let dispatch_result = dispatch_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .expect("guarded dispatch completed without a result");
+    let result = match dispatch_result {
         Err(RuntimeError::RetireSignal) => Ok(None),
         Err(RuntimeError::Exit(0)) => Ok(None),
         result => result,
@@ -4001,7 +4112,7 @@ async fn send_to_agent(
             )
             .with_cost(cost_tracker.summary().total_cost_usd as f64);
             let env = env.with_warnings(warnings.clone());
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            stop_run_for_exit(&stop).await;
             out.done(&env);
         }
         Err(e) => {
@@ -4029,7 +4140,7 @@ async fn send_to_agent(
             .with_cost(cost_tracker.summary().total_cost_usd as f64)
             .with_next_steps(vec![format!("forge agent-inspect {}", file.display())])
             .with_warnings(warnings);
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            stop_run_for_exit(&stop).await;
             match exit_code {
                 Some(code) => out.done_with_code(&env, code),
                 None => out.done(&env),
