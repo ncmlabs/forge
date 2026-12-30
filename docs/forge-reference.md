@@ -3469,7 +3469,7 @@ existing = find "specialist_{topic}"
 ready_specialists = find all specialist where lifecycle == ready
 ```
 
-An instance's `status` is `running`, `stopping` or `ended`, both in `find` records and in `/__forge/inspect/agents`. An ended child keeps its registry entry so `fn main` can read its result: it is still found, reports `ended`, and does not count toward `max_agents` (a `stopping` instance still counts). `retire "alias"` removes the entry. The registry keeps at most the 1000 most recently registered ended instances, dropping older ended entries when a new instance is registered while never dropping running or stopping ones, so an ended child can be found only while it remains among those 1000 most recent ended entries.
+An instance's `status` is `running`, `stopping` or `ended`, both in `find` records and in `/__forge/inspect/agents`. An ended child keeps its registry entry so `fn main` can read its result: it is still found, reports `ended`, and does not count toward `max_agents` (a `stopping` instance still counts). `retire "alias"` removes the entry. The registry keeps at most the 1000 most recently registered ended instances, dropping older ended entries when a new instance is registered while running and stopping instances do not count toward this limit and are never dropped, so an ended child can be found only while it remains among those 1000 most recent ended entries.
 
 Inside an agent handler, `spawn` starts a detached child and the parent
 continues; the system waits for detached children before it exits. A detached

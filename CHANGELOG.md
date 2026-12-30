@@ -434,9 +434,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The instance registry now keeps at most the 1000 most recently registered
   ended instances and drops older ended entries when a new instance is
   registered, so a long-running server whose handlers spawn finished children
-  no longer grows without bound; running and stopping instances are never
-  dropped, an alias taken over by a newer instance stays with it, and `find`
-  and `retire` of an ended child behave as before while it is retained (#786).
+  no longer grows without bound; running and stopping instances do not count
+  toward the cap and are never dropped, an alias taken over by a newer instance
+  stays with it, and `find` and `retire` of an ended child behave as before
+  while it is retained (#786).
 - A `session` expression without `gives AgentResult` now returns the result's
   `plan` text, falling back to `patch_summary` and then to empty text for an
   `AgentResult` record, instead of the newline-joined text of every result

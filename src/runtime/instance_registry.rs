@@ -15,10 +15,10 @@ use crate::runtime::executor::{is_fatal_state_error, RuntimeError};
 
 // Bound a long-running server while keeping recent ended children findable (#786).
 #[cfg(not(test))]
-const MAX_RETAINED_INSTANCES: usize = 1000;
+const MAX_ENDED_INSTANCES: usize = 1000;
 // Keep unit tests fast without adding a public knob for the cap.
 #[cfg(test)]
-const MAX_RETAINED_INSTANCES: usize = 8;
+const MAX_ENDED_INSTANCES: usize = 8;
 
 /// A detached child's terminal error ends the run (#602 decision 18, #615):
 /// budget, retry limit, inbox overflow, and fatal state errors.
@@ -461,28 +461,25 @@ impl InstanceRegistry {
         id
     }
 
-    /// Drop the oldest ended entries, never the one just registered, until the
-    /// registry is within the cap. `unregister` removes names, aliases and the
-    /// retained worktree information together.
+    /// Drop the oldest ended entries, never the one just registered, until at
+    /// most the cap of ended entries is left. `unregister` removes names,
+    /// aliases and the retained worktree information together.
     fn prune_ended(&mut self, keep: &Uuid) {
-        let excess = self.by_id.len().saturating_sub(MAX_RETAINED_INSTANCES);
-        if excess == 0 {
+        if self.by_id.len() <= MAX_ENDED_INSTANCES {
             return;
         }
         let mut ended: Vec<(Instant, Uuid)> = self
             .by_id
             .iter()
-            .filter(|(id, info)| *id != keep && info.process_state() == ProcessState::Ended)
+            .filter(|(_, info)| info.process_state() == ProcessState::Ended)
             .map(|(id, info)| (info.spawned_at, *id))
             .collect();
-        if ended.len() <= excess {
-            for (_, id) in ended {
-                self.unregister(&id);
-            }
+        let excess = ended.len().saturating_sub(MAX_ENDED_INSTANCES);
+        if excess == 0 {
             return;
         }
         ended.sort_by_key(|(spawned_at, _)| *spawned_at);
-        for (_, id) in ended.into_iter().take(excess) {
+        for (_, id) in ended.into_iter().filter(|(_, id)| id != keep).take(excess) {
             self.unregister(&id);
         }
     }
@@ -926,16 +923,17 @@ mod tests {
     #[test]
     fn ended_entries_beyond_cap_drop_oldest_and_keep_newest() {
         let mut reg = InstanceRegistry::new();
-        let total = MAX_RETAINED_INSTANCES + 5;
+        let total = MAX_ENDED_INSTANCES + 5;
         let ids: Vec<Uuid> = (0..total)
             .map(|i| register_ended(&mut reg, "worker", Some(&format!("w_{i}"))))
             .collect();
 
-        assert_eq!(reg.len(), MAX_RETAINED_INSTANCES);
-        assert_eq!(reg.find_by_name("worker").len(), MAX_RETAINED_INSTANCES);
+        assert_eq!(reg.len(), MAX_ENDED_INSTANCES + 1);
+        assert_eq!(reg.find_by_name("worker").len(), MAX_ENDED_INSTANCES + 1);
+        let dropped = total - (MAX_ENDED_INSTANCES + 1);
         for (i, id) in ids.iter().enumerate() {
             let alias = format!("w_{i}");
-            if i < 5 {
+            if i < dropped {
                 assert!(
                     reg.get(id).is_none(),
                     "oldest ended entry {i} must be dropped"
@@ -956,7 +954,7 @@ mod tests {
     #[test]
     fn just_registered_ended_entry_is_never_dropped() {
         let mut reg = InstanceRegistry::new();
-        for i in 0..MAX_RETAINED_INSTANCES {
+        for i in 0..MAX_ENDED_INSTANCES {
             register_ended(&mut reg, "worker", Some(&format!("old_{i}")));
         }
 
@@ -964,7 +962,7 @@ mod tests {
         state.mark_ended();
         let id = register_with_state(&mut reg, "worker", Some("newest"), state);
 
-        assert_eq!(reg.len(), MAX_RETAINED_INSTANCES);
+        assert_eq!(reg.len(), MAX_ENDED_INSTANCES);
         assert!(
             reg.get(&id).is_some(),
             "the just-registered ended entry must stay"
@@ -994,11 +992,11 @@ mod tests {
             Some("stopping_alias"),
             stopping_state.clone(),
         );
-        for i in 0..(MAX_RETAINED_INSTANCES + 5) {
+        for i in 0..(MAX_ENDED_INSTANCES + 5) {
             register_ended(&mut reg, "worker", Some(&format!("w_{i}")));
         }
 
-        assert_eq!(reg.len(), MAX_RETAINED_INSTANCES);
+        assert_eq!(reg.len(), MAX_ENDED_INSTANCES + 3);
         assert_eq!(reg.get(&running).unwrap().status, InstanceStatus::Running);
         assert_eq!(reg.get(&stopping).unwrap().status, InstanceStatus::Stopping);
         assert_eq!(stopping_state.get(), ProcessState::Stopping);
@@ -1010,11 +1008,39 @@ mod tests {
             reg.find_by_alias("stopping_alias").unwrap().instance_id,
             stopping
         );
-        assert_eq!(reg.find_by_name("worker").len(), MAX_RETAINED_INSTANCES - 2);
+        assert_eq!(reg.find_by_name("worker").len(), MAX_ENDED_INSTANCES + 1);
         assert!(reg.find_by_alias("w_0").is_none());
         assert!(reg
-            .find_by_alias(&format!("w_{}", MAX_RETAINED_INSTANCES + 4))
+            .find_by_alias(&format!("w_{}", MAX_ENDED_INSTANCES + 4))
             .is_some());
+    }
+
+    /// #786: running entries do not count toward the cap, so more running
+    /// entries than the cap must not evict ended ones.
+    #[test]
+    fn ended_entries_stay_when_running_entries_exceed_the_cap() {
+        let mut reg = InstanceRegistry::new();
+        for _ in 0..(MAX_ENDED_INSTANCES + 5) {
+            register_with_state(&mut reg, "live", None, SharedProcessState::running());
+        }
+        let ended: Vec<Uuid> = (0..3)
+            .map(|i| register_ended(&mut reg, "worker", Some(&format!("w_{i}"))))
+            .collect();
+
+        assert_eq!(reg.find_by_name("live").len(), MAX_ENDED_INSTANCES + 5);
+        assert_eq!(reg.find_by_name("worker").len(), 3);
+        for (i, id) in ended.iter().enumerate() {
+            assert!(
+                reg.get(id).is_some(),
+                "ended entry {i} must stay when running entries exceed the cap"
+            );
+            assert_eq!(
+                reg.find_by_alias(&format!("w_{i}"))
+                    .expect("ended alias stays findable")
+                    .instance_id,
+                *id
+            );
+        }
     }
 
     /// #786: evicting an old ended instance must leave an alias that a newer
@@ -1029,7 +1055,7 @@ mod tests {
             Some("shared"),
             SharedProcessState::running(),
         );
-        for i in 0..MAX_RETAINED_INSTANCES {
+        for i in 0..(MAX_ENDED_INSTANCES + 1) {
             register_ended(&mut reg, "worker", Some(&format!("w_{i}")));
         }
 
@@ -1056,7 +1082,7 @@ mod tests {
         use crate::runtime::event_bus::{EventBus, EventPayload};
         use crate::runtime::system::SystemRuntime;
 
-        let total = MAX_RETAINED_INSTANCES * 2;
+        let total = MAX_ENDED_INSTANCES * 2;
         let source = format!(
             r#"event Go
   n: Number
@@ -1164,11 +1190,8 @@ system bounded
         let reg = registry.read().await;
         let children = reg.find_by_name("child");
         assert!(!children.is_empty(), "recent ended children stay findable");
-        assert!(
-            reg.len() <= MAX_RETAINED_INSTANCES,
-            "registry must stay bounded, got {} entries",
-            reg.len()
-        );
+        assert_eq!(reg.len(), MAX_ENDED_INSTANCES + 1);
+        assert_eq!(children.len(), MAX_ENDED_INSTANCES + 1);
         assert!(children
             .iter()
             .all(|info| info.process_state() == ProcessState::Ended));
