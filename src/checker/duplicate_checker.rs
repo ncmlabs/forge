@@ -17,7 +17,6 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     let mut names: HashMap<&str, u32> = HashMap::new();
     let mut diagnostics = Vec::new();
     for item in &program.items {
-        let at = line(item.span.start);
         if let TopLevel::FnMain(_) = &item.node {
             if let Some(first) = main {
                 let start = item.span.start;
@@ -26,7 +25,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 let msg = format!("duplicate fn main declaration; first declared at line {first}");
                 diagnostics.push(diag(msg, start..end, "duplicate fn main"));
             } else {
-                main = Some(at);
+                main = Some(line(item.span.start));
             }
             continue;
         }
@@ -36,15 +35,16 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         let span = name.span.start..name.span.end;
         if matches!(&item.node, TopLevel::System(_)) {
             if let Some(first) = system {
+                let first = names.get(name.node.as_str()).copied().unwrap_or(first);
                 diagnostics.push(duplicate(kind, &name.node, span, first));
                 continue;
             }
-            system = Some(at);
+            system = Some(line(item.span.start));
         }
         if let Some(&first) = names.get(name.node.as_str()) {
             diagnostics.push(duplicate(kind, &name.node, span, first));
         } else {
-            names.insert(name.node.as_str(), at);
+            names.insert(name.node.as_str(), line(item.span.start));
         }
     }
     diagnostics
@@ -54,23 +54,13 @@ mod tests {
     use super::*;
     use crate::diagnostic::DiagnosticKind;
     use crate::parser::parse;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
     fn check_source(source: &str) -> Vec<Diagnostic> {
         let program = parse(source).unwrap_or_else(|e| panic!("parse failed: {e}\n{source}"));
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!(
-                "duplicate-checker-unit-{}-{}.forge",
-                std::process::id(),
-                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
-            ));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("source.forge");
         std::fs::write(&path, source).expect("write source");
-        let diagnostics = check(&program, path.to_str().expect("utf-8 path"));
-        let _ = std::fs::remove_file(&path);
-        diagnostics
+        check(&program, path.to_str().expect("utf-8 path"))
     }
 
     #[test]
@@ -126,6 +116,25 @@ mod tests {
         assert_eq!(
             ds[0].message,
             "duplicate system `two`; first declared at line 1"
+        );
+    }
+
+    #[test]
+    fn second_system_reports_the_first_declaration_of_its_name() {
+        let src = "task x\n  do\n    say \"one\"\n\nsystem y\n\nsystem x\n\nsystem z\n";
+        let ds = check_source(src);
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        assert_eq!(
+            ds[0].message,
+            "duplicate system `x`; first declared at line 1"
+        );
+        assert_eq!(
+            ds[1].message,
+            "duplicate system `z`; first declared at line 5"
+        );
+        assert_eq!(
+            ds.iter().map(|d| &src[d.span.clone()]).collect::<Vec<_>>(),
+            vec!["x", "z"]
         );
     }
 

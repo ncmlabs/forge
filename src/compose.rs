@@ -139,8 +139,7 @@ pub fn top_level_has_name(item: &TopLevel) -> bool {
     top_level_named(item).is_some()
 }
 
-/// Extract the name span and source kind of a top-level declaration.
-/// Returns None for Use, FnMain, and Import (which don't participate in symbol dedup).
+/// Extract the name span and source kind; None for Use, FnMain and Import.
 pub(crate) fn top_level_named(item: &TopLevel) -> Option<(&Spanned<String>, &'static str)> {
     match item {
         TopLevel::Task(d) => Some((&d.name, "task")),
