@@ -534,6 +534,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Type constructor calls evaluate their arguments once (#832): calls in
+  constructor arguments ran and were charged twice; they now run left to right
+  once each, two arguments keep their left-to-right order, and nested
+  constructors no longer double the work per level. Record shape, labels,
+  positional names, `match` and confidence are unchanged.
 - Pool strategies `fastest`, `majority`, `quorum` and `first` now name the
   first worker error (or `worker panicked: ...`) when they have no usable
   result, e.g. `pool 'workers': all workers failed: flow error:
