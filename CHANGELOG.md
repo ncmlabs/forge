@@ -431,6 +431,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Servers built with `forge build` now share the `forge serve` wiring for
+  `correlate` blocks, `webhook` triggers, the shared agent lifecycle,
+  wake-secret storage, cost/task-history aggregators and server introspection
+  hooks, so correlated events route and signed `/wake/{agent}/{trigger}`
+  requests are accepted (#789).
 - A handler that ends with `retire` now traces exactly one `HandlerCompleted`
   with status `success` after its state is saved; a failed save still traces
   `error` (#780).
