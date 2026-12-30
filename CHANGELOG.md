@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Checker (`E171`): `forge check` now rejects a `give` whose type is
+  certain and cannot be the declared type — literals, templates,
+  comparisons, arithmetic, array literals, record constructors, `needs`
+  parameters, calls with a declared type, and names certain on every path.
+  Anything else gives no diagnostic, and there is no run-time check. In a
+  flow only the last stages' `give`s are checked; names used as values
+  (`Draw`), undeclared type names and declarations with a built-in type
+  that has no value of its own are not reported.
 - Ctrl-C and SIGTERM stop `forge run`, `forge trace`, `forge test`, `forge send` and `forge agent` cleanly (#643, slice 2): the first signal ends the run's work (agents, commands and sessions) within 3 seconds, then prints one stderr line or, with `--json`, exactly one envelope with `status: "error"`, `error.type: "interrupted"`, the output and cost so far, and exits `130` for SIGINT or `143` for SIGTERM. A second signal while the stop runs exits at once with the second signal's code. An interrupted `forge run --record` restores the fixture file as it was before the run, so no partial recording is left behind; `test --expect` forwards each signal to its child replay and gives it 1 second after the second before killing it. `forge send` and `forge agent` now also end a background command at their normal end.
 - Checker (`E168`): `forge check` now rejects a plain name read before any path
   can bind it, with the closest in-scope name or runtime namespace as a

@@ -1,0 +1,10 @@
+{
+  "name": "give_gives_unknown_accepted",
+  "category": "checker",
+  "subcategory": "resolution",
+  "description": "A give of an unknown value (a field of a record this checker does not know) gives no E171 diagnostic (#820)",
+  "input": "type Player\n  name: Text\n\npure f\n  needs p: Player\n  gives Number\n  do\n    give p.name\n",
+  "expected": {
+    "outcome": "compile_ok"
+  }
+}
