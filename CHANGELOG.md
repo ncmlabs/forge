@@ -509,6 +509,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `proc.exit(code)` now ends `forge run`, a task, a spawned agent or a system
+  agent with that code instead of an empty runtime error and exit code `1`
+  (#747). It is uncatchable by `try ... or`, pool strategy/`fallback` and
+  wardens (no failure signal, restart or escalation), stops running agents
+  like budget exhaustion, keeps the output produced so far, and stops open
+  sessions; background commands are stopped at the end of `forge run`, but
+  `forge send` and `forge agent` do not stop them yet (#643). The first
+  terminal result decides the exit code. With `--json` code `0` is a success
+  envelope and a non-zero
+  code is an error envelope naming `proc.exit(code)`, both exiting with the
+  code. A serving request that calls `proc.exit` gets HTTP `500` naming
+  `proc.exit` while the server stays up, and generated executables exit with
+  the code.
 - Wake blocks take effect only when a `system` binds the agent (#776): the
   `webhook-bot` template gains a `system` block that binds `triage_bot`, so both
   `POST /wake/triage_bot/inbound` and `POST /webhook/inbound` reach its handler

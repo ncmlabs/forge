@@ -388,6 +388,16 @@ impl OutputMode {
         }
     }
 
+    /// Finish with an explicit process exit code while keeping the envelope's
+    /// status, for `proc.exit(code)` (#747).
+    pub fn done_with_code(&self, env: &Envelope, code: i32) -> ! {
+        if self.json {
+            emit_with_code(env, self.field_filter(), code)
+        } else {
+            std::process::exit(code)
+        }
+    }
+
     /// Report a command failure that surfaced as an `anyhow::Error`.
     pub fn fail(&self, command: &str, e: &anyhow::Error) -> ! {
         let info = classify_error(e);
@@ -426,6 +436,12 @@ impl OutputMode {
 
 /// Print one JSON document to stdout and exit with the status's code.
 pub fn emit(env: &Envelope, fields: Option<&[String]>) -> ! {
+    let code = env.exit_code() as i32;
+    emit_with_code(env, fields, code)
+}
+
+/// Print one JSON document to stdout and exit with an explicit code.
+pub fn emit_with_code(env: &Envelope, fields: Option<&[String]>, code: i32) -> ! {
     let mut env = env.clone();
     env.duration_ms = elapsed_ms();
     env.data = filter_data(&env.data, fields);
@@ -437,7 +453,7 @@ pub fn emit(env: &Envelope, fields: Option<&[String]>) -> ! {
         }
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    exit(env.exit_code())
+    std::process::exit(code)
 }
 
 /// Exit with a semantic code. Never returns.

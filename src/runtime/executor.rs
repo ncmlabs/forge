@@ -128,7 +128,7 @@ pub enum RuntimeError {
     // The generated CLI dispatch (src/build.rs) catches this and calls
     // std::process::exit(code) without printing — the handler has already
     // emitted any user-facing message via `say`.
-    #[error("")]
+    #[error("proc.exit({0})")]
     Exit(i32),
 }
 
@@ -1918,14 +1918,16 @@ impl TaskExecutor {
     fn is_uncatchable_runtime_error(error: &RuntimeError) -> bool {
         matches!(
             error,
-            RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. }
+            RuntimeError::BudgetExceeded { .. }
+                | RuntimeError::InboxOverflow { .. }
+                | RuntimeError::Exit(_)
         ) || matches!(error, RuntimeError::FlowError(message) if message == PUBLISH_REFUSED)
     }
 
     /// Consume the detached registry while a `fn main` body runs (#623
     /// decision 2): take the finished handles, await them *outside* the
     /// registry lock, record their results and return the first terminal child
-    /// error (budget, retry limit, inbox overflow, or a fatal state error).
+    /// error (budget, retry limit, inbox overflow, exit, or a fatal state error).
     async fn drain_detached(registry: &SharedInstanceRegistry) -> Option<RuntimeError> {
         let finished = registry.write().await.take_detached_finished();
         for handle in finished {

@@ -949,6 +949,15 @@ impl WardedRuntime {
                                 self.update_shared_snapshot().await;
                                 return Err(runtime_err);
                             }
+                            // An exit stops the group and ends supervision
+                            // without a warden signal, restart or escalation
+                            // (#747).
+                            if matches!(&runtime_err, RuntimeError::Exit(_)) {
+                                let names: Vec<String> = self.agents.keys().cloned().collect();
+                                self.stop_agents_terminal(&names, "exit").await;
+                                self.update_shared_snapshot().await;
+                                return Err(runtime_err);
+                            }
                             if is_fatal_state_error(&runtime_err) {
                                 return self.terminal_storage_error(runtime_err).await;
                             }
