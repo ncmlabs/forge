@@ -251,8 +251,19 @@ pub async fn stop_program_work<'a>(
     within: std::time::Duration,
     run: &mut Option<RunFuture<'a>>,
 ) -> bool {
+    stop_program_work_count(stop, within, run).await.0
+}
+
+/// As `stop_program_work`, also returning how much owner work was left
+/// outstanding, as `RunOwner::stop` counts it.
+async fn stop_program_work_count<'a>(
+    stop: &ProgramStop,
+    within: std::time::Duration,
+    run: &mut Option<RunFuture<'a>>,
+) -> (bool, usize) {
     let deadline = tokio::time::Instant::now() + within;
     let mut clean = true;
+    let mut outstanding_total = 0;
     for owner in &stop.owners {
         owner.owner.seal();
     }
@@ -283,6 +294,7 @@ pub async fn stop_program_work<'a>(
         if outstanding > 0 {
             clean = false;
         }
+        outstanding_total += outstanding;
     }
     if let Some(sessions) = stop.sessions.as_ref() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -290,7 +302,7 @@ pub async fn stop_program_work<'a>(
             clean = false;
         }
     }
-    clean
+    (clean, outstanding_total)
 }
 
 /// The refusal returned by a closed flow-wave publish gate (#741, #777).
@@ -2099,8 +2111,12 @@ impl TaskExecutor {
         // stopped. A task inside a synchronous call cannot be aborted, so the
         // stop is bounded and this is the honest record of what it left.
         let mut no_run = None;
-        if !stop_program_work(&stop, DETACHED_STOP_LIMIT, &mut no_run).await {
-            eprintln!("warning: run stopped with task(s) or instance(s) still outstanding");
+        let (_clean, outstanding) =
+            stop_program_work_count(&stop, DETACHED_STOP_LIMIT, &mut no_run).await;
+        if outstanding > 0 {
+            eprintln!(
+                "warning: run stopped with {outstanding} task(s) or instance(s) still outstanding"
+            );
         }
     }
 

@@ -18,9 +18,10 @@ use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
 use forge::runtime::agent::{AgentProcess, AgentSignal};
+use forge::runtime::agent_lifecycle::AgentLifecycle;
 use forge::runtime::clock::Clock;
 use forge::runtime::command_manager::CommandManager;
-use forge::runtime::event_bus::EventBus;
+use forge::runtime::event_bus::{EventBus, EventPayload};
 use forge::runtime::executor::{
     stop_program_work, ProgramOwner, ProgramStop, RunFuture, RuntimeError, TaskExecutor,
 };
@@ -1338,4 +1339,481 @@ warden boss
         .await
         .find_all()
         .is_empty());
+}
+
+// ── Correction 2 (#643, PR #816) ─────────────────────────────────────────────
+
+async fn assert_no_work_left(
+    lifecycle: &AgentLifecycle,
+    owner: &RunOwner,
+    registry: &SharedInstanceRegistry,
+) {
+    assert!(
+        lifecycle.is_terminated(),
+        "the stop must terminate the lifecycle"
+    );
+    assert_eq!(owner.running(), 0, "the stop must leave no task behind");
+    assert_eq!(
+        owner.cleanup_running(),
+        0,
+        "the stop must leave no cleanup task behind"
+    );
+    assert!(
+        owner.owned_instances().is_empty(),
+        "the stop must leave no owned instance behind"
+    );
+    assert!(
+        registry.read().await.find_all().is_empty(),
+        "the stop must leave no registered instance behind"
+    );
+}
+
+fn overflow_payload() -> EventPayload {
+    EventPayload {
+        event_name: "Overflow".to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_during_overflow_stop_keeps_the_overflow_error() {
+    let src = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "hold"
+    say result
+
+system noisy
+  use
+    w: worker
+"#;
+    let (providers, mut events) = ProbeProvider::providers(vec![("hold", Probe::Never)], None);
+    let program = parse_program(src);
+    let config = forge::config::SystemConfig {
+        max_agents: None,
+        max_memory_mb: None,
+        inbox_capacity: Some(1),
+    };
+    let bus = EventBus::new_shared(None);
+    let registry = empty_registry();
+    let mut runtime = SystemRuntime::new(
+        &system_decl(&program),
+        &program,
+        providers,
+        None,
+        Some(&config),
+    )
+    .unwrap()
+    .with_shared_infrastructure(bus.clone(), registry.clone());
+    let lifecycle = runtime.ensure_lifecycle();
+    let owner = runtime.run_owner().clone();
+    let stop = system_stop(&runtime);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_for_task = release.clone();
+    let _held = owner
+        .spawn_cleanup(async move { release_for_task.notified().await })
+        .expect("cleanup admitted");
+    let (full_tx, _keep_full) = tokio::sync::mpsc::channel::<EventPayload>(1);
+    bus.write()
+        .await
+        .subscribe_into("Overflow", "full", None, full_tx.clone());
+    full_tx
+        .try_send(overflow_payload())
+        .expect("prefill full subscriber");
+    let system = tokio::spawn(async move { runtime.start().await });
+    wait_for_event(&mut events, "hold").await;
+    bus.write().await.publish(&overflow_payload());
+    wait_until!(owner.is_stopped());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    stop.system.as_ref().unwrap().request_stop(deadline);
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), system)
+        .await
+        .expect("system join")
+        .expect("system task join");
+    assert!(
+        matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+        "overflow error must win over the request, got {result:?}"
+    );
+    assert_no_work_left(&lifecycle, &owner, &registry).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_during_exit_stop_keeps_the_exit_error() {
+    let src = r#"agent exiter
+  on start
+    proc.exit(7)
+
+system exiting
+  use
+    e: exiter
+"#;
+    let program = parse_program(src);
+    let mut runtime = SystemRuntime::new(
+        &system_decl(&program),
+        &program,
+        mock_providers(),
+        None,
+        None,
+    )
+    .unwrap();
+    let lifecycle = runtime.ensure_lifecycle();
+    let owner = runtime.run_owner().clone();
+    let registry = runtime.instance_registry().clone();
+    let stop = system_stop(&runtime);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_for_task = release.clone();
+    let _held = owner
+        .spawn_cleanup(async move { release_for_task.notified().await })
+        .expect("cleanup admitted");
+    let system = tokio::spawn(async move { runtime.start().await });
+    wait_until!(owner.is_stopped());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    stop.system.as_ref().unwrap().request_stop(deadline);
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), system)
+        .await
+        .expect("system join")
+        .expect("system task join");
+    assert!(
+        matches!(result, Err(RuntimeError::Exit(7))),
+        "exit error must win over the request, got {result:?}"
+    );
+    assert_no_work_left(&lifecycle, &owner, &registry).await;
+}
+
+#[derive(Clone, Copy)]
+enum StopPhase {
+    BeforeStart,
+    Routing,
+    Spawn,
+    Running,
+    Drain,
+}
+
+async fn run_stop_phase(phase: StopPhase) {
+    match phase {
+        StopPhase::BeforeStart => {
+            let src = r#"agent worker
+  on start
+    say "must not start"
+
+system early
+  use
+    w: worker
+"#;
+            let program = parse_program(src);
+            let mut runtime = SystemRuntime::new(
+                &system_decl(&program),
+                &program,
+                mock_providers(),
+                None,
+                None,
+            )
+            .unwrap();
+            let lifecycle = runtime.ensure_lifecycle();
+            let owner = runtime.run_owner().clone();
+            let registry = runtime.instance_registry().clone();
+            let stop = system_stop(&runtime);
+            stop.system
+                .as_ref()
+                .unwrap()
+                .request_stop(tokio::time::Instant::now() + Duration::from_secs(10));
+            let result = tokio::time::timeout(Duration::from_secs(10), runtime.start())
+                .await
+                .expect("before-start stop hung");
+            assert!(result.is_ok(), "before-start stop returned {result:?}");
+            assert_no_work_left(&lifecycle, &owner, &registry).await;
+        }
+        StopPhase::Routing => {
+            let src = r#"use
+  llm.reason
+
+event Go
+  n: Number
+
+agent first
+  on Go(n: Number)
+    say "first"
+
+agent second
+  on Go(n: Number)
+    say "second"
+
+system routed
+  use
+    a: first
+    b: second
+  a >> b
+"#;
+            let program = parse_program(src);
+            let registry = empty_registry();
+            let bus = EventBus::new_shared(None);
+            let mut runtime = SystemRuntime::new(
+                &system_decl(&program),
+                &program,
+                mock_providers(),
+                None,
+                None,
+            )
+            .unwrap()
+            .with_shared_infrastructure(bus.clone(), registry.clone());
+            let lifecycle = runtime.ensure_lifecycle();
+            let owner = runtime.run_owner().clone();
+            let stop = system_stop(&runtime);
+            let state_bus_guard = bus.read().await;
+            let mut run = Box::pin(runtime.start());
+            tokio::select! {
+                biased;
+                result = run.as_mut() => panic!("routing phase ended before the stop: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            stop.system
+                .as_ref()
+                .unwrap()
+                .request_stop(tokio::time::Instant::now() + Duration::from_secs(10));
+            drop(state_bus_guard);
+            let result = tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("routing stop hung");
+            assert!(result.is_ok(), "routing stop returned {result:?}");
+            assert_no_work_left(&lifecycle, &owner, &registry).await;
+        }
+        StopPhase::Spawn => {
+            let src = r#"use
+  llm.reason
+
+agent first
+  on start
+    result = reason "first on start"
+    say result
+
+warden boss
+  manages [first]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 3 per 60s then escalate
+
+system partial
+  use
+    f: first
+"#;
+            let (providers, mut events) =
+                ProbeProvider::providers(vec![("first on start", Probe::Reply)], None);
+            let snapshots: SharedWardenSnapshots =
+                Arc::new(tokio::sync::RwLock::new(Vec::<WardenSnapshot>::new()));
+            let program = parse_program(src);
+            let mut runtime =
+                SystemRuntime::new(&system_decl(&program), &program, providers, None, None)
+                    .unwrap()
+                    .with_shared_warden_snapshots(snapshots.clone());
+            let lifecycle = runtime.ensure_lifecycle();
+            let owner = runtime.run_owner().clone();
+            let registry = runtime.instance_registry().clone();
+            let stop = system_stop(&runtime);
+            let snapshots_guard = snapshots.write().await;
+            let system = tokio::spawn(async move { runtime.start().await });
+            wait_until!(registry.read().await.find_by_name("first").len() == 1);
+            stop.system
+                .as_ref()
+                .unwrap()
+                .request_stop(tokio::time::Instant::now() + Duration::from_secs(10));
+            let result = tokio::time::timeout(Duration::from_secs(10), system)
+                .await
+                .expect("spawn stop hung")
+                .expect("system task join");
+            drop(snapshots_guard);
+            assert!(result.is_ok(), "spawn stop returned {result:?}");
+            assert!(
+                events.try_recv().is_err(),
+                "a stop during spawn must not run on start"
+            );
+            assert_no_work_left(&lifecycle, &owner, &registry).await;
+        }
+        StopPhase::Running => {
+            let src = r#"use
+  llm.reason
+
+event Go
+  n: Number
+
+agent worker
+  subscribe Go
+  on Go(n: Number)
+    result = reason "busy call"
+    say result
+
+system busy
+  use
+    w: worker
+"#;
+            let (providers, mut events) =
+                ProbeProvider::providers(vec![("busy call", Probe::Never)], None);
+            let program = parse_program(src);
+            let mut runtime =
+                SystemRuntime::new(&system_decl(&program), &program, providers, None, None)
+                    .unwrap();
+            let lifecycle = runtime.ensure_lifecycle();
+            let owner = runtime.run_owner().clone();
+            let registry = runtime.instance_registry().clone();
+            let bus = runtime.event_bus().clone();
+            let stop = system_stop(&runtime);
+            let system = tokio::spawn(async move { runtime.start().await });
+            wait_until!(bus.read().await.subscriber_count("Go") > 0);
+            bus.read().await.publish(&EventPayload {
+                event_name: "Go".to_string(),
+                args: Vec::new(),
+                source_agent: "test".to_string(),
+                fields: HashMap::from([(
+                    "n".to_string(),
+                    forge::runtime::confidence::ConfidentValue::deterministic(
+                        forge::runtime::confidence::Value::Number(1.0),
+                    ),
+                )]),
+            });
+            wait_for_event(&mut events, "busy call").await;
+            stop.system
+                .as_ref()
+                .unwrap()
+                .request_stop(tokio::time::Instant::now() + Duration::from_secs(10));
+            let result = tokio::time::timeout(Duration::from_secs(10), system)
+                .await
+                .expect("running stop hung")
+                .expect("system task join");
+            assert!(result.is_ok(), "running stop returned {result:?}");
+            assert_no_work_left(&lifecycle, &owner, &registry).await;
+            assert_eq!(bus.read().await.subscriber_count("Go"), 0);
+        }
+        StopPhase::Drain => {
+            let src = r#"use
+  llm.reason
+
+event Beat
+  n: Number
+
+agent worker
+  schedule beat
+    when: every 1s
+    precision: high
+    mode: spawn
+    emit: Beat
+  on start
+    result = reason "worker boot"
+    say result
+
+system scheduled
+  use
+    w: worker
+"#;
+            let (providers, mut events) =
+                ProbeProvider::providers(vec![("worker boot", Probe::Reply)], None);
+            let tracer = Tracer::with_capture();
+            let clock = TestClock::new();
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+            let program = parse_program(src);
+            let mut runtime = SystemRuntime::new(
+                &system_decl(&program),
+                &program,
+                providers,
+                Some(tracer.clone()),
+                None,
+            )
+            .unwrap()
+            .with_shared_storage(storage)
+            .with_clock(Arc::new(clock.clone()));
+            let lifecycle = runtime.ensure_lifecycle();
+            let owner = runtime.run_owner().clone();
+            let registry = runtime.instance_registry().clone();
+            let bus = runtime.event_bus().clone();
+            let stop = system_stop(&runtime);
+            let release = Arc::new(tokio::sync::Notify::new());
+            let release_for_task = release.clone();
+            let _held = owner
+                .spawn_cleanup(async move { release_for_task.notified().await })
+                .expect("cleanup admitted");
+            let system = tokio::spawn(async move { runtime.start().await });
+            wait_for_event(&mut events, "worker boot").await;
+            let bus_guard = bus.write().await;
+            clock.set(2_000);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+                if fired_count(&tracer) > 0 {
+                    break;
+                }
+            }
+            assert!(
+                fired_count(&tracer) > 0,
+                "the schedule must fire into the blocked dispatch"
+            );
+            tokio::time::advance(Duration::from_secs(5)).await;
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !system.is_finished(),
+                "the system must be in the wake drain"
+            );
+            assert!(
+                !lifecycle.is_terminated(),
+                "a normal drain leaves the lifecycle open"
+            );
+            release.notify_one();
+            stop.system
+                .as_ref()
+                .unwrap()
+                .request_stop(tokio::time::Instant::now() + Duration::from_millis(100));
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+                if lifecycle.is_terminated() {
+                    break;
+                }
+            }
+            drop(bus_guard);
+            let result = tokio::time::timeout(Duration::from_secs(5), system)
+                .await
+                .expect("drain stop hung")
+                .expect("system task join");
+            assert!(result.is_ok(), "drain stop returned {result:?}");
+            assert_no_work_left(&lifecycle, &owner, &registry).await;
+        }
+    }
+}
+
+#[test]
+fn request_at_each_phase_leaves_no_task_behind() {
+    let phases = [
+        StopPhase::BeforeStart,
+        StopPhase::Routing,
+        StopPhase::Spawn,
+        StopPhase::Running,
+        StopPhase::Drain,
+    ];
+    for phase in phases {
+        let runtime = if matches!(phase, StopPhase::Drain) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("paused runtime")
+        } else {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("multi-thread runtime")
+        };
+        runtime.block_on(run_stop_phase(phase));
+    }
 }
