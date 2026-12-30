@@ -741,6 +741,40 @@ fn fan_out_first_branch_stays_a_postfix_expr() {
 }
 
 #[test]
+fn deep_parenthesized_fan_out_and_additive_rows_parse_in_linear_time() {
+    // All three rows at depth 60, in one test: the first and third must
+    // parse, the second is an E001 at its first branch. Together they must
+    // stay well under 5 s in a debug build (the two-alternative grammar
+    // re-parsed each parenthesis and went exponential).
+    let mut fan_out = "n".to_string();
+    for _ in 0..60 {
+        fan_out = format!("({fan_out} | n)");
+    }
+    parse_task_with(&format!("x = {fan_out}"));
+
+    let mut bad_first = "(n + 1 | n)".to_string();
+    for _ in 0..59 {
+        bad_first = format!("({bad_first} | n)");
+    }
+    let src = format!("task test_task\n  do\n    x = {bad_first}\n");
+    let err = parse(&src).expect_err("(n + 1 | n) must not parse");
+    let diag = err.to_diagnostic("deep.forge");
+    assert_eq!(diag.code, "E001", "diagnostic: {diag:?}");
+    assert!(
+        diag.message
+            .contains("fan-out branch with an operator needs parentheses"),
+        "diagnostic: {}",
+        diag.message
+    );
+
+    let mut additive = "n + 1".to_string();
+    for _ in 0..60 {
+        additive = format!("({additive} + 1)");
+    }
+    parse_task_with(&format!("x = {additive}"));
+}
+
+#[test]
 fn parse_operator_precedence_mul_before_add() {
     // 1 + 2 * 3 should parse as BinOp(1, Add, BinOp(2, Mul, 3))
     let prog = parse_task_with("x = 1 + 2 * 3");

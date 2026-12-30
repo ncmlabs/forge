@@ -55,8 +55,8 @@ pub struct AgentBlueprint {
     pub registry: Arc<ProviderRegistry>,
     pub tracer: Option<Tracer>,
     pub skill_executor: Option<Arc<crate::runtime::skill_executor::SkillExecutor>>,
-    /// Source text for runtime call-site locations (#821).
-    pub source: Option<Arc<str>>,
+    /// Source files for runtime call-site locations (#821).
+    pub source: Option<crate::runtime::executor::SourceFiles>,
 }
 
 // ── ManagedAgent ────────────────────────────────────────────────────────────
@@ -336,7 +336,7 @@ impl WardedRuntime {
     }
 
     /// Carry source text into agents this warden spawns and restarts (#821).
-    pub(crate) fn set_source(&mut self, source: Option<Arc<str>>) {
+    pub(crate) fn set_source(&mut self, source: Option<crate::runtime::executor::SourceFiles>) {
         for blueprint in self.blueprints.values_mut() {
             blueprint.source = source.clone();
         }
@@ -666,7 +666,7 @@ impl WardedRuntime {
         .with_inbox_capacity(self.inbox_capacity)
         .with_warden_signal(self.signal_tx.clone());
         if let Some(source) = blueprint.source.clone() {
-            process = process.with_source(source);
+            process = process.with_source_files(Some(source));
         }
         if let Some(claim) = live_claim {
             process = process.with_live_claim(claim);
@@ -2577,5 +2577,63 @@ warden boss
             matches!(fatal, Some(RuntimeError::Storage { ref key, .. }) if key == "agent:failed:memory"),
             "expected the finished member's storage error, got {fatal:?}"
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warded_agent_depth_error_names_file_and_local_line() {
+        // First file with a few lines, an empty file in between, then the
+        // recursive `f` in lib.forge: the depth error must name lib.forge
+        // and its own line, not a byte range into joined text.
+        let sources: [(&str, &str); 3] = [
+            (
+                "entry.forge",
+                "warden boss\n  manages [worker]\n\nagent worker\n  on start\n    x = f(600)\n    say x\n",
+            ),
+            ("empty.forge", ""),
+            (
+                "lib.forge",
+                "pure f\n  needs n: Number\n  gives Number\n  do\n    if n == 0\n      give 0\n    give 1 + f(n - 1)\n",
+            ),
+        ];
+        let program = crate::compose::parse_and_merge_sources(&sources).expect("must merge");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        let mut runtime = WardedRuntime::new(decl, &program, Arc::new(providers), None);
+        runtime
+            .blueprints
+            .get_mut("worker")
+            .expect("blueprint")
+            .source = Some(Arc::from(
+            sources
+                .iter()
+                .map(|(name, text)| (Arc::from(*name), Arc::from(*text)))
+                .collect::<Vec<_>>(),
+        ));
+        runtime.spawn_all().await.expect("warden spawns its agent");
+        let mut managed = runtime.agents.remove("worker").expect("managed agent");
+        let err = tokio::time::timeout(Duration::from_secs(10), &mut managed.handle)
+            .await
+            .expect("agent must finish")
+            .expect("agent task must join")
+            .expect_err("handler must hit the depth limit");
+        match err {
+            RuntimeError::CallDepthExceeded {
+                function, location, ..
+            } => {
+                assert_eq!(function, "f");
+                assert_eq!(location, " at lib.forge: line 7, column 14", "{location}");
+            }
+            other => panic!("expected call depth error, got: {other:?}"),
+        }
     }
 }

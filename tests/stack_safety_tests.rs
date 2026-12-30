@@ -675,6 +675,81 @@ async fn call_depth_location_names_the_file_and_its_local_line_in_two_files() {
     }
 }
 
+const LIB_FORGE: &str =
+    "pure f\n  needs n: Number\n  gives Number\n  do\n    if n == 0\n      give 0\n    give 1 + f(n - 1)\n";
+
+fn assert_depth_location(err: &RuntimeError, expected: &str) {
+    match err {
+        RuntimeError::CallDepthExceeded {
+            function, location, ..
+        } => {
+            assert_eq!(function, "f");
+            assert_eq!(location, expected, "location: {location}");
+        }
+        other => panic!("expected call depth error, got: {other:?}"),
+    }
+}
+
+/// Run a merged multi-file program with `with_sources`, returning the error.
+async fn run_sources(sources: &[(&str, &str)]) -> RuntimeError {
+    let program = forge::compose::parse_and_merge_sources(sources).expect("program must merge");
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_stdout_echo(false)
+        .with_sources(sources);
+    executor
+        .run()
+        .await
+        .expect_err("recursion must hit the depth limit")
+}
+
+#[tokio::test]
+async fn call_depth_location_names_file_with_empty_file_between() {
+    // A first file with a few lines and an empty file in between: the bases
+    // must still land in lib.forge (an empty first file used to shift every
+    // later base past the end of the joined text and panic).
+    let sources: [(&str, &str); 3] = [
+        ("entry.forge", "# entry\n\nfn main\n  say f(600)\n"),
+        ("empty.forge", ""),
+        ("lib.forge", LIB_FORGE),
+    ];
+    assert_depth_location(
+        &run_sources(&sources).await,
+        " at lib.forge: line 7, column 14",
+    );
+}
+
+#[tokio::test]
+async fn call_depth_location_names_file_for_spawned_agent() {
+    let sources: [(&str, &str); 3] = [
+        (
+            "entry.forge",
+            "fn main\n  spawn worker as \"child\"\n\nagent worker\n  on start\n    x = f(600)\n    say x\n",
+        ),
+        ("empty.forge", ""),
+        ("lib.forge", LIB_FORGE),
+    ];
+    assert_depth_location(
+        &run_sources(&sources).await,
+        " at lib.forge: line 7, column 14",
+    );
+}
+
+#[tokio::test]
+async fn call_depth_location_names_file_for_pool_worker() {
+    let sources: [(&str, &str); 3] = [
+        (
+            "entry.forge",
+            "task Worker\n  needs n: Number\n  gives Number\n  do\n    give f(n)\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 5s\n\nfn main\n  say p.send(\"work\", 600)\n",
+        ),
+        ("empty.forge", ""),
+        ("lib.forge", LIB_FORGE),
+    ];
+    assert_depth_location(
+        &run_sources(&sources).await,
+        " at lib.forge: line 7, column 14",
+    );
+}
+
 #[tokio::test]
 async fn call_depth_location_without_source_names_the_function_only() {
     let program = parser::parse(&pure_recursion_source(600)).expect("parse failed");

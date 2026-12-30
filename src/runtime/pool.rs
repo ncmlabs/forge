@@ -69,7 +69,7 @@ pub struct PoolExecutor {
     /// Caller's active FORGE call depth; workers continue that chain (#821).
     call_depth: usize,
     /// Source text used for runtime call-site locations (#821).
-    source: Option<Arc<str>>,
+    source: Option<crate::runtime::executor::SourceFiles>,
 }
 
 impl PoolExecutor {
@@ -142,7 +142,10 @@ impl PoolExecutor {
     }
 
     /// Carry the owning program's source into pool workers (#821).
-    pub(crate) fn with_source_opt(mut self, source: Option<Arc<str>>) -> Self {
+    pub(crate) fn with_source_opt(
+        mut self,
+        source: Option<crate::runtime::executor::SourceFiles>,
+    ) -> Self {
         self.source = source;
         self
     }
@@ -393,7 +396,7 @@ impl PoolExecutor {
                         .with_stdout_echo(stdout_echo)
                         .with_cost_tracker_opt(cost_tracker);
                         if let Some(source) = source {
-                            process = process.with_source(source);
+                            process = process.with_source_files(Some(source));
                         }
                         if let Some(owner) = owner {
                             process = process.with_run_owner(owner);
@@ -482,7 +485,7 @@ impl PoolExecutor {
         .with_cost_tracker_opt(self.cost_tracker.clone())
         .with_call_depth(self.call_depth);
         if let Some(ref source) = self.source {
-            executor = executor.with_source(source.clone());
+            executor = executor.with_source_files(Some(source.clone()));
         }
         if let Some(ref registry) = self.instance_registry {
             executor = executor.with_instance_registry(registry.clone());

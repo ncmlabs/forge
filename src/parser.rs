@@ -1258,37 +1258,24 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
     let children: Vec<Pair> = pair.into_inner().collect();
     if children.len() == 1 {
         let child = children.into_iter().next().unwrap();
-        if child.as_rule() == Rule::expr {
+        return if child.as_rule() == Rule::expr {
             // Parenthesized expression; keep the paren node and its span.
             let inner = build_expr(child)?;
-            return Ok(Spanned::new(Expr::Paren(Box::new(inner)), span));
-        }
-        let child_span = to_span(&child);
-        let result = build_postfix_expr(child)?;
-        // A postfix branch strictly inside the fan-out span came from the
-        // `"(" postfix_expr ")"` alternative: keep the paren node, as the
-        // `expr` alternative above does. A bare postfix branch shares the
-        // fan-out span and stays unwrapped.
-        return if child_span != span {
-            Ok(Spanned::new(Expr::Paren(Box::new(result)), span))
+            Ok(Spanned::new(Expr::Paren(Box::new(inner)), span))
         } else {
-            Ok(result)
+            build_postfix_expr(child)
         };
     }
     let mut exprs = Vec::with_capacity(children.len());
     let mut ops = Vec::new();
     let mut first_op_start = None;
-    let mut first_was_expr = false;
-    let mut first_child_span = None;
+    let mut first_offset = None;
     for (i, child) in children.into_iter().enumerate() {
         if i == 0 {
-            first_child_span = Some(to_span(&child));
+            first_offset = Some(span_base() + child.as_span().start());
         }
         match child.as_rule() {
-            Rule::expr if i == 0 => {
-                first_was_expr = true;
-                exprs.push(build_expr(child)?);
-            }
+            Rule::expr if i == 0 => exprs.push(build_expr(child)?),
             Rule::postfix_expr => exprs.push(build_postfix_expr(child)?),
             Rule::postfix_op => {
                 if first_op_start.is_none() {
@@ -1304,18 +1291,23 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
         start: span.start,
         end: base_end,
     };
+    // A fan-out (`|` present, so more than one branch) may only start with a
+    // postfix expression: `BinOp`, `UnaryOp` and `Compose` are the only
+    // top-level forms `build_expr` can produce above postfix level.
+    if exprs.len() > 1
+        && matches!(
+            exprs[0].node,
+            Expr::BinOp(..) | Expr::UnaryOp(..) | Expr::Compose(_)
+        )
+    {
+        return Err(anyhow::Error::new(FanOutBranch {
+            offset: first_offset.unwrap_or(span.start),
+        }));
+    }
     let base = if exprs.len() == 1 {
+        // The single parenthesized alternative always wraps in Paren.
         let inner = exprs.into_iter().next().unwrap();
-        // Wrap in Paren when the first branch came from a parenthesized
-        // form: a bare `expr`, or a postfix branch strictly inside the
-        // fan-out span (the `"(" postfix_expr ")" postfix_op*` alternative).
-        let parenthesized =
-            first_was_expr || first_child_span.is_some_and(|s| s.start > span.start);
-        if parenthesized {
-            Spanned::new(Expr::Paren(Box::new(inner)), base_span)
-        } else {
-            Spanned::new(inner.node, base_span)
-        }
+        Spanned::new(Expr::Paren(Box::new(inner)), base_span)
     } else {
         Spanned::new(Expr::FanOut(exprs), base_span)
     };
@@ -3027,6 +3019,22 @@ impl std::fmt::Display for PostfixLimit {
 
 impl std::error::Error for PostfixLimit {}
 
+/// A fan-out whose first branch carries an operator (`(n + 1 | n)`), carried
+/// inside `anyhow` from `build_fan_out_expr` so `parse_source` can turn it
+/// into an `E001` diagnostic at that branch.
+#[derive(Debug)]
+struct FanOutBranch {
+    offset: usize,
+}
+
+impl std::fmt::Display for FanOutBranch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fan-out branch with an operator needs parentheses")
+    }
+}
+
+impl std::error::Error for FanOutBranch {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     #[error("{message}")]
@@ -3127,6 +3135,12 @@ fn parse_source(source: &str) -> Result<Program, ParseError> {
                 ),
                 span_start: limit.offset,
                 span_end: limit.offset + 1,
+            }
+        } else if let Some(branch) = e.downcast_ref::<FanOutBranch>() {
+            ParseError::Syntax {
+                message: "fan-out branch with an operator needs parentheses".to_string(),
+                span_start: branch.offset,
+                span_end: branch.offset + 1,
             }
         } else {
             ParseError::Internal(e.to_string())

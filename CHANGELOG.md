@@ -536,8 +536,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.field`, `.method()` or `[index]` operators on one expression is an `E001`
   parse error, and `forge parse` prints a binary-operator chain flat instead
   of dumping it nested. A fan-out's first branch is again a postfix
-  expression, so `(n + 1 | n)` is a parse error as before. A call-depth
-  error in a multi-file program names its file and local line/column.
+  expression, so `(n + 1 | n)` is an `E001` at that branch ("fan-out branch
+  with an operator needs parentheses"). A call-depth error in a multi-file
+  program names its file and local line/column, including when an empty file
+  sits between the others and when the call comes from a spawned, system or
+  warded agent or a pool worker.
 - `forge send` and `forge agent` now run the same single-file static check
   as `forge run` before storage is opened, a provider is asked or anything
   starts: errors print the usual diagnostics and end with exit code `1`

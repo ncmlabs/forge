@@ -241,9 +241,9 @@ pub fn merge_programs_with_bases(
 
 /// Parse embedded (filename, content) pairs and merge into a single Program.
 /// Used by generated binaries that embed .forge sources via `include_str!`.
-/// Sources are parsed at cumulative bases matching the `"\n"`-joined text
-/// generated code passes to `with_sources`, so runtime locations stay
-/// per-file instead of becoming byte ranges into the joined text.
+/// Sources are parsed at cumulative bases (a one-byte `"\n"` separator
+/// between files), the same layout `TaskExecutor::with_sources` stores, so
+/// runtime locations stay per-file.
 pub fn parse_and_merge_sources(sources: &[(&str, &str)]) -> Result<Program, String> {
     let files: Vec<SourceFile> = sources
         .iter()

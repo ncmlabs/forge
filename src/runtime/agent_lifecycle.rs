@@ -439,7 +439,7 @@ impl AgentLifecycle {
         )
         .with_inbox_capacity(self.inbox_capacity);
         if let Some(source) = blueprint.source.clone() {
-            process = process.with_source(source);
+            process = process.with_source_files(Some(source));
         }
         if let Some(claim) = live_claim {
             process = process.with_live_claim(claim);

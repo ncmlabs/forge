@@ -629,14 +629,17 @@ pub struct TaskExecutor {
     /// snapshot the current depth for child work (flow stages); a fresh run,
     /// request or agent handler starts from zero.
     call_depth: Arc<AtomicUsize>,
-    /// Source text used to report call-site line/column on runtime errors:
-    /// one file, or several joined with `"\n"` (see [`TaskExecutor::with_sources`]).
-    source: Option<Arc<str>>,
-    /// Span→file mapping for a multi-file program: `(name, base, len)` per
-    /// file, bases cumulative with a one-byte `"\n"` separator — the same
-    /// layout `compose::check_composed` reparses at. Empty for one file.
-    source_map: Vec<(Arc<str>, usize, usize)>,
+    /// Source files used to report call-site line/column on runtime errors,
+    /// handed on unchanged everywhere (see [`TaskExecutor::with_sources`]).
+    /// One file has an empty name; bases are cumulative with a one-byte
+    /// `"\n"` separator, computed at lookup.
+    sources: Option<SourceFiles>,
 }
+
+/// The source files of a program: `(name, text)` per file, in parse order.
+/// Spans are cumulative with a one-byte `"\n"` separator between files —
+/// the same layout `compose::merge_programs_with_bases` reparses at.
+pub type SourceFiles = Arc<[(Arc<str>, Arc<str>)]>;
 
 impl Clone for TaskExecutor {
     fn clone(&self) -> Self {
@@ -678,8 +681,7 @@ impl Clone for TaskExecutor {
             agent_lifecycle: self.agent_lifecycle.clone(),
             type_registry: self.type_registry.clone(),
             call_depth: Arc::new(AtomicUsize::new(self.call_depth.load(Ordering::Relaxed))),
-            source: self.source.clone(),
-            source_map: self.source_map.clone(),
+            sources: self.sources.clone(),
         }
     }
 }
@@ -818,8 +820,7 @@ impl TaskExecutor {
             agent_lifecycle: None,
             type_registry,
             call_depth: Arc::new(AtomicUsize::new(0)),
-            source: None,
-            source_map: Vec::new(),
+            sources: None,
         }
     }
 
@@ -998,30 +999,33 @@ impl TaskExecutor {
     }
 
     /// Attach the source text used to turn a runtime span into line/column.
+    /// A single file: its name is empty, so locations report line/column only.
     pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {
-        self.source = Some(source.into());
-        self.source_map = Vec::new();
+        self.sources = Some(Arc::from([(Arc::from(""), source.into())]));
         self
     }
 
     /// Attach several source files, parsed at cumulative bases (a one-byte
-    /// `"\n"` separator between files). The executor keeps the joined text
-    /// plus a span→file map, so a call-site location names its file and the
-    /// line/column *within that file* instead of a byte range.
+    /// `"\n"` separator between files). A call-site location names its file
+    /// and the line/column *within that file* instead of a byte range.
     pub fn with_sources(mut self, sources: &[(&str, &str)]) -> Self {
-        let mut map = Vec::with_capacity(sources.len());
-        let mut joined = String::new();
-        let mut base = 0usize;
-        for (name, text) in sources {
-            map.push((Arc::from(*name), base, text.len()));
-            if !joined.is_empty() {
-                joined.push('\n');
-            }
-            joined.push_str(text);
-            base += text.len() + 1;
+        if sources.is_empty() {
+            self.sources = None;
+            return self;
         }
-        self.source = (!joined.is_empty()).then(|| Arc::from(joined));
-        self.source_map = map;
+        self.sources = Some(Arc::from(
+            sources
+                .iter()
+                .map(|(name, text)| (Arc::from(*name), Arc::from(*text)))
+                .collect::<Vec<_>>(),
+        ));
+        self
+    }
+
+    /// Hand a [`SourceFiles`] value on unchanged, as agents, systems and
+    /// pool workers receive it.
+    pub(crate) fn with_source_files(mut self, sources: Option<SourceFiles>) -> Self {
+        self.sources = sources;
         self
     }
 
@@ -1045,21 +1049,25 @@ impl TaskExecutor {
     /// source was attached — the function is named either way, and a bare
     /// byte range never is.
     fn call_location(&self, span: Span) -> String {
-        let Some(source) = &self.source else {
+        let Some(sources) = &self.sources else {
             return String::new();
         };
-        if let Some((name, base, len)) = self
-            .source_map
-            .iter()
-            .rev()
-            .find(|(_, base, len)| span.start >= *base && span.start <= base + *len)
-        {
-            return format!(
-                " at {name}: {}",
-                line_column(&source[*base..base + *len], span.start - *base)
-            );
+        // Bases are cumulative with a one-byte separator between files, so
+        // the ranges [base, base + len] never overlap — even for an empty
+        // file, whose base is exactly one past the previous file's end.
+        let mut base = 0usize;
+        for (name, text) in sources.iter() {
+            if span.start >= base && span.start <= base + text.len() {
+                let location = line_column(text, span.start - base);
+                return if name.is_empty() {
+                    format!(" at {location}")
+                } else {
+                    format!(" at {name}: {location}")
+                };
+            }
+            base += text.len() + 1;
         }
-        format!(" at {}", line_column(source, span.start))
+        String::new()
     }
 
     fn enter_call(
@@ -2558,7 +2566,7 @@ impl TaskExecutor {
                 self.stdout_echo,
                 self.cost_tracker.clone(),
             )
-            .with_source(self.source.clone());
+            .with_source(self.sources.clone());
             if let Some(ref owner) = self.run_owner {
                 system_runtime = system_runtime.with_run_owner(owner.clone());
             }
@@ -2609,7 +2617,7 @@ impl TaskExecutor {
                     system_config,
                     self.skill_executor.clone(),
                 )?
-                .with_source(self.source.clone());
+                .with_source(self.sources.clone());
                 if let Some(ref storage) = self.storage {
                     runtime = runtime.with_shared_storage(storage.clone());
                 }
@@ -3250,9 +3258,7 @@ impl TaskExecutor {
                         None,
                     )
                     .with_inbox_capacity(self.inbox_capacity);
-                    if let Some(source) = self.source.clone() {
-                        child_process = child_process.with_source(source);
-                    }
+                    child_process = child_process.with_source_files(self.sources.clone());
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
                     // removes it on drop (#639).
@@ -4393,7 +4399,7 @@ impl TaskExecutor {
                                 .with_instance_registry_opt(self.instance_registry.clone())
                                 .with_run_owner_opt(self.run_owner().cloned())
                                 .with_call_depth(self.current_call_depth())
-                                .with_source_opt(self.source.clone());
+                                .with_source_opt(self.sources.clone());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -4634,7 +4640,7 @@ impl TaskExecutor {
                         .with_instance_registry_opt(self.instance_registry.clone())
                         .with_run_owner_opt(self.run_owner().cloned())
                         .with_call_depth(self.current_call_depth())
-                        .with_source_opt(self.source.clone());
+                        .with_source_opt(self.sources.clone());
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))

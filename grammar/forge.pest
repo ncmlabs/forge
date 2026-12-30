@@ -721,10 +721,10 @@ unary_expr = { unary_op? ~ fan_out_expr }
 unary_op   = { "not" ~ _s | "-" }
 
 fan_out_expr = {
-    // Fan-out branches are postfix expressions only: `(n + 1 | n)` is not
-    // one, so the first branch may not be a bare `expr` when `|` follows.
-    "(" ~ _s_opt ~ postfix_expr ~ (_s_opt ~ "|" ~ _s_opt ~ postfix_expr)* ~ _s_opt ~ ")" ~ postfix_op*
-  | "(" ~ _s_opt ~ expr ~ _s_opt ~ ")" ~ postfix_op*
+    // One parenthesized alternative, tried once: a second alternative that
+    // re-parses the same text made deep nesting exponential. A first branch
+    // that is not a postfix expression is refused in `build_fan_out_expr`.
+    "(" ~ _s_opt ~ expr ~ (_s_opt ~ "|" ~ _s_opt ~ postfix_expr)* ~ _s_opt ~ ")" ~ postfix_op*
   | postfix_expr
 }
 

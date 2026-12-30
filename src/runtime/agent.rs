@@ -12,7 +12,7 @@ use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{Env, ProgramStop, RuntimeError, TaskExecutor};
+use crate::runtime::executor::{Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -983,6 +983,18 @@ impl AgentProcess {
     /// Attach source text for runtime call-site locations (#821).
     pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {
         self.executor = self.executor.clone().with_source(source);
+        self
+    }
+
+    /// Attach several source files for runtime call-site locations (#821).
+    pub fn with_sources(mut self, sources: &[(&str, &str)]) -> Self {
+        self.executor = self.executor.clone().with_sources(sources);
+        self
+    }
+
+    /// Hand a [`SourceFiles`] value on unchanged (#821).
+    pub(crate) fn with_source_files(mut self, sources: Option<SourceFiles>) -> Self {
+        self.executor = self.executor.clone().with_source_files(sources);
         self
     }
 
