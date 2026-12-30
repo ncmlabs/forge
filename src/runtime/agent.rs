@@ -12,7 +12,7 @@ use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{Env, ProgramStop, RuntimeError, TaskExecutor};
+use crate::runtime::executor::{Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -980,6 +980,24 @@ impl AgentProcess {
         self
     }
 
+    /// Attach source text for runtime call-site locations (#821).
+    pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {
+        self.executor = self.executor.clone().with_source(source);
+        self
+    }
+
+    /// Attach several source files for runtime call-site locations (#821).
+    pub fn with_sources(mut self, sources: &[(&str, &str)]) -> Self {
+        self.executor = self.executor.clone().with_sources(sources);
+        self
+    }
+
+    /// Hand a [`SourceFiles`] value on unchanged (#821).
+    pub(crate) fn with_source_files(mut self, sources: Option<SourceFiles>) -> Self {
+        self.executor = self.executor.clone().with_source_files(sources);
+        self
+    }
+
     /// Mark this process as committed to a run task so an abort or panic
     /// traces one `AgentShutdown` from `Drop` (#590, #637).
     pub fn arm_for_run(&mut self) {
@@ -1029,6 +1047,8 @@ impl AgentProcess {
         event: &str,
         params: HashMap<String, ConfidentValue>,
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        // Each handler starts a fresh call chain (#821).
+        self.executor.reset_call_depth();
         // A damaged knowledge store blocks every handler, including direct
         // dispatch callers that never go through `run()`. Damaged persistent
         // memory stays tolerated here (#614). Do not consume the error:

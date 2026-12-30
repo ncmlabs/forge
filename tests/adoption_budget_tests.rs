@@ -1427,6 +1427,7 @@ agent waker
             registry: providers,
             tracer: Some(tracer),
             skill_executor: None,
+            source: None,
         },
     );
     let instance_registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));

@@ -328,6 +328,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A `POST` with `Content-Type: application/json` and a non-empty body that is
+  not valid JSON now gets HTTP `400` (#821); an empty or whitespace-only body
+  still runs the endpoint without parameters.
 - `text.to_number(s)` now raises a runtime error when `s` is not a number
   (optional sign, digits, fraction and exponent with surrounding white space;
   empty text, `NaN`, `inf` and `infinity` are rejected) instead of returning
@@ -535,6 +538,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker next to a successful one still resolves the pool, and the failed
   worker's error is on its existing finished-worker trace event (`task_return`
   or `HandlerCompleted`).
+- Deepest programs allowed by the existing limits no longer abort (#821): the
+  CLI and generated binaries run on a 256 MiB stack with 64 MiB tokio worker
+  stacks (`forge::run_on_big_stack`), so 64 nested parentheses with 256 postfix
+  operators each, 400 `try ... or` steps and 300 nested `session ... budget`
+  steps check and run instead of overflowing. Postfix operators may follow a
+  parenthesized fan-out (`("a" | "b")[0]`), and a fan-out inside another stays
+  nested (`((1 | 2) | 3)` is `[[1, 2], 3]`).
+- Deep expressions and recursion no longer abort the process (#821). A chain of
+  binary operators is evaluated, checked, resolved and costed iteratively
+  (one stack frame per term, not one per operator), and `Expr` cloning and
+  dropping are iterative. Source bracket nesting is capped at 64 with an
+  `E001` diagnostic at the opening bracket. Evaluation grows the stack on
+  demand, and active FORGE calls are capped at 500: going deeper is a catchable
+  runtime error naming the function and its line/column, handled by wardens
+  and `try ... or`; another request, agent handler or run starts at depth 0.
+  Flow stages and pool task workers inherit the caller's depth, generated
+  programs carry the same limit and source locations, and a deeply nested JSON
+  request body gets HTTP `400` instead of crashing the server. Test threads no
+  longer need `.cargo/config.toml`'s raised `RUST_MIN_STACK`.
+- Long postfix chains no longer abort the process (#821): more than 256
+  `.field`, `.method()` or `[index]` operators on one expression is an `E001`
+  parse error, and `forge parse` prints a binary-operator chain flat instead
+  of dumping it nested. A fan-out's first branch is again a postfix
+  expression, so `(n + 1 | n)` is an `E001` at that branch ("fan-out branch
+  with an operator needs parentheses"). A call-depth error in a multi-file
+  program names its file and local line/column, including when an empty file
+  sits between the others and when the call comes from a spawned, system or
+  warded agent or a pool worker.
 - `forge send` and `forge agent` now run the same single-file static check
   as `forge run` before storage is opened, a provider is asked or anything
   starts: errors print the usual diagnostics and end with exit code `1`

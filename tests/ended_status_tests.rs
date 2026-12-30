@@ -170,6 +170,7 @@ async fn wake_ignores_ended_child_for_max_agents() {
         registry: providers(),
         tracer: None,
         skill_executor: None,
+        source: None,
     };
     let lifecycle = AgentLifecycle::new(
         Arc::new(HashMap::from([("worker".to_string(), blueprint)])),

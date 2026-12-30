@@ -217,17 +217,17 @@ fn check_expr(
     // 2) Recurse into children regardless — a non-skill expression may still
     //    contain a nested skill call (e.g. inside an arg, an array literal,
     //    a binary op, or a method-call receiver chain).
-    walk_children(&expr.node, agent, allows, file, diagnostics);
+    walk_children(expr, agent, allows, file, diagnostics);
 }
 
 fn walk_children(
-    expr: &Expr,
+    expr: &Spanned<Expr>,
     agent: &str,
     allows: &[&str],
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    match expr {
+    match &expr.node {
         Expr::NumberLit(_) | Expr::BoolLit(_) | Expr::Ident(_) | Expr::TypeAccess(_, _) => {}
         Expr::Template(parts) => {
             for p in parts {
@@ -296,9 +296,10 @@ fn walk_children(
                 check_expr(&a.node.value, agent, allows, file, diagnostics);
             }
         }
-        Expr::BinOp(l, _, r) => {
-            check_expr(l, agent, allows, file, diagnostics);
-            check_expr(r, agent, allows, file, diagnostics);
+        Expr::BinOp(..) => {
+            crate::ast::walk_binop_operands(expr, &mut |child| {
+                check_expr(child, agent, allows, file, diagnostics);
+            });
         }
         Expr::UnaryOp(_, e) => {
             check_expr(e, agent, allows, file, diagnostics);
