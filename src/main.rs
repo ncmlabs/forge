@@ -1919,6 +1919,18 @@ async fn guarded<'a, T: Send + 'a>(
     stop: &forge::runtime::executor::ProgramStop,
     result: Arc<Mutex<Option<T>>>,
 ) -> Result<(), forge::cli_signal::SignalKind> {
+    // A signal that arrived during setup, before this work started, wins
+    // over the work even if the work would finish at once.
+    if let Some(kind) = forge::cli_signal::first_signal() {
+        let mut no_run: Option<forge::runtime::executor::RunFuture<'a>> = None;
+        let _ = forge::runtime::executor::stop_program_work(
+            stop,
+            forge::cli_signal::STOP_LIMIT,
+            &mut no_run,
+        )
+        .await;
+        return Err(kind);
+    }
     let slot = result.clone();
     let mut run: Option<forge::runtime::executor::RunFuture<'a>> =
         Some(Box::pin(async move {
@@ -2479,8 +2491,11 @@ async fn check_expected_output(
             if tokio::time::Instant::now() >= deadline {
                 kill_child_group(pid);
                 // Reap after the kill; SIGKILL ends the group at once.
-                while child.try_wait()?.is_none() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                while status.is_none() {
+                    status = child.try_wait()?;
+                    if status.is_none() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
                 }
                 break;
             }
@@ -2885,6 +2900,7 @@ async fn run_manifest(
     trace: bool,
     out: &forge::cli_output::OutputMode,
 ) -> anyhow::Result<()> {
+    forge::cli_signal::install();
     let command = if trace { "trace" } else { "run" };
     let fname = manifest_path.display().to_string();
     let manifest = forge::manifest::ProjectManifest::load(manifest_path)?;
