@@ -3349,7 +3349,7 @@ A `session` expression succeeds only if the session ends `done`. Any other endin
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
-When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills the session processes it started, including a handle that arrives from a driver still in `start`/`resume`; the stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
+When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`; a manager created after this stop begins refuses new sessions. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
 
 Sessions resumed at startup belong to the run owner created before resuming, so
 a run that ends after the budget is used up cancels them with the run, while a

@@ -500,6 +500,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Session processes started by spawned agents, system agents, pool workers,
+  warden-restarted agents and wake-created agents are now killed when the
+  program ends, including on a run that ends with an error and when the top
+  program itself never used a session. Every session manager created in the
+  process registers in one list with weak references, and a manager created
+  after the exit stop begins refuses new sessions (#803).
 - A session's isolated worktree is now removed once both the session has ended
   and its expression, including hooks, is done, so a failed progress hook or a
   dropped expression no longer leaves the worktree behind; the branch can be
