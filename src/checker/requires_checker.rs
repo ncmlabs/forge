@@ -158,7 +158,12 @@ fn check_requires_expr(
                 check_requires_expr(p, task_names, file, diagnostics);
             }
         }
-        Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
+        Expr::BinOp(..) => {
+            crate::ast::walk_binop_operands(expr, &mut |child| {
+                check_requires_expr(child, task_names, file, diagnostics);
+            });
+        }
+        Expr::Index(a, b) => {
             check_requires_expr(a, task_names, file, diagnostics);
             check_requires_expr(b, task_names, file, diagnostics);
         }

@@ -755,7 +755,16 @@ impl Index {
                     self.expr_with(&arg.node.value, ctx);
                 }
             }
-            Expr::TryOr(a, b) | Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
+            Expr::TryOr(a, b) => {
+                self.expr_with(a, ctx);
+                self.expr_with(b, ctx);
+            }
+            Expr::BinOp(..) => {
+                crate::ast::walk_binop_operands(expr, &mut |child| {
+                    self.expr_with(child, ctx);
+                });
+            }
+            Expr::Index(a, b) => {
                 self.expr_with(a, ctx);
                 self.expr_with(b, ctx);
             }
@@ -1036,19 +1045,35 @@ fn static_type(expr: &Spanned<Expr>) -> Option<&'static str> {
             UnaryOp::Not => Some("Bool"),
             UnaryOp::Neg => (static_type(inner) == Some("Number")).then_some("Number"),
         },
-        Expr::BinOp(a, op, b) => match op.node {
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => Some("Bool"),
-            BinOp::And | BinOp::Or => Some("Bool"),
-            BinOp::Add => match (static_type(a), static_type(b)) {
-                (Some("Number"), Some("Number")) => Some("Number"),
-                (Some("Text"), Some("Text")) => Some("Text"),
-                (Some("Array"), Some("Array")) => Some("Array"),
-                _ => None,
-            },
-            BinOp::Sub | BinOp::Mul | BinOp::Div => (static_type(a) == Some("Number")
-                && static_type(b) == Some("Number"))
-            .then_some("Number"),
-        },
+        Expr::BinOp(..) => {
+            let mut ops: Vec<(&Spanned<BinOp>, &Spanned<Expr>)> = Vec::new();
+            let mut cur = expr;
+            while let Expr::BinOp(left, op, right) = &cur.node {
+                ops.push((op, right));
+                cur = left;
+            }
+            let mut ty = static_type(cur);
+            for (op, right) in ops.into_iter().rev() {
+                let right_ty = static_type(right);
+                ty = match op.node {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                        Some("Bool")
+                    }
+                    BinOp::And | BinOp::Or => Some("Bool"),
+                    BinOp::Add => match (ty, right_ty) {
+                        (Some("Number"), Some("Number")) => Some("Number"),
+                        (Some("Text"), Some("Text")) => Some("Text"),
+                        (Some("Array"), Some("Array")) => Some("Array"),
+                        _ => None,
+                    },
+                    BinOp::Sub | BinOp::Mul | BinOp::Div => (
+                        ty == Some("Number") && right_ty == Some("Number")
+                    )
+                        .then_some("Number"),
+                };
+            }
+            ty
+        }
         _ => None,
     }
 }
@@ -1060,16 +1085,25 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
         Expr::UnaryOp(op, inner) if op.node == UnaryOp::Neg => {
             static_number_literal(inner).map(|n| -n)
         }
-        Expr::BinOp(a, op, b) => {
-            let left = static_number_literal(a)?;
-            let right = static_number_literal(b)?;
-            match op.node {
-                BinOp::Add => Some(left + right),
-                BinOp::Sub => Some(left - right),
-                BinOp::Mul => Some(left * right),
-                BinOp::Div => Some(left / right),
-                _ => None,
+        Expr::BinOp(..) => {
+            let mut ops: Vec<(&Spanned<BinOp>, &Spanned<Expr>)> = Vec::new();
+            let mut cur = expr;
+            while let Expr::BinOp(left, op, right) = &cur.node {
+                ops.push((op, right));
+                cur = left;
             }
+            let mut value = static_number_literal(cur)?;
+            for (op, right) in ops.into_iter().rev() {
+                let right = static_number_literal(right)?;
+                value = match op.node {
+                    BinOp::Add => value + right,
+                    BinOp::Sub => value - right,
+                    BinOp::Mul => value * right,
+                    BinOp::Div => value / right,
+                    _ => return None,
+                };
+            }
+            Some(value)
         }
         _ => None,
     }

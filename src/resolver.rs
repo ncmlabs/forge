@@ -616,9 +616,10 @@ impl CheckContext {
                     self.check_expr_composition(p, env);
                 }
             }
-            Expr::BinOp(a, _, b) => {
-                self.check_expr_composition(a, env);
-                self.check_expr_composition(b, env);
+            Expr::BinOp(..) => {
+                crate::ast::walk_binop_operands(expr, &mut |child| {
+                    self.check_expr_composition(child, env);
+                });
             }
             Expr::UnaryOp(_, a) => {
                 self.check_expr_composition(a, env);

@@ -3350,15 +3350,40 @@ impl TaskExecutor {
                 Expr::Paren(inner) => self.eval_expr(inner, env).await,
 
                 Expr::BinOp(left, op, right) => {
-                    let lval = self.eval_expr(left, env).await?;
-                    let rval = self.eval_expr(right, env).await?;
-                    let min_conf = lval.confidence.min(rval.confidence);
-                    let result = eval_binop(&lval.value, &op.node, &rval.value)?;
-                    if min_conf >= 1.0 {
-                        Ok(ConfidentValue::deterministic(result))
-                    } else {
-                        Ok(ConfidentValue::derived(result, min_conf))
+                    // Common single-operator case: no chain buffer needed.
+                    if !matches!(left.node, Expr::BinOp(..)) {
+                        let lval = self.eval_expr(left, env).await?;
+                        let rval = self.eval_expr(right, env).await?;
+                        let min_conf = lval.confidence.min(rval.confidence);
+                        let result = eval_binop(&lval.value, &op.node, &rval.value)?;
+                        return Ok(if min_conf >= 1.0 {
+                            ConfidentValue::deterministic(result)
+                        } else {
+                            ConfidentValue::derived(result, min_conf)
+                        });
                     }
+                    // Left-nested chain: evaluate the leftmost operand, then
+                    // each right operand from innermost to outermost, applying
+                    // its operator. Same order, confidence and errors as the
+                    // recursive left fold, with no stack per term.
+                    let mut ops: Vec<(&Spanned<BinOp>, &Spanned<Expr>)> = Vec::new();
+                    let mut cur: &Spanned<Expr> = expr;
+                    while let Expr::BinOp(left, op, right) = &cur.node {
+                        ops.push((op, right));
+                        cur = left;
+                    }
+                    let mut acc = self.eval_expr(cur, env).await?;
+                    for (op, right) in ops.into_iter().rev() {
+                        let rval = self.eval_expr(right, env).await?;
+                        let min_conf = acc.confidence.min(rval.confidence);
+                        let result = eval_binop(&acc.value, &op.node, &rval.value)?;
+                        acc = if min_conf >= 1.0 {
+                            ConfidentValue::deterministic(result)
+                        } else {
+                            ConfidentValue::derived(result, min_conf)
+                        };
+                    }
+                    Ok(acc)
                 }
 
                 Expr::UnaryOp(op, inner) => {

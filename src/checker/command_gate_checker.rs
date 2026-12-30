@@ -824,11 +824,12 @@ impl<'a> Checker<'a> {
                     direct: None,
                 }
             }
-            Expr::BinOp(left, _op, right) => {
-                let left_value = self.eval_expr(left.as_ref(), state);
-                let right_value = self.eval_expr(right.as_ref(), state);
-                let mut pending = left_value.pending;
-                pending.extend(right_value.pending);
+            Expr::BinOp(..) => {
+                let mut pending = HashSet::new();
+                crate::ast::walk_binop_operands(expr, &mut |child| {
+                    let value = self.eval_expr(child, state);
+                    pending.extend(value.pending);
+                });
                 AbstractValue {
                     pending,
                     direct: None,
@@ -1470,10 +1471,11 @@ pub(crate) fn walk_children(expr: &Spanned<Expr>, f: &mut impl FnMut(&Spanned<Ex
                 f(expr);
             }
         }
-        Expr::TryOr(a, b) | Expr::Index(a, b) | Expr::BinOp(a, _, b) => {
+        Expr::TryOr(a, b) | Expr::Index(a, b) => {
             f(a);
             f(b);
         }
+        Expr::BinOp(..) => crate::ast::walk_binop_operands(expr, f),
         Expr::Compose(items) | Expr::FanOut(items) | Expr::ArrayLit(items) => {
             for item in items {
                 f(item);

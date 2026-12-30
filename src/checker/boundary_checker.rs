@@ -593,7 +593,12 @@ fn check_refs_in_expr(
                 check_refs_in_expr(p, boundary, registry, file, diagnostics);
             }
         }
-        Expr::BinOp(a, _, b) | Expr::Index(a, b) => {
+        Expr::BinOp(..) => {
+            crate::ast::walk_binop_operands(expr, &mut |child| {
+                check_refs_in_expr(child, boundary, registry, file, diagnostics);
+            });
+        }
+        Expr::Index(a, b) => {
             check_refs_in_expr(a, boundary, registry, file, diagnostics);
             check_refs_in_expr(b, boundary, registry, file, diagnostics);
         }
