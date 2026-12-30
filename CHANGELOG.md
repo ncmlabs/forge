@@ -528,6 +528,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Deepest programs allowed by the existing limits no longer abort (#821): the
+  CLI and generated binaries run on a 256 MiB stack with 64 MiB tokio worker
+  stacks (`forge::run_on_big_stack`), so 64 nested parentheses with 256 postfix
+  operators each, 400 `try ... or` steps and 300 nested `session ... budget`
+  steps check and run instead of overflowing. Postfix operators may follow a
+  parenthesized fan-out (`("a" | "b")[0]`), and a fan-out inside another stays
+  nested (`((1 | 2) | 3)` is `[[1, 2], 3]`).
 - Deep expressions and recursion no longer abort the process (#821). A chain of
   binary operators is evaluated, checked, resolved and costed iteratively
   (one stack frame per term, not one per operator), and `Expr` cloning and

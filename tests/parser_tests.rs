@@ -741,6 +741,35 @@ fn fan_out_first_branch_stays_a_postfix_expr() {
 }
 
 #[test]
+fn fan_out_span_is_absolute_in_a_second_file() {
+    // A composed program parses each file at a cumulative base; the
+    // fan-out's span must be in joined coordinates, not the file's own.
+    let source = "task test_task\n  do\n    x = (\"a\" | \"b\")\n";
+    let base = "fn main\n  say 1\n".len() + 1; // separator between files
+    let prog =
+        forge::parser::parse_at(source, base).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let stmt = first_stmt(&prog);
+    let expr = match stmt {
+        Stmt::Bind(_, expr) => expr,
+        other => panic!("expected bind, got {other:?}"),
+    };
+    assert!(matches!(expr.node, Expr::FanOut(_)), "got {:?}", expr.node);
+    assert_eq!(expr.span.start, base + source.find("(\"a\"").unwrap());
+    assert_eq!(expr.span.end, base + source.len() - 1); // just past the closing `)`
+
+    // With a trailing postfix op the span must stay absolute too.
+    let with_postfix = "task test_task\n  do\n    x = (\"a\" | \"b\").len\n";
+    let prog =
+        forge::parser::parse_at(with_postfix, base).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    let expr = match first_stmt(&prog) {
+        Stmt::Bind(_, expr) => expr,
+        other => panic!("expected bind, got {other:?}"),
+    };
+    assert_eq!(expr.span.start, base + with_postfix.find("(\"a\"").unwrap());
+    assert_eq!(expr.span.end, base + with_postfix.len() - 1);
+}
+
+#[test]
 fn deep_parenthesized_fan_out_and_additive_rows_parse_in_linear_time() {
     // All three rows at depth 60, in one test: the first and third must
     // parse, the second is an E001 at its first branch. Together they must

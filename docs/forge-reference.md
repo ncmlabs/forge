@@ -873,6 +873,8 @@ not is_spam(message)
 **Syntax:** `(expr1 | expr2 | expr3)`
 
 Evaluates all expressions in parallel and returns an Array containing all results in order.
+Postfix operators may follow a parenthesized fan-out (`("a" | "b")[0]`).
+A fan-out inside another stays nested (`((1 | 2) | 3)` is `[[1, 2], 3]`).
 
 **Use case:** Run multiple independent operations simultaneously and collect results.
 

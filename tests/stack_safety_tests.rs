@@ -633,6 +633,7 @@ async fn parenthesized_and_fan_out_forms_run() {
         ("fn main\n  x = (\"ab\").len\n  say x\n", "2"),
         ("fn main\n  x = (\"a\".trim() | \"b\")\n  say x\n", "[a, b]"),
         ("fn main\n  x = ((42) | 1)\n  say x\n", "[42, 1]"),
+        ("fn main\n  x = ((1 | 2) | 3)\n  say x\n", "[[1, 2], 3]"),
     ] {
         let (result, outputs) = run_program(source).await;
         result.unwrap_or_else(|e| panic!("{source} must run: {e}"));
@@ -768,4 +769,260 @@ async fn call_depth_location_without_source_names_the_function_only() {
         other => panic!("expected call depth error, got: {other}"),
     }
     assert!(!err.to_string().contains("byte"), "error: {err}");
+}
+
+// ── Deepest texts the limits allow, through the real binary ───────────────
+// `RUST_MIN_STACK` is unset for every invocation below: the big-stack
+// runner in the binary must carry these on its own, in debug and release.
+
+fn cli_output(command: &str, file: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .arg(command)
+        .arg(file)
+        .env("FORGE_MOCK", "1")
+        .env_remove("RUST_MIN_STACK")
+        .output()
+        .unwrap_or_else(|e| panic!("run forge {command}: {e}"))
+}
+
+fn assert_cli_success(command: &str, output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "forge {command} failed (status {:?}): stdout={} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn write_program(dir: &tempfile::TempDir, name: &str, source: &str) -> std::path::PathBuf {
+    let file = dir.path().join(name);
+    std::fs::write(&file, source).expect("write source");
+    file
+}
+
+/// 64 parentheses, each followed by 256 postfix operators. The postfix
+/// chain sits after the closing paren, so the bracket depth stays at 64.
+fn deep_paren_postfix_expr(parens: usize) -> String {
+    let mut expr = "\"a\"".to_string();
+    for _ in 0..parens {
+        expr = format!("({expr}){}", ".trim()".repeat(MAX_POSTFIX_OPS));
+    }
+    expr
+}
+
+#[test]
+fn cli_check_and_run_deep_parentheses_with_postfix_at_the_limits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(
+        &dir,
+        "deep.forge",
+        &format!(
+            "fn main\n  x = {}\n  say x\n",
+            deep_paren_postfix_expr(MAX_NESTING_DEPTH)
+        ),
+    );
+    assert_cli_success("check", &cli_output("check", &file));
+    let run = cli_output("run", &file);
+    assert_cli_success("run", &run);
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains('a'),
+        "run output: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[test]
+fn cli_check_and_run_400_try_or_chain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(
+        &dir,
+        "try.forge",
+        &format!("fn main\n  x = {}42\n  say x\n", "try 1 or ".repeat(400)),
+    );
+    assert_cli_success("check", &cli_output("check", &file));
+    let run = cli_output("run", &file);
+    assert_cli_success("run", &run);
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains('1'),
+        "run output: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[test]
+fn cli_check_and_run_300_session_budget_chain() {
+    // The innermost session has no agent to spawn, so the run is wrapped
+    // in parenthesized `try ... or` (the `budget` expr would otherwise
+    // swallow the `or` as a logical or): the chain must still evaluate
+    // deep enough to fail there and fall back, not abort.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(
+        &dir,
+        "session.forge",
+        &format!(
+            "fn main\n  x = try ({}1) or \"fallback\"\n  say x\n",
+            "session \"s\" budget ".repeat(300)
+        ),
+    );
+    assert_cli_success("check", &cli_output("check", &file));
+    let run = cli_output("run", &file);
+    assert_cli_success("run", &run);
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("fallback"),
+        "run output: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[test]
+fn cli_check_and_run_text_replace_60_deep_with_250_trims_each() {
+    let mut expr = "\"a\"".to_string();
+    for _ in 0..60 {
+        expr = format!(
+            "text.replace({}{}, \"a\", \"a\")",
+            expr,
+            ".trim()".repeat(250)
+        );
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(
+        &dir,
+        "replace.forge",
+        &format!("fn main\n  x = {expr}\n  say x\n"),
+    );
+    assert_cli_success("check", &cli_output("check", &file));
+    let run = cli_output("run", &file);
+    assert_cli_success("run", &run);
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains('a'),
+        "run output: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[test]
+fn cli_pool_worker_runs_deep_parentheses_with_postfix() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(
+        &dir,
+        "pool.forge",
+        &format!(
+            "task Worker\n  needs n: Number\n  gives Text\n  do\n    give {}\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 5s\n\nfn main\n  say p.send(\"work\", 1)\n",
+            deep_paren_postfix_expr(MAX_NESTING_DEPTH)
+        ),
+    );
+    let run = cli_output("run", &file);
+    assert_cli_success("run", &run);
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains('a'),
+        "run output: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
+#[tokio::test]
+async fn cli_serve_endpoint_runs_deep_parentheses_with_postfix() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(
+        &dir,
+        "server.forge",
+        &format!(
+            "#! boundary: server\n\nendpoint deep() -> Text\n  give {}\n",
+            deep_paren_postfix_expr(MAX_NESTING_DEPTH)
+        ),
+    );
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        listener.local_addr().unwrap().port()
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args([
+            "serve",
+            file.to_str().unwrap(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .env("FORGE_MOCK", "1")
+        .env_remove("RUST_MIN_STACK")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn forge serve");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read server stdout")
+                .unwrap_or_default();
+            if line.starts_with("Listening on") {
+                break;
+            }
+            if line.is_empty() {
+                panic!("forge serve exited before listening");
+            }
+        }
+    })
+    .await
+    .expect("forge serve did not start listening");
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        reqwest::get(format!("http://127.0.0.1:{port}/deep")),
+    )
+    .await
+    .expect("endpoint request timed out")
+    .expect("endpoint request failed");
+    assert_eq!(resp.status(), 200, "endpoint status");
+    assert_eq!(resp.text().await.unwrap(), "a");
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+#[test]
+fn cli_refuses_one_past_the_limits_with_e001_not_an_abort() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, source) in [
+        (
+            "parens.forge",
+            format!(
+                "fn main\n  x = {}\n  say x\n",
+                deep_paren_postfix_expr(MAX_NESTING_DEPTH + 1)
+            ),
+        ),
+        (
+            "postfix.forge",
+            format!(
+                "fn main\n  x = \"a\"{}\n  say x\n",
+                ".trim()".repeat(MAX_POSTFIX_OPS + 1)
+            ),
+        ),
+    ] {
+        let file = write_program(&dir, name, &source);
+        let output = cli_output("check", &file);
+        assert_ne!(
+            output.status.code(),
+            Some(134),
+            "forge check aborted on {name}"
+        );
+        assert!(!output.status.success(), "forge check must refuse {name}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("E001"),
+            "forge check {name} diagnostic: {text}"
+        );
+    }
 }

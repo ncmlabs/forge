@@ -355,31 +355,15 @@ impl Command {
     }
 }
 
-/// The executor polls a program's whole future tree on the calling thread, and
-/// Windows sizes the main thread's stack at 1 MiB — deep flows, pools and
-/// agents overflow it and abort (`ulimit -s 1024` reproduces this on Linux).
-/// Run the CLI on a thread whose stack we choose instead.
-// ponytail: 8 MiB, and it matches CI's RUST_MIN_STACK. The upgrade path is to
-// flatten the executor's future nesting so no stack bump is needed at all.
-const MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
-
 fn main() -> anyhow::Result<()> {
     // First thing: every envelope's `duration_ms` is wall-clock time of the
     // command, not the time since `emit` first asked (#479).
     forge::cli_output::start_clock();
-    let handle = std::thread::Builder::new()
-        .name("forge".to_string())
-        .stack_size(MAIN_STACK_BYTES)
-        .spawn(run)
-        .map_err(|e| anyhow::anyhow!("cannot start the forge runtime: {e}"))?;
-    match handle.join() {
-        Ok(result) => result,
-        // Keep a panic in the CLI a panic of the process, as it was before.
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
+    // Run on a large stack with a large-stack tokio runtime
+    // (`forge::run_on_big_stack`); a panic stays a panic of the process.
+    forge::run_on_big_stack(run())
 }
 
-#[tokio::main]
 async fn run() -> anyhow::Result<()> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -3447,9 +3431,6 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     println!();
 
     // REPL loop
-    let stdin = io::stdin();
-    let mut reader = stdin.lock().lines();
-
     loop {
         print!("> ");
         if let Err(e) = io::stdout().flush() {
@@ -3457,9 +3438,14 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
             return Err(e.into());
         }
 
-        let line = match reader.next() {
-            Some(Ok(line)) => line,
-            _ => break,
+        // Lock stdin only to read one line: the lock is not `Send`, and
+        // the dispatch below awaits.
+        let line = {
+            let mut reader = io::stdin().lock().lines();
+            match reader.next() {
+                Some(Ok(line)) => line,
+                _ => break,
+            }
         };
 
         let trimmed = line.trim();

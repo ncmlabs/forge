@@ -1279,7 +1279,7 @@ fn build_fan_out_expr(pair: Pair) -> anyhow::Result<Spanned<Expr>> {
             Rule::postfix_expr => exprs.push(build_postfix_expr(child)?),
             Rule::postfix_op => {
                 if first_op_start.is_none() {
-                    first_op_start = Some(child.as_span().start());
+                    first_op_start = Some(span_base() + child.as_span().start());
                 }
                 ops.push(child);
             }

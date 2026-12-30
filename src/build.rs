@@ -542,8 +542,8 @@ const SOURCES: &[(&str, &str)] = &[
 
 {config}
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {{
+fn main() -> anyhow::Result<()> {{
+    forge::run_on_big_stack(async {{
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
     let config = resolve_config()?;
@@ -598,6 +598,7 @@ async fn main() -> anyhow::Result<()> {{
             std::process::exit(1);
         }}
     }}
+    }})
 }}
 "#,
         sources = sources_array,
@@ -958,8 +959,8 @@ fn parse_args(s: &str) -> Vec<String> {{
     args
 }}
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {{
+fn main() -> anyhow::Result<()> {{
+    forge::run_on_big_stack(async {{
     let cli = Cli::parse();
     {server_url_code}
     let program = forge::compose::parse_and_merge_sources(SOURCES)
@@ -1004,6 +1005,7 @@ async fn main() -> anyhow::Result<()> {{
 {match_arms}
     }}
     Ok(())
+    }})
 }}
 "#,
         sources = sources_array,
@@ -1136,8 +1138,8 @@ fn run_service_subcommand(cli: &Cli) -> anyhow::Result<()> {{
     }}
 }}
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {{
+fn main() -> anyhow::Result<()> {{
+    forge::run_on_big_stack(async {{
     let cli = Cli::parse();
 
     // Service management subcommands short-circuit the server boot.
@@ -1284,6 +1286,7 @@ async fn main() -> anyhow::Result<()> {{
     forge::runtime::executor::stop_sessions_for_exit().await;
     drop(declared_stores);
     result
+    }})
 }}
 "#,
         sources = sources_array,
@@ -1431,5 +1434,29 @@ mod tests {
             main_rs.contains("Err(forge::runtime::executor::RuntimeError::RetireSignal) => break,"),
             "generated REPL must leave the loop when the agent retires"
         );
+    }
+
+    #[test]
+    fn generated_mains_run_on_the_big_stack_helper() {
+        let agent = AgentInfo {
+            name: "a".to_string(),
+            version: "0.1.0".to_string(),
+            handlers: vec![],
+            client_boundary: false,
+        };
+        for main_rs in [
+            generate_executable_main(&[], None),
+            generate_agent_cli_main(&[], None, &agent),
+            generate_server_main(&[], None),
+        ] {
+            assert!(
+                main_rs.contains("forge::run_on_big_stack(async"),
+                "generated main must use the big-stack runner"
+            );
+            assert!(
+                !main_rs.contains("#[tokio::main]"),
+                "generated main must not use #[tokio::main]"
+            );
+        }
     }
 }
