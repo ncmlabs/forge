@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use forge::ast::*;
@@ -1637,23 +1637,23 @@ fn recovery_gate(
     (Arc::new(registry), entered_rx, open_tx)
 }
 
-fn seed_recovery_stuck(
+async fn seed_recovery_stuck(
     registry: &forge::runtime::instance_registry::SharedInstanceRegistry,
     confidence: f32,
 ) {
-    let mut found = None;
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let context = loop {
         if let Some(context) = registry
             .try_read()
             .ok()
             .and_then(|registry| registry.find_by_name("worker").first().cloned())
             .and_then(|instance| instance.context)
         {
-            found = Some(context);
-            break;
+            break context;
         }
-    }
-    let context = found.expect("worker context registered");
+        assert!(Instant::now() < deadline, "worker context registered");
+        tokio::task::yield_now().await;
+    };
     let mut ctx = context.lock().unwrap();
     for _ in 0..6 {
         ctx.stuck_detector.record_turn(TurnRecord {
@@ -1706,7 +1706,7 @@ async fn recovery_body_event_precedes_warden_restarted() {
     let mut recovered_rx = subscribe(&bus, "Recovered", "recovered").await;
     let mut restarted_rx = subscribe(&bus, "WardenRestarted", "restarted").await;
     runtime.spawn_all().await.expect("agent spawns");
-    seed_recovery_stuck(runtime.instance_registry(), 0.9);
+    seed_recovery_stuck(runtime.instance_registry(), 0.9).await;
     let signals = runtime.signal_sender();
     let supervisor = tokio::spawn(async move { runtime.run().await });
 
@@ -1770,7 +1770,7 @@ warden boss
     let mut restarted_rx = subscribe(&bus, "WardenRestarted", "restarted").await;
     let mut escalated_rx = subscribe(&bus, "WardenEscalated", "escalated").await;
     runtime.spawn_all().await.expect("agent spawns");
-    seed_recovery_stuck(runtime.instance_registry(), 0.9);
+    seed_recovery_stuck(runtime.instance_registry(), 0.9).await;
     let supervisor = tokio::spawn(async move { runtime.run().await });
     publish_event(&bus, "Trigger", HashMap::new()).await;
     let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
@@ -1824,7 +1824,7 @@ warden boss
     let mut restarted_rx = subscribe(&bus, "WardenRestarted", "restarted").await;
     let mut escalated_rx = subscribe(&bus, "WardenEscalated", "escalated").await;
     runtime.spawn_all().await.expect("agent spawns");
-    seed_recovery_stuck(runtime.instance_registry(), 0.1);
+    seed_recovery_stuck(runtime.instance_registry(), 0.1).await;
     let supervisor = tokio::spawn(async move { runtime.run().await });
     publish_event(&bus, "Trigger", HashMap::new()).await;
     let entered = tokio::time::timeout(Duration::from_secs(5), entered_rx).await;

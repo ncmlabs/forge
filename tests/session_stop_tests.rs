@@ -76,13 +76,16 @@ async fn wait_terminal(manager: &Arc<SessionManager>, id: &str) -> SessionState 
 }
 
 async fn wait_until(mut cond: impl FnMut() -> bool) {
-    for _ in 0..100_000 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
         if cond() {
             return;
         }
+        if std::time::Instant::now() >= deadline {
+            panic!("condition not reached");
+        }
         tokio::task::yield_now().await;
     }
-    panic!("condition not reached");
 }
 
 async fn wait_event(

@@ -904,13 +904,16 @@ mod tests {
 
     #[cfg(unix)]
     async fn yield_until(mut done: impl FnMut() -> bool) -> bool {
-        for _ in 0..128 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
             if done() {
                 return true;
             }
+            if Instant::now() >= deadline {
+                return false;
+            }
             tokio::task::yield_now().await;
         }
-        done()
     }
 
     #[cfg(unix)]
