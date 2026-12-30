@@ -2459,6 +2459,8 @@ pool <name>
 | `quorum(N)` | Return when at least N workers agree |
 | `first(N)` | Return the first N results |
 
+When a strategy has no usable result, its error names the first worker error (a worker panic is reported as `worker panicked: ...`), while a failed worker alongside a successful result does not end the pool.
+
 ### Sending Work to a Pool
 
 Invoke a pool using dot-method syntax:

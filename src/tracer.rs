@@ -442,14 +442,15 @@ impl Tracer {
         );
     }
 
-    pub fn task_return(&self, name: &str, success: bool) {
-        self.emit(
-            "task_return",
-            serde_json::json!({
-                "task": name,
-                "success": success,
-            }),
-        );
+    pub fn task_return(&self, name: &str, success: bool, error: Option<&str>) {
+        let mut data = serde_json::json!({
+            "task": name,
+            "success": success,
+        });
+        if let Some(error) = error {
+            data["error"] = serde_json::json!(error);
+        }
+        self.emit("task_return", data);
     }
 
     // ── Say tracing (issue #138) ──────────────────────────────────────────────
@@ -1137,17 +1138,19 @@ impl Tracer {
         status: &str,
         duration_ms: u64,
         confidence: Option<f32>,
+        error: Option<&str>,
     ) {
-        self.emit(
-            "HandlerCompleted",
-            serde_json::json!({
-                "agent": agent,
-                "handler": handler,
-                "status": status,
-                "duration_ms": duration_ms,
-                "confidence": confidence,
-            }),
-        );
+        let mut data = serde_json::json!({
+            "agent": agent,
+            "handler": handler,
+            "status": status,
+            "duration_ms": duration_ms,
+            "confidence": confidence,
+        });
+        if let Some(error) = error {
+            data["error"] = serde_json::json!(error);
+        }
+        self.emit("HandlerCompleted", data);
     }
 
     pub fn agent_shutdown(&self, agent: &str, reason: &str) {
@@ -2082,7 +2085,7 @@ mod tests {
         });
         scoped.agent_started("alpha", 7);
         scoped.handler_started("alpha", "handle");
-        scoped.handler_completed("alpha", "handle", "ok", 5, Some(0.8));
+        scoped.handler_completed("alpha", "handle", "ok", 5, Some(0.8), None);
         scoped.agent_shutdown("alpha", "done");
         scoped.agent_state_restored("alpha", &[], Some("ready"));
         scoped.ward_action("guard", "worker", "timeout", "restart", "agent", 1);

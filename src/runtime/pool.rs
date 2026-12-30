@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 
 use crate::ast::*;
 use crate::llm::cost_tracker::{BudgetError, CostTracker};
@@ -34,6 +34,19 @@ pub fn is_terminal(err: &RuntimeError) -> bool {
 fn budget_runtime_error(tracker: &CostTracker) -> RuntimeError {
     match tracker.budget_error() {
         BudgetError::Exceeded { spent, budget } => RuntimeError::BudgetExceeded { spent, budget },
+    }
+}
+
+/// A worker's failure reason, in completion order for pool errors (#828).
+/// A retired worker gives no answer and a cancelled task is not an error.
+fn worker_failure(
+    result: &Result<Result<ConfidentValue, RuntimeError>, JoinError>,
+) -> Option<String> {
+    match result {
+        Ok(Err(RuntimeError::RetireSignal)) | Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(e) if e.is_cancelled() => None,
+        Err(e) => Some(format!("worker panicked: {}", e)),
     }
 }
 
@@ -349,7 +362,21 @@ impl PoolExecutor {
                     let executor = self.task_executor();
                     let decl = task_decl.clone();
                     let args = args.to_vec();
-                    let fut = async move { executor.call_task(&decl, args).await };
+                    let tracer = self.tracer.clone();
+                    let fut = async move {
+                        if let Some(ref tracer) = tracer {
+                            tracer.task_call(&decl.name.node);
+                        }
+                        let result = executor.call_task(&decl, args).await;
+                        if let Some(ref tracer) = tracer {
+                            let error = match &result {
+                                Err(RuntimeError::RetireSignal) | Ok(_) => None,
+                                Err(e) => Some(e.to_string()),
+                            };
+                            tracer.task_return(&decl.name.node, result.is_ok(), error.as_deref());
+                        }
+                        result
+                    };
                     if !self.spawn_worker(join_set, fut) {
                         return Err(self.worker_refused(join_set));
                     }
@@ -492,6 +519,7 @@ impl PoolExecutor {
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
     ) -> Result<ConfidentValue, RuntimeError> {
         let mut best: Option<ConfidentValue> = None;
+        let mut first_error = None;
 
         while let Some(result) = join_set.join_next().await {
             match result {
@@ -505,14 +533,22 @@ impl PoolExecutor {
                     }
                 }
                 Ok(Err(e)) if is_terminal(&e) => return Err(e),
-                _ => {}
+                other => {
+                    if first_error.is_none() {
+                        first_error = worker_failure(&other);
+                    }
+                }
             }
         }
 
         best.ok_or_else(|| {
+            let reason = first_error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
             RuntimeError::PoolError(format!(
-                "pool '{}': all workers failed",
-                self.decl.name.node
+                "pool '{}': all workers failed{}",
+                self.decl.name.node, reason
             ))
         })
     }
@@ -552,7 +588,7 @@ impl PoolExecutor {
         &self,
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let results = self.collect_results(join_set).await?;
+        let (results, _first_error) = self.collect_results(join_set).await?;
         let clusters = cluster_by_similarity(&results);
         let total = results.len();
 
@@ -588,7 +624,7 @@ impl PoolExecutor {
         n: usize,
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let results = self.collect_results(join_set).await?;
+        let (results, first_error) = self.collect_results(join_set).await?;
         let clusters = cluster_by_similarity(&results);
 
         // Find any cluster with >= n members
@@ -608,9 +644,13 @@ impl PoolExecutor {
                 agreement,
             ))
         } else {
+            let reason = first_error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
             Err(RuntimeError::PoolError(format!(
-                "pool '{}': quorum of {} not reached",
-                self.decl.name.node, n
+                "pool '{}': quorum of {} not reached{}",
+                self.decl.name.node, n, reason
             )))
         }
     }
@@ -622,12 +662,17 @@ impl PoolExecutor {
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
     ) -> Result<ConfidentValue, RuntimeError> {
         let mut results = Vec::new();
+        let mut first_error = None;
 
         while results.len() < n {
             match join_set.join_next().await {
                 Some(Ok(Ok(cv))) => results.push(cv),
                 Some(Ok(Err(e))) if is_terminal(&e) => return Err(e),
-                Some(Ok(Err(_))) | Some(Err(_)) => continue,
+                Some(other) => {
+                    if first_error.is_none() {
+                        first_error = worker_failure(&other);
+                    }
+                }
                 None => break,
             }
         }
@@ -636,9 +681,13 @@ impl PoolExecutor {
             .into_iter()
             .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap())
             .ok_or_else(|| {
+                let reason = first_error
+                    .as_deref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default();
                 RuntimeError::PoolError(format!(
-                    "pool '{}': fewer than {} workers succeeded",
-                    self.decl.name.node, n
+                    "pool '{}': fewer than {} workers succeeded{}",
+                    self.decl.name.node, n, reason
                 ))
             })
     }
@@ -648,22 +697,31 @@ impl PoolExecutor {
     async fn collect_results(
         &self,
         join_set: &mut JoinSet<Result<ConfidentValue, RuntimeError>>,
-    ) -> Result<Vec<ConfidentValue>, RuntimeError> {
+    ) -> Result<(Vec<ConfidentValue>, Option<String>), RuntimeError> {
         let mut results = Vec::new();
+        let mut first_error = None;
         while let Some(result) = join_set.join_next().await {
             match result {
                 Ok(Ok(cv)) => results.push(cv),
                 Ok(Err(e)) if is_terminal(&e) => return Err(e),
-                _ => {}
+                other => {
+                    if first_error.is_none() {
+                        first_error = worker_failure(&other);
+                    }
+                }
             }
         }
         if results.is_empty() {
+            let reason = first_error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
             return Err(RuntimeError::PoolError(format!(
-                "pool '{}': all workers failed",
-                self.decl.name.node
+                "pool '{}': all workers failed{}",
+                self.decl.name.node, reason
             )));
         }
-        Ok(results)
+        Ok((results, first_error))
     }
 
     async fn try_fallback(
@@ -918,6 +976,98 @@ fn main
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
             ),
             "the blocked worker must be aborted"
+        );
+    }
+
+    fn unit_pool() -> PoolExecutor {
+        let program = crate::parser::parse(
+            r#"task Worker
+  needs input: Text
+  gives Text
+  do
+    give "ok"
+
+pool workers
+  workers: Worker * 1
+  strategy: fastest
+"#,
+        )
+        .expect("pool program parses");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Pool(pool) => Some(pool.clone()),
+                _ => None,
+            })
+            .expect("pool declaration");
+        PoolExecutor::new(
+            decl,
+            &program,
+            Arc::new(ProviderRegistry::new("mock")),
+            None,
+        )
+        .expect("pool executor")
+    }
+
+    #[tokio::test]
+    async fn fastest_names_a_worker_panic() {
+        let pool = unit_pool();
+        let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+        join_set.spawn(async {
+            panic!("boom");
+        });
+
+        let err = pool
+            .resolve_fastest(&mut join_set)
+            .await
+            .expect_err("a panicking worker must fail the pool");
+        let message = err.to_string();
+        assert!(
+            message.starts_with("pool error: pool 'workers': all workers failed: worker panicked:"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fastest_ignores_a_cancelled_worker() {
+        let pool = unit_pool();
+        let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+        let handle = join_set
+            .spawn(async { std::future::pending::<Result<ConfidentValue, RuntimeError>>().await });
+        handle.abort();
+
+        let err = pool
+            .resolve_fastest(&mut join_set)
+            .await
+            .expect_err("no result must fail the pool");
+        assert_eq!(
+            err.to_string(),
+            "pool error: pool 'workers': all workers failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn fastest_keeps_the_first_worker_error_by_completion_order() {
+        let pool = unit_pool();
+        let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+        let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
+        join_set.spawn(async move {
+            let _ = first_done_tx.send(());
+            Err(RuntimeError::FlowError("first".to_string()))
+        });
+        join_set.spawn(async move {
+            let _ = first_done_rx.await;
+            Err(RuntimeError::FlowError("second".to_string()))
+        });
+
+        let err = pool
+            .resolve_fastest(&mut join_set)
+            .await
+            .expect_err("all failing workers must fail the pool");
+        assert!(
+            err.to_string().ends_with(": flow error: first"),
+            "expected the first completed error, got {err}"
         );
     }
 }

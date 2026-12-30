@@ -526,6 +526,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Pool strategies `fastest`, `majority`, `quorum` and `first` now name the
+  first worker error (or `worker panicked: ...`) when they have no usable
+  result, e.g. `pool 'workers': all workers failed: flow error:
+  text.to_number: 'bad' is not a number` (#828). `quorum` keeps its plain
+  `quorum of N not reached` text when workers disagree without failing;
+  retiring workers add no reason, and cancelled tasks are ignored. A failed
+  worker next to a successful one still resolves the pool, and the failed
+  worker's error is on its existing finished-worker trace event (`task_return`
+  or `HandlerCompleted`).
 - `forge send` and `forge agent` now run the same single-file static check
   as `forge run` before storage is opened, a provider is asked or anything
   starts: errors print the usual diagnostics and end with exit code `1`
