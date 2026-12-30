@@ -785,8 +785,8 @@ impl Index {
                 }
             }
             Expr::MethodCall(inner, _, args) => {
-                if expr.node.knowledge_query_args().is_some() {
-                    check_knowledge_query_args(expr, args, ctx.file, ctx.diagnostics);
+                if let Some((spec, call_args)) = expr.node.knowledge_call() {
+                    check_knowledge_call_args(expr, spec, call_args, ctx.file, ctx.diagnostics);
                 }
                 let exempt_receiver = match &inner.node {
                     Expr::Ident(ns) => is_runtime_namespace(ns) || self.pools.contains(ns),
@@ -945,16 +945,18 @@ fn collect_bound_names_in_stmt(stmt: &Spanned<Stmt>, names: &mut HashSet<String>
     }
 }
 
-/// E014 — validate `knowledge.query(query:, max_tokens:)` argument names and
-/// every value whose type is visible in the AST. Dynamic values are left to
-/// the runtime.
-fn check_knowledge_query_args(
+/// E014 — validate a knowledge capability call's argument names and every
+/// value whose type is visible in the AST. Dynamic values are left to the
+/// runtime.
+fn check_knowledge_call_args(
     expr: &Spanned<Expr>,
+    spec: &'static KnowledgeCallSpec,
     args: &[Spanned<CallArg>],
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let parsed = match parse_knowledge_query_args(args, expr.span) {
+    let caption = format!("invalid {} argument", spec.name);
+    let parsed = match parse_knowledge_call_args(spec, args, expr.span) {
         Ok(parsed) => parsed,
         Err(errors) => {
             for err in errors {
@@ -963,47 +965,67 @@ fn check_knowledge_query_args(
                     file,
                     err.message,
                     err.span.start..err.span.end,
-                    "invalid knowledge.query argument",
+                    caption.clone(),
                 ));
             }
             return;
         }
     };
 
-    let query_span = parsed.query.node.value.span;
-    if let Some(kind) = static_type(&parsed.query.node.value) {
-        if kind != "Text" {
-            diagnostics.push(Diagnostic::error(
-                "E014",
-                file,
-                format!("knowledge.query: argument `query` must be Text, got {kind}"),
-                query_span.start..query_span.end,
-                "knowledge.query requires a Text query",
-            ));
-        }
-    }
-
-    let tokens_expr = &parsed.max_tokens.node.value;
-    let tokens_span = tokens_expr.span;
-    if let Some(n) = static_number_literal(tokens_expr) {
-        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
-            diagnostics.push(Diagnostic::error(
-                "E014",
-                file,
-                format!("knowledge.query: argument `max_tokens` must be a non-negative integer, got {n}"),
-                tokens_span.start..tokens_span.end,
-                "max_tokens is a whole-number token estimate",
-            ));
-        }
-    } else if let Some(kind) = static_type(tokens_expr) {
-        if kind != "Number" {
-            diagnostics.push(Diagnostic::error(
-                "E014",
-                file,
-                format!("knowledge.query: argument `max_tokens` must be a Number, got {kind}"),
-                tokens_span.start..tokens_span.end,
-                "max_tokens takes a non-negative integer",
-            ));
+    for &(arg_name, kind) in spec.args {
+        let arg_expr = &parsed.expect_arg(arg_name).node.value;
+        let arg_span = arg_expr.span;
+        match kind {
+            KnowledgeArgKind::Text => {
+                if let Some(actual) = static_type(arg_expr) {
+                    if actual != "Text" {
+                        diagnostics.push(Diagnostic::error(
+                            "E014",
+                            file,
+                            format!(
+                                "{}: argument `{arg_name}` must be Text, got {actual}",
+                                spec.name
+                            ),
+                            arg_span.start..arg_span.end,
+                            format!("{} requires a Text {arg_name}", spec.name),
+                        ));
+                    }
+                }
+            }
+            KnowledgeArgKind::WholeNumber => {
+                if let Some(n) = static_number_literal(arg_expr) {
+                    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                        let caption = if arg_name == "max_tokens" {
+                            format!("{arg_name} is a whole-number token estimate")
+                        } else {
+                            format!("{arg_name} is a whole-number count")
+                        };
+                        diagnostics.push(Diagnostic::error(
+                            "E014",
+                            file,
+                            format!(
+                                "{}: argument `{arg_name}` must be a non-negative integer, got {n}",
+                                spec.name
+                            ),
+                            arg_span.start..arg_span.end,
+                            caption,
+                        ));
+                    }
+                } else if let Some(actual) = static_type(arg_expr) {
+                    if actual != "Number" {
+                        diagnostics.push(Diagnostic::error(
+                            "E014",
+                            file,
+                            format!(
+                                "{}: argument `{arg_name}` must be a Number, got {actual}",
+                                spec.name
+                            ),
+                            arg_span.start..arg_span.end,
+                            format!("{arg_name} takes a non-negative integer"),
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -2416,6 +2438,16 @@ fn main
                 "E163",
             ),
             (
+                "knowledge.list raw interpolation",
+                "fn main\n  r = knowledge.list(query: \"{!y}\", limit: 5)\n  give r\n",
+                "E163",
+            ),
+            (
+                "knowledge.open raw interpolation",
+                "fn main\n  r = knowledge.open(id: \"{!y}\", max_tokens: 10)\n  give r\n",
+                "E163",
+            ),
+            (
                 "recall undeclared call",
                 "fn main\n  r = recall \"{judge(1)}\"\n  give r\n",
                 "E160",
@@ -2423,6 +2455,16 @@ fn main
             (
                 "knowledge.query undeclared call",
                 "fn main\n  r = knowledge.query(query: \"{judge(1)}\", max_tokens: 10)\n  give r\n",
+                "E160",
+            ),
+            (
+                "knowledge.list undeclared call",
+                "fn main\n  r = knowledge.list(query: \"{judge(1)}\", limit: 5)\n  give r\n",
+                "E160",
+            ),
+            (
+                "knowledge.open undeclared call",
+                "fn main\n  r = knowledge.open(id: \"{judge(1)}\", max_tokens: 10)\n  give r\n",
                 "E160",
             ),
         ];
@@ -2513,5 +2555,133 @@ fn main
     fn resolution_accepts_valid_knowledge_query_arguments() {
         let src = "fn main\n  r = knowledge.query(query: \"q\", max_tokens: 512)\n  give r\n";
         assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
+    }
+
+    #[test]
+    fn resolution_validates_knowledge_list_and_open_arguments_visible_in_source() {
+        let cases = [
+            (
+                "list missing limit",
+                "fn main\n  r = knowledge.list(query: \"q\")\n  give r\n",
+                "limit",
+            ),
+            (
+                "list missing query",
+                "fn main\n  r = knowledge.list(limit: 5)\n  give r\n",
+                "query",
+            ),
+            (
+                "list unknown argument",
+                "fn main\n  r = knowledge.list(query: \"q\", limit: 5, foo: 1)\n  give r\n",
+                "foo",
+            ),
+            (
+                "list duplicate argument",
+                "fn main\n  r = knowledge.list(query: \"q\", query: \"p\", limit: 5)\n  give r\n",
+                "duplicate",
+            ),
+            (
+                "list non-Text query",
+                "fn main\n  r = knowledge.list(query: 1, limit: 5)\n  give r\n",
+                "`query`",
+            ),
+            (
+                "list negative limit",
+                "fn main\n  r = knowledge.list(query: \"q\", limit: -1)\n  give r\n",
+                "`limit`",
+            ),
+            (
+                "list fractional limit",
+                "fn main\n  r = knowledge.list(query: \"q\", limit: 1.5)\n  give r\n",
+                "`limit`",
+            ),
+            (
+                "list non-number limit",
+                "fn main\n  r = knowledge.list(query: \"q\", limit: \"5\")\n  give r\n",
+                "`limit`",
+            ),
+            (
+                "list infinite limit",
+                "fn main\n  r = knowledge.list(query: \"q\", limit: 1 / 0)\n  give r\n",
+                "`limit`",
+            ),
+            (
+                "list NaN limit",
+                "fn main\n  r = knowledge.list(query: \"q\", limit: 0 / 0)\n  give r\n",
+                "`limit`",
+            ),
+            (
+                "open missing max_tokens",
+                "fn main\n  r = knowledge.open(id: \"x\")\n  give r\n",
+                "max_tokens",
+            ),
+            (
+                "open missing id",
+                "fn main\n  r = knowledge.open(max_tokens: 10)\n  give r\n",
+                "id",
+            ),
+            (
+                "open unknown argument",
+                "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 10, foo: 1)\n  give r\n",
+                "foo",
+            ),
+            (
+                "open duplicate argument",
+                "fn main\n  r = knowledge.open(id: \"x\", id: \"y\", max_tokens: 10)\n  give r\n",
+                "duplicate",
+            ),
+            (
+                "open non-Text id",
+                "fn main\n  r = knowledge.open(id: 1, max_tokens: 10)\n  give r\n",
+                "`id`",
+            ),
+            (
+                "open negative max_tokens",
+                "fn main\n  r = knowledge.open(id: \"x\", max_tokens: -1)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "open fractional max_tokens",
+                "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 1.5)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "open non-number max_tokens",
+                "fn main\n  r = knowledge.open(id: \"x\", max_tokens: \"10\")\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "open infinite max_tokens",
+                "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 1 / 0)\n  give r\n",
+                "`max_tokens`",
+            ),
+            (
+                "open NaN max_tokens",
+                "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 0 / 0)\n  give r\n",
+                "`max_tokens`",
+            ),
+        ];
+        for (name, src, needle) in cases {
+            let ds = diags(src);
+            assert!(!ds.is_empty(), "{name}: expected E014 for {src}");
+            assert!(
+                ds.iter().all(|d| d.code == "E014"),
+                "{name}: unexpected codes {ds:?}"
+            );
+            assert!(
+                ds.iter().any(|d| d.message.contains(needle)),
+                "{name}: messages must name {needle}: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_accepts_valid_knowledge_list_and_open_arguments() {
+        for src in [
+            "fn main\n  r = knowledge.list(query: \"q\", limit: 5)\n  give r\n",
+            "fn main\n  r = knowledge.open(id: \"x\", max_tokens: 512)\n  give r\n",
+        ] {
+            assert_eq!(codes(src), Vec::<&str>::new(), "{:?}", diags(src));
+        }
     }
 }

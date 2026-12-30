@@ -805,10 +805,10 @@ impl<'a> Checker<'a> {
                     direct: None,
                 }
             }
-            // `knowledge.query` shares `recall`'s information-flow rule: its
-            // query and bound are not sinks, so a command result interpolated
-            // into the query text is allowed.
-            Expr::MethodCall(recv, _, args) if expr.node.knowledge_query_args().is_some() => {
+            // Knowledge calls share `recall`'s information-flow rule: their
+            // arguments are not sinks, so a command result interpolated into
+            // the query id/bound text is allowed.
+            Expr::MethodCall(recv, _, args) if expr.node.knowledge_call().is_some() => {
                 let _ = self.eval_expr(recv.as_ref(), state);
                 for arg in args {
                     let _ = self.eval_expr(&arg.node.value, state);
@@ -3793,5 +3793,29 @@ task t
     give r
 "#,
         );
+    }
+
+    #[test]
+    fn knowledge_list_and_open_args_are_not_sinks() {
+        for src in [
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    r = knowledge.list(query: "{x.stdout}", limit: 5)
+    give r
+"#,
+            r#"
+task t
+  gives Text
+  do
+    x = command "false"
+    r = knowledge.open(id: "{x.stdout}", max_tokens: 10)
+    give r
+"#,
+        ] {
+            assert_clean(src);
+        }
     }
 }

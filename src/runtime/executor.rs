@@ -23,8 +23,9 @@ use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{AgentIdentity, LLMResponseInfo, Tracer};
 
-/// Default token estimate for `recall "query"`; `knowledge.query` takes the
-/// caller's `max_tokens` instead. Both share `KnowledgeStore::recall`.
+/// Default token estimate for `recall "query"`; `knowledge.query` and
+/// `knowledge.open` take the caller's `max_tokens` instead. All share
+/// `KnowledgeStore` retrieval.
 const DEFAULT_RECALL_TOKEN_BUDGET: usize = 2000;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -694,67 +695,68 @@ impl TaskExecutor {
         })
     }
 
-    /// `knowledge.query(query:, max_tokens:)` — validate named arguments,
-    /// evaluate both, and retrieve through the same path as `recall`. Kept
-    /// out of line and heap-pinned from `eval_expr` for the same Windows
+    /// `knowledge.query`, `knowledge.list`, `knowledge.open` — validate named
+    /// arguments, evaluate them in source order, and run the store operation.
+    /// Kept out of line and heap-pinned from `eval_expr` for the same Windows
     /// stack-size reason as `dispatch_structured_intrinsic`.
     #[inline(never)]
-    async fn dispatch_knowledge_query(
+    async fn dispatch_knowledge_call(
         &self,
+        spec: &'static KnowledgeCallSpec,
         args: &[Spanned<CallArg>],
         call_span: Span,
         env: &mut Env,
     ) -> Result<ConfidentValue, RuntimeError> {
-        parse_knowledge_query_args(args, call_span).map_err(|errors| {
+        parse_knowledge_call_args(spec, args, call_span).map_err(|errors| {
             RuntimeError::FlowError(
                 errors
                     .into_iter()
                     .next()
                     .map(|e| e.message)
-                    .unwrap_or_else(|| "knowledge.query: invalid arguments".to_string()),
+                    .unwrap_or_else(|| format!("{}: invalid arguments", spec.name)),
             )
         })?;
 
-        // Evaluate both arguments in source order, like every other call.
-        let mut query_val = None;
-        let mut max_tokens_val = None;
+        // Evaluate arguments in source order, like every other call.
+        let mut values: HashMap<&str, ConfidentValue> = HashMap::new();
         for arg in args {
             let value = self.eval_expr(&arg.node.value, env).await?;
-            match arg.node.label.as_ref().map(|label| label.node.as_str()) {
-                Some("query") => query_val = Some(value),
-                Some("max_tokens") => max_tokens_val = Some(value),
-                _ => {}
+            if let Some(label) = &arg.node.label {
+                values.insert(label.node.as_str(), value);
             }
         }
-        let query_val = query_val.expect("validated query argument");
-        let max_tokens_val = max_tokens_val.expect("validated max_tokens argument");
 
-        let query_text = match query_val.value {
-            Value::Text(s) => s,
-            other => {
-                return Err(RuntimeError::FlowError(format!(
-                    "knowledge.query: argument `query` must be Text, got {}",
-                    executor_value_kind(&other)
-                )))
-            }
-        };
+        let mut parsed: HashMap<&'static str, KnowledgeArgValue> = HashMap::new();
+        for &(arg_name, kind) in spec.args {
+            let value = values
+                .remove(arg_name)
+                .expect("validated argument was evaluated");
+            parsed.insert(
+                arg_name,
+                parse_knowledge_arg_value(spec, arg_name, kind, value)?,
+            );
+        }
 
-        let max_tokens = match max_tokens_val.value {
-            Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => n as usize,
-            Value::Number(n) => {
-                return Err(RuntimeError::FlowError(format!(
-                    "knowledge.query: argument `max_tokens` must be a non-negative integer, got {n}"
-                )))
+        match spec.name {
+            "knowledge.query" => {
+                let query = expect_knowledge_text(parsed.remove("query"));
+                let max_tokens = expect_knowledge_number(parsed.remove("max_tokens"));
+                self.knowledge_recall(&query, max_tokens)
             }
-            other => {
-                return Err(RuntimeError::FlowError(format!(
-                    "knowledge.query: argument `max_tokens` must be a Number, got {}",
-                    executor_value_kind(&other)
-                )))
+            "knowledge.list" => {
+                let query = expect_knowledge_text(parsed.remove("query"));
+                let limit = expect_knowledge_number(parsed.remove("limit"));
+                self.knowledge_list(&query, limit)
             }
-        };
-
-        self.knowledge_recall(&query_text, max_tokens)
+            "knowledge.open" => {
+                let id = expect_knowledge_text(parsed.remove("id"));
+                let max_tokens = expect_knowledge_number(parsed.remove("max_tokens"));
+                self.knowledge_open(&id, max_tokens)
+            }
+            other => Err(RuntimeError::Unsupported(format!(
+                "unsupported knowledge call `{other}`"
+            ))),
+        }
     }
 
     /// Wire the correlation driver + lifecycle helper for inbound event
@@ -1048,6 +1050,26 @@ impl TaskExecutor {
         self.knowledge_store.clone()
     }
 
+    /// Shared store path for `recall`, `knowledge.query`, `knowledge.list` and
+    /// `knowledge.open`: agent store first, then a standalone endpoint/webhook
+    /// store. `Ok(None)` means no store is attached; an agent without a store
+    /// is an error for all knowledge operations.
+    fn resolve_knowledge_store(
+        &self,
+    ) -> Result<Option<crate::runtime::knowledge_store::SharedKnowledgeStore>, RuntimeError> {
+        if let Some(ref ctx_arc) = self.agent_context {
+            let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
+            match ks_arc {
+                Some(ks_arc) => Ok(Some(ks_arc)),
+                None => Err(RuntimeError::Unsupported(
+                    "recall and knowledge.query require an agent with a knowledge store".into(),
+                )),
+            }
+        } else {
+            Ok(self.knowledge_store.clone())
+        }
+    }
+
     /// Shared retrieval path for `recall` and `knowledge.query`: agent store
     /// first, then a standalone endpoint/webhook store, else empty with
     /// confidence 0 (or an error when an agent exists without a store).
@@ -1056,27 +1078,39 @@ impl TaskExecutor {
         query: &str,
         token_budget: usize,
     ) -> Result<ConfidentValue, RuntimeError> {
-        if let Some(ref ctx_arc) = self.agent_context {
-            let ks_arc = ctx_arc.lock().unwrap().knowledge_store.clone();
-            if let Some(ref ks_arc) = ks_arc {
-                let mut ks = ks_arc.lock().unwrap();
-                Ok(ks.recall(query, token_budget))
-            } else {
-                Err(RuntimeError::Unsupported(
-                    "recall and knowledge.query require an agent with a knowledge store".into(),
-                ))
-            }
-        } else if let Some(ref ks_arc) = self.knowledge_store {
-            // Standalone knowledge store (endpoint/webhook context)
+        if let Some(ks_arc) = self.resolve_knowledge_store()? {
             let mut ks = ks_arc.lock().unwrap();
             Ok(ks.recall(query, token_budget))
         } else {
-            // No knowledge store — return empty with low confidence
             Ok(ConfidentValue {
                 value: Value::Text(String::new()),
                 confidence: 0.0,
                 source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
             })
+        }
+    }
+
+    fn knowledge_list(&self, query: &str, limit: usize) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ks_arc) = self.resolve_knowledge_store()? {
+            let ks = ks_arc.lock().unwrap();
+            Ok(ks.list(query, limit))
+        } else {
+            Ok(ConfidentValue {
+                value: Value::List(Vec::new()),
+                confidence: 0.0,
+                source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
+            })
+        }
+    }
+
+    fn knowledge_open(&self, id: &str, max_tokens: usize) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ks_arc) = self.resolve_knowledge_store()? {
+            let mut ks = ks_arc.lock().unwrap();
+            ks.open(id, max_tokens)
+        } else {
+            Err(RuntimeError::FlowError(format!(
+                "knowledge.open: unknown id `{id}`"
+            )))
         }
     }
 
@@ -3263,13 +3297,14 @@ impl TaskExecutor {
                 }
 
                 Expr::MethodCall(obj_expr, method, args) => {
-                    // knowledge.query(query:, max_tokens:) — capability call
-                    // parsed as a method call on the contextual namespace.
-                    if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "knowledge" && method.node == "query" {
-                            return Box::pin(self.dispatch_knowledge_query(args, expr.span, env))
-                                .await;
-                        }
+                    // knowledge.query / knowledge.list / knowledge.open —
+                    // capability calls parsed as method calls on the
+                    // contextual namespace.
+                    if let Some((spec, call_args)) = expr.node.knowledge_call() {
+                        return Box::pin(
+                            self.dispatch_knowledge_call(spec, call_args, expr.span, env),
+                        )
+                        .await;
                     }
 
                     // env.get(name, default) — read an environment variable with fallback.
@@ -5223,6 +5258,57 @@ fn executor_value_kind(value: &Value) -> &'static str {
         Value::List(_) => "List",
         Value::Record(_) => "Record",
         Value::Array(_) => "Array",
+    }
+}
+
+enum KnowledgeArgValue {
+    Text(String),
+    WholeNumber(usize),
+}
+
+fn parse_knowledge_arg_value(
+    spec: &KnowledgeCallSpec,
+    arg_name: &str,
+    kind: KnowledgeArgKind,
+    value: ConfidentValue,
+) -> Result<KnowledgeArgValue, RuntimeError> {
+    match kind {
+        KnowledgeArgKind::Text => match value.value {
+            Value::Text(s) => Ok(KnowledgeArgValue::Text(s)),
+            other => Err(RuntimeError::FlowError(format!(
+                "{}: argument `{arg_name}` must be Text, got {}",
+                spec.name,
+                executor_value_kind(&other)
+            ))),
+        },
+        KnowledgeArgKind::WholeNumber => match value.value {
+            Value::Number(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => {
+                Ok(KnowledgeArgValue::WholeNumber(n as usize))
+            }
+            Value::Number(n) => Err(RuntimeError::FlowError(format!(
+                "{}: argument `{arg_name}` must be a non-negative integer, got {n}",
+                spec.name
+            ))),
+            other => Err(RuntimeError::FlowError(format!(
+                "{}: argument `{arg_name}` must be a Number, got {}",
+                spec.name,
+                executor_value_kind(&other)
+            ))),
+        },
+    }
+}
+
+fn expect_knowledge_text(value: Option<KnowledgeArgValue>) -> String {
+    match value {
+        Some(KnowledgeArgValue::Text(s)) => s,
+        _ => unreachable!("validated knowledge Text argument"),
+    }
+}
+
+fn expect_knowledge_number(value: Option<KnowledgeArgValue>) -> usize {
+    match value {
+        Some(KnowledgeArgValue::WholeNumber(n)) => n,
+        _ => unreachable!("validated knowledge Number argument"),
     }
 }
 

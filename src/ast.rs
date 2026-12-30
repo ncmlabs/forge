@@ -772,106 +772,169 @@ pub struct CallArg {
     pub value: Spanned<Expr>,
 }
 
-/// The validated named arguments of `knowledge.query(query:, max_tokens:)`.
-pub struct KnowledgeQueryCall<'a> {
-    pub query: &'a Spanned<CallArg>,
-    pub max_tokens: &'a Spanned<CallArg>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnowledgeArgKind {
+    Text,
+    WholeNumber,
 }
 
-/// One malformed `knowledge.query` argument, with the span to report.
+pub struct KnowledgeCallSpec {
+    pub name: &'static str,
+    pub args: &'static [(&'static str, KnowledgeArgKind)],
+}
+
+/// The three knowledge capability calls and their required named arguments.
+pub const KNOWLEDGE_CALLS: &[KnowledgeCallSpec] = &[
+    KnowledgeCallSpec {
+        name: "knowledge.query",
+        args: &[
+            ("query", KnowledgeArgKind::Text),
+            ("max_tokens", KnowledgeArgKind::WholeNumber),
+        ],
+    },
+    KnowledgeCallSpec {
+        name: "knowledge.list",
+        args: &[
+            ("query", KnowledgeArgKind::Text),
+            ("limit", KnowledgeArgKind::WholeNumber),
+        ],
+    },
+    KnowledgeCallSpec {
+        name: "knowledge.open",
+        args: &[
+            ("id", KnowledgeArgKind::Text),
+            ("max_tokens", KnowledgeArgKind::WholeNumber),
+        ],
+    },
+];
+
+/// The validated named arguments of a knowledge capability call.
+pub struct ParsedKnowledgeCall<'a> {
+    pub spec: &'static KnowledgeCallSpec,
+    pub args: Vec<(&'static str, &'a Spanned<CallArg>)>,
+}
+
+impl<'a> ParsedKnowledgeCall<'a> {
+    pub fn arg(&self, name: &str) -> Option<&'a Spanned<CallArg>> {
+        self.args
+            .iter()
+            .find(|(arg_name, _)| *arg_name == name)
+            .map(|(_, arg)| *arg)
+    }
+
+    pub fn expect_arg(&self, name: &str) -> &'a Spanned<CallArg> {
+        self.arg(name).expect("validated knowledge argument")
+    }
+}
+
+/// One malformed knowledge call argument, with the span to report.
 pub struct KnowledgeArgError {
     pub message: String,
     pub span: Span,
 }
 
 impl Expr {
-    /// Arguments of a `knowledge.query(...)` capability call, if this is one.
+    /// Spec and arguments of a `knowledge.query(...)`, `knowledge.list(...)`
+    /// or `knowledge.open(...)` capability call, if this is one.
     ///
     /// The grammar keeps `knowledge` as an ordinary identifier, so the call
     /// parses as a method call on that contextual namespace; no grammar rule
     /// is added. A variable, parameter or field named `knowledge` is
-    /// unaffected unless it is called with `.query(...)`.
-    pub fn knowledge_query_args(&self) -> Option<&[Spanned<CallArg>]> {
+    /// unaffected unless it is called with one of those methods.
+    pub fn knowledge_call(&self) -> Option<(&'static KnowledgeCallSpec, &[Spanned<CallArg>])> {
         let Expr::MethodCall(receiver, method, args) = self else {
             return None;
         };
-        if method.node != "query" {
+        let Expr::Ident(ns) = &receiver.node else {
+            return None;
+        };
+        if ns != "knowledge" {
             return None;
         }
-        match &receiver.node {
-            Expr::Ident(ns) if ns == "knowledge" => Some(args),
-            _ => None,
-        }
+        KNOWLEDGE_CALLS
+            .iter()
+            .find(|spec| spec.name.strip_prefix("knowledge.") == Some(method.node.as_str()))
+            .map(|spec| (spec, args.as_slice()))
     }
 }
 
-/// Validate the named arguments of `knowledge.query`. Both `query` and
-/// `max_tokens` are required and must appear exactly once, with their labels.
+/// Validate the named arguments of a knowledge call. Every argument in the
+/// call's spec is required and must appear exactly once, with its label.
 /// Shared by the checker and the runtime so both reject the same shapes.
-pub fn parse_knowledge_query_args<'a>(
+pub fn parse_knowledge_call_args<'a>(
+    spec: &'static KnowledgeCallSpec,
     args: &'a [Spanned<CallArg>],
     call_span: Span,
-) -> Result<KnowledgeQueryCall<'a>, Vec<KnowledgeArgError>> {
-    let mut query: Option<&Spanned<CallArg>> = None;
-    let mut max_tokens: Option<&Spanned<CallArg>> = None;
+) -> Result<ParsedKnowledgeCall<'a>, Vec<KnowledgeArgError>> {
+    let mut found: Vec<Option<&Spanned<CallArg>>> = vec![None; spec.args.len()];
     let mut errors = Vec::new();
 
     for arg in args {
         let Some(label) = &arg.node.label else {
+            let expected = spec
+                .args
+                .iter()
+                .map(|(name, _)| format!("`{name}:`"))
+                .collect::<Vec<_>>()
+                .join(" or ");
             errors.push(KnowledgeArgError {
-                message: "knowledge.query: argument must be named (`query:` or `max_tokens:`)"
-                    .to_string(),
+                message: format!("{}: argument must be named ({expected})", spec.name),
                 span: arg.span,
             });
             continue;
         };
-        match label.node.as_str() {
-            "query" => {
-                if query.is_some() {
-                    errors.push(KnowledgeArgError {
-                        message: "knowledge.query: duplicate argument `query`".to_string(),
-                        span: label.span,
-                    });
-                } else {
-                    query = Some(arg);
-                }
-            }
-            "max_tokens" => {
-                if max_tokens.is_some() {
-                    errors.push(KnowledgeArgError {
-                        message: "knowledge.query: duplicate argument `max_tokens`".to_string(),
-                        span: label.span,
-                    });
-                } else {
-                    max_tokens = Some(arg);
-                }
-            }
-            other => errors.push(KnowledgeArgError {
+        let Some(pos) = spec
+            .args
+            .iter()
+            .position(|(name, _)| *name == label.node.as_str())
+        else {
+            let expected = spec
+                .args
+                .iter()
+                .map(|(name, _)| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            errors.push(KnowledgeArgError {
                 message: format!(
-                    "knowledge.query: unknown argument `{other}` (expected `query` and `max_tokens`)"
+                    "{}: unknown argument `{}` (expected {expected})",
+                    spec.name, label.node
                 ),
                 span: label.span,
-            }),
+            });
+            continue;
+        };
+        if found[pos].is_some() {
+            errors.push(KnowledgeArgError {
+                message: format!("{}: duplicate argument `{}`", spec.name, label.node),
+                span: label.span,
+            });
+        } else {
+            found[pos] = Some(arg);
         }
     }
 
-    if query.is_none() {
-        errors.push(KnowledgeArgError {
-            message: "knowledge.query: missing required argument `query`".to_string(),
-            span: call_span,
-        });
-    }
-    if max_tokens.is_none() {
-        errors.push(KnowledgeArgError {
-            message: "knowledge.query: missing required argument `max_tokens`".to_string(),
-            span: call_span,
-        });
+    for (idx, (name, _)) in spec.args.iter().enumerate() {
+        if found[idx].is_none() {
+            errors.push(KnowledgeArgError {
+                message: format!("{}: missing required argument `{name}`", spec.name),
+                span: call_span,
+            });
+        }
     }
 
-    match (errors.is_empty(), query, max_tokens) {
-        (true, Some(query), Some(max_tokens)) => Ok(KnowledgeQueryCall { query, max_tokens }),
-        _ => Err(errors),
+    if !errors.is_empty() {
+        return Err(errors);
     }
+
+    Ok(ParsedKnowledgeCall {
+        spec,
+        args: spec
+            .args
+            .iter()
+            .zip(found)
+            .map(|((name, _), arg)| (*name, arg.expect("validated argument present")))
+            .collect(),
+    })
 }
 
 #[derive(Debug, Clone)]
