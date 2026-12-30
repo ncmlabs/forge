@@ -738,8 +738,9 @@ impl TaskExecutor {
         }
     }
 
-    /// Dispatch the three structured-data intrinsics (`file.read`,
-    /// `toml.parse`, `json.parse` — #380). Called via `Box::pin` from
+    /// Dispatch the built-in capabilities that are not LLM/skill/data calls
+    /// (`file.read`, `file.write`, `toml.parse`, `json.parse`,
+    /// `text.to_number`, `text.replace`). Called via `Box::pin` from
     /// `eval_expr`, so this helper's async state machine (including the
     /// arg-eval loop) lives on the heap and contributes only a fat
     /// pointer's worth of state to eval_expr's combined state machine.
@@ -747,7 +748,7 @@ impl TaskExecutor {
     /// dispatch back into eval_expr overflowed the Windows 1 MiB default
     /// stack on the wiki docgen flow.
     #[inline(never)]
-    async fn dispatch_structured_intrinsic(
+    async fn dispatch_builtin(
         &self,
         ns: String,
         method: String,
@@ -764,7 +765,8 @@ impl TaskExecutor {
                 .map(|v| format!("{}", v.value))
                 .unwrap_or_default()
         };
-        Ok(match (ns.as_str(), method.as_str()) {
+        let full_name = format!("{ns}.{method}");
+        let result = match (ns.as_str(), method.as_str()) {
             ("file", "read") => {
                 let path_s = text_arg(0);
                 match std::fs::read_to_string(&path_s) {
@@ -806,46 +808,83 @@ impl TaskExecutor {
             ("toml", "parse") => {
                 let text = text_arg(0);
                 let type_name = text_arg(1);
-                let Some(schema) = self.type_registry.lookup(&type_name) else {
-                    return Ok(ConfidentValue::from_parse_error(format!(
+                match self.type_registry.lookup(&type_name) {
+                    None => ConfidentValue::from_parse_error(format!(
                         "toml.parse: unknown type '{type_name}'"
-                    )));
-                };
-                match crate::runtime::structured_parse::toml_to_record(
-                    &text,
-                    schema,
-                    &self.type_registry,
-                ) {
-                    Ok(v) => ConfidentValue::deterministic(v),
-                    Err(e) => ConfidentValue::from_parse_error(e),
+                    )),
+                    Some(schema) => match crate::runtime::structured_parse::toml_to_record(
+                        &text,
+                        schema,
+                        &self.type_registry,
+                    ) {
+                        Ok(v) => ConfidentValue::deterministic(v),
+                        Err(e) => ConfidentValue::from_parse_error(e),
+                    },
                 }
             }
             ("json", "parse") => {
                 let text = text_arg(0);
                 let type_name = text_arg(1);
-                let Some(schema) = self.type_registry.lookup(&type_name) else {
-                    return Ok(ConfidentValue::from_parse_error(format!(
+                match self.type_registry.lookup(&type_name) {
+                    None => ConfidentValue::from_parse_error(format!(
                         "json.parse: unknown type '{type_name}'"
-                    )));
-                };
-                match crate::runtime::structured_parse::json_to_record(
-                    &text,
-                    schema,
-                    &self.type_registry,
-                ) {
-                    Ok(v) => ConfidentValue::deterministic(v),
-                    Err(e) => ConfidentValue::from_parse_error(e),
+                    )),
+                    Some(schema) => match crate::runtime::structured_parse::json_to_record(
+                        &text,
+                        schema,
+                        &self.type_registry,
+                    ) {
+                        Ok(v) => ConfidentValue::deterministic(v),
+                        Err(e) => ConfidentValue::from_parse_error(e),
+                    },
                 }
             }
+            // text.to_number(s) — parse a text string to a number.
+            // Unreadable text is a runtime error, like other failed
+            // built-in calls; `try ... or 0` restores the old default.
+            ("text", "to_number") => {
+                let s = text_arg(0);
+                match s.trim().parse::<f64>() {
+                    Ok(n) if n.is_finite() => ConfidentValue::deterministic(Value::Number(n)),
+                    _ => {
+                        const MAX_SHOWN: usize = 80;
+                        let mut chars = s.chars();
+                        let prefix: String = chars.by_ref().take(MAX_SHOWN).collect();
+                        let shown = if chars.next().is_some() {
+                            format!("{prefix}…")
+                        } else {
+                            prefix
+                        };
+                        return Err(RuntimeError::FlowError(format!(
+                            "text.to_number: '{shown}' is not a number"
+                        )));
+                    }
+                }
+            }
+            // text.replace(s, find, replacement) — substitute every
+            // occurrence of `find` in `s` with `replacement`. Empty `find`
+            // is a no-op (matches Rust's str::replace semantics).
+            ("text", "replace") => {
+                let s = text_arg(0);
+                let find = text_arg(1);
+                let replacement = text_arg(2);
+                let out = if find.is_empty() {
+                    s
+                } else {
+                    s.replace(&find, &replacement)
+                };
+                ConfidentValue::deterministic(Value::Text(out))
+            }
             _ => ConfidentValue::deterministic(Value::Unit),
-        })
+        };
+        Ok(cap_pure_builtin(&full_name, &arg_vals, result))
     }
 
     /// `knowledge.query`, `knowledge.list`, `knowledge.open`,
     /// `knowledge.supersede` — validate named arguments, evaluate them in
     /// source order, and run the store operation.
     /// Kept out of line and heap-pinned from `eval_expr` for the same Windows
-    /// stack-size reason as `dispatch_structured_intrinsic`.
+    /// stack-size reason as `dispatch_builtin`.
     #[inline(never)]
     async fn dispatch_knowledge_call(
         &self,
@@ -3639,13 +3678,13 @@ impl TaskExecutor {
                         }
                     }
 
-                    // file.read / toml.parse / json.parse — structured-data
-                    // intrinsics (#380). Dispatch goes through a Box::pin'd
-                    // helper so the arg-eval loop's future is heap-allocated
-                    // rather than merged into eval_expr's combined state
-                    // machine. Inlining bloated the state machine enough to
-                    // overflow the Windows 1 MiB default stack on the wiki
-                    // docgen flow (six parallel reason() stages).
+                    // Built-in capabilities (file, structured-data and text
+                    // transforms). Dispatch goes through a Box::pin'd helper
+                    // so the arg-eval loop's future is heap-allocated rather
+                    // than merged into eval_expr's combined state machine.
+                    // Inlining bloated the state machine enough to overflow
+                    // the Windows 1 MiB default stack on the wiki docgen flow
+                    // (six parallel reason() stages).
                     if let Expr::Ident(ref ns) = obj_expr.node {
                         if matches!(
                             (ns.as_str(), method.node.as_str()),
@@ -3653,85 +3692,13 @@ impl TaskExecutor {
                                 | ("file", "write")
                                 | ("toml", "parse")
                                 | ("json", "parse")
+                                | ("text", "to_number")
+                                | ("text", "replace")
                         ) {
                             let ns = ns.clone();
                             let method_name = method.node.clone();
-                            return Box::pin(self.dispatch_structured_intrinsic(
-                                ns,
-                                method_name,
-                                args,
-                                env,
-                            ))
-                            .await;
-                        }
-                    }
-
-                    // text.to_number(s) — parse a text string to a number.
-                    // Unreadable text is a runtime error, like other failed
-                    // built-in calls; `try ... or 0` restores the old default.
-                    if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "text" && method.node == "to_number" {
-                            let mut arg_vals = Vec::new();
-                            for arg in args {
-                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
-                            }
-                            let s = arg_vals
-                                .first()
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            match s.trim().parse::<f64>() {
-                                Ok(n) if n.is_finite() => {
-                                    return Ok(ConfidentValue::deterministic(Value::Number(n)));
-                                }
-                                _ => {}
-                            }
-                            const MAX_SHOWN: usize = 80;
-                            let mut chars = s.chars();
-                            let prefix: String = chars.by_ref().take(MAX_SHOWN).collect();
-                            let shown = if chars.next().is_some() {
-                                format!("{prefix}…")
-                            } else {
-                                prefix
-                            };
-                            return Err(RuntimeError::FlowError(format!(
-                                "text.to_number: '{shown}' is not a number"
-                            )));
-                        }
-                    }
-
-                    // text.replace(s, find, replacement) — substitute every
-                    // occurrence of `find` in `s` with `replacement`. Added
-                    // for T8.5 (#360): templates loaded from TOML are inert
-                    // text (parse-time `{var}` interpolation doesn't apply
-                    // to runtime-loaded strings), so dev-cycle uses chained
-                    // text.replace calls to render commit messages with
-                    // {issue_id}/{title}/{body} substitutions. Empty `find`
-                    // is a no-op (matches Rust's str::replace semantics:
-                    // empty needles otherwise insert between every char).
-                    if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "text" && method.node == "replace" {
-                            let mut arg_vals = Vec::new();
-                            for arg in args {
-                                arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
-                            }
-                            let s = arg_vals
-                                .first()
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            let find = arg_vals
-                                .get(1)
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            let replacement = arg_vals
-                                .get(2)
-                                .map(|v| format!("{}", v.value))
-                                .unwrap_or_default();
-                            let out = if find.is_empty() {
-                                s
-                            } else {
-                                s.replace(&find, &replacement)
-                            };
-                            return Ok(ConfidentValue::deterministic(Value::Text(out)));
+                            return Box::pin(self.dispatch_builtin(ns, method_name, args, env))
+                                .await;
                         }
                     }
 
@@ -5159,8 +5126,16 @@ impl TaskExecutor {
             Err(RuntimeError::GiveSignal(val, ..)) => val,
             Err(e) => return Err(e),
         };
-        // Pure functions always return deterministic confidence
-        Ok(ConfidentValue::deterministic(result.value))
+        // A pure computation is no surer than its arguments (#827).
+        let min_conf = args
+            .iter()
+            .map(|arg| arg.confidence)
+            .fold(result.confidence, f32::min);
+        if min_conf >= 1.0 {
+            Ok(ConfidentValue::deterministic(result.value))
+        } else {
+            Ok(ConfidentValue::derived(result.value, min_conf))
+        }
     }
 
     // ── Flow execution ────────────────────────────────────────────────────────
@@ -5645,6 +5620,22 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Unit, Value::Unit) => true,
         _ => false,
+    }
+}
+
+/// Cap a pure built-in result at the lowest confidence of its arguments (#827).
+fn cap_pure_builtin(name: &str, args: &[ConfidentValue], result: ConfidentValue) -> ConfidentValue {
+    if !crate::resolver::is_pure_builtin(name) {
+        return result;
+    }
+    let min_conf = args
+        .iter()
+        .map(|arg| arg.confidence)
+        .fold(result.confidence, f32::min);
+    if min_conf >= 1.0 {
+        result
+    } else {
+        ConfidentValue::derived(result.value, min_conf)
     }
 }
 

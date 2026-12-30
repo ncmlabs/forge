@@ -327,6 +327,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Pure built-ins (`text.to_number`, `text.replace`, `toml.parse`, `json.parse`)
+  and `pure` function calls now keep at most the lowest confidence of their
+  arguments instead of returning `1.0`: sure arguments still give `1.0`, an
+  unsure argument caps the result, and a failed `json.parse` stays `0.0` (#827).
 - `text.to_number(s)` now raises a runtime error when `s` is not a number
   (optional sign, digits, fraction and exponent with surrounding white space;
   empty text, `NaN`, `inf` and `infinity` are rejected) instead of returning
