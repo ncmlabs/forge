@@ -12,7 +12,7 @@ use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
+use crate::runtime::executor::{Env, ProgramStop, RuntimeError, TaskExecutor};
 use crate::runtime::instance_registry::SharedProcessState;
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -791,6 +791,7 @@ impl AgentProcess {
             armed_for_run: false,
             shutdown_traced: false,
         }
+        .with_run_owner(RunOwner::new())
     }
 
     /// Take a storage restore error recorded at construction (#601) so a spawn
@@ -996,6 +997,19 @@ impl AgentProcess {
     /// spawning parent's buffer when `with_shared_output` was used.
     pub fn outputs(&self) -> Vec<String> {
         self.executor.outputs()
+    }
+
+    /// A stop target for this agent; stopping it does not drop the process
+    /// (#643), so `outputs()` and the cost tracker stay readable.
+    pub fn stop_handle(&self) -> ProgramStop {
+        self.executor.stop_handle_without_system()
+    }
+
+    /// Shut down this agent's background commands without dropping it (#643).
+    pub fn shutdown_command_manager(&self) {
+        if let Some(mgr) = self.executor.command_manager() {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        }
     }
 
     /// Attach a warden signal channel for reporting stuck status.
@@ -1315,8 +1329,9 @@ impl AgentProcess {
     ///
     /// A `system` subscribes every agent before any `on start` runs, so an
     /// emit from a start handler cannot outrun a later binding. The gate
-    /// receiver stays usable across restarts: once the flag is `true` — or the
-    /// sender is dropped — later `run()` calls proceed without waiting.
+    /// receiver stays usable across restarts: once the flag is `true`, later
+    /// `run()` calls proceed without waiting. A sender dropped before opening
+    /// the gate never runs `on start`.
     pub fn with_start_gate(mut self, gate: tokio::sync::watch::Receiver<bool>) -> Self {
         self.start_gate = Some(gate);
         self
@@ -1543,7 +1558,11 @@ impl AgentProcess {
         // sender means no one will open the gate; treat it as open rather than
         // hanging the agent.
         if let Some(gate) = self.start_gate.as_mut() {
-            let _ = gate.wait_for(|open| *open).await;
+            if gate.wait_for(|open| *open).await.is_err() {
+                self.cleanup_resources();
+                self.trace_error_exit();
+                return Err(spawn_refused());
+            }
         }
         // Partial-startup teardown seals the owner while the gate is still
         // closed; a dropped gate reads as open, so the stop wins here (#640).
