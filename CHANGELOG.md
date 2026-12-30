@@ -500,6 +500,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A session's isolated worktree is now removed once both the session has ended
+  and its expression, including hooks, is done. After a failed progress hook or
+  a dropped expression the worktree goes when the session ends; it stays if the
+  kill fails or the session is still live when the program ends (#753). Resumed sessions now share
+  the run owner created before resuming, so a run that ends after the budget is
+  used up cancels a resumed session exactly once (#753).
 - The uncertain checker now treats an element taken by index (`r[0]`, `r[0].id`)
   and a `for` loop binding over an uncertain iterable (name, field, index, or
   direct oracle call) as tainted, so they need a confidence dispatch before

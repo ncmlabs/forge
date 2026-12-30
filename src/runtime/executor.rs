@@ -325,6 +325,57 @@ impl Drop for WorktreeGuard {
     }
 }
 
+/// Worktree of one session expression (#753). The expression (hooks included)
+/// and the session both report their end; whichever comes second removes it.
+struct SessionWorktree {
+    /// Branch, expression over, session over.
+    state: Mutex<(Option<String>, bool, bool)>,
+    owner: Option<RunOwner>,
+}
+
+impl SessionWorktree {
+    /// The branch to remove, for the caller that ended second.
+    fn finish(&self, expression: bool, session: bool) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (branch, expression_over, session_over) = &mut *state;
+        *expression_over |= expression;
+        *session_over |= session;
+        if *expression_over && *session_over {
+            branch.take()
+        } else {
+            None
+        }
+    }
+
+    /// Called from the manager's event loop, so the owner takes the removal.
+    fn session_over(&self) {
+        if let Some(branch) = self.finish(false, true) {
+            WorktreeGuard::new(self.owner.as_ref()).arm(branch);
+        }
+    }
+}
+
+/// Reports the end of the session expression (#753). It holds the manager, not
+/// the shared state: the manager keeps the listener that owns that state.
+struct SessionWorktreeGuard {
+    worktree: Arc<SessionWorktree>,
+    working_dir: String,
+    manager: SharedSessionManager,
+}
+
+impl Drop for SessionWorktreeGuard {
+    fn drop(&mut self) {
+        // Also true if it never started or ended without an event to the listener.
+        let session_over = !self
+            .manager
+            .has_non_terminal_session_using(&self.working_dir);
+        // Inline: the next expression may use the same branch at once.
+        if let Some(branch) = self.worktree.finish(true, session_over) {
+            let _ = crate::runtime::sandbox::remove_worktree(&branch);
+        }
+    }
+}
+
 /// The observable record of one `forge run` (#550): the shared `say` buffer,
 /// the stdout echo flag and the run's cost tracker. `TaskExecutor::run` hands
 /// it to a system's runtime so its agents write into the same record as
@@ -342,6 +393,7 @@ pub struct RunRecord {
 pub async fn resume_default_sessions_if_present(
     tracer: Option<Tracer>,
     tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    run_owner: RunOwner,
 ) -> Option<SharedSessionManager> {
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
@@ -350,7 +402,7 @@ pub async fn resume_default_sessions_if_present(
     }
     let manager =
         crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
-    let context = SessionRunContext::new(None, tracker, tracer, None);
+    let context = SessionRunContext::new(None, tracker, tracer, Some(run_owner));
     let _ = manager.resume_all_with_context(context).await;
     Some(manager)
 }
@@ -1463,7 +1515,7 @@ impl TaskExecutor {
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
-        let mut worktree: Option<(String, String)> = None;
+        let mut worktree_guard: Option<SessionWorktreeGuard> = None;
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
@@ -1471,18 +1523,35 @@ impl TaskExecutor {
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
             let working_dir = dir.to_string_lossy().to_string();
             config.working_dir = Some(working_dir.clone());
-            worktree = Some((branch, working_dir));
+            worktree_guard = Some(SessionWorktreeGuard {
+                worktree: Arc::new(SessionWorktree {
+                    state: Mutex::new((Some(branch), false, false)),
+                    owner: self.run_owner.clone(),
+                }),
+                working_dir,
+                manager: manager.clone(),
+            });
         }
+        let worktree = worktree_guard.as_ref().map(|guard| guard.worktree.clone());
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let listener: SessionListener = Arc::new(move |event| {
+            if matches!(
+                event,
+                SessionEvent::Completed { .. }
+                    | SessionEvent::Failed { .. }
+                    | SessionEvent::Cancelled { .. }
+            ) {
+                if let Some(ref worktree) = worktree {
+                    worktree.session_over();
+                }
+            }
             let _ = tx.send(event);
         });
 
         // The session runs on behalf of this executor's agent (#692): its warden
         // signals name that instance as origin even without tracing, and its
         // reported cost counts against this run (#617).
-        let cleanup_manager = manager.clone();
         let run_fut = manager.run_to_completion_owned(config, vec![listener], context);
         tokio::pin!(run_fut);
 
@@ -1555,17 +1624,6 @@ impl TaskExecutor {
                 }
             }
         };
-
-        // Cleanup worktree once the session is over: completed, failed, or a
-        // hook failed after it ended (#775). A dropped future or a failing hook
-        // while the session still runs (`rx.recv()` arm, #753) leaves it alone
-        // (issue #194), and a failed kill keeps the worktree while a session is
-        // still live (#763).
-        if let Some((branch, working_dir)) = worktree {
-            if !cleanup_manager.has_non_terminal_session_using(&working_dir) {
-                let _ = crate::runtime::sandbox::remove_worktree(&branch);
-            }
-        }
 
         result
     }
@@ -2189,6 +2247,9 @@ impl TaskExecutor {
                 self.stdout_echo,
                 self.cost_tracker.clone(),
             );
+            if let Some(ref owner) = self.run_owner {
+                system_runtime = system_runtime.with_run_owner(owner.clone());
+            }
             if let Some(ref storage) = self.storage {
                 system_runtime = system_runtime.with_shared_storage(storage.clone());
             }

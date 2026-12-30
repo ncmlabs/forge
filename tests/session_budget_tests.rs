@@ -291,6 +291,7 @@ impl DriverHub {
 struct ScriptedDriver {
     hub: Arc<DriverHub>,
     start_events: Vec<SessionDriverEvent>,
+    start_error: Option<String>,
     resume_events: Vec<SessionDriverEvent>,
     resume_available: bool,
     gate: Option<StartGate>,
@@ -302,6 +303,7 @@ impl ScriptedDriver {
         Self {
             hub,
             start_events: Vec::new(),
+            start_error: None,
             resume_events: Vec::new(),
             resume_available: false,
             gate: None,
@@ -311,6 +313,11 @@ impl ScriptedDriver {
 
     fn with_start(mut self, events: Vec<SessionDriverEvent>) -> Self {
         self.start_events = events;
+        self
+    }
+
+    fn with_start_error(mut self, error: &str) -> Self {
+        self.start_error = Some(error.to_string());
         self
     }
 
@@ -339,6 +346,9 @@ impl SessionDriver for ScriptedDriver {
         _config: &SessionConfig,
     ) -> Result<SessionRuntimeHandle, String> {
         self.hub.start_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref error) = self.start_error {
+            return Err(error.clone());
+        }
         if let Some(ref gate) = self.gate {
             gate.entered.notify_one();
             gate.release.notified().await;
@@ -446,6 +456,31 @@ fn increment_event(kind: &str, value: f32) -> SessionDriverEvent {
         "cost" => SessionDriverEvent::Cost { delta_usd: value },
         _ => unreachable!(),
     }
+}
+
+/// Scripted agent that records each interrupt. Perl, because a shell cannot trap
+/// a signal that was ignored when it started, as in a background test run.
+#[cfg(unix)]
+const CANCEL_COUNTING_AGENT: &str = r#"#!/usr/bin/env perl
+$SIG{INT} = sub { open(my $f, '>>', '.forge-data/cancel-count'); print $f "cancelled\n"; close($f); };
+open(my $r, '>', '.forge-data/script-ready'); close($r);
+sleep 1 while 1;
+"#;
+
+async fn wait_for_cleanup(owner: &RunOwner) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.cleanup_running() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("owner worktree cleanup must finish");
+}
+
+fn assert_branch_reusable(branch: &str) {
+    forge::runtime::sandbox::create_worktree(branch)
+        .expect("the removed worktree must free its branch");
+    forge::runtime::sandbox::remove_worktree(branch).expect("probe worktree must be removed");
 }
 
 // ── Admission ───────────────────────────────────────────────────────────────
@@ -938,6 +973,288 @@ async fn done_session_with_failing_complete_hook_returns_hook_error_and_removes_
     assert!(
         !worktree.exists(),
         "a done session with a failing hook left its worktree behind: {}",
+        worktree.display()
+    );
+}
+
+// Guards: #753 — a failed progress hook while the session runs keeps the
+// worktree until the terminal event, then removes it and frees the branch.
+#[tokio::test]
+async fn failing_progress_hook_keeps_worktree_until_session_ends_and_frees_branch() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-progress-hook";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}" on progress -> emit SessionProgress(it)
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut events = capture_events(&manager);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub.clone()).with_start(vec![SessionDriverEvent::Progress {
+                payload: text_value("working"),
+                cost_delta_usd: 0.0,
+            }]),
+        ),
+    );
+    let owner = RunOwner::new();
+    // No event bus: the progress hook's emit fails while the session runs.
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager.clone())
+        .with_run_owner(owner.clone());
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a failing progress hook must fail the run");
+    assert!(matches!(err, RuntimeError::Unsupported(_)), "{err:?}");
+
+    let id = spawned_session_id(&mut events).await;
+    assert_eq!(manager.status(&id), Some(SessionStatus::Running));
+    assert!(
+        worktree.exists(),
+        "a failing progress hook deleted the live session's worktree: {}",
+        worktree.display()
+    );
+
+    hub.send_start(
+        0,
+        SessionDriverEvent::Completed {
+            result: text_value("done"),
+        },
+    );
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            SessionEvent::StateChanged {
+                session_id,
+                status: SessionStatus::Done,
+            } if session_id == &id
+        )
+    })
+    .await;
+    wait_for_cleanup(&owner).await;
+    assert!(
+        !worktree.exists(),
+        "the worktree stayed after the session ended: {}",
+        worktree.display()
+    );
+    assert_branch_reusable(branch);
+}
+
+// Guards: #753 — dropping the session expression while the session runs keeps
+// the worktree until the terminal event, then removes it and frees the branch.
+#[tokio::test]
+async fn dropped_expression_removes_worktree_after_session_ends_and_frees_branch() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-dropped-session";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}"
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut events = capture_events(&manager);
+    let hub = DriverHub::default_hub();
+    manager.register_driver("fake", Arc::new(ScriptedDriver::new(hub.clone())));
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager.clone())
+        .with_run_owner(owner.clone());
+    let mut run = Box::pin(executor.run());
+    {
+        let running = async {
+            wait_event(&mut events, |event| {
+                matches!(
+                    event,
+                    SessionEvent::StateChanged {
+                        status: SessionStatus::Running,
+                        ..
+                    }
+                )
+            })
+            .await;
+        };
+        tokio::pin!(running);
+        tokio::select! {
+            _ = &mut running => {}
+            result = &mut run => panic!("the run ended before the session started: {result:?}"),
+        }
+    }
+    assert_eq!(hub.start_calls.load(Ordering::SeqCst), 1);
+    drop(run);
+    assert!(
+        worktree.exists(),
+        "dropping the expression deleted the live session's worktree: {}",
+        worktree.display()
+    );
+
+    hub.send_start(
+        0,
+        SessionDriverEvent::Completed {
+            result: text_value("done"),
+        },
+    );
+    wait_event(&mut events, |event| {
+        matches!(
+            event,
+            SessionEvent::StateChanged {
+                status: SessionStatus::Done,
+                ..
+            }
+        )
+    })
+    .await;
+    wait_for_cleanup(&owner).await;
+    assert!(
+        !worktree.exists(),
+        "the worktree stayed after the dropped expression's session ended: {}",
+        worktree.display()
+    );
+    assert_branch_reusable(branch);
+}
+
+// Guards: #753 — the worktree is gone when the expression returns, so the next
+// session can use the same branch at once, also with a run owner.
+#[tokio::test]
+async fn next_session_reuses_the_branch_directly() {
+    let _repo = TempRepo::new();
+    let program = parse_program(
+        r#"fn main
+  a = session "one" agent "fake" prompt "p" isolate worktree "feature/753-reuse"
+  b = session "two" agent "fake" prompt "p" isolate worktree "feature/753-reuse"
+"#,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(DriverHub::default_hub()).with_start(vec![
+                SessionDriverEvent::Completed {
+                    result: text_value("done"),
+                },
+            ]),
+        ),
+    );
+    TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager)
+        .with_run_owner(RunOwner::new())
+        .run()
+        .await
+        .expect("the second session must find the branch free");
+}
+
+// Guards: #753 — a failed start removes the worktree and frees the branch.
+#[tokio::test]
+async fn failed_session_start_removes_worktree_and_frees_branch() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-failed-start";
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}"
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_start_error("start failed")),
+    );
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager)
+        .with_run_owner(owner.clone());
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("a failed start must fail the session expression");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref message) if message == "start failed"),
+        "{err:?}"
+    );
+    wait_for_cleanup(&owner).await;
+    assert!(
+        !worktree.exists(),
+        "a failed start left its worktree behind: {}",
+        worktree.display()
+    );
+    assert_branch_reusable(branch);
+}
+
+// Guards: #753 — an `on complete` hook can read the worktree before it is
+// removed, and the worktree is gone once the run finishes.
+#[tokio::test]
+async fn on_complete_hook_reads_worktree_before_removal() {
+    let repo = TempRepo::new();
+    let branch = "feature/753-hook-read";
+    let slug = forge::runtime::sandbox::branch_slug(branch);
+    let worktree = repo
+        .path
+        .join(forge::runtime::sandbox::worktree_path(branch));
+    assert!(!worktree.exists(), "worktree must not exist before the run");
+    let program = parse_program(&format!(
+        r#"fn main
+  result = session "s" agent "fake" prompt "p" isolate worktree "{branch}" on complete -> emit SessionDone(file.read(".forge-data/worktrees/{slug}/seed.txt"))
+  say result
+"#
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let hub = DriverHub::default_hub();
+    manager.register_driver(
+        "fake",
+        Arc::new(
+            ScriptedDriver::new(hub).with_start(vec![SessionDriverEvent::Completed {
+                result: text_value("done"),
+            }]),
+        ),
+    );
+    let bus = EventBus::new_shared(None);
+    let mut hook_rx = bus
+        .write()
+        .await
+        .subscribe("SessionDone", "hook-listener", None);
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_event_bus(bus)
+        .with_session_manager(manager);
+
+    executor.run().await.expect("the hook reads the worktree");
+
+    let event = tokio::time::timeout(Duration::from_secs(2), hook_rx.recv())
+        .await
+        .expect("completion hook event")
+        .expect("hook event channel");
+    assert!(
+        event.args[0].value.to_string().contains("seed"),
+        "the on complete hook could not read the worktree: {:?}",
+        event.args
+    );
+    assert!(
+        !worktree.exists(),
+        "the worktree stayed after the hooks finished: {}",
         worktree.display()
     );
 }
@@ -1902,6 +2219,324 @@ async fn resumed_session_charges_only_new_cost_under_outside_agent() {
         frames[0]["cost_delta_usd"].as_f64().unwrap() as f32,
         0.25_f32
     );
+}
+
+// Guards: #753 — a run ending after the budget is used up cancels a resumed
+// session through the shared run owner, exactly once.
+#[tokio::test]
+async fn run_end_after_budget_used_up_cancels_resumed_session_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-stop", "fake", SessionStatus::Running, 0.0);
+    saved.config.cancel_timeout_secs = 0;
+    write_saved_state(&temp, &saved);
+    let controller = TestController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_resume(Vec::new())),
+    );
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let owner = RunOwner::new();
+    let resumed = manager
+        .resume_all_with_context(SessionRunContext::new(
+            None,
+            Some(tracker.clone()),
+            Some(Tracer::with_capture()),
+            Some(owner.clone()),
+        ))
+        .await;
+    assert_eq!(resumed, vec!["resume-stop".to_string()]);
+
+    let program = parse_program(
+        r#"fn main
+  result = session "next" agent "fake" prompt "p"
+  say result
+"#,
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(tracker.clone())
+        .with_run_owner(owner.clone());
+    tracker.record_usage(0, 0, 1.0).unwrap_err();
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the next session admission must fail after the budget is used up");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+
+    assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        manager.status("resume-stop"),
+        Some(SessionStatus::Cancelled)
+    );
+}
+
+// Guards: #753 — a normal run end leaves a resumed session running.
+#[tokio::test]
+async fn normal_run_end_leaves_resumed_session_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = new_manager(&temp);
+    let mut saved = saved_state("resume-normal", "fake", SessionStatus::Running, 0.0);
+    saved.config.cancel_timeout_secs = 0;
+    write_saved_state(&temp, &saved);
+    let controller = TestController::new();
+    let hub = DriverHub::new(controller.clone());
+    manager.register_driver(
+        "fake",
+        Arc::new(ScriptedDriver::new(hub).with_resume(Vec::new())),
+    );
+    let tracker = CostTracker::new(Some(10.0), 100);
+    let owner = RunOwner::new();
+    let resumed = manager
+        .resume_all_with_context(SessionRunContext::new(
+            None,
+            Some(tracker.clone()),
+            Some(Tracer::with_capture()),
+            Some(owner.clone()),
+        ))
+        .await;
+    assert_eq!(resumed, vec!["resume-normal".to_string()]);
+
+    let program = parse_program("fn main\n  say \"ok\"\n");
+    let executor = TaskExecutor::new(program, mock_registry(), None)
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(tracker)
+        .with_run_owner(owner.clone());
+    executor.run().await.expect("normal run end succeeds");
+
+    assert!(!owner.is_stopped());
+    assert_eq!(controller.cancel_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        manager.status("resume-normal"),
+        Some(SessionStatus::Running)
+    );
+}
+
+// Guards: #753 — `resume_default_sessions_if_present` resumes under the given
+// run owner, so ending the run after the budget is used up cancels the resumed
+// session once.
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_default_sessions_shares_the_run_owner_with_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new();
+    let root = repo.path.clone();
+    let script = root.join("fake-agent.sh");
+    fs::write(&script, CANCEL_COUNTING_AGENT).expect("write scripted adapter");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("make scripted adapter executable");
+    let adapter_dir = root.join("adapters").join("fake");
+    fs::create_dir_all(&adapter_dir).expect("create adapter directory");
+    fs::write(
+        adapter_dir.join("ADAPTER.toml"),
+        format!(
+            r#"[adapter]
+name = "fake"
+command = "{}"
+args = []
+prompt_delivery = "stdin"
+output_format = "text"
+
+[adapter.resume]
+args = []
+"#,
+            script.display()
+        ),
+    )
+    .expect("write adapter config");
+
+    let sessions_dir = default_session_dir(&root);
+    fs::create_dir_all(&sessions_dir).expect("create sessions directory");
+    let mut saved = saved_state("resume-owner", "fake", SessionStatus::Running, 0.0);
+    saved.external_session_id = Some("external-owner".to_string());
+    saved.config.cancel_timeout_secs = 1;
+    fs::write(
+        sessions_dir.join("resume-owner.json"),
+        serde_json::to_string_pretty(&saved).expect("serialize saved state"),
+    )
+    .expect("seed session state");
+
+    let tracker = CostTracker::new(Some(1.0), 100);
+    let tracer = Tracer::with_capture();
+    let owner = RunOwner::new();
+    let manager = forge::runtime::executor::resume_default_sessions_if_present(
+        Some(tracer.clone()),
+        Some(tracker.clone()),
+        owner.clone(),
+    )
+    .await
+    .expect("stored sessions directory exists");
+
+    let ready = root.join(".forge-data").join("script-ready");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scripted adapter did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let program = parse_program(
+        r#"fn main
+  result = session "next" agent "missing" prompt "p"
+  say result
+"#,
+    );
+    let executor = TaskExecutor::new(program, mock_registry(), Some(tracer))
+        .with_session_manager(manager.clone())
+        .with_cost_tracker(tracker.clone())
+        .with_run_owner(owner);
+    tracker.record_usage(0, 0, 1.0).unwrap_err();
+
+    let err = executor
+        .run()
+        .await
+        .expect_err("the run must end with the budget error");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        manager.status("resume-owner"),
+        Some(SessionStatus::Cancelled),
+        "the resumed session must be cancelled by the run's owner"
+    );
+    let count = fs::read_to_string(root.join(".forge-data").join("cancel-count"))
+        .expect("the scripted adapter records its cancellation");
+    assert_eq!(
+        count.lines().count(),
+        1,
+        "the session must be cancelled once"
+    );
+}
+
+// Guards: #753 — `forge run` creates one run owner before resuming stored
+// sessions and gives it to the run, so the same budget-stop cancels the resumed
+// session exactly once.
+#[cfg(unix)]
+#[tokio::test]
+async fn forge_run_cancels_resumed_session_once_after_budget_used_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new();
+    let root = repo.path.clone();
+    fs::write(
+        root.join("forge.config.toml"),
+        r#"[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = 0.001
+max_total_tokens = 100
+alert_at_pct = 10
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[providers.mock.capabilities]
+cost_per_1k_input = 1.0
+cost_per_1k_output = 1.0
+"#,
+    )
+    .expect("write config");
+    let script = root.join("fake-agent.sh");
+    fs::write(&script, CANCEL_COUNTING_AGENT).expect("write scripted adapter");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("make scripted adapter executable");
+    let adapter_dir = root.join("adapters").join("fake-agent");
+    fs::create_dir_all(&adapter_dir).expect("create adapter directory");
+    fs::write(
+        adapter_dir.join("ADAPTER.toml"),
+        format!(
+            r#"[adapter]
+name = "fake-agent"
+command = "{}"
+args = []
+prompt_delivery = "stdin"
+output_format = "text"
+
+[adapter.resume]
+args = []
+"#,
+            script.display()
+        ),
+    )
+    .expect("write adapter config");
+    let sessions_dir = default_session_dir(&root);
+    fs::create_dir_all(&sessions_dir).expect("create sessions directory");
+    let mut saved = saved_state("resume-cli", "fake-agent", SessionStatus::Running, 0.0);
+    saved.external_session_id = Some("external-cli".to_string());
+    saved.config.cancel_timeout_secs = 1;
+    fs::write(
+        sessions_dir.join("resume-cli.json"),
+        serde_json::to_string_pretty(&saved).expect("serialize saved state"),
+    )
+    .expect("seed session state");
+    fs::write(
+        root.join("main.forge"),
+        r#"use
+  llm.reason
+
+fn main
+  exec "i=0; while [ ! -f .forge-data/script-ready ] && [ $i -lt 500 ]; do i=$((i + 1)); sleep 0.01; done"
+  say reason "budget probe"
+"#,
+    )
+    .expect("write program");
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+            .arg("run")
+            .arg("main.forge")
+            .current_dir(&root)
+            .kill_on_drop(true)
+            .env_remove("FORGE_CONFIG")
+            .env_remove("FORGE_APP_CONFIG")
+            .env_remove("FORGE_PROVIDER")
+            .env_remove("FORGE_MOCK")
+            .env_remove("FORGE_BUDGET")
+            .env_remove("FORGE_OUTPUT")
+            .env_remove("FORGE_TRACE")
+            .output(),
+    )
+    .await
+    .expect("forge run timed out")
+    .expect("failed to execute forge binary");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let count =
+        fs::read_to_string(root.join(".forge-data").join("cancel-count")).unwrap_or_else(|e| {
+            panic!(
+                "the scripted adapter records its cancellation: {e}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    assert_eq!(
+        count.lines().count(),
+        1,
+        "the session must be cancelled once"
+    );
+    let state: SessionState = serde_json::from_str(
+        &fs::read_to_string(sessions_dir.join("resume-cli.json"))
+            .expect("resumed session state must be rewritten"),
+    )
+    .expect("valid session state");
+    assert_eq!(state.status, SessionStatus::Cancelled);
 }
 
 // ── Trace and adapter ───────────────────────────────────────────────────────
