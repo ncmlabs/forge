@@ -557,15 +557,15 @@ async fn main() -> anyhow::Result<()> {{
         other => anyhow::anyhow!("failed to open storage: {{}}", other),
     }})?;
     let run_owner = forge::runtime::task_owner::RunOwner::new();
+    let registry = forge::llm::registry::ProviderRegistry::from_config(config)
+        .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
+    let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
         None,
         Some(cost_tracker.clone()),
         run_owner.clone(),
     )
     .await;
-    let registry = forge::llm::registry::ProviderRegistry::from_config(config)
-        .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
-    let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
     ).with_command_manager(cmd_mgr).with_cost_tracker(cost_tracker).with_run_owner(run_owner);
@@ -577,12 +577,12 @@ async fn main() -> anyhow::Result<()> {{
     }}
     match executor.run().await {{
         Ok(_) => {{
-            forge::runtime::executor::stop_sessions_for_exit(executor.session_manager_for_exit()).await;
+            forge::runtime::executor::stop_sessions_for_exit().await;
             Ok(())
         }}
         Err(e) => {{
             eprintln!("runtime error: {{}}", e);
-            forge::runtime::executor::stop_sessions_for_exit(executor.session_manager_for_exit()).await;
+            forge::runtime::executor::stop_sessions_for_exit().await;
             std::process::exit(1);
         }}
     }}
@@ -723,7 +723,9 @@ fn generate_agent_cli_main(
     variants.push("    /// Start interactive REPL session\n    Repl,".to_string());
     match_arms.push(
         r#"        Command::Repl => {
-            run_repl(&agent, &agent_decl).await?;
+            let result = run_repl(&agent, &agent_decl).await;
+            forge::runtime::executor::stop_sessions_for_exit().await;
+            result?;
         }"#
         .to_string(),
     );
@@ -782,16 +784,16 @@ async fn dispatch(
         // error-formatting path — the handler has already emitted any
         // user-facing message via `say`.
         Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
-            forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
+            forge::runtime::executor::stop_sessions_for_exit().await;
             std::process::exit(code);
         }}
         Err(e) => {{
             eprintln!("error: {{}}", e);
-            forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
+            forge::runtime::executor::stop_sessions_for_exit().await;
             std::process::exit(1);
         }}
     }}
-    forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
+    forge::runtime::executor::stop_sessions_for_exit().await;
     Ok(())
 }}
 
@@ -916,7 +918,6 @@ async fn run_repl(
             Err(e) => eprintln!("error: {{}}", e),
         }}
     }}
-    forge::runtime::executor::stop_sessions_for_exit(agent.session_manager_for_exit()).await;
     Ok(())
 }}
 
@@ -1247,7 +1248,6 @@ async fn main() -> anyhow::Result<()> {{
         executor
     }};
 
-    let session_manager_for_exit = executor.session_manager_for_exit();
     let server = forge::runtime::server_wiring::wire_server(
         executor,
         &config,
@@ -1263,7 +1263,7 @@ async fn main() -> anyhow::Result<()> {{
     .await;
 
     let result = server.run().await;
-    forge::runtime::executor::stop_sessions_for_exit(session_manager_for_exit).await;
+    forge::runtime::executor::stop_sessions_for_exit().await;
     drop(declared_stores);
     result
 }}
