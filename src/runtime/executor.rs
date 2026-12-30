@@ -325,41 +325,53 @@ impl Drop for WorktreeGuard {
     }
 }
 
-/// Worktree lifetime (#753): bit 0 marks the expression over, bit 1 the
-/// session terminal; whichever ends second removes it once.
+/// Worktree of one session expression (#753). The expression (hooks included)
+/// and the session both report their end; whichever comes second removes it.
 struct SessionWorktree {
-    state: Mutex<(Option<String>, u8)>,
-    working_dir: String,
-    manager: SharedSessionManager,
+    /// Branch, expression over, session over.
+    state: Mutex<(Option<String>, bool, bool)>,
     owner: Option<RunOwner>,
 }
 
 impl SessionWorktree {
-    fn finish(&self, bit: u8) {
+    fn finish(&self, mark: impl FnOnce(&mut bool, &mut bool)) {
         let branch = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.1 |= bit;
-            (state.1 & 1 != 0
-                && (state.1 & 2 != 0
-                    || !self
-                        .manager
-                        .has_non_terminal_session_using(&self.working_dir)))
-            .then(|| state.0.take())
-            .flatten()
+            let (branch, expression_over, session_over) = &mut *state;
+            mark(expression_over, session_over);
+            if !(*expression_over && *session_over) {
+                return;
+            }
+            branch.take()
         };
         if let Some(branch) = branch {
-            let mut guard = WorktreeGuard::new(self.owner.as_ref());
-            guard.arm(branch);
+            WorktreeGuard::new(self.owner.as_ref()).arm(branch);
         }
+    }
+
+    fn session_over(&self) {
+        self.finish(|_, session| *session = true);
     }
 }
 
-/// Marks the end of the session expression, including its hooks (#753).
-struct SessionWorktreeGuard(Arc<SessionWorktree>);
+/// Reports the end of the session expression (#753). It holds the manager, not
+/// the shared state: the manager keeps the listener that owns that state.
+struct SessionWorktreeGuard {
+    worktree: Arc<SessionWorktree>,
+    working_dir: String,
+    manager: SharedSessionManager,
+}
 
 impl Drop for SessionWorktreeGuard {
     fn drop(&mut self) {
-        self.0.finish(1);
+        self.worktree.finish(|expression, _| *expression = true);
+        // Never started, or ended without an event to the listener.
+        if !self
+            .manager
+            .has_non_terminal_session_using(&self.working_dir)
+        {
+            self.worktree.session_over();
+        }
     }
 }
 
@@ -1502,7 +1514,7 @@ impl TaskExecutor {
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
-        let mut worktree: Option<Arc<SessionWorktree>> = None;
+        let mut worktree_guard: Option<SessionWorktreeGuard> = None;
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
@@ -1510,14 +1522,16 @@ impl TaskExecutor {
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
             let working_dir = dir.to_string_lossy().to_string();
             config.working_dir = Some(working_dir.clone());
-            worktree = Some(Arc::new(SessionWorktree {
-                state: Mutex::new((Some(branch), 0)),
+            worktree_guard = Some(SessionWorktreeGuard {
+                worktree: Arc::new(SessionWorktree {
+                    state: Mutex::new((Some(branch), false, false)),
+                    owner: self.run_owner.clone(),
+                }),
                 working_dir,
                 manager: manager.clone(),
-                owner: self.run_owner.clone(),
-            }));
+            });
         }
-        let _worktree_guard = worktree.as_ref().map(|w| SessionWorktreeGuard(w.clone()));
+        let worktree = worktree_guard.as_ref().map(|guard| guard.worktree.clone());
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let listener: SessionListener = Arc::new(move |event| {
@@ -1528,7 +1542,7 @@ impl TaskExecutor {
                     | SessionEvent::Cancelled { .. }
             ) {
                 if let Some(ref worktree) = worktree {
-                    worktree.finish(2);
+                    worktree.session_over();
                 }
             }
             let _ = tx.send(event);
