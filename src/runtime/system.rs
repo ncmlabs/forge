@@ -3,10 +3,10 @@
 // creates shared infrastructure, spawns initial agents, and
 // wires event routing between them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -38,6 +38,88 @@ type WardedHandle = (
     mpsc::Sender<AgentSignal>,
     JoinHandle<Result<(), RuntimeError>>,
 );
+
+/// The stop request for one `SystemRuntime` (#643).
+#[derive(Clone)]
+pub struct SystemShutdownHandle(watch::Sender<Option<tokio::time::Instant>>);
+
+impl SystemShutdownHandle {
+    pub(crate) fn new() -> Self {
+        let (deadline, _) = watch::channel(None);
+        Self(deadline)
+    }
+
+    /// Ask the system to stop by `deadline`; later calls keep the first one.
+    pub fn request_stop(&self, deadline: tokio::time::Instant) {
+        self.0.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(deadline);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Option<tokio::time::Instant>> {
+        self.0.subscribe()
+    }
+}
+
+/// Aborts a system's spawned tasks if its start future is dropped.
+struct AbortTasks(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortTasks {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Everything the single stop path needs, kept outside the run future so
+/// dropping that future at any await loses no handle (#643).
+struct RunState {
+    gate_tx: watch::Sender<bool>,
+    gate_rx: watch::Receiver<bool>,
+    wake_handle: Option<crate::runtime::wake_service::WakeServiceHandle>,
+    warded_handles: Vec<WardedHandle>,
+    detached_finished: VecDeque<JoinHandle<Result<(), RuntimeError>>>,
+    abort_on_drop: AbortTasks,
+}
+
+impl RunState {
+    fn new() -> Self {
+        let (gate_tx, gate_rx) = watch::channel(false);
+        Self {
+            gate_tx,
+            gate_rx,
+            wake_handle: None,
+            warded_handles: Vec::new(),
+            detached_finished: VecDeque::new(),
+            abort_on_drop: AbortTasks(Vec::new()),
+        }
+    }
+}
+
+fn pending_shutdown(
+    rx: &watch::Receiver<Option<tokio::time::Instant>>,
+) -> Option<tokio::time::Instant> {
+    *rx.borrow()
+}
+
+async fn wait_shutdown(
+    rx: &mut watch::Receiver<Option<tokio::time::Instant>>,
+) -> tokio::time::Instant {
+    loop {
+        if let Some(deadline) = pending_shutdown(rx) {
+            return deadline;
+        }
+        if rx.changed().await.is_err() {
+            return tokio::time::Instant::now();
+        }
+    }
+}
 
 /// Shared map of agent name → signal sender for failure injection (issue #143).
 pub type SharedSignalSenders = Arc<tokio::sync::RwLock<HashMap<String, mpsc::Sender<AgentSignal>>>>;
@@ -88,6 +170,8 @@ pub struct SystemRuntime {
     agent_lifecycle: Option<Arc<AgentLifecycle>>,
     /// Owns admission, instance ids and tracked tasks for this system run (#613, #640).
     run_owner: RunOwner,
+    /// External stop request (#643).
+    shutdown: SystemShutdownHandle,
 }
 
 impl SystemRuntime {
@@ -271,7 +355,18 @@ impl SystemRuntime {
             budget_query: None,
             agent_lifecycle: None,
             run_owner: RunOwner::new(),
+            shutdown: SystemShutdownHandle::new(),
         })
+    }
+
+    /// Ask a running system to stop through this handle (#643).
+    pub fn shutdown_handle(&self) -> SystemShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    pub fn with_shutdown_handle(mut self, handle: SystemShutdownHandle) -> Self {
+        self.shutdown = handle;
+        self
     }
 
     /// Build (or return the cached) shared `AgentLifecycle`. External callers
@@ -662,15 +757,46 @@ impl SystemRuntime {
     /// shared lifecycle; normal completion leaves it open.
     pub async fn start(mut self) -> Result<(), RuntimeError> {
         let lifecycle = self.ensure_lifecycle();
-        let result = self.start_runtime(lifecycle.clone()).await;
-        if result.is_err() {
-            lifecycle.terminate();
-        }
-        result
+        self.start_runtime(lifecycle).await
     }
 
     async fn start_runtime(mut self, lifecycle: Arc<AgentLifecycle>) -> Result<(), RuntimeError> {
-        let overflow_rx = self.event_bus.read().await.overflow_watch();
+        let mut shutdown = self.shutdown.subscribe();
+        let mut state = RunState::new();
+        let outcome: Result<Result<(), RuntimeError>, tokio::time::Instant> = {
+            let mut inner = Box::pin(self.run_until_done(&lifecycle, &mut state));
+            // A request when an error is not yet noticed counts as the stop (contract 1).
+            tokio::select! {
+                biased;
+                deadline = wait_shutdown(&mut shutdown) => Err(deadline),
+                result = &mut inner => Ok(result),
+            }
+        };
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
+                self.stop_system_work(&mut state, deadline).await;
+                Err(e)
+            }
+            Err(deadline) => {
+                self.stop_system_work(&mut state, deadline).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Run the system until all agents and detached spawns have ended, or
+    /// until a terminal error. The outer `start_runtime` owns the stop, so an
+    /// error is only returned here; dropping this future at any await leaves
+    /// every handle in `RunState` (#643).
+    async fn run_until_done(
+        &mut self,
+        lifecycle: &Arc<AgentLifecycle>,
+        state: &mut RunState,
+    ) -> Result<(), RuntimeError> {
+        let event_bus = self.event_bus.clone();
+        let overflow_rx = event_bus.read().await.overflow_watch();
         self.validate_storage_state()?;
         eprintln!("system '{}': starting", self.name);
 
@@ -681,34 +807,24 @@ impl SystemRuntime {
         // paths register subscriptions before `tokio::spawn`), and only then
         // does `on start` run — so a start emit reaches the whole system
         // regardless of binding order.
-        let (start_gate_tx, start_gate_rx) = tokio::sync::watch::channel(false);
 
         // Spawn supervised agents via warded runtimes
         for warded in &mut self.warded_runtimes {
             warded.set_run_owner(self.run_owner.clone());
-            warded.set_start_gate(start_gate_rx.clone());
+            warded.set_start_gate(state.gate_rx.clone());
             warded.set_overflow_rx(overflow_rx.clone());
-            if let Err(e) = warded.spawn_all().await {
-                // Stop the already-started agents while the gate is still held
-                // closed: dropping it first would read as open and let them run
-                // `on start` (#640 decision 16).
-                self.stop_partial_startup().await;
-                return Err(e);
-            }
+            warded.spawn_all().await?;
         }
 
         // Spawn unsupervised agents
         let unsupervised_aliases: Vec<String> = self.unsupervised_blueprints.clone();
         for alias in &unsupervised_aliases {
-            if let Err(e) = self.spawn_unsupervised(alias, &start_gate_rx).await {
-                self.stop_partial_startup().await;
-                return Err(e);
-            }
+            self.spawn_unsupervised(alias, &state.gate_rx).await?;
         }
 
         // All subscriptions exist: open the gate. The sender lives until
         // `start()` returns, so a warden restart never blocks on a closed gate.
-        let _ = start_gate_tx.send(true);
+        let _ = state.gate_tx.send(true);
 
         let total_agents = self.bindings.len(); // all bound agents were spawned
         eprintln!(
@@ -722,7 +838,7 @@ impl SystemRuntime {
         // wired — schedules are durable and require the redb-backed ledger.
         // Must happen after agent spawn so subscribers are registered before
         // any fire lands on the bus.
-        let wake_handle = Self::spawn_wake_service(
+        state.wake_handle = Self::spawn_wake_service(
             &self.blueprints,
             self.event_bus.clone(),
             self.storage.clone(),
@@ -731,14 +847,16 @@ impl SystemRuntime {
             self.budget_query.clone(),
             lifecycle.clone(),
         );
-        let mut wake_handle = wake_handle;
+        if let Some(handle) = state.wake_handle.as_ref() {
+            state.abort_on_drop.0.push(handle.join.abort_handle());
+        }
 
         // Run all warded runtimes concurrently with unsupervised agent monitoring
-        let mut warded_handles: Vec<WardedHandle> = Vec::new();
         for mut warded in std::mem::take(&mut self.warded_runtimes) {
             let shutdown_tx = warded.signal_sender();
             let handle = tokio::spawn(async move { warded.run().await });
-            warded_handles.push((shutdown_tx, handle));
+            state.abort_on_drop.0.push(handle.abort_handle());
+            state.warded_handles.push((shutdown_tx, handle));
         }
 
         // Monitor until all agents have exited
@@ -746,9 +864,6 @@ impl SystemRuntime {
         loop {
             let overflow = overflow_rx.borrow().clone();
             if let Some(e) = overflow {
-                lifecycle.terminate();
-                self.stop_system_work(&mut warded_handles, &mut wake_handle)
-                    .await;
                 return Err(e);
             }
             // Check unsupervised agents
@@ -759,39 +874,43 @@ impl SystemRuntime {
                 }
             }
             for alias in &finished {
-                if let Some(agent) = self.unsupervised_agents.remove(alias) {
-                    self.instance_registry
-                        .write()
-                        .await
-                        .unregister(&agent.instance_id);
-                    self.run_owner.forget_instance(&agent.instance_id);
-                    match agent.handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => match e {
-                            e @ (RuntimeError::Storage { .. }
-                            | RuntimeError::DuplicateAgentState { .. }
-                            | RuntimeError::BudgetExceeded { .. }
-                            | RuntimeError::InboxOverflow { .. }
-                            | RuntimeError::Exit(_)) => {
-                                lifecycle.terminate();
-                                self.stop_system_work(&mut warded_handles, &mut wake_handle)
-                                    .await;
-                                return Err(e);
-                            }
-                            other => {
-                                eprintln!(
-                                    "system '{}': unsupervised agent '{}' failed: {}",
-                                    self.name, alias, other
-                                );
-                            }
-                        },
-                        Err(e) => {
-                            if !(e.is_cancelled() && self.run_owner.is_stopped()) {
-                                eprintln!(
-                                    "system '{}': unsupervised agent '{}' panicked: {}",
-                                    self.name, alias, e
-                                );
-                            }
+                let Some(instance_id) = self.unsupervised_agents.get(alias).map(|a| a.instance_id)
+                else {
+                    continue;
+                };
+                self.instance_registry
+                    .write()
+                    .await
+                    .unregister(&instance_id);
+                self.run_owner.forget_instance(&instance_id);
+                let result = match self.unsupervised_agents.get_mut(alias) {
+                    Some(agent) => (&mut agent.handle).await,
+                    None => continue,
+                };
+                self.unsupervised_agents.remove(alias);
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => match e {
+                        e @ (RuntimeError::Storage { .. }
+                        | RuntimeError::DuplicateAgentState { .. }
+                        | RuntimeError::BudgetExceeded { .. }
+                        | RuntimeError::InboxOverflow { .. }
+                        | RuntimeError::Exit(_)) => {
+                            return Err(e);
+                        }
+                        other => {
+                            eprintln!(
+                                "system '{}': unsupervised agent '{}' failed: {}",
+                                self.name, alias, other
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        if !(e.is_cancelled() && self.run_owner.is_stopped()) {
+                            eprintln!(
+                                "system '{}': unsupervised agent '{}' panicked: {}",
+                                self.name, alias, e
+                            );
                         }
                     }
                 }
@@ -800,21 +919,20 @@ impl SystemRuntime {
             // Check warded runtimes: await finished handles so a terminal
             // retry-limit error is not dropped.
             let mut finished_warded = Vec::new();
-            for (i, (_, handle)) in warded_handles.iter().enumerate() {
+            for (i, (_, handle)) in state.warded_handles.iter().enumerate() {
                 if handle.is_finished() {
                     finished_warded.push(i);
                 }
             }
             for i in finished_warded.into_iter().rev() {
-                let (_, handle) = warded_handles.remove(i);
-                match handle.await {
+                let result = match state.warded_handles.get_mut(i) {
+                    Some((_, handle)) => (&mut *handle).await,
+                    None => continue,
+                };
+                state.warded_handles.remove(i);
+                match result {
                     Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        lifecycle.terminate();
-                        self.stop_system_work(&mut warded_handles, &mut wake_handle)
-                            .await;
-                        return Err(e);
-                    }
+                    Ok(Err(e)) => return Err(e),
                     Err(join_err) => {
                         eprintln!(
                             "system '{}': warded runtime panicked: {join_err}",
@@ -832,8 +950,13 @@ impl SystemRuntime {
                 Ok(mut registry) => {
                     let finished_detached = registry.take_detached_finished();
                     drop(registry);
-                    for handle in finished_detached {
-                        let result = handle.await;
+                    state.detached_finished.extend(finished_detached);
+                    while !state.detached_finished.is_empty() {
+                        let result = match state.detached_finished.front_mut() {
+                            Some(handle) => (&mut *handle).await,
+                            None => break,
+                        };
+                        state.detached_finished.pop_front();
                         self.instance_registry
                             .write()
                             .await
@@ -846,7 +969,7 @@ impl SystemRuntime {
                     let others_idle = error.is_none()
                         && detached_done
                         && self.unsupervised_agents.is_empty()
-                        && warded_handles.is_empty();
+                        && state.warded_handles.is_empty();
                     // A later idle period gets a fresh deadline (#655): work
                     // that arrives mid-wait must not leave an expired deadline
                     // behind for it.
@@ -882,9 +1005,6 @@ impl SystemRuntime {
                 Err(_) => (None, false),
             };
             if let Some(e) = detached_error {
-                lifecycle.terminate();
-                self.stop_system_work(&mut warded_handles, &mut wake_handle)
-                    .await;
                 return Err(e);
             }
             if system_done {
@@ -894,12 +1014,9 @@ impl SystemRuntime {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        self.drain_wake_service(&mut wake_handle).await;
+        self.drain_wake_service(state).await;
         let overflow = overflow_rx.borrow().clone();
         if let Some(e) = overflow {
-            lifecycle.terminate();
-            self.stop_system_work(&mut warded_handles, &mut wake_handle)
-                .await;
             return Err(e);
         }
 
@@ -947,49 +1064,27 @@ impl SystemRuntime {
         Ok(())
     }
 
-    /// Stop a partially started system on an error path. The caller keeps the
-    /// start gate sender alive and `false` until this returns (#640 decision 16).
-    async fn stop_partial_startup(&mut self) {
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
-        let outstanding = self
-            .run_owner
-            .stop(
-                &self.instance_registry,
-                Some(&self.event_bus),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await;
-        self.unsupervised_agents.clear();
-        if outstanding > 0 {
-            eprintln!(
-                "system '{}': stopped with {} task(s) or instance(s) still outstanding",
-                self.name, outstanding
-            );
+    /// Stop every remaining part of the system before returning from `start`:
+    /// seal the run owner, ask wardens to shut down, stop owned work, then join
+    /// the warden supervision loops and the wake service inside the one
+    /// shutdown deadline. Before the start gate opens only owned work and
+    /// unsupervised agents exist, so this same path is the partial-startup stop
+    /// (#640 decision 16). Normal completion never calls this — it only drains
+    /// the wake service (#640 decisions 12 and 16).
+    async fn stop_system_work(&mut self, state: &mut RunState, deadline: tokio::time::Instant) {
+        if let Some(lifecycle) = self.agent_lifecycle.as_ref() {
+            lifecycle.terminate();
         }
-    }
-
-    /// Stop every remaining part of the system on an error path before
-    /// returning from `start`: seal the run owner, ask wardens to shut down,
-    /// stop owned work, then join the warden supervision loops and the wake
-    /// service inside the one shutdown deadline. Normal
-    /// completion never calls this — it only drains the wake service (#640
-    /// decisions 12 and 16).
-    async fn stop_system_work(
-        &mut self,
-        warded_handles: &mut Vec<WardedHandle>,
-        wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
-    ) {
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
         self.run_owner.seal();
 
         // Before anything else runs: a stopped run's wake service creates no
         // agent, so it is told to stop as soon as the owner is sealed (#655).
         // The bounded join below stays where it is.
-        if let Some(handle) = wake_handle.as_ref() {
+        if let Some(handle) = state.wake_handle.as_ref() {
             handle.shutdown();
         }
 
-        for (tx, _) in warded_handles.iter() {
+        for (tx, _) in state.warded_handles.iter() {
             let _ = tokio::time::timeout_at(deadline, tx.send(AgentSignal::Shutdown)).await;
         }
 
@@ -1003,14 +1098,14 @@ impl SystemRuntime {
             .await;
         self.unsupervised_agents.clear();
 
-        for (_, handle) in warded_handles.drain(..) {
+        for (_, handle) in state.warded_handles.drain(..) {
             let abort = handle.abort_handle();
             if tokio::time::timeout_at(deadline, handle).await.is_err() {
                 abort.abort();
             }
         }
 
-        if let Some(handle) = wake_handle.take() {
+        if let Some(handle) = state.wake_handle.take() {
             handle.shutdown();
             let abort = handle.join.abort_handle();
             match tokio::time::timeout_at(deadline, handle.join).await {
@@ -1020,6 +1115,7 @@ impl SystemRuntime {
                 Err(_) => abort.abort(),
             }
         }
+        state.detached_finished.clear();
 
         if outstanding > 0 {
             eprintln!(
@@ -1032,18 +1128,17 @@ impl SystemRuntime {
     /// Drain the WakeService cleanly on normal completion so its claim release
     /// lands on disk before the monitor returns. Normal completion does not seal
     /// the owner or reject later wakes (#640 decision 12).
-    async fn drain_wake_service(
-        &mut self,
-        wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
-    ) {
-        if let Some(handle) = wake_handle.take() {
-            handle.shutdown();
-            match handle.join.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("system '{}': wake_service error: {e}", self.name),
-                Err(e) => eprintln!("system '{}': wake_service panicked: {e}", self.name),
-            }
+    async fn drain_wake_service(&mut self, state: &mut RunState) {
+        let Some(handle) = state.wake_handle.as_mut() else {
+            return;
+        };
+        handle.shutdown();
+        match (&mut handle.join).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("system '{}': wake_service error: {e}", self.name),
+            Err(e) => eprintln!("system '{}': wake_service panicked: {e}", self.name),
         }
+        state.wake_handle = None;
     }
 
     /// Gather declared schedules from the blueprints map and spawn a
