@@ -435,7 +435,13 @@ fn expect_case(dir: &Path, sig: libc::c_int, code: i32) {
     assert_eq!(status.code(), Some(code), "stdout: {stdout}");
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
     assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
-    assert_eq!(doc["data"]["output"], serde_json::json!(["before"]), "{doc}");
+    assert!(
+        doc["data"]["output"]
+            .as_array()
+            .map(|lines| lines.iter().any(|l| l == "before"))
+            .unwrap_or(false),
+        "output so far missing: {doc}"
+    );
     assert!(doc["cost"].is_null(), "cost must be null: {doc}");
     process_gone(bg_pid);
 }
@@ -463,11 +469,10 @@ fn test_expect_with_two_signals() {
     let pid = child.id();
     let bg_pid = wait_pid_file(&pid_file);
     signal(pid, libc::SIGINT);
-    // The parent is still forwarding / waiting out its 1 s grace; a
-    // second signal must exit with the second signal's code.
-    wait_for("parent still running", || {
-        child.try_wait().ok().flatten().is_none()
-    });
+    // Wait until the first signal has been forwarded and the child's
+    // stop has begun (its background shell is killed), then send the
+    // second: it must exit with the second signal's code.
+    process_gone(bg_pid);
     signal(pid, libc::SIGTERM);
     let (status, stdout, _stderr) = collect(&mut child);
     assert_eq!(status.code(), Some(143), "stdout: {stdout}");

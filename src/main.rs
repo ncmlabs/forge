@@ -2509,12 +2509,13 @@ async fn check_expected_output(
                 if first.is_none() {
                     first = Some(kind);
                     forward_signal(kind, pid);
-                    let after = forge::cli_signal::signal_count();
-                    signal_wait = Box::pin(forge::cli_signal::wait_for_next(after));
+                    signal_wait = Box::pin(forge::cli_signal::wait_for_next(1));
                 } else if second.is_none() {
                     second = Some(kind);
                     forward_signal(kind, pid);
                     kill_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                    // Never poll the completed future again.
+                    signal_wait = Box::pin(std::future::pending::<forge::cli_signal::SignalKind>());
                 }
             }
         }

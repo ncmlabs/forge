@@ -48,6 +48,7 @@ pub const STOP_LIMIT: Duration = Duration::from_secs(3);
 struct SignalState {
     count: u64,
     first: Option<SignalKind>,
+    last: Option<SignalKind>,
 }
 
 struct Shared {
@@ -131,8 +132,8 @@ pub async fn wait_for_next(after: u64) -> SignalKind {
             let state = lock_state(&shared);
             if state.count > after {
                 return state
-                    .first
-                    .expect("count > 0 implies a first signal was recorded");
+                    .last
+                    .expect("count > 0 implies a signal was recorded");
             }
         }
         notified.await;
@@ -205,6 +206,7 @@ fn install_unix() {
                 if state.first.is_none() {
                     state.first = Some(kind);
                 }
+                state.last = Some(kind);
                 state.count >= 2
             };
             if second && !DEFER_SECOND.load(std::sync::atomic::Ordering::SeqCst) {
