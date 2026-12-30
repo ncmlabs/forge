@@ -303,7 +303,10 @@ impl<'a> Ctx<'a> {
     /// returning the branch's end-of-branch names and certain types. The
     /// caller intersects the type maps of every path, so a name keeps a type
     /// only when it is bound to that type on every path.
-    fn branch(&mut self, run: impl FnOnce(&mut Ctx<'_>)) -> (HashSet<String>, HashMap<String, ForgeType>) {
+    fn branch(
+        &mut self,
+        run: impl FnOnce(&mut Ctx<'_>),
+    ) -> (HashSet<String>, HashMap<String, ForgeType>) {
         let mut child = self.fork();
         run(&mut child);
         let Ctx {
@@ -630,7 +633,10 @@ impl Index {
         let Some(actual) = infer_type(expr, ctx, self) else {
             return;
         };
-        if expected.iter().any(|declared| type_accepted(&actual, declared)) {
+        if expected
+            .iter()
+            .any(|declared| type_accepted(&actual, declared))
+        {
             return;
         }
         // A string tag (`Draw`, `Player()`) is a value of the declared
@@ -655,7 +661,9 @@ impl Index {
             Diagnostic::error(
                 "E171",
                 ctx.file,
-                format!("`give` value of type `{actual}` does not match declared `gives {declared}`"),
+                format!(
+                    "`give` value of type `{actual}` does not match declared `gives {declared}`"
+                ),
                 expr.span.start..expr.span.end,
                 "value given does not match `gives`",
             )
@@ -1301,14 +1309,16 @@ fn declared_types(ot: &Option<Spanned<OutputType>>) -> Option<Vec<ForgeType>> {
     let ot = ot.as_ref()?;
     // A removed type (`Html`, E164) already rejects the declaration; do not
     // pile a `gives` mismatch on top of it.
-    if ot.node
-        .types
-        .iter()
-        .any(|t| contains_removed_type(&t.node))
-    {
+    if ot.node.types.iter().any(|t| contains_removed_type(&t.node)) {
         return None;
     }
-    Some(ot.node.types.iter().map(|t| forge_type_of(&t.node)).collect())
+    Some(
+        ot.node
+            .types
+            .iter()
+            .map(|t| forge_type_of(&t.node))
+            .collect(),
+    )
 }
 
 fn contains_removed_type(ty: &TypeName) -> bool {
@@ -1367,7 +1377,10 @@ fn type_accepted(actual: &ForgeType, declared: &ForgeType) -> bool {
     }
     matches!(
         (actual, declared),
-        (ForgeType::Text, ForgeType::Intent | ForgeType::Classification | ForgeType::Summary)
+        (
+            ForgeType::Text,
+            ForgeType::Intent | ForgeType::Classification | ForgeType::Summary
+        )
     )
 }
 
@@ -1391,7 +1404,9 @@ fn string_tag(expr: &Spanned<Expr>) -> Option<String> {
     match &expr.node {
         Expr::Paren(inner) => string_tag(inner),
         Expr::Ident(name) if name.starts_with(|c: char| c.is_uppercase()) => Some(name.clone()),
-        Expr::Call(c) if c.args.is_empty() && c.name.node.starts_with(|ch: char| ch.is_uppercase()) => {
+        Expr::Call(c)
+            if c.args.is_empty() && c.name.node.starts_with(|ch: char| ch.is_uppercase()) =>
+        {
             Some(c.name.node.clone())
         }
         _ => None,
@@ -1411,11 +1426,10 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
         Expr::Template(_) => Some(ForgeType::Text),
         // An unbound uppercase name is a variant tag: the runtime hands over
         // `Value::Text(name)`.
-        Expr::Ident(name) => ctx
-            .types
-            .get(name)
-            .cloned()
-            .or_else(|| name.starts_with(|c: char| c.is_uppercase()).then_some(ForgeType::Text)),
+        Expr::Ident(name) => ctx.types.get(name).cloned().or_else(|| {
+            name.starts_with(|c: char| c.is_uppercase())
+                .then_some(ForgeType::Text)
+        }),
         Expr::ArrayLit(elems) => {
             let mut iter = elems.iter();
             let first = infer_type(iter.next()?, ctx, index)?;
@@ -1430,9 +1444,8 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
         Expr::UnaryOp(op, inner) => match op.node {
             // `not` falls back to truthiness at runtime, so it is always Bool.
             UnaryOp::Not => Some(ForgeType::Bool),
-            UnaryOp::Neg => {
-                (infer_type(inner, ctx, index) == Some(ForgeType::Number)).then_some(ForgeType::Number)
-            }
+            UnaryOp::Neg => (infer_type(inner, ctx, index) == Some(ForgeType::Number))
+                .then_some(ForgeType::Number),
         },
         Expr::BinOp(a, op, b) => match op.node {
             // Comparisons and boolean operators always produce `Value::Bool`.
@@ -1454,11 +1467,10 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
                 }
                 _ => None,
             },
-            BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                (infer_type(a, ctx, index) == Some(ForgeType::Number)
-                    && infer_type(b, ctx, index) == Some(ForgeType::Number))
-                .then_some(ForgeType::Number)
-            }
+            BinOp::Sub | BinOp::Mul | BinOp::Div => (infer_type(a, ctx, index)
+                == Some(ForgeType::Number)
+                && infer_type(b, ctx, index) == Some(ForgeType::Number))
+            .then_some(ForgeType::Number),
         },
         // A constructor always builds a record of its named type, including
         // the built-in record types (`AgentResult`, `Failure`, ...).
@@ -1486,14 +1498,14 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
             }
             None
         }
-        Expr::TypeAccess(type_name, variant) => Some(if matches!(type_name.node, TypeName::AgentResult)
-            && variant.node == "default"
-        {
-            ForgeType::AgentResult
-        } else {
-            // `Intent.unknown` and friends hand over the variant name as Text.
-            ForgeType::Text
-        }),
+        Expr::TypeAccess(type_name, variant) => Some(
+            if matches!(type_name.node, TypeName::AgentResult) && variant.node == "default" {
+                ForgeType::AgentResult
+            } else {
+                // `Intent.unknown` and friends hand over the variant name as Text.
+                ForgeType::Text
+            },
+        ),
         Expr::FieldAccess(base, field) => match infer_type(base, ctx, index) {
             Some(ForgeType::Array(_, _)) | Some(ForgeType::Text)
                 if matches!(field.node.as_str(), "len" | "length" | "count") =>
@@ -3207,11 +3219,21 @@ fn main
     }
 
     fn assert_e171(src: &str) {
-        assert_eq!(e171_count(src), 1, "expected one E171 for:\n{src}\n{:?}", diags(src));
+        assert_eq!(
+            e171_count(src),
+            1,
+            "expected one E171 for:\n{src}\n{:?}",
+            diags(src)
+        );
     }
 
     fn assert_no_e171(src: &str) {
-        assert_eq!(e171_count(src), 0, "expected no E171 for:\n{src}\n{:?}", diags(src));
+        assert_eq!(
+            e171_count(src),
+            0,
+            "expected no E171 for:\n{src}\n{:?}",
+            diags(src)
+        );
     }
 
     #[test]
@@ -3232,9 +3254,7 @@ fn main
     fn e171_flags_comparison_and_arithmetic_mismatches() {
         assert_no_e171("pure f\n  gives Bool\n  do\n    give 1 < 2\n");
         assert_e171("pure f\n  gives Text\n  do\n    give 1 < 2\n");
-        assert_no_e171(
-            "pure f\n  needs a: Bool, b: Bool\n  gives Bool\n  do\n    give a and b\n",
-        );
+        assert_no_e171("pure f\n  needs a: Bool, b: Bool\n  gives Bool\n  do\n    give a and b\n");
         assert_e171("pure f\n  gives Text\n  do\n    give not true\n");
         assert_no_e171("pure f\n  gives Number\n  do\n    give 1 + 2 * 3\n");
         assert_e171("pure f\n  gives Text\n  do\n    give 1 + 2\n");
@@ -3266,12 +3286,8 @@ fn main
         assert_no_e171(
             "pure f\n  gives AgentResult\n  do\n    give AgentResult(plan: \"x\", confidence: 0.5)\n",
         );
-        assert_e171(
-            "pure f\n  gives Text\n  do\n    give AgentResult(plan: \"x\")\n",
-        );
-        assert_no_e171(
-            "pure f\n  gives Ok or Err\n  do\n    give Ok(1)\n",
-        );
+        assert_e171("pure f\n  gives Text\n  do\n    give AgentResult(plan: \"x\")\n");
+        assert_no_e171("pure f\n  gives Ok or Err\n  do\n    give Ok(1)\n");
         assert_e171("pure f\n  gives Ok or Err\n  do\n    give Nope(1)\n");
         assert_e171("pure f\n  gives Ok or Err\n  do\n    give 42\n");
         // A no-arg uppercase call is a string tag at runtime, and a tag is
@@ -3298,12 +3314,8 @@ fn main
         assert_e171(
             "pure inner\n  gives Text\n  do\n    give \"x\"\n\npure outer\n  gives Number\n  do\n    give inner()\n",
         );
-        assert_e171(
-            "flow f\n  gives Text\n\n  stage s\n    give 42\n",
-        );
-        assert_no_e171(
-            "flow f\n  gives Text\n\n  stage s\n    give \"x\"\n",
-        );
+        assert_e171("flow f\n  gives Text\n\n  stage s\n    give 42\n");
+        assert_no_e171("flow f\n  gives Text\n\n  stage s\n    give \"x\"\n");
         // Only the last wave's `give` is observable: an earlier stage's
         // `give` is overwritten by a later stage's, so it is not checked.
         assert_no_e171(
@@ -3371,18 +3383,10 @@ fn main
 
     #[test]
     fn e171_flags_index_len_and_pattern_bindings() {
-        assert_no_e171(
-            "pure f\n  needs board: Text[9]\n  gives Text\n  do\n    give board[0]\n",
-        );
-        assert_e171(
-            "pure f\n  needs board: Text[9]\n  gives Number\n  do\n    give board[0]\n",
-        );
-        assert_no_e171(
-            "pure f\n  needs name: Text\n  gives Number\n  do\n    give name.len\n",
-        );
-        assert_e171(
-            "pure f\n  needs name: Text\n  gives Text\n  do\n    give name.len\n",
-        );
+        assert_no_e171("pure f\n  needs board: Text[9]\n  gives Text\n  do\n    give board[0]\n");
+        assert_e171("pure f\n  needs board: Text[9]\n  gives Number\n  do\n    give board[0]\n");
+        assert_no_e171("pure f\n  needs name: Text\n  gives Number\n  do\n    give name.len\n");
+        assert_e171("pure f\n  needs name: Text\n  gives Text\n  do\n    give name.len\n");
         assert_no_e171(
             "pure f\n  needs x: Text\n  gives Text\n  do\n    match x\n      v -> give v\n",
         );
@@ -3422,12 +3426,8 @@ fn main
             "pure f\n  gives Number\n  do\n    for item in [1]\n      x = \"s\"\n    give x\n",
         );
         // Loop variable of a certain array is certain in the body.
-        assert_e171(
-            "pure f\n  gives Text\n  do\n    for item in [1, 2]\n      give item\n",
-        );
-        assert_no_e171(
-            "pure f\n  gives Number\n  do\n    for item in [1, 2]\n      give item\n",
-        );
+        assert_e171("pure f\n  gives Text\n  do\n    for item in [1, 2]\n      give item\n");
+        assert_no_e171("pure f\n  gives Number\n  do\n    for item in [1, 2]\n      give item\n");
     }
 
     #[test]
