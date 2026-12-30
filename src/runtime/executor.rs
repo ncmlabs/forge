@@ -4690,8 +4690,7 @@ impl TaskExecutor {
                         // Uppercase names not in task/pure/flow/pool maps are type constructors
                         let mut fields = HashMap::new();
                         let mut min_conf = 1.0_f32;
-                        for (i, arg) in call.args.iter().enumerate() {
-                            let val = self.eval_expr(&arg.node.value, env).await?;
+                        for (i, (arg, val)) in call.args.iter().zip(arg_vals).enumerate() {
                             min_conf = min_conf.min(val.confidence);
                             let key = arg
                                 .node
