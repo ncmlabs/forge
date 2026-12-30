@@ -50,6 +50,14 @@ fn worker_failure(
     }
 }
 
+/// `": <error>"` to append to a pool error, or nothing.
+fn reason(first_error: &Option<String>) -> String {
+    first_error
+        .as_ref()
+        .map(|e| format!(": {e}"))
+        .unwrap_or_default()
+}
+
 // ── Worker kind ──────────────────────────────────────────────────────────────
 
 enum WorkerKind {
@@ -571,13 +579,10 @@ impl PoolExecutor {
         }
 
         best.ok_or_else(|| {
-            let reason = first_error
-                .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default();
             RuntimeError::PoolError(format!(
                 "pool '{}': all workers failed{}",
-                self.decl.name.node, reason
+                self.decl.name.node,
+                reason(&first_error)
             ))
         })
     }
@@ -673,13 +678,11 @@ impl PoolExecutor {
                 agreement,
             ))
         } else {
-            let reason = first_error
-                .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default();
             Err(RuntimeError::PoolError(format!(
                 "pool '{}': quorum of {} not reached{}",
-                self.decl.name.node, n, reason
+                self.decl.name.node,
+                n,
+                reason(&first_error)
             )))
         }
     }
@@ -710,13 +713,11 @@ impl PoolExecutor {
             .into_iter()
             .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap())
             .ok_or_else(|| {
-                let reason = first_error
-                    .as_deref()
-                    .map(|e| format!(": {e}"))
-                    .unwrap_or_default();
                 RuntimeError::PoolError(format!(
                     "pool '{}': fewer than {} workers succeeded{}",
-                    self.decl.name.node, n, reason
+                    self.decl.name.node,
+                    n,
+                    reason(&first_error)
                 ))
             })
     }
@@ -741,13 +742,10 @@ impl PoolExecutor {
             }
         }
         if results.is_empty() {
-            let reason = first_error
-                .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default();
             return Err(RuntimeError::PoolError(format!(
                 "pool '{}': all workers failed{}",
-                self.decl.name.node, reason
+                self.decl.name.node,
+                reason(&first_error)
             )));
         }
         Ok((results, first_error))
