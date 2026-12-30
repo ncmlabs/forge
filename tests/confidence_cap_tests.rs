@@ -824,3 +824,17 @@ async fn templates_comparison_and_not_are_capped() {
         }
     }
 }
+
+#[tokio::test]
+async fn first_of_an_empty_unsure_list_is_unsure() {
+    for access in ["arr.first", "arr.first()"] {
+        let source = format!("agent worker\n  on run(arr: Text[])\n    give {access}\n");
+        let mut params = HashMap::new();
+        params.insert(
+            "arr".to_string(),
+            ConfidentValue::from_llm(Value::Array(Vec::new()), 0.7),
+        );
+        let first = dispatch_handler(&source, params).await;
+        assert_capped(&first, 0.7, access);
+    }
+}

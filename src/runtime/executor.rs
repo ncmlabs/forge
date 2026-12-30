@@ -3784,10 +3784,11 @@ impl TaskExecutor {
                     let obj = self.eval_expr(obj_expr, env).await?;
                     match (&obj.value, field.node.as_str()) {
                         // Array/List property accessors (no-arg methods as properties)
-                        (Value::Array(v) | Value::List(v), "first") => Ok(v
-                            .first()
-                            .cloned()
-                            .unwrap_or(ConfidentValue::deterministic(Value::Unit))),
+                        (Value::Array(v) | Value::List(v), "first") => {
+                            Ok(v.first().cloned().unwrap_or(
+                                ConfidentValue::deterministic(Value::Unit).capped(obj.confidence),
+                            ))
+                        }
                         (Value::Array(v) | Value::List(v), "all_same") => {
                             let same = if v.is_empty() {
                                 true
@@ -4472,10 +4473,12 @@ impl TaskExecutor {
                         }
                         "first" => {
                             return match &obj.value {
-                                Value::Array(v) | Value::List(v) => Ok(v
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or(ConfidentValue::deterministic(Value::Unit))),
+                                Value::Array(v) | Value::List(v) => {
+                                    Ok(v.first().cloned().unwrap_or(
+                                        ConfidentValue::deterministic(Value::Unit)
+                                            .capped(obj.confidence),
+                                    ))
+                                }
                                 _ => Err(RuntimeError::TypeError {
                                     expected: "Array or List".to_string(),
                                     got: format!("{}", obj.value),
