@@ -58,12 +58,14 @@ struct Shared {
 
 fn shared() -> Arc<Shared> {
     static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
-    SHARED.get_or_init(|| {
-        Arc::new(Shared {
-            state: Mutex::new(SignalState::default()),
-            notify: Notify::new(),
+    SHARED
+        .get_or_init(|| {
+            Arc::new(Shared {
+                state: Mutex::new(SignalState::default()),
+                notify: Notify::new(),
+            })
         })
-    }).clone()
+        .clone()
 }
 
 fn lock_state(shared: &Shared) -> std::sync::MutexGuard<'_, SignalState> {
@@ -74,8 +76,7 @@ fn lock_state(shared: &Shared) -> std::sync::MutexGuard<'_, SignalState> {
 /// once. Only `test --expect` sets this: it forwards each signal to its
 /// child and gives the child a second after the second one before killing it.
 #[cfg(unix)]
-static DEFER_SECOND: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static DEFER_SECOND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Register SIGINT and SIGTERM (Ctrl-C on Windows). Idempotent.
 pub fn install() {
@@ -131,9 +132,7 @@ pub async fn wait_for_next(after: u64) -> SignalKind {
         {
             let state = lock_state(&shared);
             if state.count > after {
-                return state
-                    .last
-                    .expect("count > 0 implies a signal was recorded");
+                return state.last.expect("count > 0 implies a signal was recorded");
             }
         }
         notified.await;
@@ -146,8 +145,7 @@ pub async fn wait_for_next(after: u64) -> SignalKind {
 pub fn kill_process_groups_sync() {}
 
 #[cfg(unix)]
-static WRITE_END: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(-1);
+static WRITE_END: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 #[cfg(unix)]
 extern "C" fn handle_signal(signo: libc::c_int) {
@@ -189,8 +187,7 @@ fn install_unix() {
             let mut byte = 0u8;
             let read = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
             if read <= 0 {
-                if read < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                {
+                if read < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
                 return;

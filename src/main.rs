@@ -1934,11 +1934,10 @@ async fn guarded<'a, T: Send + 'a>(
         return Err(kind);
     }
     let slot = result.clone();
-    let mut run: Option<forge::runtime::executor::RunFuture<'a>> =
-        Some(Box::pin(async move {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(work.await);
-            Ok(())
-        }));
+    let mut run: Option<forge::runtime::executor::RunFuture<'a>> = Some(Box::pin(async move {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(work.await);
+        Ok(())
+    }));
     tokio::select! {
         biased;
         _ = run.as_mut().unwrap() => Ok(()),
@@ -1994,10 +1993,7 @@ fn report_run_interrupted(
 ) -> ! {
     let env = forge::cli_output::Envelope::error(
         command,
-        forge::cli_output::ErrorInfo::new(
-            "interrupted",
-            format!("interrupted by {}", kind.name()),
-        ),
+        forge::cli_output::ErrorInfo::new("interrupted", format!("interrupted by {}", kind.name())),
         format!("{command} interrupted by {}", kind.name()),
     )
     .with_data(serde_json::json!({
@@ -2524,7 +2520,10 @@ async fn check_expected_output(
     let _ = stdout_task.await;
     let _ = stderr_task.await;
     if let Some(first_kind) = first {
-        let output: Vec<String> = stdout_lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let output: Vec<String> = stdout_lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let code = second.unwrap_or(first_kind).code();
         if out.json {
             let env = forge::cli_output::Envelope::error(
@@ -2574,7 +2573,10 @@ async fn check_expected_output(
         }
         anyhow::bail!("forge test failed: {message}");
     }
-    let stdout_lines = stdout_lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stdout_lines = stdout_lines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut actual = stdout_lines.join("\n");
     if !stdout_lines.is_empty() {
         actual.push('\n');
@@ -2801,7 +2803,14 @@ async fn run_program(
         .await
         {
             restore_record_snapshot(&record_snapshot);
-            report_run_interrupted(out, command, &fname, Vec::new(), &run_summary(&tracer), kind);
+            report_run_interrupted(
+                out,
+                command,
+                &fname,
+                Vec::new(),
+                &run_summary(&tracer),
+                kind,
+            );
         }
     }
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
@@ -2827,8 +2836,9 @@ async fn run_program(
 
     let (executor, mut stop) = executor.prepare_run();
     stop.sessions = true;
-    let run_slot: Arc<Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>> =
-        Arc::new(Mutex::new(None));
+    let run_slot: Arc<
+        Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>,
+    > = Arc::new(Mutex::new(None));
     if let Err(kind) = guarded(executor.run(), &stop, run_slot.clone()).await {
         restore_record_snapshot(&record_snapshot);
         report_run_interrupted(
@@ -3044,7 +3054,14 @@ async fn run_manifest(
         )
         .await
         {
-            report_run_interrupted(out, command, &fname, Vec::new(), &run_summary(&tracer), kind);
+            report_run_interrupted(
+                out,
+                command,
+                &fname,
+                Vec::new(),
+                &run_summary(&tracer),
+                kind,
+            );
         }
     }
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
@@ -3070,8 +3087,9 @@ async fn run_manifest(
 
     let (executor, mut stop) = executor.prepare_run();
     stop.sessions = true;
-    let run_slot: Arc<Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>> =
-        Arc::new(Mutex::new(None));
+    let run_slot: Arc<
+        Mutex<Option<Result<forge::runtime::confidence::ConfidentValue, RuntimeError>>>,
+    > = Arc::new(Mutex::new(None));
     if let Err(kind) = guarded(executor.run(), &stop, run_slot.clone()).await {
         report_run_interrupted(
             out,
@@ -3691,10 +3709,7 @@ fn report_send_interrupted(
 ) -> ! {
     let env = forge::cli_output::Envelope::error(
         "send",
-        forge::cli_output::ErrorInfo::new(
-            "interrupted",
-            format!("interrupted by {}", kind.name()),
-        ),
+        forge::cli_output::ErrorInfo::new("interrupted", format!("interrupted by {}", kind.name())),
         format!("send interrupted by {}", kind.name()),
     )
     .with_data(serde_json::json!({
@@ -3886,8 +3901,7 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
 
         let mut dispatch_stop = agent.stop_handle();
         dispatch_stop.sessions = true;
-        let dispatch_slot: DispatchSlot =
-            Arc::new(Mutex::new(None));
+        let dispatch_slot: DispatchSlot = Arc::new(Mutex::new(None));
         if let Err(kind) = guarded(
             agent.dispatch(event_name, params),
             &dispatch_stop,
@@ -4237,10 +4251,8 @@ async fn send_to_agent(
 
     let mut stop = agent.stop_handle();
     stop.sessions = true;
-    let dispatch_slot: DispatchSlot =
-        Arc::new(Mutex::new(None));
-    if let Err(kind) = guarded(agent.dispatch(event, params), &stop, dispatch_slot.clone()).await
-    {
+    let dispatch_slot: DispatchSlot = Arc::new(Mutex::new(None));
+    if let Err(kind) = guarded(agent.dispatch(event, params), &stop, dispatch_slot.clone()).await {
         report_send_interrupted(
             out,
             file,

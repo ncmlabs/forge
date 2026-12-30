@@ -87,9 +87,19 @@ fn spawn_forge(args: &[&str], cwd: &Path, stdin: bool) -> Child {
 
 fn collect(child: &mut Child) -> (ExitStatus, String, String) {
     let mut stdout = String::new();
-    child.stdout.take().expect("stdout").read_to_string(&mut stdout).unwrap();
+    child
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut stdout)
+        .unwrap();
     let mut stderr = String::new();
-    child.stderr.take().expect("stderr").read_to_string(&mut stderr).unwrap();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .unwrap();
     (child.wait().expect("wait"), stdout, stderr)
 }
 
@@ -124,28 +134,41 @@ fn interrupted_case(
     let bg_pid = wait_pid_file(pid_file);
     signal(pid, sig);
     let (status, stdout, stderr) = collect(&mut child);
-    assert_eq!(status.code(), Some(code), "args {args:?} sig {sig} stderr: {stderr}");
+    assert_eq!(
+        status.code(),
+        Some(code),
+        "args {args:?} sig {sig} stderr: {stderr}"
+    );
     process_gone(bg_pid);
     if json {
-        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-            panic!("stdout is not exactly one JSON document ({e}): {stdout}")
-        });
+        let doc: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("stdout is not exactly one JSON document ({e}): {stdout}"));
         assert_eq!(doc["status"], "error", "{doc}");
         assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
-        assert!(doc["data"]["output"]
-            .as_array()
-            .map(|lines| lines.iter().any(|l| l == "before" || l == "handler before"))
-            .unwrap_or(false), "output so far missing: {doc}");
+        assert!(
+            doc["data"]["output"]
+                .as_array()
+                .map(|lines| lines.iter().any(|l| l == "before" || l == "handler before"))
+                .unwrap_or(false),
+            "output so far missing: {doc}"
+        );
         assert!(doc["duration_ms"].is_number(), "{doc}");
         assert!(doc["cost"].is_number(), "{doc}");
     } else {
         assert!(stdout.contains("before"), "text output so far: {stdout}");
-        let name = if sig == libc::SIGINT { "SIGINT" } else { "SIGTERM" };
+        let name = if sig == libc::SIGINT {
+            "SIGINT"
+        } else {
+            "SIGTERM"
+        };
         assert!(
             stderr.contains(&format!("interrupted by {name}")),
             "stderr: {stderr}"
         );
-        assert!(!stdout.contains("after"), "program ran past the signal: {stdout}");
+        assert!(
+            !stdout.contains("after"),
+            "program ran past the signal: {stdout}"
+        );
     }
 }
 
@@ -158,7 +181,9 @@ fn interrupted_each_entry_point_signal_and_mode() {
             let pid_file = dir.path().join("pid");
             std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
             let mut args = vec!["run"];
-            if json { args.push("--json"); }
+            if json {
+                args.push("--json");
+            }
             args.push("main.forge");
             interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
 
@@ -166,14 +191,20 @@ fn interrupted_each_entry_point_signal_and_mode() {
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
             std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
-            std::fs::write(dir.path().join("lib.forge"), "pure helper\n  needs x: Number\n  gives Number\n  do\n    give x + 1\n").unwrap();
+            std::fs::write(
+                dir.path().join("lib.forge"),
+                "pure helper\n  needs x: Number\n  gives Number\n  do\n    give x + 1\n",
+            )
+            .unwrap();
             std::fs::write(
                 dir.path().join("forge.project.toml"),
                 "[project]\nname = \"t\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"main.forge\"\nsources = [\"lib.forge\"]\n",
             )
             .unwrap();
             let mut args = vec!["run"];
-            if json { args.push("--json"); }
+            if json {
+                args.push("--json");
+            }
             args.extend_from_slice(&["--manifest", "forge.project.toml"]);
             interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
 
@@ -182,7 +213,9 @@ fn interrupted_each_entry_point_signal_and_mode() {
             let pid_file = dir.path().join("pid");
             std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
             let mut args = vec!["trace"];
-            if json { args.push("--json"); }
+            if json {
+                args.push("--json");
+            }
             args.push("main.forge");
             interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
 
@@ -190,9 +223,15 @@ fn interrupted_each_entry_point_signal_and_mode() {
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
             std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
-            std::fs::write(dir.path().join("main.forge.fixtures.json"), "{\"version\":1,\"calls\":[]}\n").unwrap();
+            std::fs::write(
+                dir.path().join("main.forge.fixtures.json"),
+                "{\"version\":1,\"calls\":[]}\n",
+            )
+            .unwrap();
             let mut args = vec!["test"];
-            if json { args.push("--json"); }
+            if json {
+                args.push("--json");
+            }
             args.push("main.forge");
             interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
 
@@ -201,7 +240,9 @@ fn interrupted_each_entry_point_signal_and_mode() {
             let pid_file = dir.path().join("pid");
             std::fs::write(dir.path().join("agent.forge"), hanging_agent(&pid_file)).unwrap();
             let mut args = vec!["send"];
-            if json { args.push("--json"); }
+            if json {
+                args.push("--json");
+            }
             args.extend_from_slice(&["agent.forge", "go"]);
             interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
         }
@@ -231,13 +272,15 @@ fn agent_interrupted_while_waiting_for_input_and_during_dispatch() {
                 }
             });
         }
-        wait_for("agent prompt", || {
-            seen.lock().unwrap().contains("> ")
-        });
+        wait_for("agent prompt", || seen.lock().unwrap().contains("> "));
         signal(child.id(), sig);
         let status = wait_exit(&mut child);
         assert_eq!(status.code(), Some(code), "waiting-input agent sig {sig}");
-        let _ = child.stderr.take().expect("stderr").read_to_string(&mut String::new());
+        let _ = child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut String::new());
 
         // During a dispatch.
         let dir = tempfile::tempdir().unwrap();
@@ -253,7 +296,11 @@ fn agent_interrupted_while_waiting_for_input_and_during_dispatch() {
         let bg_pid = wait_pid_file(&pid_file);
         signal(child.id(), sig);
         let (status, _stdout, stderr) = collect(&mut child);
-        assert_eq!(status.code(), Some(code), "dispatch agent sig {sig} stderr: {stderr}");
+        assert_eq!(
+            status.code(),
+            Some(code),
+            "dispatch agent sig {sig} stderr: {stderr}"
+        );
         process_gone(bg_pid);
     }
 }
@@ -291,7 +338,11 @@ fn hanging_pipe_program(pid_file: &Path) -> String {
 fn second_signal_while_a_hanging_stop_runs_exits_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
-    std::fs::write(dir.path().join("main.forge"), hanging_pipe_program(&pid_file)).unwrap();
+    std::fs::write(
+        dir.path().join("main.forge"),
+        hanging_pipe_program(&pid_file),
+    )
+    .unwrap();
     let mut child = spawn_forge(&["run", "--json", "main.forge"], dir.path(), false);
     let pid = child.id();
     let bg_pid = wait_pid_file(&pid_file);
@@ -316,7 +367,11 @@ fn second_signal_while_a_hanging_stop_runs_exits_at_once() {
 fn first_signal_with_hanging_stop_still_reports_interrupted() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
-    std::fs::write(dir.path().join("main.forge"), hanging_pipe_program(&pid_file)).unwrap();
+    std::fs::write(
+        dir.path().join("main.forge"),
+        hanging_pipe_program(&pid_file),
+    )
+    .unwrap();
     let mut child = spawn_forge(&["run", "--json", "main.forge"], dir.path(), false);
     let pid = child.id();
     let _bg_pid = wait_pid_file(&pid_file);
@@ -331,11 +386,7 @@ fn first_signal_with_hanging_stop_still_reports_interrupted() {
 #[test]
 fn signal_before_the_program_starts() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("main.forge"),
-        "fn main\n  say \"hi\"\n",
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("main.forge"), "fn main\n  say \"hi\"\n").unwrap();
     // Many skills slow the setup after the gate is released, so the
     // signal is recorded before the program itself starts.
     let skills = dir.path().join("skills");
@@ -394,11 +445,7 @@ fn interrupted_record_run_leaves_no_partial_recording() {
     .unwrap();
     let fixtures = dir.path().join("main.forge.fixtures.json");
     std::fs::write(&fixtures, "sentinel\n").unwrap();
-    let mut child = spawn_forge(
-        &["run", "main.forge", "--record"],
-        dir.path(),
-        false,
-    );
+    let mut child = spawn_forge(&["run", "main.forge", "--record"], dir.path(), false);
     wait_for("recording written", || {
         std::fs::read_to_string(&fixtures)
             .map(|text| text.contains("hello"))
@@ -416,15 +463,19 @@ fn interrupted_record_run_leaves_no_partial_recording() {
 
 fn expect_case(dir: &Path, sig: libc::c_int, code: i32) {
     let pid_file = dir.join("pid");
-    std::fs::write(
-        dir.join("main.forge"),
-        hanging_program(&pid_file),
-    )
-    .unwrap();
+    std::fs::write(dir.join("main.forge"), hanging_program(&pid_file)).unwrap();
     std::fs::write(dir.join("fixtures.json"), "{\"version\":1,\"calls\":[]}\n").unwrap();
     std::fs::write(dir.join("expected.txt"), "before\n").unwrap();
     let mut child = spawn_forge(
-        &["test", "--json", "main.forge", "--fixtures", "fixtures.json", "--expect", "expected.txt"],
+        &[
+            "test",
+            "--json",
+            "main.forge",
+            "--fixtures",
+            "fixtures.json",
+            "--expect",
+            "expected.txt",
+        ],
         dir,
         false,
     );
@@ -458,11 +509,27 @@ fn test_expect_with_one_signal() {
 fn test_expect_with_two_signals() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
-    std::fs::write(dir.path().join("main.forge"), hanging_pipe_program(&pid_file)).unwrap();
-    std::fs::write(dir.path().join("fixtures.json"), "{\"version\":1,\"calls\":[]}\n").unwrap();
+    std::fs::write(
+        dir.path().join("main.forge"),
+        hanging_pipe_program(&pid_file),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("fixtures.json"),
+        "{\"version\":1,\"calls\":[]}\n",
+    )
+    .unwrap();
     std::fs::write(dir.path().join("expected.txt"), "before\n").unwrap();
     let mut child = spawn_forge(
-        &["test", "--json", "main.forge", "--fixtures", "fixtures.json", "--expect", "expected.txt"],
+        &[
+            "test",
+            "--json",
+            "main.forge",
+            "--fixtures",
+            "fixtures.json",
+            "--expect",
+            "expected.txt",
+        ],
         dir.path(),
         false,
     );

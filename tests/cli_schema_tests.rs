@@ -257,7 +257,11 @@ fn help_json_carries_the_exit_codes_and_environment() {
     let codes = doc["exit_codes"].as_object().expect("exit_codes object");
     let mut keys: Vec<&str> = codes.keys().map(|k| k.as_str()).collect();
     keys.sort();
-    assert_eq!(keys, vec!["0", "1", "10", "11", "130", "143", "2", "3"], "{codes:?}");
+    assert_eq!(
+        keys,
+        vec!["0", "1", "10", "11", "130", "143", "2", "3"],
+        "{codes:?}"
+    );
     assert_eq!(codes["0"], "success: command completed");
     assert!(codes["2"]
         .as_str()
