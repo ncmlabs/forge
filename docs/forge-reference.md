@@ -897,6 +897,9 @@ try parse_json(raw_data) or {}
 try external_service(request) or use_cached_result(request_id)
 ```
 
+Uncatchable errors never run the fallback: run budget exhaustion, inbox
+overflow, and `proc.exit` propagate unchanged.
+
 ## 8. LLM OPERATIONS
 
 ### reason
@@ -1298,11 +1301,12 @@ up. The system's agents follow the same warden/unsupervised budget rules as a
 `forge run`. `forge agent` uses the same tracker for the REPL session.
 
 A detached child spawned from an agent handler shares the run's tracker. Its
-terminal error — budget exhaustion, a retry-limit error, an inbox overflow, or
-a fatal state error (`Storage`, `DuplicateAgentState`) — fails the run:
-remaining system work is stopped, descendants are cancelled, and the error is
-returned with exit code `1`. Under `forge serve` the system stops while the
-HTTP server stays up. Ordinary detached child errors are discarded (#615).
+terminal error — budget exhaustion, a retry-limit error, an inbox overflow,
+`proc.exit`, or a fatal state error (`Storage`, `DuplicateAgentState`) — fails
+the run: remaining system work is stopped, descendants are cancelled, and the
+error is returned with exit code `1`, or with the `proc.exit` code. Under
+`forge serve` the system stops while the HTTP server stays up. Ordinary
+detached child errors are discarded (#615).
 
 **Sessions** count against the run budget too, besides their own `budget`
 (#617):
@@ -2444,6 +2448,9 @@ succeed with the winner's answer. Without a budget, remaining workers are
 cancelled as before. A pool with a budget and no `timeout` waits for its
 slowest worker, so declare a `timeout` on pools whose workers may not return.
 
+A worker that calls `proc.exit(code)` ends the pool call with that exit: the
+strategy does not convert it into a result and no `fallback` task runs.
+
 ### Examples
 
 **Fact-checking pool with majority consensus:**
@@ -2545,16 +2552,20 @@ managing the agent but leaves it running: its failure signals and exits are
 ignored (a wrapped signal is traced as dropped like a stale one), `snapshot()`
 and the supervision tree omit the released name, and scopes (`downstream`,
 `all`) skip its running sibling.
-Storage failures, inbox overflow, and budget exhaustion are exempt: a released
-agent that hits any of them still stops the run. Shutdown and terminal stops
-still stop a released agent that is running. `adopt` takes a running agent
-back into supervision as the same instance; its signals act again. A released
-name that is spawned later starts a fresh lineage.
+Storage failures, inbox overflow, budget exhaustion, and `proc.exit` are
+exempt: a released agent that hits any of them still stops the run. Shutdown
+and terminal stops still stop a released agent that is running. `adopt` takes
+a running agent back into supervision as the same instance; its signals act
+again. A released name that is spawned later starts a fresh lineage.
 
 Budget exhaustion is always terminal: regardless of the declared `on budget`
 response (`restart`, `downgrade`, `nudge`, ...) or the absence of a policy, the
 warden traces one `Escalate` action for the failing agent, stops the group, and
 returns the typed budget error. See **Run Budget** under configuration.
+
+`proc.exit(code)` is likewise terminal: whatever the declared policies say, the
+warden stops the group without a failure signal, restart, escalation or warden
+event and returns the exit; the run ends with `code`.
 
 ### Responses
 
@@ -3773,7 +3784,7 @@ Small leaf intrinsics for runtime-only operations that don't fit the LLM/skill/d
 | `text.replace(s, find, replacement)` | `(Text, Text, Text) -> Text` | any | Pure. Substitutes every occurrence of `find` in `s` with `replacement`. Empty `find` is a no-op. |
 | `text.short_id()` | `() -> Text` | any | Not pure (`E034`, random). Returns an 8-char lowercase hex prefix of a v4 UUID. Not security-grade; useful for collision-resistant suffixes (~16M values). |
 | `env.get(name, default)` | `(Text, Text) -> Text` | any | Not pure (`E034`). Reads an env var at runtime; returns `default` if unset. |
-| `proc.exit(code)` | `Number -> Unit` | any (CLI only meaningful) | Not pure (`E034`). Signals process exit; runtime translates to `std::process::exit(code)` from the generated CLI dispatch. |
+| `proc.exit(code)` | `Number -> Unit` | any | Not pure (`E034`). Ends the program with `code`, clamped to `0..=255` (`1` for a non-number). Not an error: no error text is printed. It is uncatchable by `try ... or`, pool strategy/`fallback`, or a warden (no signal, restart or escalation); running agents stop as on budget exhaustion and open sessions and background commands are cleaned up. The first terminal result decides the exit code. With `--json` the envelope carries the output produced so far: `success` for `0`, else `error` with message `proc.exit(code)`, and the process exits with `code`. A serving request fails with HTTP `500` naming `proc.exit` while the server stays up. |
 
 ### Why `text.replace` exists
 
@@ -3934,6 +3945,12 @@ forge check --json --fields diagnostics src/main.forge
 | `11` | async pending | reserved for async work that is still running |
 
 Exit codes are semantic in both modes: `--json` does not change them, and human mode now uses them too (`forge check` on a warnings-only file exits `2`, where it previously exited `1`).
+
+A run that calls `proc.exit(code)` exits with `code` (clamped to `0..=255`)
+instead of the semantic table: `0` is success, and any other code reports a
+`runtime` error whose message is `proc.exit(code)` with the output produced so
+far. `forge test` without `--expect` follows the same rule; `--expect` treats a
+non-zero exit as a failed replay and exits `1`.
 
 ### Usage errors
 
