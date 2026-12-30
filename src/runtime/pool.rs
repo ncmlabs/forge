@@ -236,7 +236,10 @@ impl PoolExecutor {
         };
         if self.has_budget() {
             if let Err(e) = self.check_budget() {
-                if !matches!(&result, Err(err) if is_terminal(err)) {
+                if !matches!(
+                    &result,
+                    Err(RuntimeError::BudgetExceeded { .. } | RuntimeError::Exit(_))
+                ) {
                     result = Err(e);
                 }
             }
@@ -690,15 +693,16 @@ impl PoolExecutor {
         };
 
         let fallback_result = executor.call_task(&task, args.to_vec()).await;
+        if !matches!(
+            &fallback_result,
+            Err(RuntimeError::BudgetExceeded { .. } | RuntimeError::Exit(_))
+        ) {
+            self.check_budget()?;
+        }
         match fallback_result {
+            Ok(val) => Ok(Some(val)),
             Err(e) if is_terminal(&e) => Err(e),
-            other => {
-                self.check_budget()?;
-                match other {
-                    Ok(val) => Ok(Some(val)),
-                    Err(_) => Ok(None),
-                }
-            }
+            Err(_) => Ok(None),
         }
     }
 }

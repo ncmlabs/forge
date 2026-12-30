@@ -1115,9 +1115,15 @@ impl AgentProcess {
             Ok(Ok(_)) => None,
             Ok(Err(RuntimeError::GiveSignal(val, ..))) => Some(val),
             Ok(Err(e)) => {
-                // Retirement is a handler outcome that must checkpoint the
-                // transition/memory it made before the agent exits (#601).
-                if matches!(e, RuntimeError::RetireSignal) {
+                // Retirement and `proc.exit` are handler outcomes that must
+                // checkpoint the transition/memory they made before the agent
+                // exits (#601, #747).
+                let outcome_status = match &e {
+                    RuntimeError::RetireSignal => Some("success"),
+                    RuntimeError::Exit(_) => Some("exit"),
+                    _ => None,
+                };
+                if let Some(status) = outcome_status {
                     if let Err(pe) = self.persist_state() {
                         if let Some(t) = self.executor.tracer() {
                             t.handler_completed(
@@ -1134,7 +1140,7 @@ impl AgentProcess {
                         t.handler_completed(
                             &self.decl.name.node,
                             event,
-                            "success",
+                            status,
                             handler_started_at.elapsed().as_millis() as u64,
                             None,
                         );
@@ -1599,6 +1605,11 @@ impl AgentProcess {
                     self.shutdown("retire").await?;
                     return Ok(());
                 }
+                Err(e @ RuntimeError::Exit(_)) => {
+                    self.cleanup_resources();
+                    self.shutdown("exit").await?;
+                    return Err(e);
+                }
                 Err(e) => {
                     self.cleanup_resources();
                     self.shutdown("error").await?;
@@ -1658,7 +1669,12 @@ impl AgentProcess {
                     self.event_inbox = Some(inbox);
                     // Publish what the failing handler emitted before giving up.
                     self.cleanup_resources();
-                    self.shutdown("error").await?;
+                    let reason = if matches!(e, RuntimeError::Exit(_)) {
+                        "exit"
+                    } else {
+                        "error"
+                    };
+                    self.shutdown(reason).await?;
                     return Err(e);
                 }
             }
@@ -1961,6 +1977,15 @@ agent retirer
     retire
 "#;
 
+    const EXITING_HANDLER: &str = r#"event Ping
+  n: Number
+
+agent exiter
+  subscribe Ping
+  on Ping(n: Number)
+    proc.exit(7)
+"#;
+
     fn mock_registry() -> Arc<ProviderRegistry> {
         let mock = MockProvider::new("mock").with_default("mock response");
         let mut registry = ProviderRegistry::new("mock");
@@ -2048,6 +2073,200 @@ agent retirer
             "expected exactly one HandlerCompleted, got {completed:?}"
         );
         assert_eq!(completed[0]["status"], "error");
+    }
+
+    async fn dispatch_exit(
+        storage: Option<Arc<ForgeStorage>>,
+    ) -> (
+        Result<Option<ConfidentValue>, RuntimeError>,
+        Vec<(String, serde_json::Value)>,
+    ) {
+        let program = crate::parser::parse(EXITING_HANDLER).expect("parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+                _ => None,
+            })
+            .expect("agent declaration");
+        let tracer = Tracer::with_capture();
+        let agent = AgentProcess::new(
+            decl,
+            None,
+            mock_registry(),
+            Some(tracer.clone()),
+            program,
+            storage,
+            None,
+            None,
+        );
+        let mut params = HashMap::new();
+        params.insert(
+            "n".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        let result = agent.dispatch("Ping", params).await;
+        (result, tracer.captured_log())
+    }
+
+    fn exit_completed_events(log: &[(String, serde_json::Value)]) -> Vec<&serde_json::Value> {
+        log.iter()
+            .filter(|(name, value)| {
+                name == "HandlerCompleted"
+                    && value["agent"] == "exiter"
+                    && value["handler"] == "Ping"
+            })
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    fn shutdown_events(log: &[(String, serde_json::Value)]) -> Vec<&serde_json::Value> {
+        log.iter()
+            .filter(|(name, value)| name == "AgentShutdown" && value["agent"] == "exiter")
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn exit_handler_traces_one_exit_handler_completed() {
+        let (result, log) = dispatch_exit(None).await;
+        assert!(
+            matches!(result, Err(RuntimeError::Exit(7))),
+            "proc.exit must still return Exit(7), got {result:?}"
+        );
+        let completed = exit_completed_events(&log);
+        assert_eq!(
+            completed.len(),
+            1,
+            "expected exactly one HandlerCompleted, got {completed:?}"
+        );
+        assert_eq!(completed[0]["status"], "exit");
+    }
+
+    #[tokio::test]
+    async fn exit_handler_failed_save_traces_one_error_handler_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+        storage.set_fail_writes(true);
+
+        let (result, log) = dispatch_exit(Some(storage)).await;
+        assert!(
+            matches!(result, Err(RuntimeError::Storage { .. })),
+            "failed save must win over proc.exit, got {result:?}"
+        );
+        let completed = exit_completed_events(&log);
+        assert_eq!(
+            completed.len(),
+            1,
+            "expected exactly one HandlerCompleted, got {completed:?}"
+        );
+        assert_eq!(completed[0]["status"], "error");
+    }
+
+    #[tokio::test]
+    async fn run_on_start_exit_traces_exit_shutdown_reason() {
+        let program = crate::parser::parse(
+            r#"agent exiter
+  on start
+    proc.exit(7)
+"#,
+        )
+        .expect("parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+                _ => None,
+            })
+            .expect("agent declaration");
+        let tracer = Tracer::with_capture();
+        let mut agent = AgentProcess::new(
+            decl,
+            None,
+            mock_registry(),
+            Some(tracer.clone()),
+            program,
+            None,
+            None,
+            None,
+        );
+
+        let result = agent.run().await;
+        assert!(
+            matches!(result, Err(RuntimeError::Exit(7))),
+            "run must return Exit(7), got {result:?}"
+        );
+        let log = tracer.captured_log();
+        let completed: Vec<_> = log
+            .iter()
+            .filter(|(name, value)| {
+                name == "HandlerCompleted"
+                    && value["agent"] == "exiter"
+                    && value["handler"] == "start"
+            })
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(completed.len(), 1, "{log:?}");
+        assert_eq!(completed[0]["status"], "exit");
+        let shutdowns = shutdown_events(&log);
+        assert_eq!(shutdowns.len(), 1, "{log:?}");
+        assert_eq!(shutdowns[0]["reason"], "exit");
+    }
+
+    #[tokio::test]
+    async fn run_on_start_exit_failed_save_keeps_storage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+        storage.set_fail_writes(true);
+        let program = crate::parser::parse(
+            r#"agent exiter
+  on start
+    proc.exit(7)
+"#,
+        )
+        .expect("parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+                _ => None,
+            })
+            .expect("agent declaration");
+        let tracer = Tracer::with_capture();
+        let mut agent = AgentProcess::new(
+            decl,
+            None,
+            mock_registry(),
+            Some(tracer.clone()),
+            program,
+            Some(storage),
+            None,
+            None,
+        );
+
+        let result = agent.run().await;
+        assert!(
+            matches!(result, Err(RuntimeError::Storage { .. })),
+            "failed save must win over proc.exit, got {result:?}"
+        );
+        let log = tracer.captured_log();
+        let completed: Vec<_> = log
+            .iter()
+            .filter(|(name, value)| {
+                name == "HandlerCompleted"
+                    && value["agent"] == "exiter"
+                    && value["handler"] == "start"
+            })
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(completed.len(), 1, "{log:?}");
+        assert_eq!(completed[0]["status"], "error");
+        let shutdowns = shutdown_events(&log);
+        assert_eq!(shutdowns.len(), 1, "{log:?}");
+        assert_eq!(shutdowns[0]["reason"], "error");
     }
 
     // ── StateMachine tests ───────────────────────────────────────
