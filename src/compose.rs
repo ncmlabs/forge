@@ -25,18 +25,26 @@ pub struct ComposedProgram {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ComposeError {
-    #[error("duplicate symbol `{name}` defined in {file1} and {file2}")]
+    #[error("duplicate symbol `{name}` defined in {}", pair(file1, file2))]
     DuplicateSymbol {
         name: String,
         file1: String,
         file2: String,
     },
 
-    #[error("multiple `fn main` blocks found: {file1} and {file2}")]
+    #[error("multiple `fn main` blocks found: {}", pair(file1, file2))]
     MultipleFnMain { file1: String, file2: String },
 
-    #[error("multiple `system` declarations found: {file1} and {file2}")]
+    #[error("multiple `system` declarations found: {}", pair(file1, file2))]
     MultipleSystem { file1: String, file2: String },
+}
+
+fn pair(file1: &str, file2: &str) -> String {
+    if file1 == file2 {
+        file1.to_string()
+    } else {
+        format!("{file1} and {file2}")
+    }
 }
 
 // ── Core merge ────────────────────────────────────────────────
@@ -61,6 +69,7 @@ pub fn merge_programs(files: &[SourceFile]) -> Result<ComposedProgram, Vec<Compo
         sources.insert(file.path.clone(), file.source.clone());
 
         for item in &file.program.items {
+            let mut same_file_system = false;
             // Check singletons
             match &item.node {
                 TopLevel::FnMain(_) => {
@@ -75,6 +84,7 @@ pub fn merge_programs(files: &[SourceFile]) -> Result<ComposedProgram, Vec<Compo
                 }
                 TopLevel::System(_) => {
                     if let Some(prev) = system_file {
+                        same_file_system = prev == file.path;
                         errors.push(ComposeError::MultipleSystem {
                             file1: prev.to_string(),
                             file2: file.path.clone(),
@@ -87,8 +97,8 @@ pub fn merge_programs(files: &[SourceFile]) -> Result<ComposedProgram, Vec<Compo
             }
 
             // Check named symbols for duplicates (skip Use, FnMain, Import)
-            if let Some(name) = top_level_name(&item.node) {
-                check_symbol(name, &file.path, &mut symbols, &mut errors);
+            if let Some((name, _)) = top_level_named(&item.node).filter(|_| !same_file_system) {
+                check_symbol(&name.node, &file.path, &mut symbols, &mut errors);
             }
 
             all_items.push(item.clone());
@@ -126,25 +136,25 @@ fn check_symbol<'a>(
 
 /// Check whether a top-level item has a named symbol (used for counting).
 pub fn top_level_has_name(item: &TopLevel) -> bool {
-    top_level_name(item).is_some()
+    top_level_named(item).is_some()
 }
 
-/// Extract the name of a top-level declaration, if it's a named symbol.
+/// Extract the name span and source kind of a top-level declaration.
 /// Returns None for Use, FnMain, and Import (which don't participate in symbol dedup).
-fn top_level_name(item: &TopLevel) -> Option<&str> {
+pub(crate) fn top_level_named(item: &TopLevel) -> Option<(&Spanned<String>, &'static str)> {
     match item {
-        TopLevel::Task(d) => Some(&d.name.node),
-        TopLevel::Pure(d) => Some(&d.name.node),
-        TopLevel::Flow(d) => Some(&d.name.node),
-        TopLevel::Agent(d) => Some(&d.name.node),
-        TopLevel::Pool(d) => Some(&d.name.node),
-        TopLevel::Event(d) => Some(&d.name.node),
-        TopLevel::States(d) => Some(&d.name.node),
-        TopLevel::TypeDef(d) => Some(&d.name.node),
-        TopLevel::Endpoint(d) => Some(&d.name.node),
-        TopLevel::Contract(d) => Some(&d.name.node),
-        TopLevel::Warden(d) => Some(&d.name.node),
-        TopLevel::System(d) => Some(&d.name.node),
+        TopLevel::Task(d) => Some((&d.name, "task")),
+        TopLevel::Pure(d) => Some((&d.name, "pure")),
+        TopLevel::Flow(d) => Some((&d.name, "flow")),
+        TopLevel::Agent(d) => Some((&d.name, "agent")),
+        TopLevel::Pool(d) => Some((&d.name, "pool")),
+        TopLevel::Event(d) => Some((&d.name, "event")),
+        TopLevel::States(d) => Some((&d.name, "states")),
+        TopLevel::TypeDef(d) => Some((&d.name, "type")),
+        TopLevel::Endpoint(d) => Some((&d.name, "endpoint")),
+        TopLevel::Contract(d) => Some((&d.name, "contract")),
+        TopLevel::Warden(d) => Some((&d.name, "warden")),
+        TopLevel::System(d) => Some((&d.name, "system")),
         TopLevel::Use(_) | TopLevel::FnMain(_) | TopLevel::Import(_) => None,
     }
 }
@@ -339,7 +349,7 @@ mod tests {
             .program
             .items
             .iter()
-            .filter_map(|i| top_level_name(&i.node))
+            .filter_map(|i| top_level_named(&i.node).map(|(name, _)| name.node.as_str()))
             .collect();
         assert!(names.contains(&"greet"));
         assert!(names.contains(&"double"));
@@ -395,6 +405,44 @@ mod tests {
             detect_kind(&composed.program),
             Some(ProgramKind::Executable)
         );
+    }
+
+    #[test]
+    fn same_file_merge_errors_name_the_file_once() {
+        let f = parse_source(
+            "a.forge",
+            "task greet\n  do\n    say \"hi\"\n\ntask greet\n  do\n    say \"hello\"\n",
+        );
+        let err = merge_programs(&[f]).unwrap_err();
+        assert_eq!(err.len(), 1);
+        assert_eq!(
+            err[0].to_string(),
+            "duplicate symbol `greet` defined in a.forge"
+        );
+
+        let f = parse_source(
+            "a.forge",
+            "fn main\n  say \"hi\"\n\nfn main\n  say \"bye\"\n",
+        );
+        let err = merge_programs(&[f]).unwrap_err();
+        assert_eq!(err.len(), 1);
+        assert_eq!(
+            err[0].to_string(),
+            "multiple `fn main` blocks found: a.forge"
+        );
+    }
+
+    #[test]
+    fn same_file_system_duplicate_is_reported_once() {
+        for source in ["system one\n\nsystem one\n", "system one\n\nsystem two\n"] {
+            let f = parse_source("a.forge", source);
+            let err = merge_programs(&[f]).unwrap_err();
+            assert_eq!(err.len(), 1, "{err:?}");
+            assert_eq!(
+                err[0].to_string(),
+                "multiple `system` declarations found: a.forge"
+            );
+        }
     }
 
     #[test]

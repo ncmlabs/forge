@@ -319,6 +319,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Duplicate top-level declarations in one file are now refused (`E170`): a
+  repeated top-level name (across any declaration kind), a second `system` or
+  a second `fn main` reports an error on the later declaration's name (the
+  `fn main` header), naming the kind and the line of the first. The rules match
+  what composing several files already refuses; programs that passed the check
+  before may now be refused (#807).
 - A `session` expression now succeeds only when the session ends `done`
   (#775). A failed or cancelled session fails the expression with the
   session's stored error (`session cancelled` when it has none) instead of
