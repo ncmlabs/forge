@@ -25,6 +25,22 @@
       }
     },
     {
+      "title": "interrupted",
+      "description": "Stopped by SIGINT or SIGTERM (#643): `error.type` is `interrupted`, `output` and `summary` hold what the run produced so far, and the exit code is 130 or 143.",
+      "required": ["file", "output", "result", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "output": {
+          "description": "Every `say` line produced before the stop.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "result": { "type": "null" },
+        "summary": { "$ref": "#/$defs/run_summary" }
+      }
+    },
+    {
       "title": "blocked",
       "description": "Static checks failed, so the program never started; `error.type` is `check`.",
       "required": ["file", "blocked", "output", "result", "diagnostics"],

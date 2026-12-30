@@ -3431,7 +3431,7 @@ A `session` expression succeeds only if the session ends `done`. Any other endin
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
-When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM do not do this yet (#643).
+When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. Ctrl-C and SIGTERM stop the run's work the same way and exit `130` or `143` (#643); a second signal exits at once with the second signal's code.
 
 Sessions resumed at startup belong to the run owner created before resuming in
 `forge run` and generated executables (not generated servers), so a run that
@@ -3857,7 +3857,7 @@ Small leaf intrinsics for runtime-only operations that don't fit the LLM/skill/d
 | `text.replace(s, find, replacement)` | `(Text, Text, Text) -> Text` | any | Pure. Substitutes every occurrence of `find` in `s` with `replacement`. Empty `find` is a no-op. Accepts any text and returns a deterministic result (confidence `1.0`). |
 | `text.short_id()` | `() -> Text` | any | Not pure (`E034`, random). Returns an 8-char lowercase hex prefix of a v4 UUID. Not security-grade; useful for collision-resistant suffixes (~16M values). |
 | `env.get(name, default)` | `(Text, Text) -> Text` | any | Not pure (`E034`). Reads an env var at runtime; returns `default` if unset. |
-| `proc.exit(code)` | `Number -> Unit` | any | Not pure (`E034`). Ends the program with `code`, clamped to `0..=255` (`1` for a non-number). Not an error: no error text is printed. It is uncatchable by `try ... or`, pool strategy/`fallback`, or a warden (no signal, restart or escalation); running agents stop as on budget exhaustion, open sessions are stopped, and background commands are stopped at the end of `forge run` (not yet in `forge send` or `forge agent`, #643). The first terminal result decides the exit code; if two agents exit in the same moment, either code can win. With `--json` the envelope carries the output produced so far: `success` for `0`, else `error` with message `proc.exit(code)`, and the process exits with `code`. A serving request fails with HTTP `500` naming `proc.exit` while the server stays up. |
+| `proc.exit(code)` | `Number -> Unit` | any | Not pure (`E034`). Ends the program with `code`, clamped to `0..=255` (`1` for a non-number). Not an error: no error text is printed. It is uncatchable by `try ... or`, pool strategy/`fallback`, or a warden (no signal, restart or escalation); running agents stop as on budget exhaustion, open sessions are stopped, and background commands are stopped at the end of `forge run`, `forge send` and `forge agent` (#643). The first terminal result decides the exit code; if two agents exit in the same moment, either code can win. With `--json` the envelope carries the output produced so far: `success` for `0`, else `error` with message `proc.exit(code)`, and the process exits with `code`. A serving request fails with HTTP `500` naming `proc.exit` while the server stays up. |
 
 ### Why `text.replace` exists
 
@@ -4049,6 +4049,8 @@ including `2` or `3`.
 | `3` | partial | reserved for partially completed work |
 | `10` | needs input | reserved for approval / needs-input paths |
 | `11` | async pending | reserved for async work that is still running |
+| `130` | interrupted | interrupted by SIGINT (Ctrl-C): `run`, `trace`, `test`, `send` and `agent` stop their work and report the output and cost so far |
+| `143` | terminated | interrupted by SIGTERM: as for `130` |
 
 Exit codes are semantic in both modes: `--json` does not change them, and human mode now uses them too (`forge check` on a warnings-only file exits `2`, where it previously exited `1`).
 
@@ -4057,6 +4059,10 @@ instead of the semantic table: `0` is success, and any other code reports a
 `runtime` error whose message is `proc.exit(code)` with the output produced so
 far. `forge test` without `--expect` follows the same rule; `--expect` treats a
 non-zero exit as a failed replay and exits `1`.
+
+A signal that arrives after the program's work is finished leaves the result
+and exit code as they are; a setup that ends in an error of its own reports
+that error.
 
 ### Usage errors
 

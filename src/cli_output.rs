@@ -33,6 +33,10 @@ pub enum ExitCode {
     Partial = 3,
     NeedsInput = 10,
     AsyncPending = 11,
+    /// Interrupted by SIGINT / Ctrl-C (#643).
+    Interrupted = 130,
+    /// Interrupted by SIGTERM (#643).
+    Terminated = 143,
 }
 
 /// Envelope status. `Pending` is for paths that stop and wait (approval gate,
@@ -700,6 +704,8 @@ mod tests {
         assert_eq!(ExitCode::Partial as i32, 3);
         assert_eq!(ExitCode::NeedsInput as i32, 10);
         assert_eq!(ExitCode::AsyncPending as i32, 11);
+        assert_eq!(ExitCode::Interrupted as i32, 130);
+        assert_eq!(ExitCode::Terminated as i32, 143);
         let pending = Envelope::success("run", json!({}), "waiting").pending();
         assert_eq!(pending.exit_code(), ExitCode::NeedsInput);
     }

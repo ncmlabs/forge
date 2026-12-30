@@ -32,6 +32,23 @@
       }
     },
     {
+      "title": "interrupted",
+      "description": "Stopped by SIGINT or SIGTERM (#643): `error.type` is `interrupted`, `output` holds the handler's `say` lines so far, and the exit code is 130 or 143.",
+      "required": ["file", "agent", "event", "result", "output"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "agent": { "type": "string" },
+        "event": { "type": "string" },
+        "result": { "type": "null" },
+        "output": {
+          "description": "Every `say` line produced before the stop.",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    {
       "title": "blocked",
       "description": "Static checks failed, so the event was never dispatched; `error.type` is `check` and `next_steps` suggests `forge check --json <file>`.",
       "required": ["file", "blocked", "output", "result", "diagnostics"],

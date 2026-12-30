@@ -2790,6 +2790,7 @@ impl TaskExecutor {
                         }
                     };
                     for item in items {
+                        tokio::task::consume_budget().await;
                         env.push_scope();
                         env.bind(&for_loop.binding.node, item);
                         match self.exec_stmts(&for_loop.body, env).await {
@@ -5327,6 +5328,7 @@ impl TaskExecutor {
         call_site: Span,
     ) -> Result<ConfidentValue, RuntimeError> {
         let _depth = self.enter_call(&decl.name.node, call_site)?;
+        tokio::task::consume_budget().await;
         let mut env = Env::new();
         for (i, param) in decl.needs.iter().enumerate() {
             let val = args
@@ -5353,6 +5355,7 @@ impl TaskExecutor {
         call_site: Span,
     ) -> Result<ConfidentValue, RuntimeError> {
         let _depth = self.enter_call(&decl.name.node, call_site)?;
+        tokio::task::consume_budget().await;
         let mut env = Env::new();
         for (i, param) in decl.needs.iter().enumerate() {
             let val = args
@@ -5388,6 +5391,7 @@ impl TaskExecutor {
         call_site: Span,
     ) -> Result<ConfidentValue, RuntimeError> {
         let _depth = self.enter_call(&decl.name.node, call_site)?;
+        tokio::task::consume_budget().await;
         use crate::planner::FlowPlanner;
 
         let graph = FlowPlanner::dependency_graph(decl)
