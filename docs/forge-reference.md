@@ -3398,7 +3398,12 @@ references, best match first, as an uncertain list of records. Each record has
 entry and the question of an interaction are never in a reference. `knowledge.list`
 uses the same scope filter and match confidence as `knowledge.query`, returns an
 empty list with confidence 0 when `limit: 0` or nothing matches, changes no
-access counter, and writes nothing to the store.
+access counter, and writes nothing to the store. Each reference record carries
+the list's match confidence and `KnowledgeRecall` source, while its
+`confidence` field is the entry's stored confidence. Stored confidence is
+normalized to a finite value in 0..1 (non-finite values become 0) when learned
+from an interaction and when `knowledge.list` or `knowledge.open` reads an
+older store.
 
 `knowledge.open(id: "...", max_tokens: 512)` returns the whole text of one
 entry in the agent's scope with its stored confidence as an uncertain value. It

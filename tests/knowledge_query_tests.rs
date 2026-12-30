@@ -543,6 +543,33 @@ fn knowledge_list_and_open_work_in_a_loop_with_try_or_and_uncertainty() {
 }
 
 #[test]
+fn knowledge_list_records_use_match_confidence_in_loops_and_index() {
+    let dir = TempDir::new().unwrap();
+    let store = shell_path(&dir.path().join("ks"));
+    seed_store(Path::new(&store), None, &["alpha beta", "alpha gamma"]);
+
+    let handler = r#"    found = knowledge.list(query: "alpha zebra", limit: 5)
+    when found.sure -> say "LIST_SURE"
+    else -> say "LIST_ELSE"
+    for ref in found
+      when ref.sure -> say "LOOP_SURE:{ref.id}"
+      else -> say "LOOP_ELSE:{ref.confidence}"
+    first = found[0]
+    when first.sure -> say "FIRST_SURE"
+    else -> say "FIRST_ELSE"
+"#;
+    let lines = run_ok(
+        dir.path(),
+        "list-confidence.forge",
+        &agent_source(&store, None, handler),
+    );
+    assert_eq!(
+        lines,
+        vec!["LIST_ELSE", "LOOP_ELSE:1", "LOOP_ELSE:1", "FIRST_ELSE"]
+    );
+}
+
+#[test]
 fn runtime_reports_dynamic_knowledge_list_and_open_argument_errors() {
     let dir = TempDir::new().unwrap();
     let cases = [

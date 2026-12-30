@@ -517,6 +517,7 @@ impl KnowledgeStore {
         confidence: f32,
         category: Option<String>,
     ) -> Result<(), RuntimeError> {
+        let confidence = normalize_confidence(confidence);
         let content = format!("Q: {question}\nA: {answer}");
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
@@ -805,7 +806,9 @@ impl KnowledgeStore {
                 );
                 fields.insert(
                     "confidence".into(),
-                    ConfidentValue::deterministic(Value::Number(entry.confidence as f64)),
+                    ConfidentValue::deterministic(Value::Number(normalize_confidence(
+                        entry.confidence,
+                    ) as f64)),
                 );
                 fields.insert(
                     "tokens".into(),
@@ -813,7 +816,11 @@ impl KnowledgeStore {
                         estimate_tokens(&entry.content) as f64
                     )),
                 );
-                ConfidentValue::deterministic(Value::Record(fields))
+                ConfidentValue {
+                    value: Value::Record(fields),
+                    confidence,
+                    source: ConfidenceSource::KnowledgeRecall(confidence),
+                }
             })
             .collect();
 
@@ -845,7 +852,7 @@ impl KnowledgeStore {
             )));
         }
         let text = self.entries[idx].content.clone();
-        let confidence = self.entries[idx].confidence.clamp(0.0, 1.0);
+        let confidence = normalize_confidence(self.entries[idx].confidence);
 
         self.entries[idx].last_accessed = Utc::now();
         self.entries[idx].access_count += 1;
@@ -1127,6 +1134,14 @@ fn tokenize(text: &str) -> Vec<String> {
 fn estimate_tokens(text: &str) -> usize {
     // Estimate only — not a model tokenizer: ceil(UTF-8 bytes / 4).
     text.len().div_ceil(4)
+}
+
+fn normalize_confidence(confidence: f32) -> f32 {
+    if confidence.is_finite() {
+        confidence.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn source_kind(source: &KnowledgeSource) -> &'static str {
@@ -1648,6 +1663,134 @@ mod tests {
         let none = store.list("omega", 10);
         assert!(listed_records(&none).is_empty());
         assert_eq!(none.confidence, 0.0);
+    }
+
+    #[test]
+    fn knowledge_list_records_carry_match_confidence() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha beta").unwrap();
+        store.learn_direct("alpha gamma").unwrap();
+
+        let listed = store.list("alpha zebra", 5);
+        assert!(
+            listed.confidence < 0.8,
+            "expected match confidence below sure, got {}",
+            listed.confidence
+        );
+        let records = listed_records(&listed);
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(record.confidence, listed.confidence);
+            assert!(
+                matches!(record.source, ConfidenceSource::KnowledgeRecall(c) if c == listed.confidence)
+            );
+            assert_eq!(record_number(record, "confidence"), 1.0);
+            let Value::Record(fields) = &record.value else {
+                panic!("expected a record, got {:?}", record.value);
+            };
+            for field in fields.values() {
+                assert_eq!(field.confidence, 1.0);
+                assert!(matches!(field.source, ConfidenceSource::Deterministic));
+            }
+        }
+    }
+
+    #[test]
+    fn knowledge_learn_from_interaction_normalizes_confidence_and_reloads() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store
+            .learn_from_interaction("high question", "answer", 5.0)
+            .unwrap();
+        store
+            .learn_from_interaction("low question", "answer", -3.0)
+            .unwrap();
+        store
+            .learn_from_interaction("nan question", "answer", f32::NAN)
+            .unwrap();
+
+        let assert_learned = |entries: &[KnowledgeEntry]| {
+            let expected = [(1.0, 1.0), (0.0, 0.0), (0.0, 0.0)];
+            assert_eq!(entries.len(), expected.len());
+            for (entry, (confidence, source_confidence)) in entries.iter().zip(expected) {
+                assert_eq!(entry.confidence, confidence);
+                match &entry.source {
+                    KnowledgeSource::Interaction { confidence, .. } => {
+                        assert_eq!(*confidence, source_confidence)
+                    }
+                    other => panic!("expected interaction source, got {other:?}"),
+                }
+            }
+        };
+        let ids: Vec<String> = store.export_entries().into_iter().map(|e| e.id).collect();
+        assert_learned(&store.export_entries());
+
+        let mut reloaded = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        assert_learned(&reloaded.export_entries());
+
+        let listed = reloaded.list("question", 10);
+        let listed_confidence: HashMap<&str, f64> = listed_records(&listed)
+            .iter()
+            .map(|record| {
+                (
+                    record_text(record, "id"),
+                    record_number(record, "confidence"),
+                )
+            })
+            .collect();
+        assert_eq!(listed_confidence[ids[0].as_str()], 1.0);
+        assert_eq!(listed_confidence[ids[1].as_str()], 0.0);
+        assert_eq!(listed_confidence[ids[2].as_str()], 0.0);
+
+        for (id, expected) in [(&ids[0], 1.0), (&ids[1], 0.0), (&ids[2], 0.0)] {
+            let opened = reloaded.open(id, 100).unwrap();
+            assert_eq!(opened.confidence, expected);
+            assert!(matches!(opened.source, ConfidenceSource::KnowledgeRecall(c) if c == expected));
+        }
+    }
+
+    #[test]
+    fn knowledge_list_and_open_normalize_legacy_stored_confidence() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        let mut entries = Vec::new();
+        for (marker, confidence) in [("high", 5.0), ("low", -3.0), ("nan", f32::NAN)] {
+            let mut legacy = entry(&format!("legacy {marker} fact"));
+            legacy.confidence = confidence;
+            legacy.source = KnowledgeSource::Interaction {
+                question: format!("legacy {marker} question"),
+                answer: "answer".to_string(),
+                confidence,
+            };
+            entries.push(legacy);
+        }
+        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        store.entries = entries;
+        store.rebuild_index();
+
+        let listed = store.list("legacy", 10);
+        let listed_confidence: HashMap<&str, f64> = listed_records(&listed)
+            .iter()
+            .map(|record| {
+                (
+                    record_text(record, "id"),
+                    record_number(record, "confidence"),
+                )
+            })
+            .collect();
+        assert_eq!(listed_confidence[ids[0].as_str()], 1.0);
+        assert_eq!(listed_confidence[ids[1].as_str()], 0.0);
+        assert_eq!(listed_confidence[ids[2].as_str()], 0.0);
+
+        for (idx, expected) in [(0, 1.0), (1, 0.0), (2, 0.0)] {
+            let opened = store.open(&ids[idx], 100).unwrap();
+            assert_eq!(opened.confidence, expected);
+            assert!(matches!(opened.source, ConfidenceSource::KnowledgeRecall(c) if c == expected));
+        }
     }
 
     #[test]

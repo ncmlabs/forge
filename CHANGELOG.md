@@ -54,7 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `knowledge.open`: `id: Text`, `max_tokens: Number`), cost no model tokens,
   and are treated as oracles everywhere `knowledge.query` is (pure rejection,
   confidence dispatch, requires warnings, and boundary/allow-list/
-  information-flow walking).
+  information-flow walking). Interaction confidence is normalized to a finite
+  value in 0..1 (non-finite values become 0) when learned and when
+  `knowledge.list` or `knowledge.open` reads older entries.
 - Warden action events (#603, #702–#704): wardens publish two reserved runtime
   events on the system bus, `WardenRestarted(warden_name, agent_name,
   instance_id, previous_instance_id, attempt, cause, retry_count)` once per
