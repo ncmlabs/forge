@@ -214,6 +214,9 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The refusal returned by a closed flow-wave publish gate (#741, #777).
+const PUBLISH_REFUSED: &str = "publish refused: the flow stage has ended";
+
 /// Closes a flow wave's publishing (#741): the gates live in the stage task's
 /// `ACTIVE_PUBLISH_GATES` scope. The lock orders a publish that has begun with
 /// the close, so a close waits for it and nothing publishes after.
@@ -231,9 +234,7 @@ impl PublishGate {
     fn lock_open(&self) -> Result<std::sync::MutexGuard<'_, bool>, RuntimeError> {
         let guard = self.closed.lock().unwrap_or_else(|e| e.into_inner());
         if *guard {
-            return Err(RuntimeError::FlowError(
-                "publish refused: the flow stage has ended".to_string(),
-            ));
+            return Err(RuntimeError::FlowError(PUBLISH_REFUSED.to_string()));
         }
         Ok(guard)
     }
@@ -1869,7 +1870,7 @@ impl TaskExecutor {
         matches!(
             error,
             RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. }
-        )
+        ) || matches!(error, RuntimeError::FlowError(message) if message == PUBLISH_REFUSED)
     }
 
     /// Consume the detached registry while a `fn main` body runs (#623
@@ -3202,6 +3203,30 @@ impl TaskExecutor {
     // ── Expression evaluation ─────────────────────────────────────────────────
 
     pub(crate) fn eval_expr<'a>(
+        &'a self,
+        expr: &'a Spanned<Expr>,
+        env: &'a mut Env,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
+    > {
+        let gated = ACTIVE_PUBLISH_GATES
+            .try_with(|gates| !gates.is_empty())
+            .unwrap_or(false);
+        if !gated {
+            return self.eval_expr_inner(expr, env);
+        }
+        Box::pin(async move {
+            match self.eval_expr_inner(expr, env).await {
+                Err(error) if Self::is_uncatchable_runtime_error(&error) => Err(error),
+                result => {
+                    check_publish_gates()?;
+                    result
+                }
+            }
+        })
+    }
+
+    fn eval_expr_inner<'a>(
         &'a self,
         expr: &'a Spanned<Expr>,
         env: &'a mut Env,

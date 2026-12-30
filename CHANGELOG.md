@@ -499,6 +499,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Servers built with `forge build` now share the `forge serve` wiring for
+  `correlate` blocks, `webhook` triggers, the shared agent lifecycle,
+  wake-secret storage, cost/task-history aggregators and server introspection
+  hooks, so correlated events route and signed `/wake/{agent}/{trigger}`
+  requests are accepted (#789).
+- `forge build` now reads the generated executable path from Cargo's JSON
+  message stream, so it works on Windows and with `CARGO_TARGET_DIR` or
+  `CARGO_BUILD_TARGET`, and the copied output gets the platform executable
+  suffix when it has no extension (#789).
 - The instance registry no longer keeps every ended instance: whenever an
   instance is registered, ended entries beyond the 1000 most recently
   registered ones are dropped, so the registry of a long-running server whose
@@ -553,6 +562,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A flow stage that outlives its wave (for example, held in a synchronous call
   past the drain limit) now starts no further statement and publishes nothing
   after the flow returns; a publish already begun is delivered once (#741).
+- A flow stage held past its wave ends each held statement at the held
+  expression: when the expression returns after the wave ended, the refusal
+  replaces its result, so no `say` is printed, no `retire` is carried out,
+  `learn`, `data.store` and persistent-memory writes do not happen, a `spawn`,
+  `session` or pool call does not create, store, register or start work, and
+  `try ... or` does not evaluate its fallback after a late-stage refusal; the
+  gate check runs when expression evaluation returns and only inside a stage
+  gate scope; a correlated `emit` can still wake its target before its refused
+  publish (#777).
 - Records and skill arguments render in field-name order instead of random
   `HashMap` order (#764): templates, `say`, prompts, persisted JSON and skill
   prompts (positional `_0`..`_10` numerically); type errors print values with
