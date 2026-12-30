@@ -104,6 +104,37 @@ pub struct ConfidentValue {
 // ── Predicates ──────────────────────────────────────────────
 
 impl ConfidentValue {
+    /// Lower this value, and every value nested in lists, arrays and records,
+    /// to at most `max` (#827). Values already at or below `max` keep their
+    /// confidence and source. A `max` of `1.0` or more returns the value
+    /// unchanged without walking it.
+    pub fn capped(mut self, max: f32) -> Self {
+        if max >= 1.0 {
+            return self;
+        }
+        fn lower(value: &mut ConfidentValue, max: f32) {
+            if value.confidence > max {
+                value.confidence = max;
+                value.source = ConfidenceSource::Derived(max);
+            }
+            match &mut value.value {
+                Value::List(items) | Value::Array(items) => {
+                    for item in items {
+                        lower(item, max);
+                    }
+                }
+                Value::Record(fields) => {
+                    for field in fields.values_mut() {
+                        lower(field, max);
+                    }
+                }
+                Value::Text(_) | Value::Number(_) | Value::Bool(_) | Value::Unit => {}
+            }
+        }
+        lower(&mut self, max);
+        self
+    }
+
     /// High confidence: >= 0.8
     pub fn sure(&self) -> bool {
         self.confidence >= 0.8
@@ -137,7 +168,8 @@ fn clamp_confidence(c: f32) -> f32 {
 }
 
 impl ConfidentValue {
-    /// Create a deterministic value (from `pure` functions) — confidence is always 1.0.
+    /// Create a deterministic value (literals, sure computations) — confidence
+    /// is 1.0. A `pure` function result is capped by its arguments (#827).
     pub fn deterministic(value: Value) -> Self {
         Self {
             value,

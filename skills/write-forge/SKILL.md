@@ -151,7 +151,10 @@ total_tokens_in, total_tokens_out, estimated_cost_usd}`; `explain` → `{code, t
 4. **`pure` cannot call LLMs or effects.** No `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `knowledge.supersede`,
    `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`; no call to a `task`,
    `flow` or `pool`; and no built-in capability except `text.to_number`, `text.replace`, `toml.parse`
-   and `json.parse`. Move the line into a `task`; `pure` is deterministic and always confidence `1.0`.
+   and `json.parse`. Move the line into a `task`; `pure` is deterministic (same input, same
+   output, no model call) and keeps at most the lowest confidence of its arguments: sure
+   arguments give confidence `1.0`, an unsure argument caps the result (even when unused), and a
+   lower body result (a failed `json.parse` is `0.0`) is kept. The pure built-ins follow the same rule.
 5. **`uncertain<T>` is handled by binding, then dispatching.** `reason`, `classify`, `search`,
    `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `exec`, `command`, `session`, `file.read`, `toml.parse`, `json.parse` and every
    `skill.*` call return an uncertain value, and taint survives assignment and field access.

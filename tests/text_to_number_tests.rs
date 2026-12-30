@@ -263,7 +263,7 @@ agent worker
 }
 
 #[tokio::test]
-async fn result_keeps_full_confidence_from_unsure_text() {
+async fn result_keeps_the_confidence_of_unsure_text() {
     let source = r#"
 agent worker
   on parse(s: Text)
@@ -298,6 +298,6 @@ agent worker
         .await
         .expect("dispatch")
         .expect("handler result");
-    assert_eq!(result.confidence, 1.0);
+    assert_eq!(result.confidence, 0.7);
     assert_eq!(number(&result), 42.0);
 }
