@@ -3668,7 +3668,8 @@ impl TaskExecutor {
                     }
 
                     // text.to_number(s) — parse a text string to a number.
-                    // Returns 0.0 if the text cannot be parsed.
+                    // Unreadable text is a runtime error, like other failed
+                    // built-in calls; `try ... or 0` restores the old default.
                     if let Expr::Ident(ref ns) = obj_expr.node {
                         if ns == "text" && method.node == "to_number" {
                             let mut arg_vals = Vec::new();
@@ -3679,8 +3680,23 @@ impl TaskExecutor {
                                 .first()
                                 .map(|v| format!("{}", v.value))
                                 .unwrap_or_default();
-                            let n: f64 = s.trim().parse().unwrap_or(0.0);
-                            return Ok(ConfidentValue::deterministic(Value::Number(n)));
+                            match s.trim().parse::<f64>() {
+                                Ok(n) if n.is_finite() => {
+                                    return Ok(ConfidentValue::deterministic(Value::Number(n)));
+                                }
+                                _ => {}
+                            }
+                            const MAX_SHOWN: usize = 80;
+                            let mut chars = s.chars();
+                            let prefix: String = chars.by_ref().take(MAX_SHOWN).collect();
+                            let shown = if chars.next().is_some() {
+                                format!("{prefix}…")
+                            } else {
+                                prefix
+                            };
+                            return Err(RuntimeError::FlowError(format!(
+                                "text.to_number: '{shown}' is not a number"
+                            )));
                         }
                     }
 
