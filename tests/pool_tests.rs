@@ -6,7 +6,9 @@ use forge::ast::*;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
 use forge::runtime::confidence::{ConfidentValue, Value};
+use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::pool::PoolExecutor;
+use forge::tracer::Tracer;
 use forge::types::ConfidenceSource;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -115,6 +117,37 @@ fn text_arg(s: &str) -> ConfidentValue {
     ConfidentValue::deterministic(Value::Text(s.to_string()))
 }
 
+fn failing_worker_program(strategy: &str, workers: usize) -> String {
+    format!(
+        r#"task worker
+  needs s: Text
+  gives Number
+  do
+    answer = reason "{{s}}"
+    give text.to_number(answer)
+
+pool workers
+  workers: worker * {workers}
+  strategy: {strategy}
+
+fn main
+  give workers.send("go", "bad")
+"#
+    )
+}
+
+async fn run_pool_program(
+    source: &str,
+    registry: Arc<ProviderRegistry>,
+    tracer: Option<Tracer>,
+) -> Result<ConfidentValue, RuntimeError> {
+    let program = forge::parser::parse(source).expect("pool program parses");
+    TaskExecutor::new(program, registry, tracer)
+        .with_stdout_echo(false)
+        .run()
+        .await
+}
+
 // ── Fastest strategy ─────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -155,6 +188,21 @@ async fn fastest_unknown_worker_type_errors() {
     assert!(result.is_err());
 }
 
+#[tokio::test]
+async fn fastest_all_failed_names_worker_error() {
+    let err = run_pool_program(
+        &failing_worker_program("fastest", 2),
+        mock_registry_default("bad"),
+        None,
+    )
+    .await
+    .expect_err("all workers must fail the pool");
+    assert_eq!(
+        err.to_string(),
+        "pool error: pool 'workers': all workers failed: flow error: text.to_number: 'bad' is not a number"
+    );
+}
+
 // ── All strategy ─────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -181,6 +229,21 @@ async fn all_strategy_collects_results() {
         }
         other => panic!("expected Array, got {:?}", other),
     }
+}
+
+#[tokio::test]
+async fn all_failed_keeps_worker_error() {
+    let err = run_pool_program(
+        &failing_worker_program("all", 2),
+        mock_registry_default("bad"),
+        None,
+    )
+    .await
+    .expect_err("all workers must fail the pool");
+    assert!(
+        matches!(err, RuntimeError::FlowError(ref msg) if msg.contains("text.to_number: 'bad' is not a number")),
+        "unexpected error: {err:?}"
+    );
 }
 
 // ── Majority strategy ────────────────────────────────────────────────────────
@@ -228,6 +291,55 @@ async fn majority_no_consensus_returns_conflicted() {
     // With all different answers, agreement is 1/3 ≈ 0.33, which is < 0.6 → conflicted
     assert!(result.conflicted());
     assert!(matches!(result.source, ConfidenceSource::ConsensusAgreement(a) if a < 0.6));
+}
+
+#[tokio::test]
+async fn majority_all_failed_names_worker_error() {
+    let err = run_pool_program(
+        &failing_worker_program("majority", 2),
+        mock_registry_default("bad"),
+        None,
+    )
+    .await
+    .expect_err("all workers must fail the pool");
+    assert_eq!(
+        err.to_string(),
+        "pool error: pool 'workers': all workers failed: flow error: text.to_number: 'bad' is not a number"
+    );
+}
+
+#[tokio::test]
+async fn majority_mixed_failure_and_success_keeps_result_and_traces_failure() {
+    let tracer = Tracer::with_capture();
+    let registry = mock_registry_with_sequence(vec!["bad".to_string(), "42".to_string()]);
+    let result = run_pool_program(
+        &failing_worker_program("majority", 2),
+        registry,
+        Some(tracer.clone()),
+    )
+    .await
+    .expect("one successful worker must still resolve the pool");
+    assert!(
+        matches!(result.value, Value::Number(n) if n == 42.0),
+        "expected the successful worker's Number(42), got {:?}",
+        result.value
+    );
+    assert!(
+        matches!(result.source, ConfidenceSource::ConsensusAgreement(a) if a > 0.99),
+        "expected the single successful result's consensus, got {:?}",
+        result.source
+    );
+    let log = tracer.captured_log();
+    assert!(
+        log.iter().any(|(name, value)| {
+            name == "task_return" && value["task"] == "worker" && value["success"] == false
+        }),
+        "the failed worker must be traced: {log:?}"
+    );
+    assert!(
+        !format!("{log:?}").contains("is not a number"),
+        "error text can hold prompts or secrets and stays out of the trace: {log:?}"
+    );
 }
 
 #[tokio::test]
@@ -310,7 +422,26 @@ async fn quorum_threshold_not_met() {
     let pool = PoolExecutor::new(decl, &program, registry, None).unwrap();
     let result = pool.send("check", vec![text_arg("claim")]).await;
 
-    assert!(result.is_err());
+    let err = result.expect_err("quorum of 3 must not be reached");
+    assert_eq!(
+        err.to_string(),
+        "pool error: pool 'pool': quorum of 3 not reached"
+    );
+}
+
+#[tokio::test]
+async fn quorum_all_failed_names_worker_error() {
+    let err = run_pool_program(
+        &failing_worker_program("quorum(1)", 2),
+        mock_registry_default("bad"),
+        None,
+    )
+    .await
+    .expect_err("all workers must fail the pool");
+    assert_eq!(
+        err.to_string(),
+        "pool error: pool 'workers': all workers failed: flow error: text.to_number: 'bad' is not a number"
+    );
 }
 
 // ── Timeout ──────────────────────────────────────────────────────────────────
@@ -359,6 +490,21 @@ async fn first_n_returns_after_enough_workers() {
     let result = pool.send("run", vec![text_arg("input")]).await.unwrap();
 
     assert!(matches!(result.value, Value::Text(_)));
+}
+
+#[tokio::test]
+async fn first_all_failed_names_worker_error() {
+    let err = run_pool_program(
+        &failing_worker_program("first(1)", 2),
+        mock_registry_default("bad"),
+        None,
+    )
+    .await
+    .expect_err("all workers must fail the pool");
+    assert_eq!(
+        err.to_string(),
+        "pool error: pool 'workers': fewer than 1 workers succeeded: flow error: text.to_number: 'bad' is not a number"
+    );
 }
 
 // ── Executor integration ─────────────────────────────────────────────────────
@@ -719,6 +865,15 @@ async fn assert_retiring_worker_gives_no_answer(worker_kind: &str, strategy: &st
     assert!(
         matches!(err, forge::runtime::executor::RuntimeError::PoolError(_)),
         "{worker_kind} {strategy}: expected PoolError, got {err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.ends_with("all workers failed") || message.ends_with("workers succeeded"),
+        "{worker_kind} {strategy}: a retired worker must not add an error reason: {message}"
+    );
+    assert!(
+        !message.contains("retire"),
+        "{worker_kind} {strategy}: a retired worker's internal signal must not be shown: {message}"
     );
     assert!(
         !outputs.iter().any(|line| line == "after pool"),
