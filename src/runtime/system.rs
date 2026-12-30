@@ -1217,9 +1217,7 @@ impl SystemRuntime {
         wake_handle: &mut Option<crate::runtime::wake_service::WakeServiceHandle>,
         shutdown: &mut watch::Receiver<Option<tokio::time::Instant>>,
     ) -> Option<tokio::time::Instant> {
-        let Some(mut handle) = wake_handle.take() else {
-            return None;
-        };
+        let mut handle = wake_handle.take()?;
         handle.shutdown();
         tokio::select! {
             biased;
