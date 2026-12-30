@@ -213,6 +213,9 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The refusal returned by a closed flow-wave publish gate (#741, #777).
+const PUBLISH_REFUSED: &str = "publish refused: the flow stage has ended";
+
 /// Closes a flow wave's publishing (#741): the gates live in the stage task's
 /// `ACTIVE_PUBLISH_GATES` scope. The lock orders a publish that has begun with
 /// the close, so a close waits for it and nothing publishes after.
@@ -230,9 +233,7 @@ impl PublishGate {
     fn lock_open(&self) -> Result<std::sync::MutexGuard<'_, bool>, RuntimeError> {
         let guard = self.closed.lock().unwrap_or_else(|e| e.into_inner());
         if *guard {
-            return Err(RuntimeError::FlowError(
-                "publish refused: the flow stage has ended".to_string(),
-            ));
+            return Err(RuntimeError::FlowError(PUBLISH_REFUSED.to_string()));
         }
         Ok(guard)
     }
@@ -261,7 +262,7 @@ tokio::task_local! {
 
 /// Refuses if any gate of the current stage scope has closed (#741). Each
 /// guard is dropped at once: the caller only checks and publishes nothing.
-fn check_publish_gates() -> Result<(), RuntimeError> {
+pub(crate) fn check_publish_gates() -> Result<(), RuntimeError> {
     ACTIVE_PUBLISH_GATES
         .try_with(|gates| {
             for gate in gates {
@@ -1369,6 +1370,10 @@ impl TaskExecutor {
             }
             None => None,
         };
+        let isolate_branch = match &session.isolate {
+            Some(iso) => Some(format!("{}", self.eval_expr(&iso.branch, env).await?.value)),
+            None => None,
+        };
 
         let mut config = SessionConfig::new(name, agent);
         config.prompt = prompt;
@@ -1383,6 +1388,9 @@ impl TaskExecutor {
             .as_ref()
             .map(|gives| Self::type_name_to_string(&gives.node));
 
+        // #777: a late stage starts no session, stores none and makes no worktree.
+        check_publish_gates()?;
+
         // Admission before any worktree, stored session or driver start (#617).
         let context = SessionRunContext::new(
             self.identity.clone(),
@@ -1394,9 +1402,7 @@ impl TaskExecutor {
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
         let mut worktree: Option<(String, String)> = None;
-        if let Some(ref iso) = session.isolate {
-            let branch_val = self.eval_expr(&iso.branch, env).await?;
-            let branch = format!("{}", branch_val.value);
+        if let Some(branch) = isolate_branch {
             let dir = crate::runtime::sandbox::create_worktree(&branch)
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
             let working_dir = dir.to_string_lossy().to_string();
@@ -2691,7 +2697,6 @@ impl TaskExecutor {
                     let mut confidence_cap: Option<f32> = None;
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
                     let mut isolate_branch: Option<String> = None;
-                    let mut isolate_dir: Option<std::path::PathBuf> = None;
                     let mut worktree_guard = WorktreeGuard::new(owner.as_ref());
 
                     for opt in &spawn.options {
@@ -2730,16 +2735,20 @@ impl TaskExecutor {
                             }
                             SpawnOption::Isolate(iso) => {
                                 let branch_val = self.eval_expr(&iso.branch, env).await?;
-                                let branch = format!("{}", branch_val.value);
-                                let dir = crate::runtime::sandbox::create_worktree(&branch)
-                                    .map_err(|e| {
-                                        RuntimeError::FlowError(format!("isolate: {}", e))
-                                    })?;
-                                worktree_guard.arm(branch.clone());
-                                isolate_branch = Some(branch);
-                                isolate_dir = Some(dir);
+                                isolate_branch = Some(format!("{}", branch_val.value));
                             }
                         }
+                    }
+
+                    // #777: a late stage starts no child, registers none and makes
+                    // no worktree.
+                    check_publish_gates()?;
+                    let mut isolate_dir: Option<std::path::PathBuf> = None;
+                    if let Some(ref branch) = isolate_branch {
+                        let dir = crate::runtime::sandbox::create_worktree(branch)
+                            .map_err(|e| RuntimeError::FlowError(format!("isolate: {}", e)))?;
+                        worktree_guard.arm(branch.clone());
+                        isolate_dir = Some(dir);
                     }
 
                     // 4. Create the child agent process.
@@ -3099,6 +3108,7 @@ impl TaskExecutor {
         Box<dyn std::future::Future<Output = Result<ConfidentValue, RuntimeError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            check_publish_gates()?;
             match &expr.node {
                 Expr::NumberLit(n) => Ok(ConfidentValue::deterministic(Value::Number(*n))),
 
@@ -4726,7 +4736,7 @@ impl TaskExecutor {
                             e,
                             RuntimeError::BudgetExceeded { .. }
                                 | RuntimeError::InboxOverflow { .. }
-                        ) =>
+                        ) || matches!(&e, RuntimeError::FlowError(message) if message == PUBLISH_REFUSED) =>
                         {
                             Err(e)
                         }
