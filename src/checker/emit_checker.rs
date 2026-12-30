@@ -155,6 +155,25 @@ fn check_handler_params(
         let expected = schema
             .iter()
             .find(|(name, _)| *name == param.node.name.as_str());
+        if !seen.insert(param.node.name.as_str()) {
+            let message = match expected {
+                Some((_, expected_type)) => format!(
+                    "handler `on {event}` repeats parameter `{}`; the schema field `{}` has type {}",
+                    param.node.name,
+                    param.node.name,
+                    type_label(expected_type)
+                ),
+                None => format!(
+                    "handler `on {event}` repeats parameter `{}`",
+                    param.node.name
+                ),
+            };
+            diagnostics.push(
+                Diagnostic::error(code, file, message, span, "duplicate parameter")
+                    .with_help(help.clone()),
+            );
+            continue;
+        }
         match expected {
             Some((_, expected_type)) => {
                 let expected_label = type_label(expected_type);
@@ -168,47 +187,15 @@ fn check_handler_params(
                                 param.node.name,
                                 type_label(&param.node.type_name.node)
                             ),
-                            span.clone(),
-                            "wrong parameter type",
-                        )
-                        .with_help(help.clone()),
-                    );
-                }
-                if !seen.insert(param.node.name.as_str()) {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            code,
-                            file,
-                            format!(
-                                "handler `on {event}` repeats parameter `{}`; the schema field `{}` has type {expected_label}",
-                                param.node.name, param.node.name
-                            ),
                             span,
-                            "duplicate parameter",
+                            "wrong parameter type",
                         )
                         .with_help(help.clone()),
                     );
                 }
             }
             None if allow_runtime_args
-                && (is_event_arg_name(&param.node.name) || is_pool_arg_name(&param.node.name)) =>
-            {
-                if !seen.insert(param.node.name.as_str()) {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            code,
-                            file,
-                            format!(
-                                "handler `on {event}` repeats parameter `{}`",
-                                param.node.name
-                            ),
-                            span,
-                            "duplicate parameter",
-                        )
-                        .with_help(help.clone()),
-                    );
-                }
-            }
+                && (is_event_arg_name(&param.node.name) || is_pool_arg_name(&param.node.name)) => {}
             None => diagnostics.push(
                 Diagnostic::error(
                     code,
@@ -949,10 +936,50 @@ mod tests {
         assert_eq!(ds[0].code, "E169");
         assert_eq!(&src[ds[0].span.start..ds[0].span.end], "n: Number");
         assert!(ds[0].message.contains("repeats"), "{:?}", ds[0].message);
-        assert!(
-            ds[0].span.start > src.find("n: Number").unwrap(),
+        assert_eq!(
+            ds[0].span.start,
+            src.rfind("n: Number").unwrap(),
             "duplicate must point at the repeated parameter: {ds:?}"
         );
+    }
+
+    #[test]
+    fn declared_event_handler_reports_type_then_repetition_for_repeated_wrong_type() {
+        let src = "event Ping\n  n: Number\n\nagent a\n  on Ping(n: Text, n: Text)\n    say n\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        assert!(ds.iter().all(|d| d.code == "E169"), "{ds:?}");
+        assert_eq!(ds[0].label, "wrong parameter type");
+        assert!(
+            ds[0].message.contains("has type Text"),
+            "{:?}",
+            ds[0].message
+        );
+        assert_eq!(ds[1].label, "duplicate parameter");
+        assert!(ds[1].message.contains("repeats"), "{:?}", ds[1].message);
+        assert_eq!(&src[ds[1].span.start..ds[1].span.end], "n: Text");
+    }
+
+    #[test]
+    fn reserved_handler_reports_only_repetition_for_repeated_wrong_type() {
+        let src = "agent a\n  on WardenRestarted(warden_name: Number, warden_name: Number)\n    say \"x\"\n";
+        let ds = {
+            let program = parse(src).expect("parse failed");
+            check(&program, "test.forge")
+        };
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        assert!(ds.iter().all(|d| d.code == "E167"), "{ds:?}");
+        assert_eq!(ds[0].label, "wrong parameter type");
+        assert!(
+            ds[0].message.contains("has type Number"),
+            "{:?}",
+            ds[0].message
+        );
+        assert_eq!(ds[1].label, "duplicate parameter");
+        assert!(ds[1].message.contains("repeats"), "{:?}", ds[1].message);
     }
 
     #[test]

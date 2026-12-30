@@ -103,10 +103,10 @@ impl Index {
         let spawn_schedules = spawn_schedule_names(program);
         let mut event_fields: HashMap<String, HashSet<String>> = HashMap::new();
         for name in &spawn_schedules {
-            let fields = event_fields.entry((*name).to_string()).or_default();
-            for (field, _) in runtime_event_fields(name, &spawn_schedules) {
-                fields.insert(field.to_string());
-            }
+            event_fields
+                .entry((*name).to_string())
+                .or_default()
+                .insert("prompt".to_string());
         }
         let mut webhook_emits: HashSet<String> = HashSet::new();
         let mut index = Self {
@@ -1937,6 +1937,14 @@ fn main
         let src = "event ApprovalResponse\n  note: Text\n\nagent approver\n  on ApprovalResponse\n    say \"{request_id} {approved} {comment} {note}\"\n";
         let ds = diags(src);
         assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn resolution_requires_declared_approval_response_for_runtime_fields() {
+        let src = "agent a\n  schedule ApprovalResponse\n    when: every 1h\n    mode: spawn\n    prompt: \"p\"\n  on ApprovalResponse\n    say request_id\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(ds[0].message.contains("request_id"), "{ds:?}");
     }
 
     #[test]
