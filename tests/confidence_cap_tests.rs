@@ -506,22 +506,6 @@ async fn value_methods_and_properties_are_capped_by_their_receiver() {
             expr: r#"arr.join("-")"#,
             expected: "a-b",
         },
-        Case {
-            name: "first method",
-            key: "arr",
-            param: "arr: Text[]",
-            input: array_receiver,
-            expr: "arr.first()",
-            expected: "a",
-        },
-        Case {
-            name: "first property",
-            key: "arr",
-            param: "arr: Text[]",
-            input: array_receiver,
-            expr: "arr.first",
-            expected: "a",
-        },
     ];
 
     for case in cases {
@@ -755,6 +739,14 @@ async fn mixed_array_keeps_the_sure_element() {
     };
     assert_capped(&items[0], 1.0, "mixed array sure element");
     assert_capped(&items[1], 0.7, "mixed array unsure element");
+
+    for access in ["items[0]", "items.first", "items.first()"] {
+        let source = source.replace("give items", &format!("give {access}"));
+        let mut params = HashMap::new();
+        params.insert("a".to_string(), unsure_text("tail"));
+        let first = dispatch_handler(&source, params).await;
+        assert_capped(&first, 1.0, access);
+    }
 
     let mut sure_params = HashMap::new();
     sure_params.insert("a".to_string(), sure_text("tail"));
