@@ -211,7 +211,7 @@ task run_tests
 task review_patch
   gives AgentResult
   do
-    result = session "code-review" agent "claude" prompt "Review this patch" timeout 5m gives AgentResult
+    result = try session "code-review" agent "claude" prompt "Review this patch" timeout 5m gives AgentResult or AgentResult(plan: "failed", confidence: 0.0)
     when result.sure -> give result
     else -> give AgentResult(plan: "failed", confidence: 0.0)
 ```

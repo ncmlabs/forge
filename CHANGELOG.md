@@ -299,6 +299,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- A `session` expression now succeeds only when the session ends `done`
+  (#775). A failed or cancelled session fails the expression with the
+  session's stored error (`session cancelled` when it has none) instead of
+  returning the empty default `AgentResult` and running `on complete`;
+  `try session ... or ...` catches it, while the run budget stays uncatchable.
+  Progress events that arrived before a failed or cancelled ending are still
+  delivered to `on progress` until the first failing hook, which ends delivery:
+  a catchable hook error does not replace the session's error, an uncatchable
+  one (`BudgetExceeded`, `InboxOverflow`) does, and after the run budget is
+  used up no further progress is delivered; a `done` session without output
+  keeps the default result and a done session with verification contradictions
+  is unchanged. Programs that relied on the empty result now get an error; use
+  `try session ... or ...` as the remedy.
 - Handler parameters are now checked against the fields of their declared
   event (`E169`): `forge check` reports one error per parameter that the event
   does not declare or that has another type, plus repeated parameters, on the
@@ -467,6 +480,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The instance registry no longer keeps every ended instance: whenever an
+  instance is registered, ended entries beyond the 1000 most recently
+  registered ones are dropped, so the registry of a long-running server whose
+  handlers spawn children stays small. Running and stopping instances do not
+  count and are never dropped, an alias taken over by a newer instance stays
+  with it, and `find` and `retire` of an ended child behave as before while its
+  entry is kept (#786).
 - A `session` expression without `gives AgentResult` now returns the result's
   `plan` text, falling back to `patch_summary` and then to empty text for an
   `AgentResult` record, instead of the newline-joined text of every result

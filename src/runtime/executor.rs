@@ -1313,6 +1313,41 @@ impl TaskExecutor {
             .await
     }
 
+    fn run_budget_latched(&self) -> bool {
+        self.cost_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.is_latched_exhausted())
+    }
+
+    async fn emit_session_progress_hook(
+        &self,
+        hook: Option<&Spanned<SessionHook>>,
+        payload: ConfidentValue,
+        env: &Env,
+    ) -> Result<(), RuntimeError> {
+        let Some(hook) = hook else {
+            return Ok(());
+        };
+        if self.run_budget_latched() {
+            return Ok(());
+        }
+        self.emit_session_hook(&hook.node, payload, env).await
+    }
+
+    async fn deliver_queued_session_progress(
+        &self,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+        hook: Option<&Spanned<SessionHook>>,
+        env: &Env,
+    ) -> Result<(), RuntimeError> {
+        while let Ok(event) = rx.try_recv() {
+            if let SessionEvent::Progress { payload, .. } = event {
+                self.emit_session_progress_hook(hook, payload, env).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn type_name_to_string(type_name: &TypeName) -> String {
         match type_name {
             TypeName::Text => "Text".to_string(),
@@ -1434,45 +1469,79 @@ impl TaskExecutor {
 
         let result = loop {
             tokio::select! {
+                biased;
                 state = &mut run_fut => {
-                    let state = match state {
-                        Ok(state) => state,
-                        Err(error) => break Err(Self::session_run_error_to_runtime(error)),
-                    };
-                    let output = state.output.unwrap_or_else(ConfidentValue::default_agent_result);
-                    while let Ok(event) = rx.try_recv() {
-                        if let SessionEvent::Progress { payload, .. } = event {
-                            if let Some(ref hook) = session.on_progress {
-                                self.emit_session_hook(&hook.node, payload, env).await?;
+                    match state {
+                        Err(error) => {
+                            let session_error = Self::session_run_error_to_runtime(error);
+                            // Deliver progress that arrived before the ending;
+                            // the session's own error wins over a catchable
+                            // hook failure, but an uncatchable one wins (#775).
+                            match self
+                                .deliver_queued_session_progress(
+                                    &mut rx,
+                                    session.on_progress.as_ref(),
+                                    env,
+                                )
+                                .await
+                            {
+                                Err(hook_error)
+                                    if Self::is_uncatchable_runtime_error(&hook_error) =>
+                                {
+                                    break Err(hook_error);
+                                }
+                                _ => break Err(session_error),
                             }
                         }
+                        Ok(state) => {
+                            if let Err(error) = self
+                                .deliver_queued_session_progress(
+                                    &mut rx,
+                                    session.on_progress.as_ref(),
+                                    env,
+                                )
+                                .await
+                            {
+                                break Err(error);
+                            }
+                            let output =
+                                state.output.unwrap_or_else(ConfidentValue::default_agent_result);
+                            if let Some(ref hook) = session.on_complete {
+                                if let Err(error) =
+                                    self.emit_session_hook(&hook.node, output.clone(), env).await
+                                {
+                                    break Err(error);
+                                }
+                            }
+                            break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
+                                self.coerce_session_result_to_agent_result(output, state.cost_usd)
+                            } else {
+                                self.coerce_session_result_to_text(output)
+                            });
+                        }
                     }
-                    if let Some(ref hook) = session.on_complete {
-                        self.emit_session_hook(&hook.node, output.clone(), env).await?;
-                    }
-                    break Ok(if matches!(session.gives.as_ref().map(|g| &g.node), Some(TypeName::AgentResult)) {
-                        self.coerce_session_result_to_agent_result(output, state.cost_usd)
-                    } else {
-                        self.coerce_session_result_to_text(output)
-                    });
                 }
                 event = rx.recv() => {
                     let Some(event) = event else {
                         continue;
                     };
                     if let SessionEvent::Progress { payload, .. } = event {
-                        if let Some(ref hook) = session.on_progress {
-                            self.emit_session_hook(&hook.node, payload, env).await?;
-                        }
+                        self.emit_session_progress_hook(
+                            session.on_progress.as_ref(),
+                            payload,
+                            env,
+                        )
+                        .await?;
                     }
                 }
             }
         };
 
-        // Cleanup worktree once the session is over: completed, or
-        // `run_to_completion_owned` returned an error. A dropped future or a
-        // failing hook while the session still runs leaves it alone (issue #194),
-        // and a failed kill keeps the worktree while a session is still live (#763).
+        // Cleanup worktree once the session is over: completed, failed, or a
+        // hook failed after it ended (#775). A dropped future or a failing hook
+        // while the session still runs (`rx.recv()` arm, #753) leaves it alone
+        // (issue #194), and a failed kill keeps the worktree while a session is
+        // still live (#763).
         if let Some((branch, working_dir)) = worktree {
             if !cleanup_manager.has_non_terminal_session_using(&working_dir) {
                 let _ = crate::runtime::sandbox::remove_worktree(&branch);
@@ -1776,6 +1845,13 @@ impl TaskExecutor {
             SessionRunError::Budget(error) => Self::runtime_budget_error_from(error),
             SessionRunError::Other(error) => RuntimeError::FlowError(error),
         }
+    }
+
+    fn is_uncatchable_runtime_error(error: &RuntimeError) -> bool {
+        matches!(
+            error,
+            RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. }
+        )
     }
 
     /// Consume the detached registry while a `fn main` body runs (#623
@@ -4739,14 +4815,7 @@ impl TaskExecutor {
                     Ok(val) => Ok(val),
                     Err(e) => match self.emit_overflow.get() {
                         Some(overflow) => Err(overflow.clone()),
-                        None if matches!(
-                            e,
-                            RuntimeError::BudgetExceeded { .. }
-                                | RuntimeError::InboxOverflow { .. }
-                        ) =>
-                        {
-                            Err(e)
-                        }
+                        None if Self::is_uncatchable_runtime_error(&e) => Err(e),
                         None => self.eval_expr(fallback, env).await,
                     },
                 },

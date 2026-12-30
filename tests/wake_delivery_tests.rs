@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use forge::ast::{AgentDecl, Program, ScheduleMode, TopLevel};
@@ -211,13 +211,16 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..20_000 {
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    loop {
         if condition().await {
             return;
         }
+        if Instant::now() >= deadline {
+            panic!("condition not reached: {what}");
+        }
         tokio::task::yield_now().await;
     }
-    panic!("condition not reached: {what}");
 }
 
 fn say_texts(tracer: &Tracer) -> Vec<String> {
