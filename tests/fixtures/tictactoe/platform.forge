@@ -4,7 +4,7 @@ use
 
 pure check_winner
   needs board: Text[9]
-  gives Text
+  gives Winner or Draw or Continue
   do
     for line in winning_lines(board)
       if line.all_same and line.first != "_"

@@ -560,12 +560,19 @@ async fn main() -> anyhow::Result<()> {{
     let registry = forge::llm::registry::ProviderRegistry::from_config(config)
         .map_err(|e| anyhow::anyhow!("provider setup failed: {{}}", e))?;
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
-    let session_mgr = forge::runtime::executor::resume_default_sessions_if_present(
-        None,
-        Some(cost_tracker.clone()),
-        run_owner.clone(),
-    )
-    .await;
+    let session_mgr = forge::runtime::executor::open_default_sessions_if_present(None);
+    if let Some(session_mgr) = session_mgr.as_ref() {{
+        forge::runtime::executor::resume_default_sessions(
+            session_mgr,
+            forge::runtime::session_manager::SessionRunContext::new(
+                None,
+                Some(cost_tracker.clone()),
+                None,
+                Some(run_owner.clone()),
+            ),
+        )
+        .await;
+    }}
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
     ).with_source(SOURCES.iter().map(|(_, source)| *source).collect::<Vec<_>>().join("\n"))
@@ -1368,7 +1375,8 @@ mod tests {
         );
         let executable = generate_executable_main(&[], None);
         assert!(
-            executable.contains("resume_default_sessions_if_present(")
+            executable.contains("open_default_sessions_if_present(")
+                && executable.contains("resume_default_sessions(")
                 && executable.contains("run_owner.clone()")
                 && executable.contains(".with_run_owner(run_owner)")
         );

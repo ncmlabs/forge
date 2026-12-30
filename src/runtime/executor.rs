@@ -3,6 +3,8 @@
 // calls LLM providers. See issue #9.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -13,12 +15,13 @@ use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::instance_registry::{
-    detached_terminal, InstanceInfo, InstanceStatus, SharedInstanceRegistry,
+    detached_terminal, InstanceInfo, InstanceRegistry, InstanceStatus, SharedInstanceRegistry,
 };
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SessionManager, SessionRunContext,
-    SessionRunError, SharedSessionManager,
+    SessionRunError, SessionStop, SharedSessionManager,
 };
+use crate::runtime::system::SystemShutdownHandle;
 use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
@@ -221,6 +224,94 @@ const DETACHED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// Bound on awaiting aborted descendants, as `SystemRuntime::stop_system_work`
 /// uses when it stops a system's detached children.
 const DETACHED_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A run future the stop ends (#643): `Ok(())` means it returned before the
+/// deadline; a `JoinError` (for example an aborted system task) is not clean.
+pub type RunFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), tokio::task::JoinError>> + Send + 'a>>;
+
+/// One owner, registry and bus that a program stop seals and awaits (#643).
+#[derive(Clone)]
+pub struct ProgramOwner {
+    pub owner: RunOwner,
+    pub registry: SharedInstanceRegistry,
+    pub bus: Option<crate::runtime::event_bus::SharedEventBus>,
+}
+
+/// Everything a program stop ends (#643): owners, command managers, an
+/// optional running system, and optionally the session managers.
+#[derive(Clone, Default)]
+pub struct ProgramStop {
+    pub owners: Vec<ProgramOwner>,
+    pub commands: Vec<SharedCommandManager>,
+    pub system: Option<SystemShutdownHandle>,
+    /// Stop every session manager in the process-wide list (#803).
+    pub sessions: bool,
+}
+
+/// End a program's work from outside within one limit (#643): seal every
+/// owner, end the run future (dropped for `fn main`, awaited for a system),
+/// shut down the command managers, await the owners and stop the sessions.
+/// True when the future returned before the deadline, no owner has outstanding
+/// work and the sessions stopped. Calling it twice, before the run began or
+/// after it ended, is harmless.
+pub async fn stop_program_work<'a>(
+    stop: &ProgramStop,
+    within: std::time::Duration,
+    run: &mut Option<RunFuture<'a>>,
+) -> bool {
+    stop_program_work_count(stop, within, run).await.0
+}
+
+/// As `stop_program_work`, also returning how much owner work was left
+/// outstanding, as `RunOwner::stop` counts it.
+async fn stop_program_work_count<'a>(
+    stop: &ProgramStop,
+    within: std::time::Duration,
+    run: &mut Option<RunFuture<'a>>,
+) -> (bool, usize) {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut clean = true;
+    let mut outstanding_total = 0;
+    for owner in &stop.owners {
+        owner.owner.seal();
+    }
+    if let Some(system) = stop.system.as_ref() {
+        system.request_stop(deadline);
+        if let Some(future) = run.take() {
+            match tokio::time::timeout_at(deadline, future).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => clean = false,
+            }
+        }
+    } else if let Some(future) = run.take() {
+        drop(future);
+    }
+    for manager in &stop.commands {
+        manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_all();
+    }
+    for owner in &stop.owners {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let outstanding = owner
+            .owner
+            .stop(&owner.registry, owner.bus.as_ref(), remaining)
+            .await;
+        if outstanding > 0 {
+            clean = false;
+        }
+        outstanding_total += outstanding;
+    }
+    if stop.sessions {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !SessionStop::global().stop(remaining).await {
+            clean = false;
+        }
+    }
+    (clean, outstanding_total)
+}
 
 /// The refusal returned by a closed flow-wave publish gate (#741, #777).
 const PUBLISH_REFUSED: &str = "publish refused: the flow stage has ended";
@@ -438,24 +529,23 @@ pub struct RunRecord {
     pub cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
 }
 
-/// Create and resume the default session manager only when its directory
-/// already exists on disk (#601). Returns `None` without creating anything
-/// when the directory is absent.
-pub async fn resume_default_sessions_if_present(
-    tracer: Option<Tracer>,
-    tracker: Option<crate::llm::cost_tracker::CostTracker>,
-    run_owner: RunOwner,
-) -> Option<SharedSessionManager> {
+/// Open the default session manager only when its directory already exists on
+/// disk (#601). Returns `None` without creating anything when the directory is
+/// absent.
+pub fn open_default_sessions_if_present(tracer: Option<Tracer>) -> Option<SharedSessionManager> {
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
     if !sessions_dir.exists() {
         return None;
     }
-    let manager =
-        crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
-    let context = SessionRunContext::new(None, tracker, tracer, Some(run_owner));
+    Some(crate::runtime::session_manager::new_shared_default_session_manager(tracer))
+}
+
+/// Resume stored sessions under the run's context (#617, #753). Kept separate
+/// from opening so a stop during resume still sees the manager in the
+/// process-wide list (#643).
+pub async fn resume_default_sessions(manager: &SharedSessionManager, context: SessionRunContext) {
     let _ = manager.resume_all_with_context(context).await;
-    Some(manager)
 }
 
 /// Stop live session processes before the process leaves through `exit` (#763,
@@ -517,6 +607,8 @@ pub struct TaskExecutor {
     /// Owner of this run's work (#639): every spawn the executor admits is
     /// registered, owned and tracked through it.
     run_owner: Option<RunOwner>,
+    /// External stop request for a system run (#643).
+    system_shutdown: SystemShutdownHandle,
     /// The agent instance on whose behalf this executor runs (#692). Seeded
     /// from a scoped tracer or explicitly set by `AgentProcess`. Session
     /// warden signals name it as origin.
@@ -575,6 +667,7 @@ impl Clone for TaskExecutor {
             lazy_session_manager: self.lazy_session_manager.clone(),
             session_warden_signal: self.session_warden_signal.clone(),
             run_owner: self.run_owner.clone(),
+            system_shutdown: self.system_shutdown.clone(),
             identity: self.identity.clone(),
             working_dir: self.working_dir.clone(),
             correlation_driver: self.correlation_driver.clone(),
@@ -696,6 +789,7 @@ impl TaskExecutor {
             lazy_session_manager: Arc::new(OnceLock::new()),
             session_warden_signal: None,
             run_owner: None,
+            system_shutdown: SystemShutdownHandle::new(),
             identity,
             working_dir: None,
             correlation_driver: None,
@@ -1048,6 +1142,65 @@ impl TaskExecutor {
     /// The run owner this executor spawns under, if any.
     pub fn run_owner(&self) -> Option<&RunOwner> {
         self.run_owner.as_ref()
+    }
+
+    /// True when `run()` starts the program's system declaration (#643).
+    fn runs_system(&self) -> bool {
+        !self
+            .program
+            .items
+            .iter()
+            .any(|item| matches!(item.node, TopLevel::FnMain(_)))
+            && self
+                .program
+                .items
+                .iter()
+                .any(|item| matches!(item.node, TopLevel::System(_)))
+    }
+
+    /// Set the owner, registry and bus this executor's run uses when they are
+    /// missing, then return the prepared executor with the stop target that
+    /// names exactly those handles (#643).
+    pub fn prepare_run(mut self) -> (Self, ProgramStop) {
+        if self.run_owner.is_none() {
+            self.run_owner = Some(RunOwner::new());
+        }
+        if self.instance_registry.is_none() {
+            self.instance_registry =
+                Some(Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())));
+        }
+        if self.event_bus.is_none() {
+            self.event_bus = Some(
+                crate::runtime::event_bus::EventBus::new_shared_with_capacity(
+                    self.tracer.clone(),
+                    self.inbox_capacity,
+                ),
+            );
+        }
+        let mut stop = self.stop_handle_without_system();
+        if self.runs_system() {
+            stop.system = Some(self.system_shutdown.clone());
+        }
+        (self, stop)
+    }
+
+    pub(crate) fn stop_handle_without_system(&self) -> ProgramStop {
+        let mut stop = ProgramStop::default();
+        if let Some(owner) = self.run_owner.clone() {
+            let registry = self
+                .instance_registry
+                .clone()
+                .expect("a run owner always has its instance registry");
+            stop.owners.push(ProgramOwner {
+                owner,
+                registry,
+                bus: self.event_bus.clone(),
+            });
+        }
+        if let Some(manager) = self.command_manager.clone() {
+            stop.commands.push(manager);
+        }
+        stop
     }
 
     /// Attach the event bus for inter-agent communication (issue #83).
@@ -2064,31 +2217,26 @@ impl TaskExecutor {
     /// Normal completion never
     /// calls this — only a terminal exit seals the owner (plan decision 12).
     async fn stop_run(&self, owner: &RunOwner, registry: &SharedInstanceRegistry) {
-        // One deadline for the whole stop (#639 decision 3). Sealing first is
-        // what makes it reachable: a creator parked in admission holds the
-        // registry write guard while it waits for the bus, and only the seal —
-        // synchronous, and it aborts the owner's tasks — releases that guard.
-        // It also runs before shutting the command manager down so a background
-        // spawn cannot race the shutdown (#650).
-        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
-        owner.seal();
-        if let Some(ref mgr) = self.command_manager {
-            mgr.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+        let mut stop = ProgramStop {
+            owners: vec![ProgramOwner {
+                owner: owner.clone(),
+                registry: registry.clone(),
+                bus: self.event_bus.clone(),
+            }],
+            ..ProgramStop::default()
+        };
+        if let Some(ref manager) = self.command_manager {
+            stop.commands.push(manager.clone());
         }
-        let outstanding = owner
-            .stop(
-                registry,
-                self.event_bus.as_ref(),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await;
         // Decision 3: work that has not ended is reported, never presented as
         // stopped. A task inside a synchronous call cannot be aborted, so the
         // stop is bounded and this is the honest record of what it left.
+        let mut no_run = None;
+        let (_clean, outstanding) =
+            stop_program_work_count(&stop, DETACHED_STOP_LIMIT, &mut no_run).await;
         if outstanding > 0 {
             eprintln!(
-                "warning: run stopped with {} task(s) or instance(s) still outstanding",
-                outstanding
+                "warning: run stopped with {outstanding} task(s) or instance(s) still outstanding"
             );
         }
     }
@@ -2365,6 +2513,14 @@ impl TaskExecutor {
             .with_source(self.source.clone());
             if let Some(ref owner) = self.run_owner {
                 system_runtime = system_runtime.with_run_owner(owner.clone());
+            }
+            system_runtime = system_runtime.with_shutdown_handle(self.system_shutdown.clone());
+            if let Some(registry) = self.instance_registry.clone() {
+                let bus = self
+                    .event_bus
+                    .clone()
+                    .unwrap_or_else(|| system_runtime.event_bus().clone());
+                system_runtime = system_runtime.with_shared_infrastructure(bus, registry);
             }
             if let Some(ref storage) = self.storage {
                 system_runtime = system_runtime.with_shared_storage(storage.clone());

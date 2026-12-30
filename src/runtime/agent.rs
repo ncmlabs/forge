@@ -12,8 +12,8 @@ use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{Env, RuntimeError, TaskExecutor};
-use crate::runtime::instance_registry::SharedProcessState;
+use crate::runtime::executor::{Env, ProgramStop, RuntimeError, TaskExecutor};
+use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
 use crate::runtime::state_machine::StateMachine;
@@ -741,16 +741,14 @@ impl AgentProcess {
         let cmd_mgr = Arc::new(Mutex::new(
             crate::runtime::command_manager::CommandManager::new(),
         ));
+        let instance_registry = instance_registry
+            .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new())));
         let mut executor = TaskExecutor::new(program, registry, tracer)
             .with_identity(identity.clone())
             .with_agent_context(context.clone())
             .with_timer_engine(timer_engine.clone())
-            .with_command_manager(cmd_mgr);
-
-        // Wire instance registry into executor (issue #82)
-        if let Some(ir) = instance_registry {
-            executor = executor.with_instance_registry(ir);
-        }
+            .with_command_manager(cmd_mgr)
+            .with_instance_registry(instance_registry);
 
         // Wire storage for data.store/data.get operations (#140)
         if let Some(ref store) = storage {
@@ -791,6 +789,7 @@ impl AgentProcess {
             armed_for_run: false,
             shutdown_traced: false,
         }
+        .with_run_owner(RunOwner::new())
     }
 
     /// Take a storage restore error recorded at construction (#601) so a spawn
@@ -1002,6 +1001,12 @@ impl AgentProcess {
     /// spawning parent's buffer when `with_shared_output` was used.
     pub fn outputs(&self) -> Vec<String> {
         self.executor.outputs()
+    }
+
+    /// A stop target for this agent; stopping it does not drop the process
+    /// (#643), so `outputs()` and the cost tracker stay readable.
+    pub fn stop_handle(&self) -> ProgramStop {
+        self.executor.stop_handle_without_system()
     }
 
     /// Attach a warden signal channel for reporting stuck status.
@@ -1329,8 +1334,9 @@ impl AgentProcess {
     ///
     /// A `system` subscribes every agent before any `on start` runs, so an
     /// emit from a start handler cannot outrun a later binding. The gate
-    /// receiver stays usable across restarts: once the flag is `true` — or the
-    /// sender is dropped — later `run()` calls proceed without waiting.
+    /// receiver stays usable across restarts: once the flag is `true`, later
+    /// `run()` calls proceed without waiting. A sender dropped before opening
+    /// the gate never runs `on start`.
     pub fn with_start_gate(mut self, gate: tokio::sync::watch::Receiver<bool>) -> Self {
         self.start_gate = Some(gate);
         self
@@ -1553,14 +1559,17 @@ impl AgentProcess {
         // Two-phase startup (#545): wait for the system to finish subscribing
         // every agent before `on start` dispatches. `wait_for` returns at once
         // when the flag already reads `true`, so a warden restart after the
-        // gate opened — and any agent without a gate — never waits. A dropped
-        // sender means no one will open the gate; treat it as open rather than
-        // hanging the agent.
+        // gate opened — and any agent without a gate — never waits. A sender
+        // dropped before opening the gate refuses the agent: no `on start`.
         if let Some(gate) = self.start_gate.as_mut() {
-            let _ = gate.wait_for(|open| *open).await;
+            if gate.wait_for(|open| *open).await.is_err() {
+                self.cleanup_resources();
+                self.trace_error_exit();
+                return Err(spawn_refused());
+            }
         }
         // Partial-startup teardown seals the owner while the gate is still
-        // closed; a dropped gate reads as open, so the stop wins here (#640).
+        // closed, so a stopped owner also refuses here (#640).
         if self
             .run_owner
             .as_ref()
