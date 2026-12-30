@@ -917,7 +917,8 @@ impl SystemRuntime {
                             e @ (RuntimeError::Storage { .. }
                             | RuntimeError::DuplicateAgentState { .. }
                             | RuntimeError::BudgetExceeded { .. }
-                            | RuntimeError::InboxOverflow { .. }) => {
+                            | RuntimeError::InboxOverflow { .. }
+                            | RuntimeError::Exit(_)) => {
                                 lifecycle.terminate();
                                 let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
                                 self.stop_system_work(

@@ -1840,6 +1840,27 @@ fn run_error_envelope(
     .with_next_steps(vec![format!("forge trace {file}")])
 }
 
+/// End a `run`/`trace`/`test` that called `proc.exit(code)` (#747).
+async fn end_run_with_exit(
+    out: &forge::cli_output::OutputMode,
+    command: &str,
+    file: &str,
+    output: Vec<String>,
+    summary: &forge::cli_output::RunSummary,
+    warnings: Vec<String>,
+    code: i32,
+) -> ! {
+    summary.report(out);
+    let env = if code == 0 {
+        run_envelope(command, file, output, serde_json::Value::Null, summary)
+    } else {
+        let message = RuntimeError::Exit(code).to_string();
+        run_error_envelope(command, file, output, message, summary)
+    };
+    forge::runtime::executor::stop_sessions_for_exit().await;
+    out.done_with_code(&env.with_warnings(warnings), code)
+}
+
 /// Build a [`SkillExecutor`] and return skill capability signatures for compile-time validation.
 ///
 /// When a manifest with `[skills]` is provided, only declared skills are loaded (project-level).
@@ -2090,7 +2111,16 @@ fn check_expected_output(
         .output()
         .map_err(|e| anyhow::anyhow!("failed to run forge test: {e}"))?;
     if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let reason = match output.status.code() {
+            Some(code) => format!("replay exited with code {code}"),
+            None => "replay terminated by a signal".to_string(),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let message = if stderr.is_empty() {
+            reason
+        } else {
+            format!("{reason}: {stderr}")
+        };
         if out.json {
             let env = forge::cli_output::Envelope::error(
                 "test",
@@ -2344,6 +2374,11 @@ async fn run_program(
                 cached_result = forge::cli_output::value_json(&value.value);
             }
         }
+        Err(RuntimeError::Exit(code)) => {
+            let summary = run_summary(&tracer);
+            let output = executor.outputs();
+            end_run_with_exit(out, command, &fname, output, &summary, warnings, code).await;
+        }
         Err(e) => {
             if !out.json {
                 eprintln!("runtime error: {}", e);
@@ -2545,6 +2580,11 @@ async fn run_manifest(
             if !matches!(value.value, Value::Unit) {
                 cached_result = forge::cli_output::value_json(&value.value);
             }
+        }
+        Err(RuntimeError::Exit(code)) => {
+            let summary = run_summary(&tracer);
+            let output = executor.outputs();
+            end_run_with_exit(out, command, &fname, output, &summary, warnings, code).await;
         }
         Err(e) => {
             if !out.json {
@@ -3282,6 +3322,10 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
             Ok(None) => {}
             // A retiring handler finishes the agent; leave the REPL like `exit`.
             Err(RuntimeError::RetireSignal) => break,
+            Err(RuntimeError::Exit(code)) => {
+                forge::runtime::executor::stop_sessions_for_exit().await;
+                std::process::exit(code);
+            }
             Err(e) => eprintln!("error: {}", e),
         }
         println!();
@@ -3577,6 +3621,7 @@ async fn send_to_agent(
 
     let result = match agent.dispatch(event, params).await {
         Err(RuntimeError::RetireSignal) => Ok(None),
+        Err(RuntimeError::Exit(0)) => Ok(None),
         result => result,
     };
     match result {
@@ -3605,7 +3650,11 @@ async fn send_to_agent(
             out.done(&env);
         }
         Err(e) => {
-            if !out.json {
+            let exit_code = match e {
+                RuntimeError::Exit(code) => Some(code),
+                _ => None,
+            };
+            if !out.json && exit_code.is_none() {
                 eprintln!("error: {}", e);
             }
             let env = forge::cli_output::Envelope::error(
@@ -3625,7 +3674,10 @@ async fn send_to_agent(
             .with_cost(cost_tracker.summary().total_cost_usd as f64)
             .with_next_steps(vec![format!("forge agent-inspect {}", file.display())]);
             forge::runtime::executor::stop_sessions_for_exit().await;
-            out.done(&env);
+            match exit_code {
+                Some(code) => out.done_with_code(&env, code),
+                None => out.done(&env),
+            }
         }
     }
 }

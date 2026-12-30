@@ -319,6 +319,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Duplicate top-level declarations in one file are now refused (`E170`): a
+  repeated top-level name (across any declaration kind), a second `system` or
+  a second `fn main` reports an error on the later declaration's name (the
+  `fn main` header), naming the kind and the line of the first. The rules match
+  what composing several files already refuses; programs that passed the check
+  before may now be refused (#807).
+- The README now describes the language as it is today (#812): what FORGE adds
+  compared with a general-purpose language and where it does not fit, a quick
+  start with `forge init`, and programs that a test checks on every change.
 - A `session` expression now succeeds only when the session ends `done`
   (#775). A failed or cancelled session fails the expression with the
   session's stored error (`session cancelled` when it has none) instead of
@@ -500,6 +509,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `proc.exit(code)` now ends `forge run`, a task, a spawned agent or a system
+  agent with that code instead of an empty runtime error and exit code `1`
+  (#747). It is uncatchable by `try ... or`, pool strategy/`fallback` and
+  wardens (no failure signal, restart or escalation), stops running agents
+  like budget exhaustion, keeps the output produced so far, and stops open
+  sessions; background commands are stopped at the end of `forge run`, but
+  `forge send` and `forge agent` do not stop them yet (#643). The first
+  terminal result decides the exit code. With `--json` code `0` is a success
+  envelope and a non-zero
+  code is an error envelope naming `proc.exit(code)`, both exiting with the
+  code. A serving request that calls `proc.exit` gets HTTP `500` naming
+  `proc.exit` while the server stays up, and generated executables exit with
+  the code.
 - Wake blocks take effect only when a `system` binds the agent (#776): the
   `webhook-bot` template gains a `system` block that binds `triage_bot`, so both
   `POST /wake/triage_bot/inbound` and `POST /webhook/inbound` reach its handler
@@ -1260,7 +1282,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - forge-sensei `/api/ingest-fact` (and `POST /webhook/webhook_ingest`) now actually persist facts to the knowledge store. The subscription filter in `forge_sensei` was `where source == "toolkit" or source == "specialist"`, which silently rejected events emitted by HTTP endpoints (`source: "api"`) and webhooks (`source: "webhook"`) — the endpoint returned `Learned [CATEGORY]` while the event was dropped at the agent's event loop. Widened the filter to include `"api"` and `"webhook"` so external ingest actually reaches `learn` (#284)
 - `tests/sensei_live_tests.rs` harness now builds and starts the declared `SystemRuntime`, matching production (`src/main.rs::serve_program`). Previously the harness created a server with an event bus but never spawned the `forge_sensei` agent, so every endpoint-`emit` → agent-`subscribe` path ran with no subscriber and regressions like #284 went undetected. Tests also route knowledge-store writes to a per-test tempdir instead of `~/.forge/sensei` (#284)
 - forge-sensei client handlers (query/review/ingest/deep-dive/update-mastery) now form-encode their POST bodies (e.g. `question=...`) so the server can bind the parameters instead of failing with `undefined variable` (#258)
-- `install-sensei.sh` default config now points to vLLM on `192.168.10.195:8000` instead of stale Ollama localhost defaults; server wrapper uses `--config` flag for unambiguous config resolution (#247)
+- `install-sensei.sh` default config now points to a vLLM server instead of stale Ollama localhost defaults; server wrapper uses `--config` flag for unambiguous config resolution (#247)
 - Multi-file project builds (`forge build`) no longer fail on cross-file lifecycle references; checker now validates the merged program (#167)
 - Quiz tutor example now runs cleanly with `FORGE_MOCK=1 forge run examples/agents/quiz_tutor.forge`, and mock-runnable examples reject checker warnings in the validation gate (#231)
 - FORGE reference, training workflow doc, and local examples now cover implemented command/session/AgentResult/verification/knowledge/skill surfaces (#229)

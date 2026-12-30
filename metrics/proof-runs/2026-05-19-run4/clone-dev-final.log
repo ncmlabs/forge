@@ -64,8 +64,8 @@ clone_dev_system': starting
 {"agent":"slack_adapter","confidence":null,"duration_ms":0,"event":"HandlerCompleted","handler":"start","status":"success","ts_ms":135}
 {"agent":"reviewer","event":"AgentStarted","pid":78539,"ts_ms":137}
 {"agent":"reviewer","event":"HandlerStarted","handler":"start","ts_ms":137}
-{"event":"say","text":"[reviewer] ready (config: /Users/claudiu/Work/ncmlabs/forge-372/metrics/proof-runs/2026-05-19-run4/clone-dev.toml merge_pr=true merge_pr_timeout_mins=30)","ts_ms":137}
-[reviewer] ready (config: /Users/claudiu/Work/ncmlabs/forge-372/metrics/proof-runs/2026-05-19-run4/clone-dev.toml merge_pr=true merge_pr_timeout_mins=30)
+{"event":"say","text":"[reviewer] ready (config: metrics/proof-runs/2026-05-19-run4/clone-dev.toml merge_pr=true merge_pr_timeout_mins=30)","ts_ms":137}
+[reviewer] ready (config: metrics/proof-runs/2026-05-19-run4/clone-dev.toml merge_pr=true merge_pr_timeout_mins=30)
 {"agent":"reviewer","confidence":null,"duration_ms":0,"event":"HandlerCompleted","handler":"start","status":"success","ts_ms":137}
 {"agent":"mastermind_intake","event":"AgentStarted","pid":78539,"ts_ms":139}
 {"agent":"mastermind_intake","event":"HandlerStarted","handler":"start","ts_ms":139}
@@ -81,13 +81,13 @@ clone_dev_system': starting
 {"agent":"triage_specialist","confidence":null,"duration_ms":0,"event":"HandlerCompleted","handler":"start","status":"success","ts_ms":144}
 {"agent":"planner","event":"AgentStarted","pid":78539,"ts_ms":146}
 {"agent":"planner","event":"HandlerStarted","handler":"start","ts_ms":146}
-{"event":"say","text":"[planner] ready (config: /Users/claudiu/Work/ncmlabs/forge-372/metrics/proof-runs/2026-05-19-run4/clone-dev.toml, branch_prefix default: clone-dev, max_plan_revisions: 3)","ts_ms":146}
-[planner] ready (config: /Users/claudiu/Work/ncmlabs/forge-372/metrics/proof-runs/2026-05-19-run4/clone-dev.toml, branch_prefix default: clone-dev, max_plan_revisions: 3)
+{"event":"say","text":"[planner] ready (config: metrics/proof-runs/2026-05-19-run4/clone-dev.toml, branch_prefix default: clone-dev, max_plan_revisions: 3)","ts_ms":146}
+[planner] ready (config: metrics/proof-runs/2026-05-19-run4/clone-dev.toml, branch_prefix default: clone-dev, max_plan_revisions: 3)
 {"agent":"planner","confidence":null,"duration_ms":0,"event":"HandlerCompleted","handler":"start","status":"success","ts_ms":146}
 {"agent":"implementer","event":"AgentStarted","pid":78539,"ts_ms":148}
 {"agent":"implementer","event":"HandlerStarted","handler":"start","ts_ms":148}
-{"event":"say","text":"[implementer] ready (config: /Users/claudiu/Work/ncmlabs/forge-372/metrics/proof-runs/2026-05-19-run4/clone-dev.toml)","ts_ms":148}
-[implementer] ready (config: /Users/claudiu/Work/ncmlabs/forge-372/metrics/proof-runs/2026-05-19-run4/clone-dev.toml)
+{"event":"say","text":"[implementer] ready (config: metrics/proof-runs/2026-05-19-run4/clone-dev.toml)","ts_ms":148}
+[implementer] ready (config: metrics/proof-runs/2026-05-19-run4/clone-dev.toml)
 {"agent":"implementer","confidence":null,"duration_ms":0,"event":"HandlerCompleted","handler":"start","status":"success","ts_ms":148}
 {"agent":"swarm_mastery_coordinator","event":"AgentStarted","pid":78539,"ts_ms":150}
 {"agent":"swarm_mastery_coordinator","event":"HandlerStarted","handler":"start","ts_ms":150}

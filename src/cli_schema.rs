@@ -136,6 +136,8 @@ pub fn json_supported(command: &str) -> bool {
 
 /// The exit codes of the CLI contract, as `{"<code>": "<name>: <meaning>"}`.
 /// Semantic in both modes; agents branch on them instead of parsing text.
+/// These are FORGE's own meanings: a program's `proc.exit(code)` can exit
+/// with any code from `0` to `255`, including `2` or `3`.
 pub fn exit_codes() -> Value {
     let mut map = serde_json::Map::new();
     for (code, name, meaning) in EXIT_CODES {
@@ -168,13 +170,13 @@ pub const EXIT_CODES: &[(i32, &str, &str)] = &[
         "error",
         "command failed, a run was blocked by errors, or the command line was invalid",
     ),
-    (
-        2,
-        "warning",
-        "static checks found warnings but no errors — this code means \"warnings only\" and nothing else",
-    ),
+    (2, "warning", "static checks found warnings but no errors"),
     (3, "partial", "reserved for partially completed work"),
-    (10, "needs input", "reserved for approval / needs-input paths"),
+    (
+        10,
+        "needs input",
+        "reserved for approval / needs-input paths",
+    ),
     (
         11,
         "async pending",

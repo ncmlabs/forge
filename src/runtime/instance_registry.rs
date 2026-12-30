@@ -21,13 +21,14 @@ const MAX_ENDED_INSTANCES: usize = 1000;
 const MAX_ENDED_INSTANCES: usize = 8;
 
 /// A detached child's terminal error ends the run (#602 decision 18, #615):
-/// budget, retry limit, inbox overflow, and fatal state errors.
+/// budget, retry limit, inbox overflow, exit, and fatal state errors.
 pub(crate) fn detached_terminal(err: &RuntimeError) -> bool {
     matches!(
         err,
         RuntimeError::BudgetExceeded { .. }
             | RuntimeError::RetryLimitExceeded { .. }
             | RuntimeError::InboxOverflow { .. }
+            | RuntimeError::Exit(_)
     ) || is_fatal_state_error(err)
 }
 

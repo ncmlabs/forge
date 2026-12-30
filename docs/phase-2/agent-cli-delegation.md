@@ -33,11 +33,11 @@ This matches three independent signals:
 
 - [roadmap.md](../../roadmap.md)
 - dev-cycle workflow: ncmlabs/forge-clone-dev (`workflows/dev-cycle.forge`) — moved out of core in v0.3 (#505)
-- [docs/2026-04-10-forge-confidence-verification-paper.md](/Users/claudiu/Work/ncmlabs/forge-165/docs/2026-04-10-forge-confidence-verification-paper.md)
-- [Claude Code SDK result schema](/Users/claudiu/Work/marci/claude-code/src/entrypoints/sdk/coreSchemas.ts)
-- [Claude Code structured I/O](/Users/claudiu/Work/marci/claude-code/src/cli/structuredIO.ts)
-- [OpenClaw testing guidance](/Users/claudiu/Work/tools/openclaw/docs/testing.md)
-- [OpenClaw session/security model](/Users/claudiu/Work/tools/openclaw/README.md)
+- [docs/2026-04-10-forge-confidence-verification-paper.md](../2026-04-10-forge-confidence-verification-paper.md)
+- Claude Code SDK result schema
+- Claude Code structured I/O
+- OpenClaw testing guidance
+- OpenClaw session/security model
 
 ## Recommended Coordination Pattern
 

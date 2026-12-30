@@ -187,7 +187,12 @@ pub async fn wire_server(
     if let Some(sr) = system_runtime {
         tokio::spawn(async move {
             if let Err(e) = sr.start().await {
-                eprintln!("System runtime error: {e}");
+                match e {
+                    crate::runtime::executor::RuntimeError::Exit(code) => {
+                        eprintln!("system ended with proc.exit({code})");
+                    }
+                    e => eprintln!("System runtime error: {e}"),
+                }
             }
         });
     }

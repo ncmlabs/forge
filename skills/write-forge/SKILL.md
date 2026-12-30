@@ -106,13 +106,14 @@ forge run --json main.forge         # the real run
 
 ## Exit codes
 
-Semantic in both modes — `--json` never changes them.
+Semantic in both modes — `--json` never changes them. These are FORGE's own meanings; a program's
+`proc.exit(code)` can end a run with any code from `0` to `255`, including `2` or `3`.
 
 | Code | Meaning |
 |------|---------|
 | `0` | success — clean check, completed run |
 | `1` | error — diagnostics, a blocked run, or an invalid command line |
-| `2` | warnings only — `check` (or `run --dry-run`) found warnings but no errors, and nothing else |
+| `2` | warnings only — `check` (or `run --dry-run`) found warnings but no errors |
 
 `3` (partial), `10` (needs input) and `11` (async pending) are reserved. In a loop, treat `2` as
 "read `data.warnings`, then keep going".
