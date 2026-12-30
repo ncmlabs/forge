@@ -998,18 +998,7 @@ impl TaskExecutor {
     /// Attach the run owner that admits and tracks this run's spawns (#639).
     pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
         self.run_owner = Some(owner);
-        self.wire_command_manager_owner();
         self
-    }
-
-    /// Keep every command watcher a cleanup task of the run's owner (#643).
-    fn wire_command_manager_owner(&self) {
-        if let (Some(owner), Some(manager)) = (&self.run_owner, &self.command_manager) {
-            manager
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_owner(owner.clone());
-        }
     }
 
     /// Set the agent identity sessions started by this executor act for (#692).
@@ -1056,7 +1045,6 @@ impl TaskExecutor {
                 ),
             );
         }
-        self.wire_command_manager_owner();
         let mut stop = self.stop_handle_without_system();
         if self.runs_system() {
             stop.system = Some(self.system_shutdown.clone());
@@ -1109,7 +1097,6 @@ impl TaskExecutor {
     /// Attach a command manager for background process lifecycle (issue #162).
     pub fn with_command_manager(mut self, mgr: SharedCommandManager) -> Self {
         self.command_manager = Some(mgr);
-        self.wire_command_manager_owner();
         self
     }
 
