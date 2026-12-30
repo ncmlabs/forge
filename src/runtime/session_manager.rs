@@ -761,7 +761,7 @@ impl SessionManager {
                 } else {
                     entry.finish_ending(Ending::Cancelled(None)).1
                 };
-                let _ = write_state_in(&base_dir, &snapshot);
+                let _ = write_state(&base_dir, &snapshot);
             }
         }
     }
@@ -2182,22 +2182,12 @@ impl SessionManager {
         }
     }
 
-    fn state_path(&self, session_id: &str) -> PathBuf {
-        self.base_dir.join(format!("{}.json", session_id))
-    }
-
     fn persist_state(&self, state: &SessionState) -> Result<(), String> {
         let inner = self.inner.lock().unwrap();
         if inner.stopping_for_exit {
             return Ok(());
         }
-        self.write_state(state)
-    }
-
-    fn write_state(&self, state: &SessionState) -> Result<(), String> {
-        fs::create_dir_all(&self.base_dir).map_err(|e| e.to_string())?;
-        let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-        fs::write(self.state_path(&state.id), json).map_err(|e| e.to_string())
+        write_state(&self.base_dir, state)
     }
 
     fn dispatch_event(&self, event: SessionEvent) {
@@ -2414,10 +2404,14 @@ pub fn default_session_dir(root: impl AsRef<Path>) -> PathBuf {
     root.as_ref().join(".forge-data").join("sessions")
 }
 
-fn write_state_in(base_dir: &Path, state: &SessionState) -> Result<(), String> {
+fn state_path(base_dir: &Path, session_id: &str) -> PathBuf {
+    base_dir.join(format!("{}.json", session_id))
+}
+
+fn write_state(base_dir: &Path, state: &SessionState) -> Result<(), String> {
     fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    fs::write(base_dir.join(format!("{}.json", state.id)), json).map_err(|e| e.to_string())
+    fs::write(state_path(base_dir, &state.id), json).map_err(|e| e.to_string())
 }
 
 /// Stop every manager's live sessions before the process exits (#803).
@@ -3003,7 +2997,7 @@ mod tests {
         manager.cancel(&id).unwrap();
         manager.stop_for_exit().await;
 
-        let path = manager.state_path(&id);
+        let path = state_path(&manager.base_dir, &id);
         let cancelled: SessionState =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(cancelled.status, SessionStatus::Cancelled);
@@ -3039,7 +3033,7 @@ mod tests {
             entry.state.output = Some(output.clone());
             entry.live = None;
         }
-        let path = manager.state_path(&id);
+        let path = state_path(&manager.base_dir, &id);
         let before: SessionState =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(before.status, SessionStatus::Running);
