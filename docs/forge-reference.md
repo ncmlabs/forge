@@ -4031,6 +4031,10 @@ instead of the semantic table: `0` is success, and any other code reports a
 far. `forge test` without `--expect` follows the same rule; `--expect` treats a
 non-zero exit as a failed replay and exits `1`.
 
+A signal that arrives after the program's work is finished leaves the result
+and exit code as they are; a setup that ends in an error of its own reports
+that error.
+
 ### Usage errors
 
 A command line clap cannot parse exits `1` in both modes — never clap's default `2`, which would collide with "warnings only". `--help` and `--version` keep printing and exit `0`. In JSON mode the error is one envelope on stdout:

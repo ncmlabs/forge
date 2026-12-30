@@ -69,6 +69,11 @@ pub async fn wait_second() -> SignalKind {
     wait_from(2).await
 }
 
+/// The latest signal recorded so far, if any; never waits.
+pub fn recorded_signal() -> Option<SignalKind> {
+    signals().borrow().1
+}
+
 /// Called on the signal thread before a second signal exits at once.
 /// Slice 5 fills this with the synchronous kill of process groups.
 pub fn kill_process_groups_sync() {}

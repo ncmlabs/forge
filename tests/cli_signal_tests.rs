@@ -567,30 +567,31 @@ fn signals_while_every_tokio_worker_is_blocked() {
 }
 
 #[test]
-fn interrupted_record_run_leaves_no_partial_recording() {
+fn interrupted_record_run_keeps_recorded_calls() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("main.forge");
+    let started = dir.path().join("command-started");
     std::fs::write(
         &program,
-        "use\n  llm.reason\n\nfn main\n  answer = reason \"hello\"\n  say \"before\"\n  wait = command \"sleep 60\"\n  say \"after\"\n",
+        format!(
+            "use\n  llm.reason\n\nfn main\n  answer = reason \"hello\"\n  wait = command \"touch {}; sleep 60\"\n  say \"after\"\n",
+            started.display()
+        ),
     )
     .unwrap();
     let fixtures = dir.path().join("main.forge.fixtures.json");
-    std::fs::write(&fixtures, "sentinel\n").unwrap();
     let mut child = spawn_forge(&["run", "main.forge", "--record"], dir.path(), false);
-    wait_for("recording written", || {
-        std::fs::read_to_string(&fixtures)
-            .map(|text| text.contains("hello"))
-            .unwrap_or(false)
-    });
+    wait_for("command hanging", || started.exists());
     signal(child.id(), libc::SIGINT);
     let (status, _stdout, _stderr) = collect(&mut child);
     assert_eq!(status.code(), Some(130));
-    assert_eq!(
-        std::fs::read_to_string(&fixtures).unwrap(),
-        "sentinel\n",
-        "an interrupted --record run restores the fixture file"
-    );
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&fixtures).expect("recorded fixture file exists"),
+    )
+    .expect("fixture file is valid JSON after an interrupt");
+    let calls = saved["calls"].as_array().expect("calls array");
+    assert_eq!(calls.len(), 1, "the recorded call is kept: {saved}");
+    assert_eq!(calls[0]["prompt_preview"], "hello", "{saved}");
 }
 
 fn expect_case(dir: &Path, sig: libc::c_int, code: i32) {

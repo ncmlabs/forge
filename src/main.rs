@@ -1910,8 +1910,6 @@ fn end_run_with_exit(
     out.done_with_code(&env.with_warnings(warnings), code)
 }
 
-type RecordSnapshot = Option<(PathBuf, Option<Vec<u8>>)>;
-
 /// Race `work` against the first signal (#643 slice 2). On the signal,
 /// `stop_program_work` ends the work within `STOP_LIMIT` (dropped for
 /// `fn main`, awaited for a system). The signal is polled first every time:
@@ -1999,23 +1997,15 @@ fn interrupted(
     }
 }
 
-/// Restore the `--record` snapshot, so an interrupted recording leaves no
-/// partial file behind, and report the run's output and cost so far.
+/// Report the run's output and cost so far.
 fn report_run_interrupted(
     out: &forge::cli_output::OutputMode,
     command: &str,
     file: &str,
     output: Vec<String>,
     tracer: &forge::tracer::Tracer,
-    snapshot: &RecordSnapshot,
     kind: forge::cli_signal::SignalKind,
 ) -> ! {
-    if let Some((path, prior)) = snapshot {
-        let _ = match prior {
-            Some(bytes) => std::fs::write(path, bytes),
-            None => std::fs::remove_file(path),
-        };
-    }
     let summary = run_summary(tracer);
     interrupted(
         out,
@@ -2040,7 +2030,6 @@ async fn resume_sessions(
     tracer: &forge::tracer::Tracer,
     cost_tracker: &forge::llm::cost_tracker::CostTracker,
     run_owner: &forge::runtime::task_owner::RunOwner,
-    snapshot: &RecordSnapshot,
 ) -> Option<forge::runtime::session_manager::SharedSessionManager> {
     let manager = forge::runtime::executor::open_default_sessions_if_present(Some(tracer.clone()))?;
     let stop = forge::runtime::executor::ProgramStop {
@@ -2061,7 +2050,7 @@ async fn resume_sessions(
     )
     .await
     {
-        report_run_interrupted(out, command, file, Vec::new(), tracer, snapshot, kind);
+        report_run_interrupted(out, command, file, Vec::new(), tracer, kind);
     }
     Some(manager)
 }
@@ -2075,19 +2064,10 @@ async fn run_executor(
     command: &str,
     file: &str,
     tracer: &forge::tracer::Tracer,
-    snapshot: &RecordSnapshot,
 ) -> Result<forge::runtime::confidence::ConfidentValue, forge::runtime::executor::RuntimeError> {
     match guarded(executor.run(), stop).await {
         Ok(result) => result,
-        Err(kind) => report_run_interrupted(
-            out,
-            command,
-            file,
-            executor.outputs(),
-            tracer,
-            snapshot,
-            kind,
-        ),
+        Err(kind) => report_run_interrupted(out, command, file, executor.outputs(), tracer, kind),
     }
 }
 
@@ -2518,6 +2498,9 @@ async fn check_expected_output(
             }
         }
     };
+    if first.is_none() {
+        first = forge::cli_signal::recorded_signal();
+    }
     let stdout = stdout_task.await.unwrap_or_default();
     let stderr = stderr_task.await.unwrap_or_default();
     if let Some(kind) = first {
@@ -2557,7 +2540,7 @@ async fn check_expected_output(
         }
         anyhow::bail!("forge test failed: {message}");
     }
-    let actual = raw_stdout(&stdout);
+    let actual = String::from_utf8_lossy(&stdout).to_string();
     if !out.json {
         print!("{actual}");
     }
@@ -2601,12 +2584,6 @@ async fn check_expected_output(
         .with_data(data)
     };
     out.done(&env);
-}
-
-/// The child replay's stdout as the comparison has always seen it: raw bytes
-/// decoded lossily, without adding a newline or dropping `\r`.
-fn raw_stdout(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).to_string()
 }
 
 fn read_pipe(
@@ -2677,16 +2654,6 @@ async fn run_program(
     out: &forge::cli_output::OutputMode,
 ) -> anyhow::Result<()> {
     forge::cli_signal::install();
-    // Recording writes the fixture file after each provider call, so an
-    // interrupted `--record` run would leave a partial recording behind.
-    // Snapshot it (or its absence) so the interrupted report restores
-    // what was there before this run wrote nothing new.
-    let snapshot: RecordSnapshot = forge::llm::fixtures::mode().and_then(|mode| match mode {
-        forge::llm::fixtures::FixtureMode::Record(path) => {
-            Some((path.clone(), std::fs::read(path).ok()))
-        }
-        _ => None,
-    });
     let source = read_source(file)?;
     let program = parse_or_exit(&source, file, command, out);
     let fname = file.display().to_string();
@@ -2790,16 +2757,8 @@ async fn run_program(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let session_mgr = resume_sessions(
-        out,
-        command,
-        &fname,
-        &tracer,
-        &cost_tracker,
-        &run_owner,
-        &snapshot,
-    )
-    .await;
+    let session_mgr =
+        resume_sessions(out, command, &fname, &tracer, &cost_tracker, &run_owner).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program,
@@ -2823,7 +2782,7 @@ async fn run_program(
 
     let (executor, mut stop) = executor.prepare_run();
     stop.sessions = true;
-    let run_result = run_executor(&executor, &stop, out, command, &fname, &tracer, &snapshot).await;
+    let run_result = run_executor(&executor, &stop, out, command, &fname, &tracer).await;
     let mut cached_result = serde_json::Value::Null;
     match run_result {
         Ok(value) => {
@@ -3000,17 +2959,8 @@ async fn run_manifest(
         }
     };
     let run_owner = forge::runtime::task_owner::RunOwner::new();
-    let snapshot: RecordSnapshot = None;
-    let session_mgr = resume_sessions(
-        out,
-        command,
-        &fname,
-        &tracer,
-        &cost_tracker,
-        &run_owner,
-        &snapshot,
-    )
-    .await;
+    let session_mgr =
+        resume_sessions(out, command, &fname, &tracer, &cost_tracker, &run_owner).await;
     let cmd_mgr = Arc::new(Mutex::new(CommandManager::new()));
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         composed.program,
@@ -3034,7 +2984,7 @@ async fn run_manifest(
 
     let (executor, mut stop) = executor.prepare_run();
     stop.sessions = true;
-    let run_result = run_executor(&executor, &stop, out, command, &fname, &tracer, &snapshot).await;
+    let run_result = run_executor(&executor, &stop, out, command, &fname, &tracer).await;
     let mut cached_result = serde_json::Value::Null;
     match run_result {
         Ok(value) => {
@@ -4224,14 +4174,5 @@ async fn send_to_agent(
                 None => out.done(&env),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn raw_stdout_keeps_carriage_returns_and_missing_newlines() {
-        assert_eq!(super::raw_stdout(b"a\r"), "a\r");
-        assert_eq!(super::raw_stdout(b"no newline"), "no newline");
     }
 }
