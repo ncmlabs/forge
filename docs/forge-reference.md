@@ -2961,6 +2961,8 @@ FORGE enforces **taint tracking** on LLM oracle outputs to guarantee that uncert
 | Taint propagates through field access | Accessing a field on a tainted value remains tainted |
 | Reassignment clears taint | Reassigning a variable to a non-oracle expression clears its taint; a plain copy of an uncertain name (`b = a`) is not such a reassignment and joins the source's group instead |
 
+`knowledge.supersede` is a knowledge write effect, not an oracle: it returns the current id as exact `Text` and adds no taint.
+
 Accepted limits: after a branch or loop, a value counts as checked only if it was checked on every path, and a loop may run zero times: `for item in [1]` with the check inside, or checks under `if c` and `if not c`, need one check outside. Two names count as the same value only if they are so on every path.
 
 ### Compiler Enforcement
@@ -2999,7 +3001,7 @@ A gate evaluates its condition (checking nested sinks), then removes the gated t
 
 A `for` loop evaluates its iterable once and assigns the loop variable the iterable's `pending` with `direct = None`. The loop head is the join of the state before the loop and the back-edge state. Before joining a back-edge, every `Current(site)` whose site lies inside the loop body becomes `Historical(site)` in every `pending`, and `direct` is cleared wherever it was that token; `Historical` tokens are never removed by any gate. The loop runs to a stable head, suppresses diagnostics during the fixed-point walks, and emits diagnostics only from the walk over the stable head; after the loop the state is the join of the zero-iteration state and the promoted back-edge state.
 
-A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
+A `>>` pipe evaluates stages left to right, assigns `_pipe` (persisting in the flat map) the preceding stage's value before each stage after the first, and returns the last stage's value. `try a or b` evaluates `a`, evaluates `b` against the join of the state before `a`, every intermediate binding update made while evaluating `a`, and the state after `a`, and unions their pending tokens. Opaque results (`Call`, `Reason`, `Classify`, `Search`, `Recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `knowledge.supersede`, `Session`, `Find`, and command/session methods) return an empty value but every child expression is still evaluated for sinks. Field access, indexing, templates, constructors, arrays, binary/unary operations and parentheses propagate pending tokens.
 
 The roots checked are tasks (`do`, `is` and `if_fails`), pure functions, `fn main`, endpoints, flow stages, agent handlers and `if stuck` bodies. Parameters start with empty values. At the end of a flow stage, the names the stage binds at its top level (including inside `if`/`when`, but not inside `for` bodies or `match` arms) are sinks if their flat-map value has non-empty pending, because stages export those bindings. For a handler, each `requires` condition is evaluated in order for nested sinks with no gate credit, its `on fail: give <expr>` policy is a sink, and then the body is checked.
 
@@ -3016,12 +3018,12 @@ task accept_tests
       give "tests failed: {tests.stderr}"
 ```
 
-`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` of the direct foreground `command` binding (the field itself, also parenthesised) clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding, a background handle, or an alias is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `session` prompt or argument text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
+`if x.success` also clears the `uncertain` taint above, so command output under a deterministic gate needs no extra `when x.sure`; `match` on `.success` / `.exit_code` of the direct foreground `command` binding (the field itself, also parenthesised) clears it the same way. Reading `.success` / `.exit_code` on an `exec` binding, a background handle, or an alias is not a gate in either checker; only confidence dispatch clears those. `say` of an unchecked result is allowed -- it is not a decision, and neither are local computation, the subject of a recognised gate, `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `knowledge.supersede` / `session` prompt or argument text, `learn`, `forward`, timer contexts, `find`, `retire`, callee summaries, or memory provenance.
 
 Limitations of the static rule:
 
 - Propagation is coarse: field-sensitive collection analysis, callee summaries and memory provenance are not tracked, so passing an unchecked value into a task flags the call site but the task's own body is not analysed against that caller's origin.
-- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `session` prompts and arguments are not.
+- Only `reason` / `classify` prompts and arguments are gated; `search` / `recall` / `knowledge.query` / `knowledge.list` / `knowledge.open` / `knowledge.supersede` / `session` prompts and arguments are not.
 - `transition` statements take no value, so they are never flagged.
 - `command ... background true` handles are exempt from E150 (they are inspected through `command.status`); `when h.sure` on that status is now equivalent to a success check, because background confidence follows the process outcome (#507).
 - A name newly introduced inside a loop iteration, match arm or pipe stage is kept by the checker after that scope even though the runtime removes it; reading it there is only flagged if the runtime would already fail with an undefined variable.
@@ -3413,7 +3415,9 @@ entry in the agent's scope with its stored confidence as an uncertain value. It
 updates the entry's access metadata and saves the store like `recall`. It fails
 with an error that `try ... or` catches when the id is unknown in the agent's
 scope (including an id from another project scope), or when the whole entry is
-larger than `max_tokens` estimated tokens; the size error names both sizes.
+larger than `max_tokens` estimated tokens; the size error names both sizes. It
+also fails with an error naming the current id when the entry has been
+superseded.
 Both calls require their named arguments exactly once: `knowledge.list` takes
 `query: Text` and `limit: Number`, and `knowledge.open` takes `id: Text` and
 `max_tokens: Number`; number arguments must be non-negative whole numbers.
@@ -3434,6 +3438,47 @@ task show_references
       when entry.sure -> say entry
       else -> say "unreadable {ref.id}"
     give "done"
+```
+
+`knowledge.supersede(id: "...", content: "...")` replaces the current entry
+`id` with a new immutable revision and returns the current id as exact `Text`
+(no confidence dispatch is needed). Both named arguments are required and must
+be `Text`; validation follows the other knowledge calls. It is a write like
+`learn`, not an oracle: rejected in `pure` (`E034`), flagged in `requires`
+(`W073`), and its arguments are not information-flow sinks. The new entry has
+source `direct`, confidence `1.0`, the category of the old entry, and the scope
+of the store; the old entry gets `superseded_by` set to its successor in one
+write. If another current entry in scope already has exactly `content`, no new
+entry is stored: the old entry points to it and its id is returned. If
+`content` equals the entry itself, nothing changes and its own id is returned.
+Superseding a text that only a superseded entry has stores it anew.
+
+Unknown ids (including ids from another project scope) and entries that are
+already superseded fail with errors that `try ... or` catches; the superseded
+error names the current id at the end of the chain. A damaged store file with a
+link cycle is followed for at most as many steps as there are entries, and a
+successor that is no longer stored (or is outside the scope) is reported by its
+last known id instead of hanging.
+
+Superseded entries are skipped by `recall`, `knowledge.query`,
+`knowledge.list`, and `knowledge.open` (the last fails naming the current id);
+they do not count for ranking (document count and term frequency), `entry_count`,
+`export_entries`/`export_filtered` (and therefore category export, transfer,
+`forge export`, and the server mastery view), or duplicate checks. Duplicate
+imports and learned texts are checked against current entries only. When the
+store is at capacity, eviction takes superseded entries first (oldest access
+among them) and the new entry itself is never evicted. A failed write leaves
+the entries and link as they were; a store file written before this field
+existed loads with all entries current.
+
+```forge
+task supersede_fact
+  needs old_id: Text, fact: Text
+  gives Text
+  do
+    current = knowledge.supersede(id: old_id, content: fact)
+    say "current revision: {current}"
+    give current
 ```
 
 A knowledge store with `project_id: "<id>"` persists and recalls under
@@ -3559,7 +3604,7 @@ Built-in capability families:
 | Text | `text.to_number`, `text.replace`, `text.short_id` | `text.to_number`, `text.replace` yes; `text.short_id` no (`E034`) |
 | Environment | `env.get` | No (`E034`) |
 | Process | `proc.exit` | No (`E034`) |
-| Knowledge | `knowledge.query(query:, max_tokens:)`, `knowledge.list(query:, limit:)`, `knowledge.open(id:, max_tokens:)` | No (`E034`) |
+| Knowledge | `knowledge.query(query:, max_tokens:)`, `knowledge.list(query:, limit:)`, `knowledge.open(id:, max_tokens:)`, `knowledge.supersede(id:, content:)` | No (`E034`) |
 | Skills | `skill.<namespace>.<capability>(...)` | No (`E030`) |
 
 The pure allow list is an allow list: a new registered capability is refused in

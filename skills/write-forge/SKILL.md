@@ -147,7 +147,7 @@ total_tokens_in, total_tokens_out, estimated_cost_usd}`; `explain` → `{code, t
    body sits at i1 with no `needs`/`gives`/`do`. Keep it thin — put branching in a `task` or `pure`.
 3. **Indentation is exact: 2 spaces per level** (i1–i4, nesting stops at i4), never a tab, and a
    blank line inside a body ends the block — the next indented line then fails to parse.
-4. **`pure` cannot call LLMs or effects.** No `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`,
+4. **`pure` cannot call LLMs or effects.** No `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `knowledge.supersede`,
    `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`; no call to a `task`,
    `flow` or `pool`; and no built-in capability except `text.to_number`, `text.replace`, `toml.parse`
    and `json.parse`. Move the line into a `task`; `pure` is deterministic and always confidence `1.0`.
@@ -159,3 +159,4 @@ total_tokens_in, total_tokens_out, estimated_cost_usd}`; `explain` → `{code, t
    be dispatched). Bind it, then dispatch with `when result.sure -> ...` / `.unsure` / `else`, or
    `match`. Thresholds: `sure` ≥ 0.8, `unsure` 0.5–0.8, `unreliable` < 0.5; override with
    `when result.sure(above: 0.9)`.
+   `knowledge.supersede` is a write effect, not an oracle: it returns the exact `Text` id of the current entry and needs no confidence dispatch.
