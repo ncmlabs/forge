@@ -1,6 +1,8 @@
 // Issue #741: work a returned request or run aborted publishes nothing more.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +21,10 @@ use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::http_server::ForgeServer;
 use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::session_manager::{
+    default_session_dir, NoopSessionController, SessionConfig, SessionDriver, SessionDriverEvent,
+    SessionManager, SessionRuntimeHandle, SessionState,
+};
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::task_owner::RunOwner;
@@ -316,6 +322,132 @@ endpoint probe() -> Text
   give result
 "#;
 
+const LATE_SPAWN_FLOW: &str = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    spawn worker as "{reason "held probe"}"
+    give "late"
+
+agent worker
+  on start
+    say "child started"
+    retire
+
+agent host
+  on start
+    result = try twostage() or "fallback"
+    say result
+"#;
+
+const LATE_SESSION_FLOW: &str = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = session "held-session" agent "fake" prompt "{reason "held probe"}"
+    give result
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+
+const LATE_POOL_FLOW: &str = r#"use
+  llm.reason
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = workers.send("run", reason "held probe")
+    give result
+
+task Worker
+  needs input: Text
+  gives Text
+  do
+    say "worker-ran"
+    give "worker answer"
+
+pool workers
+  workers: Worker * 1
+  strategy: fastest
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+
+const LATE_TRY_FALLBACK_FLOW: &str = r#"use
+  llm.reason
+
+event Item
+  n: Number
+
+flow inner
+  gives Text
+
+  stage one
+    emit Item(n: reason "held probe")
+    give "inner"
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    result = try inner() or reason "fallback probe"
+    give result
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+
+const LATE_EMIT_REMAINING_ARG_FLOW: &str = r#"use
+  llm.reason
+
+event Item
+  first: Text
+  second: Text
+
+flow twostage
+  gives Text
+
+  stage fail
+    result = reason "fail probe"
+    give result
+
+  stage held
+    emit Item(first: reason "held probe", second: reason "later probe")
+    give "late"
+
+fn main
+  result = try twostage() or "fallback"
+  say result
+"#;
+
 fn response(name: &str, content: &str) -> CompletionResponse {
     CompletionResponse {
         content: content.to_string(),
@@ -405,6 +537,94 @@ impl ProviderGates {
                 .notify_one();
         }
     }
+
+    fn guard(&self) -> ReleaseGuard {
+        ReleaseGuard {
+            sync_senders: self.sync_senders.clone(),
+            async_releases: self.async_releases.clone(),
+        }
+    }
+}
+
+/// Unblocks every gated provider call if a test fails before releasing it,
+/// so a synchronous provider thread cannot outlive the test.
+struct ReleaseGuard {
+    sync_senders: HashMap<String, std::sync::mpsc::Sender<()>>,
+    async_releases: HashMap<String, Arc<tokio::sync::Notify>>,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        for tx in self.sync_senders.values() {
+            let _ = tx.send(());
+        }
+        for notify in self.async_releases.values() {
+            notify.notify_one();
+        }
+    }
+}
+
+struct CountingSessionDriver {
+    starts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SessionDriver for CountingSessionDriver {
+    async fn start(
+        &self,
+        _session_id: &str,
+        _config: &SessionConfig,
+    ) -> Result<SessionRuntimeHandle, String> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut fields = HashMap::new();
+        fields.insert(
+            "plan".to_string(),
+            ConfidentValue::deterministic(Value::Text("done".to_string())),
+        );
+        fields.insert(
+            "confidence".to_string(),
+            ConfidentValue::deterministic(Value::Number(0.9)),
+        );
+        let _ = tx.send(SessionDriverEvent::Completed {
+            result: ConfidentValue::from_agent_result(fields),
+        });
+        Ok(SessionRuntimeHandle {
+            external_session_id: Some("external-1".to_string()),
+            process_id: Some(1),
+            events: rx,
+            controller: Arc::new(NoopSessionController),
+        })
+    }
+
+    async fn resume(&self, _state: &SessionState) -> Result<Option<SessionRuntimeHandle>, String> {
+        Ok(None)
+    }
+}
+
+fn persisted_session_count(temp: &tempfile::TempDir) -> usize {
+    let Ok(entries) = fs::read_dir(default_session_dir(temp.path())) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("json"))
+        .count()
+}
+
+fn drained_started(started: &mut mpsc::UnboundedReceiver<String>) -> HashSet<String> {
+    let mut labels = HashSet::new();
+    while let Ok(label) = started.try_recv() {
+        labels.insert(label);
+    }
+    labels
+}
+
+fn pool_dispatch_started(tracer: &Tracer, pool: &str) -> bool {
+    tracer
+        .captured_log()
+        .iter()
+        .any(|(name, value)| name == "pool_send" && value["pool"] == pool)
 }
 
 fn late_emit_provider(
@@ -1285,4 +1505,227 @@ async fn correlated_emit_with_a_held_argument_starts_no_agent_and_publishes_noth
         "the correlated agent was registered"
     );
     server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_stage_held_spawn_alias_starts_no_child() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(LATE_SPAWN_FLOW).expect("parse");
+    let host_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) if agent.name.node == "host" => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("host agent declaration");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held"]);
+    let _release = gates.guard();
+    let owner = RunOwner::new();
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let agent = AgentProcess::new(
+        host_decl,
+        None,
+        providers,
+        Some(tracer.clone()),
+        program,
+        None,
+        Some(registry.clone()),
+        None,
+    )
+    .with_run_owner(owner.clone());
+    let dispatch = tokio::spawn(async move { agent.dispatch("start", HashMap::new()).await });
+
+    wait_started(&mut started, &["fail", "held"]).await;
+    gates.release("fail");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), dispatch)
+        .await
+        .expect("the handler must return while the stage is held")
+        .expect("dispatch task");
+    outcome.expect("handler dispatch");
+    assert!(
+        said(&tracer, "fallback"),
+        "the handler must catch the flow failure"
+    );
+    assert!(
+        !said(&tracer, "child started"),
+        "a child started before the held stage was released"
+    );
+    assert_eq!(
+        registry.read().await.len(),
+        0,
+        "a child was registered before the held stage was released"
+    );
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    assert!(
+        !said(&tracer, "child started"),
+        "a held late stage spawned and started a child"
+    );
+    assert_eq!(
+        registry.read().await.len(),
+        0,
+        "a held late stage left a registry entry behind"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_stage_held_session_prompt_starts_no_session() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(LATE_SESSION_FLOW).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held"]);
+    let _release = gates.guard();
+    let owner = RunOwner::new();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let manager = Arc::new(SessionManager::new(default_session_dir(temp.path())));
+    let starts = Arc::new(AtomicUsize::new(0));
+    manager.register_driver(
+        "fake",
+        Arc::new(CountingSessionDriver {
+            starts: starts.clone(),
+        }),
+    );
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_session_manager(manager)
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            wait_started(&mut started, &["fail", "held"]).await;
+            gates.release("fail");
+        };
+        tokio::join!(executor.run(), orchestrate)
+    })
+    .await
+    .expect("fn main must return while the stage is held");
+    assert!(outcome.is_ok(), "fn main failed: {outcome:?}");
+    assert!(said(&tracer, "fallback"));
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        0,
+        "a session started before the held stage was released"
+    );
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        0,
+        "a held late stage started a session"
+    );
+    assert_eq!(
+        persisted_session_count(&temp),
+        0,
+        "a held late stage stored a session"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_stage_held_pool_argument_starts_no_worker() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(LATE_POOL_FLOW).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held"]);
+    let _release = gates.guard();
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            wait_started(&mut started, &["fail", "held"]).await;
+            gates.release("fail");
+        };
+        tokio::join!(executor.run(), orchestrate)
+    })
+    .await
+    .expect("fn main must return while the stage is held");
+    assert!(outcome.is_ok(), "fn main failed: {outcome:?}");
+    assert!(said(&tracer, "fallback"));
+    assert!(
+        !said(&tracer, "worker-ran"),
+        "a pool worker ran before the held stage was released"
+    );
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    assert!(
+        !said(&tracer, "worker-ran"),
+        "a held late stage started a pool worker"
+    );
+    assert!(
+        !pool_dispatch_started(&tracer, "workers"),
+        "a held late stage began the pool dispatch"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_stage_try_or_does_not_evaluate_the_fallback() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(LATE_TRY_FALLBACK_FLOW).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held", "child"]);
+    let _release = gates.guard();
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            wait_started(&mut started, &["fail", "held"]).await;
+            gates.release("fail");
+        };
+        tokio::join!(executor.run(), orchestrate)
+    })
+    .await
+    .expect("fn main must return while the stage is held");
+    assert!(outcome.is_ok(), "fn main failed: {outcome:?}");
+    assert!(said(&tracer, "fallback"));
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    let labels = drained_started(&mut started);
+    assert!(
+        !labels.contains("child"),
+        "the fallback of a late stage refusal started a model call: {labels:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_stage_emit_remaining_argument_starts_no_model_call() {
+    let tracer = Tracer::with_capture();
+    let program = forge::parser::parse(LATE_EMIT_REMAINING_ARG_FLOW).expect("parse");
+    let (providers, mut started, gates) = late_emit_provider(&["fail", "held", "child"]);
+    let _release = gates.guard();
+    let owner = RunOwner::new();
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_run_owner(owner.clone())
+        .with_stdout_echo(false);
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        let orchestrate = async {
+            wait_started(&mut started, &["fail", "held"]).await;
+            gates.release("fail");
+        };
+        tokio::join!(executor.run(), orchestrate)
+    })
+    .await
+    .expect("fn main must return while the stage is held");
+    assert!(outcome.is_ok(), "fn main failed: {outcome:?}");
+    assert!(said(&tracer, "fallback"));
+
+    gates.release("held");
+    wait_owner_running(&owner, 0).await;
+
+    let labels = drained_started(&mut started);
+    assert!(
+        !labels.contains("child"),
+        "a remaining emit argument of a late stage started a model call: {labels:?}"
+    );
 }
