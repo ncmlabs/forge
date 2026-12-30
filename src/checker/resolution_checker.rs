@@ -83,7 +83,7 @@ struct Index {
     callable: HashSet<String>,
     /// Declared `type` names plus [`BUILTIN_TYPES`].
     types: HashSet<String>,
-    /// Declared `gives` (or endpoint return type) by task/pure/flow name.
+    /// Declared `gives` by task/pure/flow name.
     gives: HashMap<String, Vec<ForgeType>>,
     /// Pure/task names whose every `give` is a Text literal → those literals.
     literal_gives: HashMap<String, Vec<String>>,
@@ -127,11 +127,17 @@ impl Index {
             event_fields: HashMap::new(),
             pools: HashSet::new(),
         };
+        // Collect declared type names first: a `gives` can precede its `type`.
+        for item in &program.items {
+            if let TopLevel::TypeDef(d) = &item.node {
+                index.types.insert(d.name.node.clone());
+            }
+        }
         for item in &program.items {
             match &item.node {
                 TopLevel::Task(d) => {
                     index.callable.insert(d.name.node.clone());
-                    if let Some(types) = declared_types(&d.gives) {
+                    if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
                     }
                     if let Some(vals) = task_literal_gives(d) {
@@ -140,7 +146,7 @@ impl Index {
                 }
                 TopLevel::Pure(d) => {
                     index.callable.insert(d.name.node.clone());
-                    if let Some(types) = declared_types(&d.gives) {
+                    if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
                     }
                     if let Some(vals) = literal_gives_in(&d.body) {
@@ -149,16 +155,13 @@ impl Index {
                 }
                 TopLevel::Flow(d) => {
                     index.callable.insert(d.name.node.clone());
-                    if let Some(types) = declared_types(&d.gives) {
+                    if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
                     }
                 }
                 TopLevel::Pool(d) => {
                     index.callable.insert(d.name.node.clone());
                     index.pools.insert(d.name.node.clone());
-                }
-                TopLevel::TypeDef(d) => {
-                    index.types.insert(d.name.node.clone());
                 }
                 TopLevel::Agent(d) => {
                     for webhook in &d.webhooks {
@@ -186,6 +189,7 @@ impl Index {
                 TopLevel::Endpoint(_)
                 | TopLevel::Warden(_)
                 | TopLevel::Contract(_)
+                | TopLevel::TypeDef(_)
                 | TopLevel::System(_)
                 | TopLevel::Import(_)
                 | TopLevel::Use(_)
@@ -317,7 +321,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     file,
                     &mut diagnostics,
                 );
-                ctx.types = param_types(&d.needs);
+                ctx.types = param_types(&d.needs, &index.types);
                 ctx.expected = index.gives.get(&d.name.node).cloned();
                 match &d.body.node {
                     TaskBody::Do(stmts) => index.stmts_with(stmts, &mut ctx),
@@ -350,13 +354,13 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     file,
                     &mut diagnostics,
                 );
-                ctx.types = param_types(&d.needs);
+                ctx.types = param_types(&d.needs, &index.types);
                 ctx.expected = index.gives.get(&d.name.node).cloned();
                 index.stmts_with(&d.body, &mut ctx);
             }
             TopLevel::Flow(d) => {
                 let flow_params = param_names(&d.needs);
-                let flow_types = param_types(&d.needs);
+                let flow_types = param_types(&d.needs, &index.types);
                 let flow_gives = index.gives.get(&d.name.node).cloned();
                 // Only the last wave's `give`s are observable: the runtime
                 // keeps the last `give` value it sees, so an earlier stage's
@@ -459,8 +463,8 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 let mut names = param_names(&d.params);
                 names.insert("request".to_string());
                 let mut ctx = Ctx::new(names, true, false, false, file, &mut diagnostics);
-                ctx.types = param_types(&d.params);
-                ctx.expected = declared_types(&d.return_type);
+                ctx.types = param_types(&d.params, &index.types);
+                ctx.expected = declared_types(&d.return_type, &index.types);
                 index.stmts_with(&d.body, &mut ctx);
             }
             TopLevel::FnMain(d) => {
@@ -566,9 +570,8 @@ impl Index {
         self.expr_with(expr, &mut ctx);
     }
 
-    /// E171 — a return value whose type is certain and cannot be the
-    /// declaration's `gives`. Unknown types never flag: a false error is
-    /// worse than a missed one.
+    /// E171 — a return value whose type is certain and does not match the
+    /// declared type. Unknown types never flag.
     fn check_return(&self, expr: &Spanned<Expr>, ctx: &mut Ctx) {
         let Some(expected) = &ctx.expected else {
             return;
@@ -582,17 +585,6 @@ impl Index {
         {
             return;
         }
-        // A string tag is a value of the declared variant it names.
-        if actual == ForgeType::Text {
-            if let Some(tag) = string_tag(expr, ctx, self) {
-                if expected
-                    .iter()
-                    .any(|declared| *declared == ForgeType::Named(tag.clone()))
-                {
-                    return;
-                }
-            }
-        }
         let declared = expected
             .iter()
             .map(ToString::to_string)
@@ -603,13 +595,13 @@ impl Index {
                 "E171",
                 ctx.file,
                 format!(
-                    "`give` value of type `{actual}` does not match declared `gives {declared}`"
+                    "`give` value of type `{actual}` does not match declared type `{declared}`"
                 ),
                 expr.span.start..expr.span.end,
-                "value given does not match `gives`",
+                "value given does not match the declared type",
             )
             .with_help(format!(
-                "change the `give` value to a `{declared}` or change the declared `gives` type"
+                "change the `give` value to a `{declared}` or change the declared type"
             )),
         );
     }
@@ -1264,7 +1256,10 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
 }
 
 /// Declared `gives` types to check; opaque built-ins and removed types are unchecked.
-fn declared_types(ot: &Option<Spanned<OutputType>>) -> Option<Vec<ForgeType>> {
+fn declared_types(
+    ot: &Option<Spanned<OutputType>>,
+    known: &HashSet<String>,
+) -> Option<Vec<ForgeType>> {
     let ot = ot.as_ref()?;
     // A removed type already rejects the declaration.
     if ot.node.types.iter().any(|t| contains_removed_type(&t.node)) {
@@ -1276,7 +1271,7 @@ fn declared_types(ot: &Option<Spanned<OutputType>>) -> Option<Vec<ForgeType>> {
         .iter()
         .map(|t| forge_type_of(&t.node))
         .collect::<Vec<_>>();
-    (!types.iter().any(contains_opaque_builtin)).then_some(types)
+    (!types.iter().any(|ty| type_is_unknown(ty, known))).then_some(types)
 }
 
 fn contains_removed_type(ty: &TypeName) -> bool {
@@ -1314,19 +1309,20 @@ fn is_opaque_builtin(ty: &ForgeType) -> bool {
     )
 }
 
-fn contains_opaque_builtin(ty: &ForgeType) -> bool {
+fn type_is_unknown(ty: &ForgeType, known: &HashSet<String>) -> bool {
     match ty {
-        ForgeType::Array(inner, _) => contains_opaque_builtin(inner),
+        ForgeType::Named(name) => !known.contains(name),
+        ForgeType::Array(inner, _) => type_is_unknown(inner, known),
         other => is_opaque_builtin(other),
     }
 }
 
-fn param_types(params: &[Spanned<Param>]) -> HashMap<String, ForgeType> {
+fn param_types(params: &[Spanned<Param>], known: &HashSet<String>) -> HashMap<String, ForgeType> {
     params
         .iter()
         .filter_map(|param| {
             let ty = forge_type_of(&param.node.type_name.node);
-            (!contains_removed_type(&param.node.type_name.node) && !contains_opaque_builtin(&ty))
+            (!contains_removed_type(&param.node.type_name.node) && !type_is_unknown(&ty, known))
                 .then(|| (param.node.name.clone(), ty))
         })
         .collect()
@@ -1352,26 +1348,6 @@ fn intersect_types(maps: Vec<HashMap<String, ForgeType>>) -> HashMap<String, For
     acc
 }
 
-/// The variant name a string tag hands over: unbound `Draw` or `Player()`.
-fn string_tag(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<String> {
-    match &expr.node {
-        Expr::Paren(inner) => string_tag(inner, ctx, index),
-        Expr::Ident(name)
-            if name.starts_with(|c: char| c.is_uppercase()) && !ctx.names.contains(name) =>
-        {
-            Some(name.clone())
-        }
-        Expr::Call(c)
-            if c.args.is_empty()
-                && !index.callable.contains(&c.name.node)
-                && c.name.node.starts_with(|ch: char| ch.is_uppercase()) =>
-        {
-            Some(c.name.node.clone())
-        }
-        _ => None,
-    }
-}
-
 /// The certain type of an expression; anything not obvious is unknown.
 fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeType> {
     match &expr.node {
@@ -1379,17 +1355,7 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
         Expr::NumberLit(_) => Some(ForgeType::Number),
         Expr::BoolLit(_) => Some(ForgeType::Bool),
         Expr::Template(_) => Some(ForgeType::Text),
-        Expr::Ident(name) => {
-            if name == "_pipe" {
-                return None;
-            }
-            if let Some(ty) = ctx.types.get(name) {
-                return Some(ty.clone());
-            }
-            // An unbound uppercase name is a variant tag.
-            (!ctx.names.contains(name) && name.starts_with(|c: char| c.is_uppercase()))
-                .then_some(ForgeType::Text)
-        }
+        Expr::Ident(name) if name != "_pipe" => ctx.types.get(name).cloned(),
         Expr::ArrayLit(elems) => {
             let mut iter = elems.iter();
             let first = infer_type(iter.next()?, ctx, index)?;
@@ -1436,12 +1402,8 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
                     .get(&c.name.node)
                     .and_then(|gives| (gives.len() == 1).then(|| gives[0].clone()));
             }
-            if c.name.node.starts_with(|ch: char| ch.is_uppercase()) {
-                return Some(if c.args.is_empty() {
-                    ForgeType::Text
-                } else {
-                    ForgeType::Named(c.name.node.clone())
-                });
+            if c.name.node.starts_with(|ch: char| ch.is_uppercase()) && !c.args.is_empty() {
+                return Some(ForgeType::Named(c.name.node.clone()));
             }
             None
         }
@@ -3218,15 +3180,22 @@ fn main
             "pure f\n  gives AgentResult\n  do\n    give AgentResult(plan: \"x\", confidence: 0.5)\n",
         );
         assert_e171("pure f\n  gives Text\n  do\n    give AgentResult(plan: \"x\")\n");
-        assert_no_e171("pure f\n  gives Ok or Err\n  do\n    give Ok(1)\n");
-        assert_e171("pure f\n  gives Ok or Err\n  do\n    give Nope(1)\n");
-        assert_e171("pure f\n  gives Ok or Err\n  do\n    give 42\n");
-        // A no-arg uppercase call is a string tag at runtime, and a tag is
-        // a value of the declared variant it names.
+        assert_no_e171(
+            "type Ok\n  value: Number\n\ntype Err\n  message: Text\n\npure f\n  gives Ok or Err\n  do\n    give Ok(1)\n",
+        );
+        assert_e171(
+            "type Ok\n  value: Number\n\ntype Err\n  message: Text\n\npure f\n  gives Ok or Err\n  do\n    give Nope(1)\n",
+        );
+        assert_e171(
+            "type Ok\n  value: Number\n\ntype Err\n  message: Text\n\npure f\n  gives Ok or Err\n  do\n    give 42\n",
+        );
+        // Tags are unknown.
         assert_no_e171("pure f\n  gives Text\n  do\n    give Player()\n");
         assert_no_e171("pure f\n  gives Player\n  do\n    give Player()\n");
-        assert_e171("pure f\n  gives Winner\n  do\n    give Player()\n");
-        assert_e171("pure f\n  gives Player\n  do\n    give \"Player\"\n");
+        assert_no_e171("pure f\n  gives Winner\n  do\n    give Player()\n");
+        assert_e171(
+            "type Player\n  name: Text\n\npure f\n  gives Player\n  do\n    give \"Player\"\n",
+        );
         assert_no_e171("pure f\n  gives Text\n  do\n    give Continue\n");
         assert_no_e171("pure f\n  gives Text\n  do\n    give Intent.unknown\n");
         assert_no_e171("pure f\n  gives Number\n  do\n    give Intent.unknown\n");
@@ -3498,10 +3467,45 @@ fn main
             "pure inner\n  gives Number\n  do\n    give 7\n\npure outer\n  needs inner: Text\n  gives Number\n  do\n    give inner()\n",
         );
         assert_e171(
-            "pure Foo\n  gives Text\n  do\n    give \"hello\"\n\npure outer\n  gives Foo\n  do\n    give Foo()\n",
+            "type Foo\n  value: Number\n\npure Tag\n  gives Text\n  do\n    give \"hello\"\n\npure outer\n  gives Foo\n  do\n    give Tag()\n",
         );
         // A bound uppercase name is not an unbound variant tag.
-        assert_e171("pure f\n  needs Player: Text\n  gives Player\n  do\n    give Player\n");
+        assert_e171(
+            "type Player\n  name: Text\n\npure f\n  needs Player: Text\n  gives Player\n  do\n    give Player\n",
+        );
+    }
+
+    #[test]
+    fn e171_tags_and_tag_arrays_are_unknown() {
+        assert_no_e171("pure f\n  gives Draw\n  do\n    d = Draw\n    give d\n");
+        assert_no_e171("pure f\n  gives Draw[]\n  do\n    give [Draw, Draw]\n");
+        assert_no_e171("pure f\n  gives Player[]\n  do\n    give [Player(), Player()]\n");
+        assert_no_e171("pure f\n  gives Draw\n  do\n    give try Draw or Draw\n");
+        assert_no_e171("pure f\n  gives Mark\n  do\n    give X\n");
+        assert_no_e171("pure f\n  gives Mark\n  do\n    give O\n");
+        assert_no_e171("pure f\n  gives Number\n  do\n    give Draw\n");
+        assert_no_e171(
+            "type Draw\n  value: Number\n\npure f\n  gives Draw\n  do\n    d = Draw\n    give d\n",
+        );
+        assert_no_e171(
+            "type Player\n  name: Text\n\npure f\n  gives Player[]\n  do\n    give [Player(), Player()]\n",
+        );
+    }
+
+    #[test]
+    fn e171_undeclared_custom_types_are_unknown() {
+        assert_no_e171("pure f\n  gives Foo\n  do\n    give \"x\"\n");
+        assert_no_e171("pure f\n  gives Foo\n  do\n    give 42\n");
+        assert_no_e171("pure f\n  gives Foo\n  do\n    give [1, 2]\n");
+        assert_no_e171("pure f\n  gives Foo[]\n  do\n    give \"x\"\n");
+        assert_no_e171("pure f\n  gives Foo or Number\n  do\n    give 42\n");
+        assert_no_e171("pure f\n  needs x: Foo\n  gives Text\n  do\n    give x\n");
+        assert_no_e171("task f\n  needs x: Foo[]\n  gives Text\n  do\n    give x\n");
+        assert_e171("type Player\n  name: Text\n\npure f\n  gives Player\n  do\n    give \"x\"\n");
+        assert_e171(
+            "type Player\n  name: Text\n\npure f\n  needs p: Player\n  gives Text\n  do\n    give p\n",
+        );
+        assert_e171("pure f\n  gives Player\n  do\n    give \"x\"\n\ntype Player\n  name: Text\n");
     }
 
     #[test]
@@ -3510,6 +3514,18 @@ fn main
         assert_eq!(ds.len(), 1, "{ds:?}");
         assert_eq!(ds[0].code, "E171");
         assert!(ds[0].message.contains("`Number`"), "{}", ds[0].message);
-        assert!(ds[0].message.contains("`gives Text`"), "{}", ds[0].message);
+        assert!(
+            ds[0].message.contains("declared type `Text`"),
+            "{}",
+            ds[0].message
+        );
+        assert!(
+            ds[0]
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("change the declared type")),
+            "{:?}",
+            ds[0].help
+        );
     }
 }

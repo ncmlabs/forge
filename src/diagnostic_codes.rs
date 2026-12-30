@@ -1865,7 +1865,7 @@ event Ping
     CodeInfo {
         code: "E171",
         title: "give does not match gives",
-        explain: r#"A `give` whose type is certain and cannot be the declared `gives`: for example literals, templates, comparisons, arithmetic, array literals, record constructors, `needs` parameters, calls with a declared `gives`, and names certain on every path. Anything else is not reported; there is no run-time check.
+        explain: r#"A `give` whose type is certain and cannot be the declared type: for example literals, templates, comparisons, arithmetic, array literals, record constructors, `needs` parameters, calls with a declared type, and names certain on every path. Anything else is not reported; there is no run-time check. In a flow only the last stages' `give`s are checked; names used as values (`Draw`), undeclared type names and declarations with a built-in type that has no value of its own are not reported.
 
 Wrong:
 pure f

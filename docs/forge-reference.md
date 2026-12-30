@@ -394,10 +394,10 @@ The `give` statement:
 - Can appear anywhere in the function body
 - Works inside `if/else`, `match`, and `for` blocks
 - Immediately returns the specified value
-- Type must match the declared `gives` type. This is checked at check time
+- Type must match the declared type. This is checked at check time
   (`E171`) where the value's type is certain — literals, templates,
   comparisons and boolean operators, arithmetic, array literals, record
-  constructors, `needs` parameters, calls with a declared `gives`, and names
+  constructors, `needs` parameters, calls with a declared type, and names
   certain on every path. Anything else is not reported; there is no
   run-time check — the runtime hands a `give` value to the caller unchecked.
 
@@ -3224,19 +3224,21 @@ The rules `compose::merge_programs` applies across files also hold inside one fi
 
 ### Give Checks (E171)
 
-`give` must match the declared `gives` where the value's type is certain:
+`give` must match the declared type where the value's type is certain:
 for example literals, templates, comparisons, arithmetic, array literals,
-record constructors, `needs` parameters, calls with a declared `gives`, and
-names certain on every path. Anything else — unknown values, loop-assigned
-names, `if fails` names assigned in the body, stage `needs`, built-in types
-without their own runtime values, `_pipe`, `winning_lines`, type-dot access,
-fan-out, glob access and division — is not reported. The runtime never
-checks `give`; a declaration without `gives` and agent handlers are not
-checked.
+record constructors, `needs` parameters, calls with a declared type, and
+names certain on every path. Anything else is not reported, including
+unknown values, loop-assigned names, `if fails` names assigned in the body,
+stage `needs`, `_pipe`, `winning_lines`, type-dot access, fan-out, glob
+access and division. In a flow only the last stages' `give`s are checked;
+names used as values (`Draw`), undeclared type names and declarations with a
+built-in type that has no value of its own are not reported. The runtime
+never checks `give`; a declaration without a return type and agent handlers
+are not checked.
 
 | Code | Rule |
 |------|------|
-| `E171` | A `give` whose type is certain and cannot be the declared `gives`: literals, templates, comparisons/boolean operators, arithmetic, array literals of a certain element type, constructors, `needs` parameters, calls with a declared `gives`, and names certain on every path. Anything else is not reported; there is no run-time check |
+| `E171` | A `give` whose type is certain and cannot be the declared type: literals, templates, comparisons/boolean operators, arithmetic, array literals of a certain element type, constructors, `needs` parameters, calls with a declared type, and names certain on every path. Anything else is not reported; there is no run-time check |
 
 ```forge
 pure f
@@ -3245,7 +3247,7 @@ pure f
     give 42
 ```
 
-is an `E171` (`` `give` value of type `Number` does not match declared `gives Text` ``); `give "42"` is not.
+is an `E171` (`` `give` value of type `Number` does not match declared type `Text` ``); `give "42"` is not.
 
 ---
 
@@ -3933,7 +3935,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge se
 | `E168` | resolution checker (undeclared name read) |
 | `E169` | emit checker (handler parameter does not match its declared event) |
 | `E170` | duplicate checker (duplicate top-level declaration) |
-| `E171` | resolution checker (`give` whose certain type cannot be the declared `gives`) |
+| `E171` | resolution checker (`give` whose certain type cannot be the declared type) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 

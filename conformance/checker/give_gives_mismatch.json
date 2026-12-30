@@ -7,6 +7,6 @@
   "expected": {
     "outcome": "compile_error",
     "error_code": "E171",
-    "error_contains": ["does not match declared `gives Text`"]
+    "error_contains": ["does not match declared type `Text`"]
   }
 }

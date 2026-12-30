@@ -9,16 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Checker (`E171`): `forge check` now rejects a `give` whose type is
-  certain and cannot be the declared `gives` — literals, templates,
-  comparisons, arithmetic on certain numbers, array literals of certain
-  elements, record constructors, `needs` parameters, calls with a declared
-  `gives`, and names certain on every path. Unknown values (oracle,
-  capability, session and `exec` results, fields of unknown records,
-  path-dependent bindings, loop bodies after an earlier round, `if fails`
-  names assigned in the body, flow stage outputs, and built-in type names
-  without a runtime value of their own) give no diagnostic, and there is no
-  run-time check. Applies to `pure`, `task`, flow stages and endpoints
-  through the shared check path.
+  certain and cannot be the declared type — literals, templates,
+  comparisons, arithmetic, array literals, record constructors, `needs`
+  parameters, calls with a declared type, and names certain on every path.
+  Anything else gives no diagnostic, and there is no run-time check. In a
+  flow only the last stages' `give`s are checked; names used as values
+  (`Draw`), undeclared type names and declarations with a built-in type
+  that has no value of its own are not reported.
 - Checker (`E168`): `forge check` now rejects a plain name read before any path
   can bind it, with the closest in-scope name or runtime namespace as a
   suggestion. Assignment reads its right side first (`x = x + 1`); handlers and
