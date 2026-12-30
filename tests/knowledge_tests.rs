@@ -491,6 +491,7 @@ fn recall_filters_entries_with_mismatched_project_id() {
         source: KnowledgeSource::Direct,
         confidence: 1.0,
         category: None,
+        superseded_by: None,
         project_id: Some("repo-b".to_string()),
         created_at: chrono::Utc::now(),
         last_accessed: chrono::Utc::now(),

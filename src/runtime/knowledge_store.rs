@@ -58,6 +58,9 @@ pub struct KnowledgeEntry {
     pub confidence: f32,
     #[serde(default)]
     pub category: Option<String>,
+    /// Id of the current revision that replaced this entry, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     /// Repo / project identifier this entry was learned for.
     /// `None` for legacy entries written before per-project scoping (see issue #359).
     #[serde(default)]
@@ -66,6 +69,13 @@ pub struct KnowledgeEntry {
     pub last_accessed: DateTime<Utc>,
     pub access_count: u64,
     pub success_associations: u64,
+}
+
+impl KnowledgeEntry {
+    /// Whether this entry is current (not superseded).
+    pub fn is_current(&self) -> bool {
+        self.superseded_by.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,6 +472,7 @@ impl KnowledgeStore {
             source: KnowledgeSource::Direct,
             confidence: 1.0,
             category: None,
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),
@@ -482,6 +493,7 @@ impl KnowledgeStore {
             source: KnowledgeSource::Direct,
             confidence: 1.0,
             category: Some(category.to_string()),
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),
@@ -529,6 +541,7 @@ impl KnowledgeStore {
             },
             confidence,
             category,
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),
@@ -571,6 +584,7 @@ impl KnowledgeStore {
                 },
                 confidence: 1.0,
                 category: category.clone(),
+                superseded_by: None,
                 project_id: None,
                 created_at: Utc::now(),
                 last_accessed: Utc::now(),
@@ -590,7 +604,11 @@ impl KnowledgeStore {
         entry.project_id = self.project_id.clone();
 
         // Content deduplication: exact match
-        if self.entries.iter().any(|e| e.content == entry.content) {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.is_current() && e.content == entry.content)
+        {
             return Ok(());
         }
 
@@ -630,6 +648,9 @@ impl KnowledgeStore {
         let mut scores: Vec<(usize, f32)> = Vec::new();
 
         for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.is_current() {
+                continue;
+            }
             // Per-project recall scoping (#359): in a scoped store, only entries
             // tagged with the same project_id are visible. Path-isolation already
             // prevents cross-project loads in the normal flow; this filter
@@ -845,6 +866,12 @@ impl KnowledgeStore {
                 "knowledge.open: unknown id `{id}`"
             )));
         };
+        if !self.entries[idx].is_current() {
+            let current = self.current_successor_id(&self.entries[idx]);
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.open: entry `{id}` is superseded; current id is `{current}`"
+            )));
+        }
         let entry_tokens = estimate_tokens(&self.entries[idx].content);
         if entry_tokens > max_tokens {
             return Err(RuntimeError::FlowError(format!(
@@ -868,6 +895,107 @@ impl KnowledgeStore {
             confidence,
             source: ConfidenceSource::KnowledgeRecall(confidence),
         })
+    }
+
+    /// Follow `superseded_by` links to the last known id in the chain. Stops
+    /// after at most as many steps as there are entries so a damaged file with
+    /// a cycle cannot hang; a successor that is not stored (or not in scope)
+    /// is itself the last known id.
+    fn current_successor_id(&self, entry: &KnowledgeEntry) -> String {
+        let mut current = entry.id.clone();
+        let mut successor = entry.superseded_by.clone();
+        for _ in 0..self.entries.len() {
+            let Some(next) = successor else {
+                break;
+            };
+            current = next.clone();
+            successor = self
+                .entries
+                .iter()
+                .find(|e| {
+                    e.id == next && e.project_id.as_deref() == self.project_id.as_deref()
+                })
+                .and_then(|e| e.superseded_by.clone());
+        }
+        current
+    }
+
+    /// Supersede the current entry `id` with `content`, linking the old entry
+    /// to its successor in one write and returning the current id. A current
+    /// entry in scope with exactly `content` is reused instead of storing a
+    /// duplicate; `content` equal to the entry itself changes nothing.
+    pub fn supersede(&mut self, id: &str, content: &str) -> Result<String, RuntimeError> {
+        let Some(old_idx) = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && e.project_id.as_deref() == self.project_id.as_deref())
+        else {
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.supersede: unknown id `{id}`"
+            )));
+        };
+        if !self.entries[old_idx].is_current() {
+            let current = self.current_successor_id(&self.entries[old_idx]);
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.supersede: entry `{id}` is already superseded; current id is `{current}`"
+            )));
+        }
+
+        let existing = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| {
+                e.is_current()
+                    && e.project_id.as_deref() == self.project_id.as_deref()
+                    && e.content == content
+            })
+            .map(|(idx, e)| (idx, e.id.clone()));
+
+        let previous_entries = self.entries.clone();
+        let (link_to, new_entry) = match existing {
+            Some((existing_idx, existing_id)) => {
+                if existing_idx == old_idx {
+                    return Ok(id.to_string());
+                }
+                (existing_id, None)
+            }
+            None => {
+                let new_id = Uuid::new_v4().to_string();
+                let entry = KnowledgeEntry {
+                    id: new_id.clone(),
+                    content: content.to_string(),
+                    source: KnowledgeSource::Direct,
+                    confidence: 1.0,
+                    category: self.entries[old_idx].category.clone(),
+                    superseded_by: None,
+                    project_id: self.project_id.clone(),
+                    created_at: Utc::now(),
+                    last_accessed: Utc::now(),
+                    access_count: 0,
+                    success_associations: 0,
+                };
+                (new_id, Some(entry))
+            }
+        };
+
+        // Link before eviction so the old entry counts as superseded and is
+        // evicted first; the new entry is pushed after eviction and survives.
+        self.entries[old_idx].superseded_by = Some(link_to.clone());
+        if let Some(new_entry) = new_entry {
+            while self.entries.len() >= self.max_entries && !self.entries.is_empty() {
+                let _ = self.evict_lru();
+            }
+            self.entries.push(new_entry);
+        }
+
+        if let Err(err) = self.save() {
+            self.entries = previous_entries;
+            self.rebuild_index();
+            return Err(err);
+        }
+        self.rebuild_index();
+        Ok(link_to)
     }
 
     fn tfidf_score(&self, query_terms: &[String], doc_idx: usize) -> f32 {
@@ -981,9 +1109,13 @@ impl KnowledgeStore {
 
     fn rebuild_index(&mut self) {
         self.tf_index.clear();
-        self.doc_count = self.entries.len();
+        self.doc_count = 0;
 
         for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.is_current() {
+                continue;
+            }
+            self.doc_count += 1;
             let terms = tokenize(&entry.content);
             let total = terms.len() as f32;
             if total == 0.0 {
@@ -1008,8 +1140,11 @@ impl KnowledgeStore {
     /// Incrementally index a single newly-appended entry.
     /// O(1) per entry vs O(N) for `rebuild_index`.
     fn index_entry(&mut self, idx: usize) {
-        self.doc_count = self.entries.len();
+        self.doc_count = self.entries.iter().filter(|e| e.is_current()).count();
         let entry = &self.entries[idx];
+        if !entry.is_current() {
+            return;
+        }
         let terms = tokenize(&entry.content);
         let total = terms.len() as f32;
         if total == 0.0 {
@@ -1044,27 +1179,45 @@ impl KnowledgeStore {
             return None;
         }
 
-        let mut oldest_idx = 0;
-        let mut oldest_time = self.entries[0].last_accessed;
-
-        for (i, entry) in self.entries.iter().enumerate().skip(1) {
-            if entry.last_accessed < oldest_time {
-                oldest_time = entry.last_accessed;
-                oldest_idx = i;
+        // Superseded entries are evicted first, oldest access among them;
+        // otherwise the oldest access among all entries.
+        let oldest_superseded = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_current())
+            .min_by_key(|(_, e)| e.last_accessed)
+            .map(|(idx, _)| idx);
+        let oldest_idx = match oldest_superseded {
+            Some(idx) => idx,
+            None => {
+                let mut oldest_idx = 0;
+                let mut oldest_time = self.entries[0].last_accessed;
+                for (i, entry) in self.entries.iter().enumerate().skip(1) {
+                    if entry.last_accessed < oldest_time {
+                        oldest_time = entry.last_accessed;
+                        oldest_idx = i;
+                    }
+                }
+                oldest_idx
             }
-        }
+        };
 
         Some((oldest_idx, self.entries.remove(oldest_idx)))
     }
 
     pub fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.entries.iter().filter(|e| e.is_current()).count()
     }
 
     // ── Portability ───────────────────────────────────────
 
     pub fn export_entries(&self) -> Vec<KnowledgeEntry> {
-        self.entries.clone()
+        self.entries
+            .iter()
+            .filter(|e| e.is_current())
+            .cloned()
+            .collect()
     }
 
     pub fn export_filtered(
@@ -1073,7 +1226,7 @@ impl KnowledgeStore {
     ) -> Vec<KnowledgeEntry> {
         self.entries
             .iter()
-            .filter(|e| predicate(e))
+            .filter(|e| e.is_current() && predicate(e))
             .cloned()
             .collect()
     }
@@ -1090,6 +1243,7 @@ impl KnowledgeStore {
         let mut existing: std::collections::HashSet<(String, Option<String>)> = self
             .entries
             .iter()
+            .filter(|e| e.is_current())
             .map(|e| (e.content.clone(), e.project_id.clone()))
             .collect();
         let previous_entries = self.entries.clone();
@@ -1374,6 +1528,7 @@ mod tests {
                 source: KnowledgeSource::Direct,
                 confidence: 1.0,
                 category: None,
+                superseded_by: None,
                 project_id: None,
                 created_at: Utc::now(),
                 last_accessed: Utc::now(),
@@ -1386,6 +1541,7 @@ mod tests {
                 source: KnowledgeSource::Direct,
                 confidence: 1.0,
                 category: None,
+                superseded_by: None,
                 project_id: None,
                 created_at: Utc::now(),
                 last_accessed: Utc::now(),
@@ -2023,6 +2179,7 @@ mod tests {
             source: KnowledgeSource::Direct,
             confidence: 1.0,
             category: None,
+            superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
             last_accessed: Utc::now(),

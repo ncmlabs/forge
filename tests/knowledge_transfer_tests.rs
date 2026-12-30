@@ -20,6 +20,7 @@ fn make_entry(content: &str, confidence: f32, category: &str) -> KnowledgeEntry 
         source: KnowledgeSource::Direct,
         confidence,
         category: Some(category.to_string()),
+        superseded_by: None,
         project_id: None,
         created_at: chrono::Utc::now(),
         last_accessed: chrono::Utc::now(),
