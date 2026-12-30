@@ -859,23 +859,64 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
         Command::Cost { file } => {
             let source = read_source(&file)?;
             let program = parse_or_exit(&source, &file, "cost", out);
+            // Same static pass as `run --dry-run`: no provider is built and
+            // skill signatures are not resolved, so a program that only
+            // needs skills to resolve is still estimated, but an error
+            // blocks the estimate with exit 1.
+            let diagnostics =
+                check_single_program(&program, &file.display().to_string(), &HashMap::new());
+            let errors = diagnostics
+                .iter()
+                .filter(|d| d.kind == forge::diagnostic::DiagnosticKind::Error)
+                .count();
+            if errors > 0 {
+                if !out.json {
+                    forge::diagnostic::render_diagnostics(&source, &diagnostics);
+                }
+                let data = serde_json::json!({
+                    "file": file.display().to_string(),
+                    "blocked": true,
+                    "diagnostics": diagnostics
+                        .iter()
+                        .map(|d| forge::cli_output::diagnostic_json(d, Some(&source)))
+                        .collect::<Vec<_>>(),
+                });
+                let hint = format!("forge check --json {}", file.display());
+                out.done(&blocked_run_envelope("cost", &hint, &diagnostics, data));
+            }
+            if !diagnostics.is_empty() && !out.json {
+                forge::diagnostic::render_diagnostics(&source, &diagnostics);
+            }
             let config = forge::config::ForgeConfig::load_or_default()?;
             let estimate = forge::cost_estimator::estimate(&program, &config);
             if !out.json {
                 print!("{}", estimate);
             }
             let data = plan_json(&file, &estimate);
+            let context = format!(
+                "estimated {} LLM operation(s) in {}",
+                estimate.operations.len(),
+                file.display()
+            );
             // `cost` estimates only: nothing is spent, so the envelope keeps its
             // default `cost: 0.0` (#528) and the estimate stays in `data`.
-            let env = forge::cli_output::Envelope::success(
-                "cost",
-                data,
-                format!(
-                    "estimated {} LLM operation(s) in {}",
-                    estimate.operations.len(),
-                    file.display()
-                ),
-            );
+            // Warnings do not block the estimate, as with `run --dry-run`.
+            let env = if diagnostics.is_empty() {
+                forge::cli_output::Envelope::success("cost", data, context)
+            } else {
+                forge::cli_output::Envelope::new(
+                    "cost",
+                    forge::cli_output::Status::Warning,
+                    data,
+                    context,
+                )
+                .with_warnings(
+                    diagnostics
+                        .iter()
+                        .map(|d| format!("{}: {}", d.code, d.message))
+                        .collect(),
+                )
+            };
             out.done(&env);
         }
         Command::Serve {
