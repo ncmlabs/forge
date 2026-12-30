@@ -546,10 +546,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                 Some((m, bd)) => (Some(m), Some(bd.as_path())),
                 None => (None, None),
             };
-            let skill_sigs = match skills_config_for(&config, m, bd) {
-                Some(skills_cfg) => load_skill_registry(&skills_cfg, m, bd).capability_signatures(),
-                None => HashMap::new(),
-            };
+            let skill_sigs = skill_signatures(&config, m, bd);
 
             // A manifest project is one composed program (#516). Explicit files
             // compose only with `--merge`: without it each file stands alone, so
@@ -1709,18 +1706,9 @@ fn dry_run_program(file: &Path, out: &forge::cli_output::OutputMode) -> anyhow::
     let fname = file.display().to_string();
 
     // The same static pass `forge check` runs. Skill signatures are not
-    // resolved here: that path builds the provider registry.
-    let mut diagnostics = Vec::new();
-    let ctx = forge::resolver::CheckContext::new(&fname);
-    if let Err(errors) = ctx.check(&program) {
-        let registry = forge::resolver::CapabilityRegistry::builtin();
-        diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(&fname, &registry)));
-    }
-    diagnostics.extend(forge::checker::check_all(&program, &fname));
-    diagnostics.extend(forge::checker::boundary_checker::check(&[(
-        &program,
-        fname.as_str(),
-    )]));
+    // resolved here: that path builds the provider registry, and a dry run
+    // builds none.
+    let diagnostics = check_single_program(&program, &fname, &HashMap::new());
 
     let errors = diagnostics
         .iter()
@@ -2030,6 +2018,37 @@ fn resolve_diagnostics(
     }
 }
 
+/// Diagnostics for one parsed file: the resolver with the given skill
+/// signatures, every checker, and the boundary check. The single-file check
+/// `run`, `trace`, `test`, `serve`, `send`, `agent` and `cost` block on;
+/// multi-file paths check per file plus a composed pass instead.
+fn check_single_program(
+    program: &forge::ast::Program,
+    file: &str,
+    skill_sigs: &HashMap<String, forge::types::CapabilitySignature>,
+) -> Vec<forge::diagnostic::Diagnostic> {
+    let mut diagnostics = resolve_diagnostics(program, file, skill_sigs);
+    diagnostics.extend(forge::checker::check_all(program, file));
+    diagnostics.extend(forge::checker::boundary_checker::check(&[(program, file)]));
+    diagnostics
+}
+
+/// Skill capability signatures for a scope, without building a provider or a
+/// skill executor: a manifest's declared skills when present, else the
+/// config `skill_dirs` scan. The check-only half of `build_skill_executor`.
+fn skill_signatures(
+    config: &forge::config::ForgeConfig,
+    manifest: Option<&forge::manifest::ProjectManifest>,
+    base_dir: Option<&Path>,
+) -> HashMap<String, forge::types::CapabilitySignature> {
+    match skills_config_for(config, manifest, base_dir) {
+        Some(skills_cfg) => {
+            load_skill_registry(&skills_cfg, manifest, base_dir).capability_signatures()
+        }
+        None => HashMap::new(),
+    }
+}
+
 /// Cross-file boundary diagnostics for parsed sources.
 fn boundary_diagnostics(
     source_files: &[forge::compose::SourceFile],
@@ -2274,24 +2293,9 @@ async fn run_program(
     );
 
     // Validate before execution (with skill-aware capability registry)
-    let mut diagnostics = Vec::new();
-
-    let ctx = if skill_sigs.is_empty() {
-        forge::resolver::CheckContext::new(&fname)
-    } else {
-        forge::resolver::CheckContext::with_skills(&fname, skill_sigs)
-    };
-    if let Err(errors) = ctx.check(&program) {
-        let registry = forge::resolver::CapabilityRegistry::builtin();
-        diagnostics.extend(errors.iter().map(|e| e.to_diagnostic(&fname, &registry)));
-    }
-
-    diagnostics.extend(forge::checker::check_all(&program, &fname));
-
     // Boundary checker (single-file only — catches endpoint placement and per-file rules;
     // cross-file checks require `forge check` with multiple files)
-    let boundary_refs = vec![(&program, fname.as_str())];
-    diagnostics.extend(forge::checker::boundary_checker::check(&boundary_refs));
+    let diagnostics = check_single_program(&program, &fname, &skill_sigs);
 
     // Only errors block a run (#547): a warning is not an error with the wrong
     // label (Principle I). Warnings are printed in human mode and listed in the
@@ -2814,23 +2818,7 @@ fn try_build_executor_multi(
     // Per-file resolver validation with skill-aware checker (#276)
     let mut diagnostics = Vec::new();
     for sf in &source_files {
-        let ctx = if skill_sigs.is_empty() {
-            forge::resolver::CheckContext::new(&sf.path)
-        } else {
-            forge::resolver::CheckContext::with_skills(&sf.path, skill_sigs.clone())
-        };
-        if let Err(errors) = ctx.check(&sf.program) {
-            let cap_registry = if skill_sigs.is_empty() {
-                forge::resolver::CapabilityRegistry::builtin()
-            } else {
-                forge::resolver::CapabilityRegistry::with_skills(skill_sigs.clone())
-            };
-            diagnostics.extend(
-                errors
-                    .iter()
-                    .map(|e| e.to_diagnostic(&sf.path, &cap_registry)),
-            );
-        }
+        diagnostics.extend(resolve_diagnostics(&sf.program, &sf.path, &skill_sigs));
     }
 
     // Cross-file boundary check (pre-merge, per-file)
@@ -2938,30 +2926,7 @@ fn try_build_executor(
     );
 
     // Validate with skill-aware capability registry (#276)
-    let mut diagnostics = Vec::new();
-
-    let ctx = if skill_sigs.is_empty() {
-        forge::resolver::CheckContext::new(&fname)
-    } else {
-        forge::resolver::CheckContext::with_skills(&fname, skill_sigs.clone())
-    };
-    if let Err(errors) = ctx.check(&program) {
-        let cap_registry = if skill_sigs.is_empty() {
-            forge::resolver::CapabilityRegistry::builtin()
-        } else {
-            forge::resolver::CapabilityRegistry::with_skills(skill_sigs.clone())
-        };
-        diagnostics.extend(
-            errors
-                .iter()
-                .map(|e| e.to_diagnostic(&fname, &cap_registry)),
-        );
-    }
-
-    diagnostics.extend(forge::checker::check_all(&program, &fname));
-
-    let boundary_refs = vec![(&program, fname.as_str())];
-    diagnostics.extend(forge::checker::boundary_checker::check(&boundary_refs));
+    let diagnostics = check_single_program(&program, &fname, &skill_sigs);
 
     // Render all diagnostics, but only fail on errors (not warnings).
     // Matches try_build_executor_multi behavior — warnings should never
