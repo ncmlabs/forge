@@ -3829,7 +3829,7 @@ Every failure mode returns a `ConfidentValue` with confidence `0.0`, matching th
 | Invalid TOML/JSON syntax | `ConfidenceSource::Derived(0.0)` |
 | Schema mismatch (wrong shape, unknown type name) | `ConfidenceSource::Derived(0.0)` |
 
-The compiler requires callers to bind the result and discriminate with `when x.sure` / `else` before using it — the same taint-clearing rules as any other uncertain operation (see Section 17).
+The compiler does not require callers to bind the result and discriminate with `when x.sure` / `else` before using it: like any computed value (method, template, built-in or call), a parsed record still needs no `when` before `give`; the runtime carries the lower confidence. A failed parse has confidence `0.0`, so `when x.sure / else` can route it.
 
 This is why `toml.parse` and `json.parse` do not raise a runtime error like `text.to_number`: they are pure transforms over runtime-loaded structured text whose failure stays an uncertain zero-confidence `Text`, so `when x.sure / else` can route it even inside `pure`. A successful parse is capped by the confidence of its arguments, so parsing unsure text gives an unsure record. `text.replace` never rejects its input at all; it accepts any text and substitutes every occurrence.
 
