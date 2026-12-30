@@ -182,6 +182,16 @@ pub const EXIT_CODES: &[(i32, &str, &str)] = &[
         "async pending",
         "reserved for async work that is still running",
     ),
+    (
+        130,
+        "interrupted",
+        "interrupted by SIGINT (Ctrl-C); the run was stopped and its output and cost so far reported",
+    ),
+    (
+        143,
+        "terminated",
+        "interrupted by SIGTERM; the run was stopped and its output and cost so far reported",
+    ),
 ];
 
 /// `(name, description)` — see `forge --help`.

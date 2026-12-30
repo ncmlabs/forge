@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Ctrl-C and SIGTERM stop `forge run`, `forge trace`, `forge test`, `forge send` and `forge agent` cleanly (#643, slice 2): the first signal ends the run's work (agents, commands and sessions) within 3 seconds, then prints one stderr line or, with `--json`, exactly one envelope with `status: "error"`, `error.type: "interrupted"`, the output and cost so far, and exits `130` for SIGINT or `143` for SIGTERM. A second signal while the stop runs exits at once with the second signal's code. An interrupted `forge run --record` restores the fixture file as it was before the run, so no partial recording is left behind; `test --expect` forwards each signal to its child replay and gives it 1 second after the second before killing it. `forge send` and `forge agent` now also end a background command at their normal end.
 - Checker (`E168`): `forge check` now rejects a plain name read before any path
   can bind it, with the closest in-scope name or runtime namespace as a
   suggestion. Assignment reads its right side first (`x = x + 1`); handlers and
