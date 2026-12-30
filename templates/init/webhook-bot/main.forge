@@ -36,6 +36,10 @@ agent triage_bot
   if stuck for 3 turns
     escalate to human
 
+system webhook_bot_system
+  use
+    bot: triage_bot
+
 endpoint inbound(payload: Text) -> Text
   emit WebhookReceived(payload: payload)
   give "accepted"
