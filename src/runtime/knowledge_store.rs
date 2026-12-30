@@ -517,6 +517,7 @@ impl KnowledgeStore {
         confidence: f32,
         category: Option<String>,
     ) -> Result<(), RuntimeError> {
+        let confidence = normalize_confidence(confidence);
         let content = format!("Q: {question}\nA: {answer}");
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
@@ -623,20 +624,8 @@ impl KnowledgeStore {
 
     // ── Recall (TF-IDF search) ─────────────────────────────
 
-    /// Recall matching entries within `token_budget` estimated tokens
-    /// (`ceil(UTF-8 bytes / 4)`). Entries are returned whole or skipped,
-    /// never clipped, and the `"\n---\n"` separator joining returned
-    /// entries counts toward the budget; if nothing fits, the empty
-    /// result (confidence 0.0) is returned.
-    pub fn recall(&mut self, query: &str, token_budget: usize) -> ConfidentValue {
-        if token_budget == 0 || self.entries.is_empty() {
-            return ConfidentValue {
-                value: Value::Text(String::new()),
-                confidence: 0.0,
-                source: ConfidenceSource::KnowledgeRecall(0.0),
-            };
-        }
-
+    /// Rank scope-visible entries matching `query`, best score first.
+    fn ranked_matching_entries(&self, query: &str) -> (Vec<String>, Vec<(usize, f32)>) {
         let query_terms = tokenize(query);
         let mut scores: Vec<(usize, f32)> = Vec::new();
 
@@ -655,8 +644,68 @@ impl KnowledgeStore {
             }
         }
 
-        // Sort by score descending
+        // Sort by score descending.
         scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        (query_terms, scores)
+    }
+
+    /// Confidence for the entry at `first_returned_pos` in `scores`.
+    /// Raw TF-IDF scores depend on corpus size and document length, making them
+    /// poor direct confidence values. Instead, measure what fraction of query terms
+    /// actually appear in the first returned entry — this directly answers "how well does
+    /// this entry match what was asked?"
+    fn match_confidence(
+        &self,
+        query_terms: &[String],
+        scores: &[(usize, f32)],
+        first_returned_pos: usize,
+    ) -> f32 {
+        if query_terms.is_empty() || first_returned_pos >= scores.len() {
+            return 0.0;
+        }
+        let best_idx = scores[first_returned_pos].0;
+        let best_doc_terms: std::collections::HashSet<String> =
+            tokenize(&self.entries[best_idx].content)
+                .into_iter()
+                .collect();
+        let query_set: std::collections::HashSet<&String> = query_terms.iter().collect();
+        let matched = query_set
+            .iter()
+            .filter(|t| best_doc_terms.contains(**t))
+            .count();
+        let coverage = matched as f32 / query_set.len() as f32;
+
+        // Bonus for score separation: if the first returned entry is
+        // clearly better than its next competitor in score order — whether
+        // that competitor was returned or skipped — the match is more
+        // decisive
+        let separation_bonus = match scores.get(first_returned_pos + 1) {
+            Some((_, next)) if *next > 0.0 => {
+                let ratio = scores[first_returned_pos].1 / *next;
+                ((ratio - 1.0) * 0.1).clamp(0.0, 0.15)
+            }
+            None => 0.1, // single match gets a small bonus
+            Some(_) => 0.0,
+        };
+
+        (coverage + separation_bonus).clamp(0.0, 1.0)
+    }
+
+    /// Recall matching entries within `token_budget` estimated tokens
+    /// (`ceil(UTF-8 bytes / 4)`). Entries are returned whole or skipped,
+    /// never clipped, and the `"\n---\n"` separator joining returned
+    /// entries counts toward the budget; if nothing fits, the empty
+    /// result (confidence 0.0) is returned.
+    pub fn recall(&mut self, query: &str, token_budget: usize) -> ConfidentValue {
+        if token_budget == 0 || self.entries.is_empty() {
+            return ConfidentValue {
+                value: Value::Text(String::new()),
+                confidence: 0.0,
+                source: ConfidenceSource::KnowledgeRecall(0.0),
+            };
+        }
+
+        let (query_terms, scores) = self.ranked_matching_entries(query);
 
         // Collect entries within token budget, skipping (never clipping)
         // any entry that does not fit the remaining budget so later,
@@ -665,10 +714,9 @@ impl KnowledgeStore {
         let separator_tokens = estimate_tokens(SEPARATOR);
         let mut result_parts = Vec::new();
         let mut tokens_used = 0;
-        let mut best_score = 0.0_f32;
         let mut first_returned: Option<usize> = None;
 
-        for (pos, (idx, score)) in scores.iter().enumerate() {
+        for (pos, (idx, _)) in scores.iter().enumerate() {
             let entry = &self.entries[*idx];
             let entry_tokens = estimate_tokens(&entry.content);
             let separator_cost = if result_parts.is_empty() {
@@ -684,7 +732,6 @@ impl KnowledgeStore {
             first_returned.get_or_insert(pos);
             result_parts.push(entry.content.clone());
             tokens_used += separator_cost + entry_tokens;
-            best_score = best_score.max(*score);
 
             // Update access metadata
             self.entries[*idx].last_accessed = Utc::now();
@@ -701,40 +748,7 @@ impl KnowledgeStore {
 
         // Compute confidence from the first entry actually returned: a
         // better-placed entry skipped as too large must not inflate it.
-        // Raw TF-IDF scores depend on corpus size and document length, making them
-        // poor direct confidence values. Instead, measure what fraction of query terms
-        // actually appear in the first returned entry — this directly answers "how well does
-        // this entry match what was asked?"
-        let confidence = if !query_terms.is_empty() {
-            let best_idx = scores[p].0;
-            let best_doc_terms: std::collections::HashSet<String> =
-                tokenize(&self.entries[best_idx].content)
-                    .into_iter()
-                    .collect();
-            let query_set: std::collections::HashSet<&String> = query_terms.iter().collect();
-            let matched = query_set
-                .iter()
-                .filter(|t| best_doc_terms.contains(**t))
-                .count();
-            let coverage = matched as f32 / query_set.len() as f32;
-
-            // Bonus for score separation: if the first returned entry is
-            // clearly better than its next competitor in score order — whether
-            // that competitor was returned or skipped — the match is more
-            // decisive
-            let separation_bonus = match scores.get(p + 1) {
-                Some((_, next)) if *next > 0.0 => {
-                    let ratio = scores[p].1 / *next;
-                    ((ratio - 1.0) * 0.1).clamp(0.0, 0.15)
-                }
-                None => 0.1, // single match gets a small bonus
-                Some(_) => 0.0,
-            };
-
-            (coverage + separation_bonus).clamp(0.0, 1.0)
-        } else {
-            best_score.clamp(0.0, 1.0)
-        };
+        let confidence = self.match_confidence(&query_terms, &scores, p);
         let text = result_parts.join(SEPARATOR);
 
         if let Err(err) = self.save() {
@@ -749,6 +763,111 @@ impl KnowledgeStore {
             confidence,
             source: ConfidenceSource::KnowledgeRecall(confidence),
         }
+    }
+
+    /// List matching references within `limit` entries, best match first.
+    /// Each record carries `id`, `source`, `created_at`, `confidence`, and
+    /// `tokens`; never the entry text or an interaction's question. Changes
+    /// no access metadata and saves nothing.
+    pub fn list(&self, query: &str, limit: usize) -> ConfidentValue {
+        let empty = || ConfidentValue {
+            value: Value::List(Vec::new()),
+            confidence: 0.0,
+            source: ConfidenceSource::KnowledgeRecall(0.0),
+        };
+        if limit == 0 || self.entries.is_empty() {
+            return empty();
+        }
+
+        let (query_terms, scores) = self.ranked_matching_entries(query);
+        if scores.is_empty() {
+            return empty();
+        }
+        let confidence = self.match_confidence(&query_terms, &scores, 0);
+        let records = scores
+            .iter()
+            .take(limit)
+            .map(|(idx, _)| {
+                let entry = &self.entries[*idx];
+                let mut fields = HashMap::new();
+                fields.insert(
+                    "id".into(),
+                    ConfidentValue::deterministic(Value::Text(entry.id.clone())),
+                );
+                fields.insert(
+                    "source".into(),
+                    ConfidentValue::deterministic(Value::Text(
+                        source_kind(&entry.source).to_string(),
+                    )),
+                );
+                fields.insert(
+                    "created_at".into(),
+                    ConfidentValue::deterministic(Value::Text(entry.created_at.to_rfc3339())),
+                );
+                fields.insert(
+                    "confidence".into(),
+                    ConfidentValue::deterministic(Value::Number(normalize_confidence(
+                        entry.confidence,
+                    ) as f64)),
+                );
+                fields.insert(
+                    "tokens".into(),
+                    ConfidentValue::deterministic(Value::Number(
+                        estimate_tokens(&entry.content) as f64
+                    )),
+                );
+                ConfidentValue {
+                    value: Value::Record(fields),
+                    confidence,
+                    source: ConfidenceSource::KnowledgeRecall(confidence),
+                }
+            })
+            .collect();
+
+        ConfidentValue {
+            value: Value::List(records),
+            confidence,
+            source: ConfidenceSource::KnowledgeRecall(confidence),
+        }
+    }
+
+    /// Open one entry in this store's project scope by id. Returns its whole
+    /// text with the stored confidence, updating access metadata and saving
+    /// like `recall`. Fails if the id is unknown in scope or the whole entry
+    /// exceeds `max_tokens` estimated tokens.
+    pub fn open(&mut self, id: &str, max_tokens: usize) -> Result<ConfidentValue, RuntimeError> {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && e.project_id.as_deref() == self.project_id.as_deref())
+        else {
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.open: unknown id `{id}`"
+            )));
+        };
+        let entry_tokens = estimate_tokens(&self.entries[idx].content);
+        if entry_tokens > max_tokens {
+            return Err(RuntimeError::FlowError(format!(
+                "knowledge.open: entry `{id}` is {entry_tokens} estimated tokens, over max_tokens {max_tokens}"
+            )));
+        }
+        let text = self.entries[idx].content.clone();
+        let confidence = normalize_confidence(self.entries[idx].confidence);
+
+        self.entries[idx].last_accessed = Utc::now();
+        self.entries[idx].access_count += 1;
+        if let Err(err) = self.save() {
+            if !self.save_warning_emitted {
+                self.save_warning_emitted = true;
+                eprintln!("[forge] knowledge_store: warning: {}", err);
+            }
+        }
+
+        Ok(ConfidentValue {
+            value: Value::Text(text),
+            confidence,
+            source: ConfidenceSource::KnowledgeRecall(confidence),
+        })
     }
 
     fn tfidf_score(&self, query_terms: &[String], doc_idx: usize) -> f32 {
@@ -1015,6 +1134,23 @@ fn tokenize(text: &str) -> Vec<String> {
 fn estimate_tokens(text: &str) -> usize {
     // Estimate only — not a model tokenizer: ceil(UTF-8 bytes / 4).
     text.len().div_ceil(4)
+}
+
+fn normalize_confidence(confidence: f32) -> f32 {
+    if confidence.is_finite() {
+        confidence.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn source_kind(source: &KnowledgeSource) -> &'static str {
+    match source {
+        KnowledgeSource::Direct => "direct",
+        KnowledgeSource::Interaction { .. } => "interaction",
+        KnowledgeSource::Document { .. } => "document",
+        KnowledgeSource::AgentTransfer { .. } => "transfer",
+    }
 }
 
 fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
@@ -1438,6 +1574,446 @@ mod tests {
         // One token less and the separator pushes the second entry over.
         let result = store.recall("alpha", 8);
         assert_eq!(format!("{}", result.value), "alpha delta");
+    }
+
+    fn listed_records(result: &ConfidentValue) -> Vec<&ConfidentValue> {
+        match &result.value {
+            Value::List(items) => items.iter().collect(),
+            other => panic!("expected a list, got {other:?}"),
+        }
+    }
+
+    fn record_text<'a>(record: &'a ConfidentValue, field: &str) -> &'a str {
+        let Value::Record(fields) = &record.value else {
+            panic!("expected a record, got {:?}", record.value);
+        };
+        match &fields
+            .get(field)
+            .unwrap_or_else(|| panic!("missing field `{field}`"))
+            .value
+        {
+            Value::Text(text) => text,
+            other => panic!("field `{field}` is not Text: {other:?}"),
+        }
+    }
+
+    fn record_number(record: &ConfidentValue, field: &str) -> f64 {
+        let Value::Record(fields) = &record.value else {
+            panic!("expected a record, got {:?}", record.value);
+        };
+        match &fields
+            .get(field)
+            .unwrap_or_else(|| panic!("missing field `{field}`"))
+            .value
+        {
+            Value::Number(number) => *number,
+            other => panic!("field `{field}` is not Number: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn knowledge_list_orders_matches_and_honors_limit() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+
+        store.learn_direct("alpha beta").unwrap();
+        store.learn_direct("alpha alpha beta").unwrap();
+        store.learn_direct("alpha gamma delta").unwrap();
+        let ids: Vec<String> = store.export_entries().into_iter().map(|e| e.id).collect();
+
+        let query = store.recall("alpha", 1000);
+        let listed = store.list("alpha", 2);
+        assert_eq!(listed.confidence, query.confidence);
+        assert!(
+            matches!(listed.source, ConfidenceSource::KnowledgeRecall(c) if c == listed.confidence)
+        );
+
+        let records = listed_records(&listed);
+        assert_eq!(records.len(), 2);
+        assert_eq!(record_text(records[0], "id"), ids[1]);
+        assert_eq!(record_text(records[1], "id"), ids[0]);
+        assert_eq!(record_text(records[0], "source"), "direct");
+        assert_eq!(record_number(records[0], "confidence"), 1.0);
+        assert_eq!(
+            record_number(records[0], "tokens"),
+            estimate_tokens("alpha alpha beta") as f64
+        );
+        assert!(!record_text(records[0], "created_at").is_empty());
+
+        // A limit larger than the matches returns every match in score order.
+        let all = store.list("alpha", 10);
+        let all_ids: Vec<&str> = listed_records(&all)
+            .iter()
+            .map(|record| record_text(record, "id"))
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![ids[1].as_str(), ids[0].as_str(), ids[2].as_str()]
+        );
+
+        // limit 0 and no match both give an empty list with confidence 0.
+        let zero = store.list("alpha", 0);
+        assert!(listed_records(&zero).is_empty());
+        assert_eq!(zero.confidence, 0.0);
+        assert!(matches!(
+            zero.source,
+            ConfidenceSource::KnowledgeRecall(c) if c == 0.0
+        ));
+        let none = store.list("omega", 10);
+        assert!(listed_records(&none).is_empty());
+        assert_eq!(none.confidence, 0.0);
+    }
+
+    #[test]
+    fn knowledge_list_records_carry_match_confidence() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha beta").unwrap();
+        store.learn_direct("alpha gamma").unwrap();
+
+        let listed = store.list("alpha zebra", 5);
+        assert!(
+            listed.confidence < 0.8,
+            "expected match confidence below sure, got {}",
+            listed.confidence
+        );
+        let records = listed_records(&listed);
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(record.confidence, listed.confidence);
+            assert!(
+                matches!(record.source, ConfidenceSource::KnowledgeRecall(c) if c == listed.confidence)
+            );
+            assert_eq!(record_number(record, "confidence"), 1.0);
+            let Value::Record(fields) = &record.value else {
+                panic!("expected a record, got {:?}", record.value);
+            };
+            for field in fields.values() {
+                assert_eq!(field.confidence, 1.0);
+                assert!(matches!(field.source, ConfidenceSource::Deterministic));
+            }
+        }
+    }
+
+    #[test]
+    fn knowledge_learn_from_interaction_normalizes_confidence_and_reloads() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store
+            .learn_from_interaction("high question", "answer", 5.0)
+            .unwrap();
+        store
+            .learn_from_interaction("low question", "answer", -3.0)
+            .unwrap();
+        store
+            .learn_from_interaction("nan question", "answer", f32::NAN)
+            .unwrap();
+
+        let assert_learned = |entries: &[KnowledgeEntry]| {
+            let expected = [(1.0, 1.0), (0.0, 0.0), (0.0, 0.0)];
+            assert_eq!(entries.len(), expected.len());
+            for (entry, (confidence, source_confidence)) in entries.iter().zip(expected) {
+                assert_eq!(entry.confidence, confidence);
+                match &entry.source {
+                    KnowledgeSource::Interaction { confidence, .. } => {
+                        assert_eq!(*confidence, source_confidence)
+                    }
+                    other => panic!("expected interaction source, got {other:?}"),
+                }
+            }
+        };
+        let ids: Vec<String> = store.export_entries().into_iter().map(|e| e.id).collect();
+        assert_learned(&store.export_entries());
+
+        let mut reloaded = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        assert_learned(&reloaded.export_entries());
+
+        let listed = reloaded.list("question", 10);
+        let listed_confidence: HashMap<&str, f64> = listed_records(&listed)
+            .iter()
+            .map(|record| {
+                (
+                    record_text(record, "id"),
+                    record_number(record, "confidence"),
+                )
+            })
+            .collect();
+        assert_eq!(listed_confidence[ids[0].as_str()], 1.0);
+        assert_eq!(listed_confidence[ids[1].as_str()], 0.0);
+        assert_eq!(listed_confidence[ids[2].as_str()], 0.0);
+
+        for (id, expected) in [(&ids[0], 1.0), (&ids[1], 0.0), (&ids[2], 0.0)] {
+            let opened = reloaded.open(id, 100).unwrap();
+            assert_eq!(opened.confidence, expected);
+            assert!(matches!(opened.source, ConfidenceSource::KnowledgeRecall(c) if c == expected));
+        }
+    }
+
+    #[test]
+    fn knowledge_list_and_open_normalize_legacy_stored_confidence() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        let mut entries = Vec::new();
+        for (marker, confidence) in [("high", 5.0), ("low", -3.0), ("nan", f32::NAN)] {
+            let mut legacy = entry(&format!("legacy {marker} fact"));
+            legacy.confidence = confidence;
+            legacy.source = KnowledgeSource::Interaction {
+                question: format!("legacy {marker} question"),
+                answer: "answer".to_string(),
+                confidence,
+            };
+            entries.push(legacy);
+        }
+        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        store.entries = entries;
+        store.rebuild_index();
+
+        let listed = store.list("legacy", 10);
+        let listed_confidence: HashMap<&str, f64> = listed_records(&listed)
+            .iter()
+            .map(|record| {
+                (
+                    record_text(record, "id"),
+                    record_number(record, "confidence"),
+                )
+            })
+            .collect();
+        assert_eq!(listed_confidence[ids[0].as_str()], 1.0);
+        assert_eq!(listed_confidence[ids[1].as_str()], 0.0);
+        assert_eq!(listed_confidence[ids[2].as_str()], 0.0);
+
+        for (idx, expected) in [(0, 1.0), (1, 0.0), (2, 0.0)] {
+            let opened = store.open(&ids[idx], 100).unwrap();
+            assert_eq!(opened.confidence, expected);
+            assert!(matches!(opened.source, ConfidenceSource::KnowledgeRecall(c) if c == expected));
+        }
+    }
+
+    #[test]
+    fn knowledge_list_does_not_save_or_change_access_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("alpha beta").unwrap();
+        store
+            .learn_from_interaction("marker question", "marker answer", 0.9)
+            .unwrap();
+
+        let json_path = store_dir.join("knowledge.json");
+        let before_json = fs::read(&json_path).unwrap();
+        let before_entries = store.export_entries();
+
+        let listed = store.list("marker", 10);
+        assert_eq!(listed_records(&listed).len(), 1);
+
+        assert_eq!(fs::read(&json_path).unwrap(), before_json);
+        let after_entries = store.export_entries();
+        assert_eq!(before_entries.len(), after_entries.len());
+        for (before, after) in before_entries.iter().zip(&after_entries) {
+            assert_eq!(before.id, after.id);
+            assert_eq!(before.access_count, after.access_count);
+            assert_eq!(before.last_accessed, after.last_accessed);
+        }
+    }
+
+    #[test]
+    fn knowledge_list_omits_entry_text_and_interaction_question() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store
+            .learn_from_interaction("SECRET-QUESTION-MARKER", "public answer body", 0.9)
+            .unwrap();
+        store.learn_direct("DIRECT-BODY-MARKER").unwrap();
+
+        let listed = store.list("marker", 10);
+        let records = listed_records(&listed);
+        assert_eq!(records.len(), 2);
+        let mut sources: Vec<String> = Vec::new();
+        for record in records {
+            let Value::Record(fields) = &record.value else {
+                panic!("expected a record, got {:?}", record.value);
+            };
+            let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                vec!["confidence", "created_at", "id", "source", "tokens"]
+            );
+            let rendered = format!("{}", record.value);
+            assert!(!rendered.contains("SECRET-QUESTION-MARKER"), "{rendered}");
+            assert!(!rendered.contains("public answer body"), "{rendered}");
+            assert!(!rendered.contains("DIRECT-BODY-MARKER"), "{rendered}");
+            sources.push(record_text(record, "source").to_string());
+        }
+        sources.sort();
+        assert_eq!(sources, vec!["direct", "interaction"]);
+    }
+
+    #[test]
+    fn knowledge_list_source_labels_cover_document_and_transfer() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        let doc_path = tmp.path().join("doc.md");
+        fs::write(&doc_path, "marker document body").unwrap();
+        store
+            .learn_from_document(doc_path.to_str().unwrap())
+            .unwrap();
+        let mut transferred = entry("marker transfer body");
+        transferred.source = KnowledgeSource::AgentTransfer {
+            source_agent: "parent".to_string(),
+        };
+        store.merge_imported(vec![transferred]).unwrap();
+
+        let listed = store.list("marker", 10);
+        let mut sources: Vec<String> = listed_records(&listed)
+            .iter()
+            .map(|record| record_text(record, "source").to_string())
+            .collect();
+        sources.sort();
+        assert_eq!(sources, vec!["document", "transfer"]);
+    }
+
+    #[test]
+    fn knowledge_list_and_open_filter_by_scope() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store_a =
+            KnowledgeStore::new_scoped(&root, Some("pkg-a"), Some(100), None).unwrap();
+        store_a.learn_direct("scope marker a").unwrap();
+        let id_a = store_a.export_entries()[0].id.clone();
+
+        let mut store_b =
+            KnowledgeStore::new_scoped(&root, Some("pkg-b"), Some(100), None).unwrap();
+        store_b.learn_direct("scope marker b").unwrap();
+        let id_b = store_b.export_entries()[0].id.clone();
+
+        let list_a = store_a.list("marker", 10);
+        let ids_a: Vec<&str> = listed_records(&list_a)
+            .iter()
+            .map(|record| record_text(record, "id"))
+            .collect();
+        assert_eq!(ids_a, vec![id_a.as_str()]);
+
+        let list_b = store_b.list("marker", 10);
+        let ids_b: Vec<&str> = listed_records(&list_b)
+            .iter()
+            .map(|record| record_text(record, "id"))
+            .collect();
+        assert_eq!(ids_b, vec![id_b.as_str()]);
+        assert!(!ids_b.contains(&id_a.as_str()));
+
+        let opened_a = store_a.open(&id_a, 100).unwrap();
+        assert_eq!(format!("{}", opened_a.value), "scope marker a");
+        let err = store_b
+            .open(&id_a, 100)
+            .expect_err("another scope's id must be unknown");
+        match err {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains("unknown"), "{message}");
+                assert!(message.contains(&id_a), "{message}");
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn knowledge_open_returns_text_with_stored_confidence_and_updates_access() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store
+            .learn_from_interaction("question", "answer body", 0.9)
+            .unwrap();
+        let id = store.export_entries()[0].id.clone();
+        let before_last = store.export_entries()[0].last_accessed;
+
+        let opened = store.open(&id, 100).unwrap();
+        assert_eq!(format!("{}", opened.value), "Q: question\nA: answer body");
+        assert!((opened.confidence - 0.9).abs() < 1e-6);
+        assert!(matches!(
+            opened.source,
+            ConfidenceSource::KnowledgeRecall(c) if (c - 0.9).abs() < 1e-6
+        ));
+
+        let after = store.export_entries();
+        assert_eq!(after[0].access_count, 1);
+        assert!(after[0].last_accessed >= before_last);
+
+        let reloaded = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        assert_eq!(reloaded.export_entries()[0].access_count, 1);
+    }
+
+    #[test]
+    fn knowledge_open_rejects_entries_over_max_tokens_naming_both_sizes() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        let content = "abcdefgh ".repeat(10);
+        let tokens = estimate_tokens(&content);
+        store.learn_direct(&content).unwrap();
+        let id = store.export_entries()[0].id.clone();
+
+        let exact = store.open(&id, tokens).unwrap();
+        assert_eq!(format!("{}", exact.value), content);
+
+        let err = store
+            .open(&id, tokens - 1)
+            .expect_err("entry over max_tokens must fail");
+        match err {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains(&tokens.to_string()), "{message}");
+                assert!(message.contains(&(tokens - 1).to_string()), "{message}");
+                assert!(message.contains("max_tokens"), "{message}");
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+        assert!(
+            store.open(&id, 0).is_err(),
+            "non-empty entry must not fit max_tokens 0"
+        );
+    }
+
+    #[test]
+    fn knowledge_open_unknown_id_errors() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        let err = store
+            .open("missing-id", 100)
+            .expect_err("unknown id must fail");
+        match err {
+            RuntimeError::FlowError(message) => {
+                assert!(message.contains("unknown"), "{message}");
+                assert!(message.contains("missing-id"), "{message}");
+            }
+            other => panic!("expected FlowError, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn knowledge_second_store_object_same_file_sees_same_ids() {
+        let tmp = TempDir::new().unwrap();
+        let store_path = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut first = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        first.learn_direct("shared marker fact").unwrap();
+        let id = first.export_entries()[0].id.clone();
+
+        let mut second = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        let listed = second.list("marker", 10);
+        let ids: Vec<&str> = listed_records(&listed)
+            .iter()
+            .map(|record| record_text(record, "id"))
+            .collect();
+        assert_eq!(ids, vec![id.as_str()]);
+        let opened = second.open(&id, 100).unwrap();
+        assert_eq!(format!("{}", opened.value), "shared marker fact");
     }
 
     fn entry(content: &str) -> KnowledgeEntry {
