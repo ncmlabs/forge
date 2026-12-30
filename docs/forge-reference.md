@@ -2451,7 +2451,8 @@ cancelled as before. A pool with a budget and no `timeout` waits for its
 slowest worker, so declare a `timeout` on pools whose workers may not return.
 
 A worker that calls `proc.exit(code)` ends the pool call with that exit: the
-strategy does not convert it into a result and no `fallback` task runs.
+strategy does not convert it into a result, remaining workers are aborted,
+and no `fallback` task runs.
 
 ### Examples
 
@@ -3786,7 +3787,7 @@ Small leaf intrinsics for runtime-only operations that don't fit the LLM/skill/d
 | `text.replace(s, find, replacement)` | `(Text, Text, Text) -> Text` | any | Pure. Substitutes every occurrence of `find` in `s` with `replacement`. Empty `find` is a no-op. |
 | `text.short_id()` | `() -> Text` | any | Not pure (`E034`, random). Returns an 8-char lowercase hex prefix of a v4 UUID. Not security-grade; useful for collision-resistant suffixes (~16M values). |
 | `env.get(name, default)` | `(Text, Text) -> Text` | any | Not pure (`E034`). Reads an env var at runtime; returns `default` if unset. |
-| `proc.exit(code)` | `Number -> Unit` | any | Not pure (`E034`). Ends the program with `code`, clamped to `0..=255` (`1` for a non-number). Not an error: no error text is printed. It is uncatchable by `try ... or`, pool strategy/`fallback`, or a warden (no signal, restart or escalation); running agents stop as on budget exhaustion and open sessions and background commands are cleaned up. The first terminal result decides the exit code. With `--json` the envelope carries the output produced so far: `success` for `0`, else `error` with message `proc.exit(code)`, and the process exits with `code`. A serving request fails with HTTP `500` naming `proc.exit` while the server stays up. |
+| `proc.exit(code)` | `Number -> Unit` | any | Not pure (`E034`). Ends the program with `code`, clamped to `0..=255` (`1` for a non-number). Not an error: no error text is printed. It is uncatchable by `try ... or`, pool strategy/`fallback`, or a warden (no signal, restart or escalation); running agents stop as on budget exhaustion, open sessions are stopped, and background commands are stopped at the end of `forge run` (not yet in `forge send` or `forge agent`, #643). The first terminal result decides the exit code; if two agents exit in the same moment, either code can win. With `--json` the envelope carries the output produced so far: `success` for `0`, else `error` with message `proc.exit(code)`, and the process exits with `code`. A serving request fails with HTTP `500` naming `proc.exit` while the server stays up. |
 
 ### Why `text.replace` exists
 
@@ -3937,11 +3938,15 @@ forge check --json --fields diagnostics src/main.forge
 
 ### Exit codes
 
+The meanings below are FORGE's own command outcomes. A FORGE program that
+calls `proc.exit(code)` can end a run with any code from `0` to `255`,
+including `2` or `3`.
+
 | Code | Name | Meaning |
 |------|------|---------|
 | `0` | success | command completed |
 | `1` | error | command failed, a run was blocked by errors, or the command line was invalid |
-| `2` | warning | `check` or `run --dry-run` found warnings but no errors — this code means "warnings only" and nothing else |
+| `2` | warning | `check` or `run --dry-run` found warnings but no errors |
 | `3` | partial | reserved for partially completed work |
 | `10` | needs input | reserved for approval / needs-input paths |
 | `11` | async pending | reserved for async work that is still running |
@@ -4121,7 +4126,7 @@ forge help --json
       "json_supported": true
     }
   ],
-  "exit_codes": {"0": "success: command completed", "1": "error: command failed, a run was blocked by errors, or the command line was invalid", "2": "warning: static checks found warnings but no errors — this code means \"warnings only\" and nothing else"},
+  "exit_codes": {"0": "success: command completed", "1": "error: command failed, a run was blocked by errors, or the command line was invalid", "2": "warning: static checks found warnings but no errors"},
   "env": [{"name": "FORGE_OUTPUT", "description": "json = emit one JSON envelope per command (same as --json)"}]
 }
 ```
