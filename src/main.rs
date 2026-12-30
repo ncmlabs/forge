@@ -827,7 +827,7 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
                 out.done(&env);
             }
             if let Some(expect) = expect {
-                check_expected_output(&file, &path, &expect, out)?;
+                check_expected_output(&file, &path, &expect, out).await?;
             } else {
                 forge::llm::fixtures::set_mode(forge::llm::fixtures::FixtureMode::Replay(path));
                 run_program(&file, "test", false, out).await?;
@@ -2372,26 +2372,175 @@ fn check_files_individually(
 /// The child always runs in human mode: its stdout *is* the program output, so
 /// `FORGE_OUTPUT` is cleared for the child and JSON mode reports the comparison
 /// in the parent's envelope (#475).
-fn check_expected_output(
+async fn check_expected_output(
     file: &Path,
     fixtures: &Path,
     expect: &Path,
     out: &forge::cli_output::OutputMode,
 ) -> anyhow::Result<()> {
-    let output = std::process::Command::new(std::env::current_exe()?)
-        .arg("test")
+    // Deferred second signal: this function forwards each signal to the
+    // child and gives it 1 s after the second before killing its group,
+    // instead of the signal thread exiting at once (#643 slice 2).
+    forge::cli_signal::install_deferred();
+    let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+    cmd.arg("test")
         .arg(file)
         .arg("--fixtures")
         .arg(fixtures)
         .env_remove("FORGE_OUTPUT")
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    unsafe {
+        // Own process group, so one Ctrl-C reaches the child once, via the
+        // forwarding below, and not through the parent's group.
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = cmd
+        .spawn()
         .map_err(|e| anyhow::anyhow!("failed to run forge test: {e}"))?;
-    if !output.status.success() {
-        let reason = match output.status.code() {
+    let pid = child.id().unwrap_or(0);
+    let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let stdout_task = {
+        let lines = stdout_lines.clone();
+        let mut stdout = child.stdout.take().expect("child stdout piped");
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut reader = BufReader::new(&mut stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => lines
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(line.trim_end_matches(['\n', '\r']).to_string()),
+                }
+            }
+        })
+    };
+    let stderr_task = {
+        let text = stderr_text.clone();
+        let mut stderr = child.stderr.take().expect("child stderr piped");
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf).await;
+            *text.lock().unwrap_or_else(|e| e.into_inner()) = buf;
+        })
+    };
+
+    // Forward each signal to the child's group (Unix). Windows has no
+    // process groups or signal forwarding here; the child is killed by
+    // the 1 s deadline path below through the same loop.
+    fn forward_signal(kind: forge::cli_signal::SignalKind, pid: u32) {
+        #[cfg(unix)]
+        unsafe {
+            let signo = match kind {
+                forge::cli_signal::SignalKind::Interrupt => libc::SIGINT,
+                forge::cli_signal::SignalKind::Terminate => libc::SIGTERM,
+            };
+            libc::kill(-(pid as libc::pid_t), signo);
+        }
+        #[cfg(windows)]
+        let _ = (kind, pid);
+    }
+    fn kill_child_group(pid: u32) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        let _ = pid;
+    }
+
+    let mut signal_wait: std::pin::Pin<
+        Box<dyn std::future::Future<Output = forge::cli_signal::SignalKind> + Send>,
+    > = Box::pin(forge::cli_signal::wait_first());
+    let mut first: Option<forge::cli_signal::SignalKind> = None;
+    let mut second: Option<forge::cli_signal::SignalKind> = None;
+    let mut kill_deadline: Option<tokio::time::Instant> = None;
+    let mut status = None;
+    while status.is_none() {
+        if let Some(code) = child.try_wait()? {
+            status = Some(code);
+            break;
+        }
+        if let Some(deadline) = kill_deadline {
+            if tokio::time::Instant::now() >= deadline {
+                kill_child_group(pid);
+                // Reap after the kill; SIGKILL ends the group at once.
+                while child.try_wait()?.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                break;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            kind = &mut signal_wait => {
+                if first.is_none() {
+                    first = Some(kind);
+                    forward_signal(kind, pid);
+                    let after = forge::cli_signal::signal_count();
+                    signal_wait = Box::pin(forge::cli_signal::wait_for_next(after));
+                } else if second.is_none() {
+                    second = Some(kind);
+                    forward_signal(kind, pid);
+                    kill_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    let status = status.unwrap();
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    if let Some(first_kind) = first {
+        let output: Vec<String> = stdout_lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let code = second.unwrap_or(first_kind).code();
+        if out.json {
+            let env = forge::cli_output::Envelope::error(
+                "test",
+                forge::cli_output::ErrorInfo::new(
+                    "interrupted",
+                    format!("interrupted by {}", first_kind.name()),
+                ),
+                format!("test interrupted by {}", first_kind.name()),
+            )
+            .with_data(serde_json::json!({
+                "file": file.display().to_string(),
+                "fixtures": fixtures.display().to_string(),
+                "expect": expect.display().to_string(),
+                "matched": false,
+                "output": output,
+            }))
+            .with_unknown_cost();
+            out.done_with_code(&env, code);
+        } else {
+            eprintln!("interrupted by {}: test stopped", first_kind.name());
+            std::process::exit(code);
+        }
+    }
+    if !status.success() {
+        let reason = match status.code() {
             Some(code) => format!("replay exited with code {code}"),
             None => "replay terminated by a signal".to_string(),
         };
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = stderr_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim()
+            .to_string();
         let message = if stderr.is_empty() {
             reason
         } else {
@@ -2407,7 +2556,11 @@ fn check_expected_output(
         }
         anyhow::bail!("forge test failed: {message}");
     }
-    let actual = String::from_utf8_lossy(&output.stdout).to_string();
+    let stdout_lines = stdout_lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut actual = stdout_lines.join("\n");
+    if !stdout_lines.is_empty() {
+        actual.push('\n');
+    }
     if !out.json {
         print!("{actual}");
     }
@@ -2427,7 +2580,7 @@ fn check_expected_output(
         "fixtures": fixtures.display().to_string(),
         "expect": expect.display().to_string(),
         "matched": matched,
-        "output": actual.lines().map(|l| l.to_string()).collect::<Vec<_>>(),
+        "output": stdout_lines,
     });
     let env = if matched {
         forge::cli_output::Envelope::success(
