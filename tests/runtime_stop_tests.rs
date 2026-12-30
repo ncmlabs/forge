@@ -1191,7 +1191,24 @@ system scheduled
         lifecycle.is_terminated(),
         "the wake drain must see the request and terminate the lifecycle"
     );
-    drop(bus_guard);
+    // The bus lock stays held, so the wake join finishes only at the stop
+    // deadline. Paused time proves neither side of that deadline is early.
+    tokio::time::advance(Duration::from_millis(99)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !system.is_finished(),
+        "the stop must not finish before the requested deadline"
+    );
+    tokio::time::advance(Duration::from_millis(2)).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        system.is_finished(),
+        "the stop must finish after the requested deadline"
+    );
     let result = tokio::time::timeout(Duration::from_secs(5), system)
         .await
         .expect("the system must finish after the drain")
@@ -1200,6 +1217,7 @@ system scheduled
     assert!(owner.is_stopped());
     assert_eq!(owner.running(), 0);
     assert!(registry.read().await.find_all().is_empty());
+    drop(bus_guard);
 }
 
 #[tokio::test]
@@ -1816,4 +1834,110 @@ fn request_at_each_phase_leaves_no_task_behind() {
         };
         runtime.block_on(run_stop_phase(phase));
     }
+}
+
+// ── Correction 3 (#643, PR #816) ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn first_detached_child_error_wins_in_one_round() {
+    let src = r#"agent first
+  on start
+    proc.exit(3)
+
+agent second
+  on start
+    proc.exit(5)
+
+agent parent
+  on start
+    spawn first as "a"
+    spawn second as "b"
+
+system exits
+  use
+    p: parent
+"#;
+    let program = parse_program(src);
+    let runtime = SystemRuntime::new(
+        &system_decl(&program),
+        &program,
+        mock_providers(),
+        None,
+        None,
+    )
+    .unwrap();
+    let result = runtime.start().await;
+    assert!(
+        matches!(result, Err(RuntimeError::Exit(3))),
+        "the first detached child's terminal error must win, got {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_stop_is_harmless_twice_and_after_end() {
+    let src = r#"use
+  llm.reason
+
+agent worker
+  on start
+    result = reason "hold"
+    say result
+
+system busy
+  use
+    w: worker
+"#;
+    let (providers, mut events) = ProbeProvider::providers(vec![("hold", Probe::Never)], None);
+    let program = parse_program(src);
+    let runtime =
+        SystemRuntime::new(&system_decl(&program), &program, providers, None, None).unwrap();
+    let owner = runtime.run_owner().clone();
+    let stop = system_stop(&runtime);
+    let system = tokio::spawn(async move { runtime.start().await });
+    let mut run: Option<RunFuture<'static>> = Some(Box::pin(async move {
+        let result = system.await.expect("system join");
+        assert!(result.is_ok(), "stopped system returned {result:?}");
+        Ok(())
+    }));
+    wait_for_event(&mut events, "hold").await;
+    assert!(
+        stop_program_work(&stop, Duration::from_secs(10), &mut run).await,
+        "the first system stop must be clean"
+    );
+    assert!(
+        stop_program_work(&stop, Duration::from_secs(10), &mut run).await,
+        "a second system stop is harmless"
+    );
+    assert_eq!(owner.running(), 0);
+
+    let src = r#"agent worker
+  on start
+    say "done"
+
+system finished
+  use
+    w: worker
+"#;
+    let program = parse_program(src);
+    let runtime = SystemRuntime::new(
+        &system_decl(&program),
+        &program,
+        mock_providers(),
+        None,
+        None,
+    )
+    .unwrap();
+    let owner = runtime.run_owner().clone();
+    let stop = system_stop(&runtime);
+    runtime.start().await.expect("system must end normally");
+    let mut run: Option<RunFuture<'static>> = None;
+    assert!(
+        stop_program_work(&stop, Duration::from_secs(10), &mut run).await,
+        "stopping an ended system must be clean"
+    );
+    assert!(
+        stop_program_work(&stop, Duration::from_secs(10), &mut run).await,
+        "stopping an ended system twice is harmless"
+    );
+    assert_eq!(owner.running(), 0);
 }

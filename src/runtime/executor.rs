@@ -237,7 +237,8 @@ pub struct ProgramStop {
     pub owners: Vec<ProgramOwner>,
     pub commands: Vec<SharedCommandManager>,
     pub system: Option<SystemShutdownHandle>,
-    pub sessions: Option<SessionStop>,
+    /// Stop every session manager in the process-wide list (#803).
+    pub sessions: bool,
 }
 
 /// End a program's work from outside within one limit (#643): seal every
@@ -269,12 +270,11 @@ async fn stop_program_work_count<'a>(
     }
     if let Some(system) = stop.system.as_ref() {
         system.request_stop(deadline);
-        match run.take() {
-            Some(future) => match tokio::time::timeout_at(deadline, future).await {
+        if let Some(future) = run.take() {
+            match tokio::time::timeout_at(deadline, future).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) | Err(_) => clean = false,
-            },
-            None => clean = false,
+            }
         }
     } else if let Some(future) = run.take() {
         drop(future);
@@ -296,9 +296,9 @@ async fn stop_program_work_count<'a>(
         }
         outstanding_total += outstanding;
     }
-    if let Some(sessions) = stop.sessions.as_ref() {
+    if stop.sessions {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if !sessions.stop(remaining).await {
+        if !SessionStop::global().stop(remaining).await {
             clean = false;
         }
     }
@@ -478,24 +478,23 @@ pub struct RunRecord {
     pub cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
 }
 
-/// Create and resume the default session manager only when its directory
-/// already exists on disk (#601). Returns `None` without creating anything
-/// when the directory is absent.
-pub async fn resume_default_sessions_if_present(
-    tracer: Option<Tracer>,
-    tracker: Option<crate::llm::cost_tracker::CostTracker>,
-    run_owner: RunOwner,
-) -> Option<SharedSessionManager> {
+/// Open the default session manager only when its directory already exists on
+/// disk (#601). Returns `None` without creating anything when the directory is
+/// absent.
+pub fn open_default_sessions_if_present(tracer: Option<Tracer>) -> Option<SharedSessionManager> {
     let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let sessions_dir = crate::runtime::session_manager::default_session_dir(&root);
     if !sessions_dir.exists() {
         return None;
     }
-    let manager =
-        crate::runtime::session_manager::new_shared_default_session_manager(tracer.clone());
-    let context = SessionRunContext::new(None, tracker, tracer, Some(run_owner));
+    Some(crate::runtime::session_manager::new_shared_default_session_manager(tracer))
+}
+
+/// Resume stored sessions under the run's context (#617, #753). Kept separate
+/// from opening so a stop during resume still sees the manager in the
+/// process-wide list (#643).
+pub async fn resume_default_sessions(manager: &SharedSessionManager, context: SessionRunContext) {
     let _ = manager.resume_all_with_context(context).await;
-    Some(manager)
 }
 
 /// Stop live session processes before the process leaves through `exit` (#763,

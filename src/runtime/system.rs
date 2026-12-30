@@ -3,7 +3,7 @@
 // creates shared infrastructure, spawns initial agents, and
 // wires event routing between them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, watch};
@@ -84,7 +84,7 @@ struct RunState {
     gate_rx: watch::Receiver<bool>,
     wake_handle: Option<crate::runtime::wake_service::WakeServiceHandle>,
     warded_handles: Vec<WardedHandle>,
-    detached_finished: Vec<JoinHandle<Result<(), RuntimeError>>>,
+    detached_finished: VecDeque<JoinHandle<Result<(), RuntimeError>>>,
     abort_on_drop: AbortTasks,
 }
 
@@ -96,7 +96,7 @@ impl RunState {
             gate_rx,
             wake_handle: None,
             warded_handles: Vec::new(),
-            detached_finished: Vec::new(),
+            detached_finished: VecDeque::new(),
             abort_on_drop: AbortTasks(Vec::new()),
         }
     }
@@ -765,6 +765,7 @@ impl SystemRuntime {
         let mut state = RunState::new();
         let outcome: Result<Result<(), RuntimeError>, tokio::time::Instant> = {
             let mut inner = Box::pin(self.run_until_done(&lifecycle, &mut state));
+            // A request when an error is not yet noticed counts as the stop (contract 1).
             tokio::select! {
                 biased;
                 deadline = wait_shutdown(&mut shutdown) => Err(deadline),
@@ -951,11 +952,11 @@ impl SystemRuntime {
                     drop(registry);
                     state.detached_finished.extend(finished_detached);
                     while !state.detached_finished.is_empty() {
-                        let result = match state.detached_finished.last_mut() {
+                        let result = match state.detached_finished.front_mut() {
                             Some(handle) => (&mut *handle).await,
                             None => break,
                         };
-                        state.detached_finished.pop();
+                        state.detached_finished.pop_front();
                         self.instance_registry
                             .write()
                             .await
