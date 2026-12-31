@@ -177,6 +177,7 @@ impl LLMProvider for AbortRaceProvider {
             model_used: "mock-model".to_string(),
             provider_name: self.name.clone(),
             cost_usd,
+            confidence: forge::llm::AnswerConfidence::measured(0.85),
         })
     }
 }
@@ -284,6 +285,7 @@ impl LLMProvider for GatedProvider {
             model_used: "mock-model".to_string(),
             provider_name: self.name.clone(),
             cost_usd,
+            confidence: forge::llm::AnswerConfidence::measured(0.85),
         })
     }
 }

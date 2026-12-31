@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Block statements in `fn main` at normal indentation (#863): `when … else`,
   `if … else if … else`, `for` and `match` are indented as in a task. The
   indentation needed before (bodies at 6 spaces, `else` at 4) still works.
+- Build diagnostic (`E172`): `forge build` refuses any skill use (`use` entry
+  or call) with the program's other diagnostics before `cargo` runs. The error
+  names the skill, its location and `forge run` / `forge serve`; a declared
+  skill gives `E172` instead of `E010`. Built programs do not contain skills.
 - Trace event `StateTransition` (#838): each `transition to` of an agent writes
   its old and new state and whether it was `changed` or `refused`, with the
   reason. It contains no memory content.
@@ -341,6 +345,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   task: only the first match runs, also when the lines ask about different
   values (#863). Before, each line was a block of its own. To test two values
   independently, put another statement between the lines.
+- Model answers now carry a measured confidence from token probabilities or are
+  unknown (#814): unknown matches no `sure`/`unsure`/`unreliable` predicate, so
+  `else` runs, and the trace says why and where the value came from. Programs on
+  Anthropic and other providers without probabilities must handle `else`, set
+  `assumed_confidence` (0..1) in the provider section, or use a pool. An older
+  FORGE cannot read agent memory that contains an unknown confidence. Old
+  recordings keep their branches; new recordings store value and origin.
 - `forge send`, `forge agent` and generated agent commands now refuse saved
   agent state they cannot read instead of silently starting fresh and
   overwriting it (#854). A damaged memory value, an unknown stored lifecycle
@@ -587,6 +598,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Built servers behave like `forge serve` (#795): `[embeddings]` opens the
+  vector index at `<storage root>/vectors.json` (provider failures warn);
+  `content/` is read from the first source's folder and seeded as
+  `page:<slug>` with the same slug order and file-name escaping; wake-webhook
+  secrets are read where `forge wake rotate` writes them, also when a
+  knowledge store is declared without `[storage] root`, while other runtime
+  data keeps its store and a shared file is opened once. `--reset` removes
+  both stores and `vectors.json` before the index opens. An older built
+  server's runtime-store secrets are no longer read; run `forge wake rotate`
+  again.
 - Derived lists, records and text keep the lowest confidence of the values
   they used (#851): indexing caps the selected element or field by the index
   or key, indexed memory updates keep the index and item confidence and

@@ -2,11 +2,12 @@ use crate::config::ForgeConfig;
 use crate::llm::cost_tracker::CostTracker;
 use crate::llm::providers::{build_provider, mock};
 use crate::llm::{
-    BoxedProvider, CapabilityHint, CompletionRequest, CompletionResponse, LLMProvider,
-    ProviderError,
+    AnswerConfidence, BoxedProvider, CapabilityHint, CompletionRequest, CompletionResponse,
+    ConfidenceOrigin, LLMProvider, ProviderError,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::Mutex;
 
 pub struct ProviderRegistry {
     providers: HashMap<String, BoxedProvider>,
@@ -21,6 +22,10 @@ pub struct ProviderRegistry {
     /// chain entry. Bare `reason`/`classify` calls (no phase) still resolve
     /// via the legacy quality-tier path.
     routing: HashMap<String, Vec<String>>,
+    /// Providers that refused `logprobs`; the field stays out for them (#814).
+    logprobs_disabled: Mutex<HashSet<String>>,
+    /// Providers whose unknown-confidence warning was already printed (#814).
+    unknown_warned: Mutex<HashSet<String>>,
 }
 
 impl ProviderRegistry {
@@ -43,6 +48,8 @@ impl ProviderRegistry {
             default: config.llm.default.clone(),
             replay_all_mock: false,
             routing,
+            logprobs_disabled: Mutex::new(HashSet::new()),
+            unknown_warned: Mutex::new(HashSet::new()),
         };
 
         for (name, provider_config) in &config.providers {
@@ -102,6 +109,8 @@ impl ProviderRegistry {
             default: default.to_string(),
             replay_all_mock: false,
             routing: HashMap::new(),
+            logprobs_disabled: Mutex::new(HashSet::new()),
+            unknown_warned: Mutex::new(HashSet::new()),
         }
     }
 
@@ -375,16 +384,21 @@ impl ProviderRegistry {
             if let Some(tracker) = admission {
                 tracker.check_exhausted()?;
             }
-            let provider =
-                self.providers
-                    .get(&current_name)
-                    .ok_or_else(|| ProviderError::Unavailable {
-                        provider: current_name.clone(),
-                        reason: "not found in registry".to_string(),
-                    })?;
+            let provider = self.providers.get(&current_name).cloned().ok_or_else(|| {
+                ProviderError::Unavailable {
+                    provider: current_name.clone(),
+                    reason: "not found in registry".to_string(),
+                }
+            })?;
 
-            match provider.complete(request.clone()).await {
-                Ok(resp) => return Ok(resp),
+            match self
+                .complete_with_logprobs(&current_name, &provider, &request, admission)
+                .await
+            {
+                Ok(resp) => {
+                    self.warn_unknown_confidence(&resp.provider_name, &resp.confidence);
+                    return Ok(resp);
+                }
                 Err(e) => {
                     eprintln!(
                         "[forge] provider '{}' failed: {}. {}",
@@ -403,6 +417,80 @@ impl ProviderRegistry {
                 }
             }
         }
+    }
+
+    /// Run one provider attempt, asking for logprobs when allowed. If a
+    /// refusal names `logprobs`, the registry repeats once without the
+    /// field after a fresh budget admission and
+    /// leaves it out for this provider for the rest of the run (#814).
+    /// Parallel first requests are not waited on: each may be refused once
+    /// and repeat once, after which the field is marked out for the rest
+    /// of the run.
+    async fn complete_with_logprobs(
+        &self,
+        name: &str,
+        provider: &BoxedProvider,
+        request: &CompletionRequest,
+        admission: Option<&CostTracker>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let use_logprobs = request.logprobs
+            && !self
+                .logprobs_disabled
+                .lock()
+                .expect("logprobs state poisoned")
+                .contains(name);
+        let mut attempt = request.clone();
+        attempt.logprobs = use_logprobs;
+        let result = provider.complete(attempt).await;
+        match result {
+            Err(ProviderError::LogprobsRefused { .. }) => {
+                self.logprobs_disabled
+                    .lock()
+                    .expect("logprobs state poisoned")
+                    .insert(name.to_string());
+                // The budget check stops the repeat: the budget error is
+                // returned instead of the refusal variant.
+                if let Some(tracker) = admission {
+                    tracker.check_exhausted()?;
+                }
+                let mut retry = request.clone();
+                retry.logprobs = false;
+                provider.complete(retry).await
+            }
+            other => other,
+        }
+    }
+
+    /// Print one stderr line per provider and run when an answer has unknown
+    /// confidence and no `assumed_confidence` filled it (#814). Called once,
+    /// here, when an answer comes back. Not for mock providers or replays;
+    /// the line goes to stderr, so stdout stays one document.
+    fn warn_unknown_confidence(&self, provider: &str, confidence: &AnswerConfidence) {
+        if confidence.value.is_some()
+            || !matches!(confidence.origin, ConfidenceOrigin::Unknown { .. })
+            || provider == crate::llm::fixtures::MOCK_PROVIDER
+            || matches!(
+                crate::llm::fixtures::mode(),
+                Some(crate::llm::fixtures::FixtureMode::Replay(_))
+            )
+        {
+            return;
+        }
+        let mut warned = self
+            .unknown_warned
+            .lock()
+            .expect("unknown warning state poisoned");
+        if !warned.insert(provider.to_string()) {
+            return;
+        }
+        let reason = confidence
+            .origin
+            .reason()
+            .unwrap_or("no token probabilities");
+        eprintln!(
+            "[forge] provider '{}' returned an unknown confidence: {}; use `else`, set assumed_confidence in [providers.{}], or use a pool",
+            provider, reason, provider
+        );
     }
 
     pub fn get(&self, name: &str) -> Option<&BoxedProvider> {
@@ -538,6 +626,7 @@ mod tests {
                     model_used: "cloud".to_string(),
                     provider_name: "cloud".to_string(),
                     cost_usd: 0.01,
+                    confidence: AnswerConfidence::unknown("test"),
                 })
             }
         }

@@ -2,7 +2,9 @@ use forge::config::ForgeConfig;
 use forge::llm::cost_tracker::{BudgetError, CostTracker};
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
-use forge::llm::{CapabilityHint, CompletionRequest, CompletionResponse, LLMProvider};
+use forge::llm::{
+    AnswerConfidence, CapabilityHint, CompletionRequest, CompletionResponse, LLMProvider,
+};
 
 // ── Mock provider tests ─────────────────────────────────────────────────────
 
@@ -41,49 +43,36 @@ async fn mock_health_check() {
     assert!(m.health_check().await.is_ok());
 }
 
-// ── Confidence estimate tests ───────────────────────────────────────────────
+// ── Confidence tests (#814) ─────────────────────────────────────────────────
 
-#[test]
-fn estimate_confidence_no_hedging() {
-    let resp = CompletionResponse {
-        content: "The answer is 42.".to_string(),
-        tool_calls: vec![],
-        tokens_in: 10,
-        tokens_out: 5,
-        latency_ms: 50,
-        model_used: "test".to_string(),
-        provider_name: "test".to_string(),
-        cost_usd: 0.0,
-    };
-    assert!((resp.estimate_confidence() - 0.85).abs() < 0.01);
+#[tokio::test]
+async fn mock_confidence_is_085_marked_mock() {
+    let resp = mock()
+        .complete(CompletionRequest::simple("anything"))
+        .await
+        .unwrap();
+    assert_eq!(resp.confidence.value, Some(0.85));
+    assert_eq!(resp.confidence.origin.name(), "mock");
 }
 
-#[test]
-fn estimate_confidence_with_hedging() {
-    let resp = CompletionResponse {
-        content: "I think it might be 42, but I'm not sure.".to_string(),
-        tool_calls: vec![],
-        tokens_in: 10,
-        tokens_out: 10,
-        latency_ms: 50,
-        model_used: "test".to_string(),
-        provider_name: "test".to_string(),
-        cost_usd: 0.0,
-    };
-    let conf = resp.estimate_confidence();
-    assert!(conf < 0.85, "should be lower than baseline: {}", conf);
-}
+#[tokio::test]
+async fn mock_confidence_can_be_set_or_unknown() {
+    let numeric = MockProvider::new("test")
+        .with_default("x")
+        .with_confidence(0.42)
+        .complete(CompletionRequest::simple("p"))
+        .await
+        .unwrap();
+    assert_eq!(numeric.confidence, AnswerConfidence::mock(0.42));
 
-#[test]
-fn estimate_confidence_floor() {
-    let resp = CompletionResponse {
-        content: "I'm not sure, I think it's possibly something, might be unclear, I don't know, it depends, I cannot say".to_string(),
-        tool_calls: vec![],
-        tokens_in: 10, tokens_out: 20, latency_ms: 50,
-        model_used: "test".to_string(), provider_name: "test".to_string(),
-        cost_usd: 0.0,
-    };
-    assert!((resp.estimate_confidence() - 0.3).abs() < 0.01);
+    let unknown = MockProvider::new("test")
+        .with_default("x")
+        .with_confidence(None)
+        .complete(CompletionRequest::simple("p"))
+        .await
+        .unwrap();
+    assert_eq!(unknown.confidence.value, None);
+    assert_eq!(unknown.confidence.origin.name(), "unknown");
 }
 
 // ── Registry tests ──────────────────────────────────────────────────────────
@@ -128,6 +117,7 @@ fn budget_exceeded() {
         latency_ms: 1,
         model_used: "mock".to_string(),
         provider_name: "mock".to_string(),
+        confidence: AnswerConfidence::unknown("budget test"),
     };
     assert!(matches!(
         tracker.record(&resp),
@@ -205,6 +195,8 @@ fn openai_provider(base_url: String, api_key: &str) -> OpenAICompatProvider {
         fallback: None,
         capabilities: None,
         headers: None,
+        logprobs: None,
+        assumed_confidence: None,
     };
     OpenAICompatProvider::new("test-provider", api_key, "test-model", &config).unwrap()
 }

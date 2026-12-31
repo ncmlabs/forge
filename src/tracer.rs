@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::llm::{AnswerConfidence, ConfidenceOrigin};
 use crate::runtime::cost_aggregator::{CostAggregator, SharedCostAggregator};
 
 type TraceLog = Vec<(String, serde_json::Value)>;
@@ -247,8 +248,8 @@ pub struct LLMResponseInfo<'a> {
     pub tokens_in: u32,
     pub tokens_out: u32,
     pub cost_usd: f32,
-    /// `None` is unknown and traces as `null` (#814).
-    pub confidence: Option<f32>,
+    /// Value traces as a number or `null`, with its origin beside it (#814).
+    pub confidence: AnswerConfidence,
     pub agent_name: Option<&'a str>,
     pub request_id: &'a str,
     /// Routing phase declared at the call-site (#361). Drives the per-phase
@@ -447,8 +448,15 @@ impl Tracer {
             "tokens_in": info.tokens_in,
             "tokens_out": info.tokens_out,
             "cost_usd": info.cost_usd,
-            "confidence": info.confidence,
+            "confidence": info.confidence.value,
         });
+        // Embeddings and search are not token probabilities: no origin.
+        if !matches!(info.operation, "embed" | "search") {
+            data["confidence_origin"] = serde_json::json!(info.confidence.origin.name());
+            if let ConfidenceOrigin::Unknown { reason } = &info.confidence.origin {
+                data["confidence_reason"] = serde_json::json!(reason);
+            }
+        }
         if let Some(agent) = info.agent_name {
             data["agent"] = serde_json::json!(agent);
         }
@@ -1234,7 +1242,7 @@ mod tests {
             tokens_in: 10,
             tokens_out: 4,
             cost_usd: 0.0001,
-            confidence: Some(confidence),
+            confidence: AnswerConfidence::measured(confidence),
             agent_name: None,
             phase: None,
         }
@@ -1294,12 +1302,14 @@ mod tests {
         let tracer = Tracer::with_capture();
         let stats = tracer.stats();
         tracer.llm_response(&LLMResponseInfo {
-            confidence: None,
+            confidence: AnswerConfidence::unknown("test reason"),
             ..response(0.9)
         });
         tracer.llm_response(&response(0.4));
         let log = tracer.captured_log();
         assert_eq!(log[0].1["confidence"], serde_json::Value::Null);
+        assert_eq!(log[0].1["confidence_origin"], "unknown");
+        assert!(log[0].1.get("origin").is_none());
         // The call counts, the unknown confidence does not join the spread.
         assert_eq!(stats.llm_calls(), 2);
         let confidences = stats.confidences();
@@ -1309,15 +1319,22 @@ mod tests {
 
     #[test]
     fn embedding_calls_count_but_do_not_join_the_confidence_spread() {
-        let tracer = Tracer::counting();
+        let tracer = Tracer::with_capture();
         let stats = tracer.stats();
         tracer.llm_response(&LLMResponseInfo {
             operation: "embed",
-            confidence: Some(1.0),
+            confidence: AnswerConfidence::measured(1.0),
             ..response(1.0)
         });
         assert_eq!(stats.llm_calls(), 1);
         assert!(stats.confidences().is_empty(), "1.0 is a placeholder");
+        assert!(
+            tracer.captured_log()[0]
+                .1
+                .get("confidence_origin")
+                .is_none(),
+            "embed is not token probabilities: no origin"
+        );
     }
 
     #[test]
@@ -2156,7 +2173,7 @@ mod tests {
 
     #[test]
     fn embed_and_search_count_calls_without_confidence() {
-        let tracer = Tracer::counting();
+        let tracer = Tracer::with_capture();
         let stats = tracer.stats();
         let identity = AgentIdentity::new("alpha");
         let scoped = tracer.scoped(identity.clone());
@@ -2164,7 +2181,7 @@ mod tests {
         for operation in ["embed", "search"] {
             scoped.llm_response(&LLMResponseInfo {
                 operation,
-                confidence: Some(1.0),
+                confidence: AnswerConfidence::measured(1.0),
                 cost_usd: 0.25,
                 ..response(1.0)
             });
@@ -2178,6 +2195,10 @@ mod tests {
         assert_eq!(bucket.cost_usd, 0.5);
         assert!(bucket.confidences.is_empty());
         assert!(stats.confidences().is_empty());
+        for (_, frame) in tracer.captured_log() {
+            assert!(frame.get("confidence_origin").is_none());
+            assert!(frame.get("origin").is_none());
+        }
     }
 
     #[test]

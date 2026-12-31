@@ -13,6 +13,9 @@ model = "mock-model"
 # type = "anthropic"
 # model = "claude-haiku-4-5-20251001"
 # api_key = "${ANTHROPIC_API_KEY}"
+# Anthropic returns no token probabilities, so its answers have unknown
+# confidence. Handle them with `else`, set assumed_confidence (0..1) here,
+# or use a pool.
 #
 # [providers.local]
 # type = "openai-compat"
