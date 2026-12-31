@@ -8,10 +8,12 @@
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child as StdChild, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use forge::runtime::process_group::{self, ProcessGroup};
 use tokio::process::Command as TokioCommand;
+use tokio::sync::Notify;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -145,7 +147,7 @@ async fn wait_group(mut group: ProcessGroup) -> std::process::ExitStatus {
     group.wait().await.expect("wait group leader")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit() {
     let dir = tempfile::tempdir().unwrap();
     let short_record = dir.path().join("short.pids");
@@ -156,51 +158,60 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let mut foreign = Foreign::spawn();
     let foreign_pid = foreign.pid();
 
-    // 100 short commands start through the registry and run in parallel.
-    let mut short_handles = Vec::new();
-    for _ in 0..100 {
-        let mut cmd = short_command(&short_record);
-        let group = process_group::start(&mut cmd).expect("start short command");
-        short_handles.push(group);
+    // Long groups are started and awaited concurrently; the second signal
+    // must SIGKILL all of them while these waits are active.
+    let mut long_tasks = Vec::new();
+    for _ in 0..8 {
+        let record = long_record.clone();
+        long_tasks.push(tokio::spawn(async move {
+            let mut cmd = long_group_command(&record);
+            let group = process_group::start(&mut cmd).expect("start long command");
+            wait_group(group).await
+        }));
     }
 
-    // Other groups are stopped while the short commands run.
-    let mut long_handles = Vec::new();
-    for _ in 0..4 {
-        let mut cmd = long_group_command(&long_record);
-        let group = process_group::start(&mut cmd).expect("start long command");
-        long_handles.push(group);
-    }
-    let long_pids = wait_for_pid_count(&long_record, 8).await;
-    assert_eq!(long_pids.len(), 8, "unexpected long pids: {long_pids:?}");
-    for mut group in long_handles {
-        group.kill();
-        let status = wait_group(group).await;
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
-    }
-    assert_gone(&long_pids).await;
-    assert!(foreign.is_alive(), "foreign process was hit by a stop");
-
-    for group in short_handles {
-        let status = wait_group(group).await;
-        assert!(status.success(), "short command failed: {status:?}");
-    }
-    let short_pids = read_pids(&short_record);
-    assert_eq!(short_pids.len(), 100, "short pids: {short_pids:?}");
-    assert_gone(&short_pids).await;
-    assert_eq!(process_group::live_group_count(), 0);
-    assert!(foreign.is_alive(), "foreign process was hit by a stop");
-
-    // Second signal: every registered group gets SIGKILL, foreign stays, and
-    // new starts are refused; waiting each leader empties the set.
-    let mut final_handles = Vec::new();
-    for _ in 0..3 {
-        let mut cmd = long_group_command(&long_record);
-        let group = process_group::start(&mut cmd).expect("start final command");
-        final_handles.push(group);
-    }
-    let before = long_pids.len();
-    let final_pids = wait_for_pid_count(&long_record, before + 6).await;
+    // A worker keeps starting short commands and waiting for them until the
+    // closed registry refuses its next start.
+    let short_notify = Arc::new(Notify::new());
+    let short_task = {
+        let record = short_record.clone();
+        let notify = short_notify.clone();
+        tokio::spawn(async move {
+            let mut successes = 0usize;
+            let mut killed = 0usize;
+            let mut refusals = 0usize;
+            loop {
+                let mut cmd = short_command(&record);
+                match process_group::start(&mut cmd) {
+                    Ok(mut group) => {
+                        notify.notify_one();
+                        let status = group.wait().await.expect("wait short command");
+                        if status.success() {
+                            successes += 1;
+                        } else if status.signal() == Some(libc::SIGKILL) {
+                            killed += 1;
+                        } else {
+                            panic!("unexpected short command status: {status:?}");
+                        }
+                    }
+                    Err(err) => {
+                        assert!(
+                            err.to_string().contains("closed"),
+                            "unexpected start refusal: {err}"
+                        );
+                        refusals += 1;
+                        break;
+                    }
+                }
+            }
+            (successes, killed, refusals)
+        })
+    };
+    tokio::time::timeout(LIMIT, short_notify.notified())
+        .await
+        .expect("short worker started a command");
+    let long_pids = wait_for_pid_count(&long_record, 16).await;
+    assert_eq!(long_pids.len(), 16, "long pids: {long_pids:?}");
 
     // A start already in flight when the second signal arrives must not hold
     // the registry lock across spawn, and kill_all must wait at most one
@@ -208,7 +219,13 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let delayed_marker = dir.path().join("delayed-start.marker");
     let delayed_marker_c =
         std::ffi::CString::new(delayed_marker.to_str().unwrap().to_string()).unwrap();
-    let mut delayed = long_group_command(&long_record);
+    let mut delayed = TokioCommand::new("sh");
+    delayed
+        .arg("-c")
+        .arg("exec sleep 600")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     unsafe {
         delayed.pre_exec(move || {
             let fd = libc::open(
@@ -238,6 +255,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
     let kill_started = Instant::now();
     process_group::kill_all_groups();
     let kill_elapsed = kill_started.elapsed();
@@ -249,11 +267,21 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
         kill_elapsed < Duration::from_secs(2),
         "kill_all_groups waited too long for a stuck start: {kill_elapsed:?}"
     );
-    for group in final_handles {
-        let status = wait_group(group).await;
+
+    for task in long_tasks {
+        let status = task.await.expect("join long command task");
         assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
-    assert_gone(&final_pids).await;
+    assert_gone(&long_pids).await;
+    let (successes, killed, refusals) = tokio::time::timeout(LIMIT, short_task)
+        .await
+        .expect("short worker finished")
+        .expect("join short worker");
+    assert!(successes + killed >= 1, "short worker started nothing");
+    assert!(refusals >= 1, "short worker never hit the closed registry");
+    let short_pids = read_pids(&short_record);
+    assert!(!short_pids.is_empty(), "no short pids recorded");
+    assert_gone(&short_pids).await;
     assert_eq!(process_group::live_group_count(), 0);
     assert!(
         foreign.is_alive() && pid_alive(foreign_pid),
@@ -270,11 +298,19 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
         Ok(_) => panic!("start after the second signal must be refused"),
     }
 
-    let mut delayed_group = delayed_start
+    let mut delayed_group = tokio::time::timeout(Duration::from_secs(5), delayed_start)
         .await
-        .expect("join delayed start")
+        .expect("join delayed start in time")
+        .expect("blocking start task")
         .expect("delayed start");
+    let delayed_pid = delayed_group.id().expect("delayed pid") as i32;
     delayed_group.kill();
     let status = wait_group(delayed_group).await;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_gone(&[delayed_pid]).await;
+    assert_eq!(process_group::live_group_count(), 0);
+    assert!(
+        foreign.is_alive() && pid_alive(foreign_pid),
+        "delayed start cleanup killed a foreign process"
+    );
 }

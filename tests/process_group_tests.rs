@@ -823,7 +823,7 @@ fn second_signal_while_commands_are_started_continuously_leaves_nothing() {
     child.signal(libc::SIGTERM);
     let (status, stdout, stderr) = child.collect_within(Duration::from_secs(8));
     assert!(
-        matches!(status.code(), Some(130) | Some(143)),
+        status.code() == Some(143),
         "stdout: {stdout} stderr: {stderr}"
     );
     let pids = read_pids(&pids);

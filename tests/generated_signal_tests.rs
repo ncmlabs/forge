@@ -62,6 +62,34 @@ fn process_gone(pid: u32) {
     });
 }
 
+struct HolderGuard {
+    pid: Option<u32>,
+}
+
+impl HolderGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid: Some(pid) }
+    }
+
+    fn finish(mut self) {
+        let pid = self.pid.take().expect("armed holder");
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        process_gone(pid);
+    }
+}
+
+impl Drop for HolderGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 fn signal(pid: u32, sig: libc::c_int) {
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
     assert_eq!(rc, 0, "kill({pid}, {sig}) failed");
@@ -109,16 +137,21 @@ const LIFECYCLE_SOURCE: &str = r#"fn main
   say "done"
 "#;
 
-const HANGING_STOP_SOURCE: &str = r#"#! boundary: server
-fn main
+const HOLDER_SESSION: &str = r#"perl -MPOSIX=setsid -e 'POSIX::setsid() != -1 or die q(setsid failed); open(my $m, q(>), $ARGV[0]) or die; print $m $$; close $m; sleep 60' "#;
+
+fn hanging_stop_source() -> String {
+    format!(
+        r#"fn main
   say "before"
-  marker = env.get("FORGE_TEST_MARKER", "")
-  gate = env.get("FORGE_TEST_GATE", "")
-  ready = file.write("{marker}", "started")
-  contents = file.read(gate)
+  pid_path = env.get("FORGE_TEST_BG", "")
+  holder_path = env.get("FORGE_TEST_HOLDER", "")
+  handle = command "{holder}{{holder_path}} & echo $$ > {{pid_path}}; wait" background true timeout 120s
   wait = command "exec sleep 60" timeout 120s
   say "after"
-"#;
+"#,
+        holder = HOLDER_SESSION
+    )
+}
 
 const AGENT_SOURCE: &str = r#"agent sayer
   on go
@@ -194,7 +227,7 @@ impl Program {
                 )
             }
             Self::Lifecycle => LIFECYCLE_SOURCE.to_string(),
-            Self::HangingStop => HANGING_STOP_SOURCE.to_string(),
+            Self::HangingStop => hanging_stop_source(),
             Self::Agent => AGENT_SOURCE.to_string(),
         }
     }
@@ -449,31 +482,17 @@ fn second_signal_while_stop_hangs_exits_at_once() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
-        let gate = dir.path().join("gate");
-        mkfifo(&gate);
-        let marker = dir.path().join("started");
+        let bg_path = dir.path().join("bg.pid");
+        let holder_path = dir.path().join("holder.pid");
         let mut cmd = program_command(&Program::HangingStop.binary(), dir.path(), &[]);
-        cmd.env("FORGE_TEST_GATE", &gate)
-            .env("FORGE_TEST_MARKER", &marker);
+        cmd.env("FORGE_TEST_BG", &bg_path)
+            .env("FORGE_TEST_HOLDER", &holder_path);
         let mut child = GenProcess::spawn(cmd, false);
-        // Hold the FIFO open so the child's `file.read` stays blocked.
-        let (tx, rx) = mpsc::channel();
-        let gate_path = gate.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&gate_path));
-        });
-        let _gate_handle = rx
-            .recv_timeout(LIMIT)
-            .expect("child opened the gate FIFO")
-            .expect("open gate FIFO");
-        wait_for("marker", || marker.exists());
+        let bg = wait_pid_file(&bg_path);
+        let holder = HolderGuard::new(wait_pid_file(&holder_path));
 
         child.signal(first);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            child.try_wait().is_none(),
-            "first signal must not end the blocked stop"
-        );
+        process_gone(bg);
         let second_start = Instant::now();
         child.signal(second);
         let (status, _stdout, stderr) = child.collect_within(LIMIT);
@@ -484,6 +503,7 @@ fn second_signal_while_stop_hangs_exits_at_once() {
             second_start.elapsed()
         );
         assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+        holder.finish();
     }
 }
 
