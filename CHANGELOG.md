@@ -338,12 +338,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state (for example after a state was renamed, or saved from the wrong
   `states` block), or a failed read makes every dispatch fail before any
   handler runs or anything is written, with the same error every time naming
-  the key and the reason. The error says to correct the program or remove the
-  stored state on purpose by deleting the storage root (`FORGE_STORAGE_ROOT`
-  or `[storage] root`) or the storage file under it; `forge send` has no reset
-  option. Stored bytes stay unchanged, and an agent without saved state or
-  with valid saved state behaves as before. `forge run` and spawn paths still
-  fail with the same startup error as before.
+  the key and the reason. To go on, correct the program, or move the storage
+  file away to start without saved state; it holds the state of every agent
+  using the same storage root. Valid saved state behaves as before.
 - Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler

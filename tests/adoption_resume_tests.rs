@@ -1644,8 +1644,8 @@ fn assert_refusal_text(text: &str, key: &str, reason: &str) {
         "error must say to correct the program: {text}"
     );
     assert!(
-        text.contains("remove the stored state"),
-        "error must say to remove the stored state: {text}"
+        text.contains("move the storage file") && text.contains("every agent"),
+        "error must say how to start without saved state and what the file holds: {text}"
     );
     assert!(
         text.contains("storage root") && text.contains("FORGE_STORAGE_ROOT"),

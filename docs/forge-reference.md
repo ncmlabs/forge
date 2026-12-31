@@ -1556,11 +1556,10 @@ instead: a webhook returns 500, a schedule is marked failed, and a correlated
 they cannot read (#854): a damaged memory value, a stored lifecycle state the
 agent's `states` block does not have, or a failed read makes every dispatch
 fail before the handler runs and before anything is written, with the same
-error every time naming the key and the reason. The error says to correct the
-program (for example a renamed state) or remove the stored state on purpose by
-deleting the storage root (`FORGE_STORAGE_ROOT` or `[storage] root`) or the
-storage file under it (`<root>/store.redb` for `forge send`, `forge agent` and
-generated agent commands); `forge send` has no reset option. The stored bytes
+error every time naming the key and the reason. To go on,
+correct the program (for example a renamed state), or move the storage file
+(`<root>/store.redb`) out of the storage root to start without saved state.
+That file holds the state of every agent using this root. The stored bytes
 stay unchanged after the refusal. An agent without saved state, or with valid
 saved state, behaves as before.
 

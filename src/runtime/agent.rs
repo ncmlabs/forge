@@ -337,15 +337,13 @@ fn storage_error(key: &str, err: impl std::fmt::Display) -> RuntimeError {
     }
 }
 
-/// Storage error for saved agent state that cannot be restored: names the key
-/// and reason, and says how to go on — correct the program or remove the
-/// stored state. `forge send` has no reset option, so removal names the
-/// storage root its state lives under.
+/// Storage error for saved agent state that cannot be restored (#854). It says
+/// "move", not "delete": the file holds the state of every agent.
 fn restore_error(key: &str, reason: impl std::fmt::Display) -> RuntimeError {
     storage_error(
         key,
         format!(
-            "{reason}; correct the program so the stored state matches it (for example a renamed state), or remove the stored state on purpose by deleting the storage root (FORGE_STORAGE_ROOT or [storage] root) or the storage file under it"
+            "{reason}; correct the program (for example a renamed state), or move the storage file out of the storage root (FORGE_STORAGE_ROOT or [storage] root) to start without saved state; that file holds the state of every agent using this root"
         ),
     )
 }
