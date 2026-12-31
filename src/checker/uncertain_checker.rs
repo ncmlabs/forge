@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::ast::{Expr, Pattern, Program, Spanned, Stmt, TaskBody, TopLevel};
+use crate::ast::ConfLevel;
 use crate::diagnostic::Diagnostic;
 
 // ── Public API ──────────────────────────────────────────────────
@@ -17,6 +18,9 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
             TopLevel::Task(d) => {
                 if let TaskBody::Do(stmts) = &d.body.node {
                     check_body(stmts, &mut State::default(), file, &mut diagnostics);
+                }
+                if let Some(if_fails) = &d.if_fails {
+                    check_body(if_fails, &mut State::default(), file, &mut diagnostics);
                 }
             }
             TopLevel::Flow(d) => {
@@ -38,6 +42,9 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                         &mut diagnostics,
                     );
                 }
+            }
+            TopLevel::Endpoint(d) => {
+                check_body(&d.body, &mut State::default(), file, &mut diagnostics);
             }
             TopLevel::FnMain(d) => {
                 check_body(&d.body, &mut State::default(), file, &mut diagnostics);
@@ -62,6 +69,11 @@ struct State {
     // Their `.success` / `.exit_code` field is a deterministic verdict, so
     // branching on it satisfies the confidence gate too (see IfElse/Match).
     command_bound: HashSet<String>,
+    // Names bound directly from a `skill.*` call, or aliased from one. A
+    // model skill can return unknown confidence (#814), so a three-part
+    // `when` chain on such a name needs `else`; this set is only for that
+    // warning, not for the E020 dispatch gate.
+    skill_bound: HashSet<String>,
 }
 
 impl State {
@@ -98,6 +110,7 @@ impl State {
     /// Dispatch on `name` removes the whole group holding it.
     fn dispatch(&mut self, name: &str) {
         self.groups.retain(|group| !group.contains(name));
+        self.skill_bound.remove(name);
     }
 
     fn group_of(&self, name: &str) -> Option<&BTreeSet<String>> {
@@ -106,6 +119,11 @@ impl State {
 
     fn is_tainted(&self, name: &str) -> bool {
         self.group_of(name).is_some()
+    }
+
+    /// The value can come from a model: an oracle result, or a `skill.*` call.
+    fn is_model_bound(&self, name: &str) -> bool {
+        self.is_tainted(name) || self.skill_bound.contains(name)
     }
 }
 
@@ -118,8 +136,13 @@ fn check_stmt(
     match &stmt.node {
         Stmt::Bind(name, expr) => {
             let name = name.node.as_str();
-            if expr_is_oracle(expr) {
+            if expr_is_skill_call(expr) {
+                state.skill_bound.insert(name.to_owned());
+                state.command_bound.remove(name);
+                state.leave_group(name);
+            } else if expr_is_oracle(expr) {
                 state.taint_new(name);
+                state.skill_bound.remove(name);
                 // Only a foreground `command` record exposes `.success` /
                 // `.exit_code`, so only it can be dispatched by reading them.
                 if super::command_gate_checker::is_command_record(expr) {
@@ -134,10 +157,16 @@ fn check_stmt(
                 // Aliases are not `command_bound`: `.success` / `.exit_code`
                 // gates only work through the original direct binding.
                 state.alias(name, source);
+                if state.skill_bound.contains(source) {
+                    state.skill_bound.insert(name.to_owned());
+                } else {
+                    state.skill_bound.remove(name);
+                }
                 state.command_bound.remove(name);
             } else {
                 // Reassignment to non-oracle clears taint
                 state.leave_group(name);
+                state.skill_bound.remove(name);
                 state.command_bound.remove(name);
             }
             false
@@ -157,6 +186,20 @@ fn check_stmt(
             false
         }
         Stmt::When(when) => {
+            // #814: a three-part chain on a model value with no `else`
+            // matches nothing when the confidence is unknown.
+            if when.else_body.is_none() {
+                if let Some(subject) = three_part_subject(&when.clauses) {
+                    if state.is_model_bound(subject) {
+                        emit_unknown_chain_warning(
+                            subject,
+                            stmt.span.start..stmt.span.end,
+                            file,
+                            diagnostics,
+                        );
+                    }
+                }
+            }
             // When dispatches on a confidence predicate — clear taint
             // for the subject variable and every alias of the same value.
             let mut running = state.clone();
@@ -311,7 +354,53 @@ fn check_body(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
-    for stmt in stmts {
+    let mut index = 0;
+    while index < stmts.len() {
+        // `fn main` parses each `when` line as its own single-clause block
+        // (the continuation rules expect i2), so a three-part chain there
+        // arrives as three consecutive `When` statements. Warn on the run,
+        // as for one block; #863 merges them into one block.
+        if let Stmt::When(when) = &stmts[index].node {
+            if when.clauses.len() == 1 && when.else_body.is_none() {
+                let subject = &when.clauses[0].node.predicate.node.subject.node;
+                let mut run = vec![subject.clone()];
+                let mut next = index + 1;
+                while let Some(Stmt::When(next_when)) = stmts.get(next).map(|s| &s.node) {
+                    if next_when.clauses.len() != 1 || next_when.else_body.is_some() {
+                        break;
+                    }
+                    run.push(next_when.clauses[0].node.predicate.node.subject.node.clone());
+                    next += 1;
+                }
+                if run.len() >= 2
+                    && run.iter().all(|name| name == &run[0])
+                    && state.is_model_bound(&run[0])
+                {
+                    let levels: BTreeSet<&str> = stmts[index..next]
+                        .iter()
+                        .filter_map(|s| match &s.node {
+                            Stmt::When(w) if w.clauses.len() == 1 => {
+                                Some(level_name(&w.clauses[0].node.predicate.node.level.node))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if levels.contains("sure")
+                        && levels.contains("unsure")
+                        && levels.contains("unreliable")
+                    {
+                        emit_unknown_chain_warning(
+                            &run[0],
+                            stmts[index].span.start..stmts[next - 1].span.end,
+                            file,
+                            diagnostics,
+                        );
+                    }
+                }
+            }
+        }
+        let stmt = &stmts[index];
+        index += 1;
         if check_stmt(stmt, state, file, diagnostics) {
             return true;
         }
@@ -343,9 +432,14 @@ fn join_states(states: &[State]) -> State {
     for state in &states[1..] {
         command_bound.retain(|name| state.command_bound.contains(name));
     }
+    let mut skill_bound = states[0].skill_bound.clone();
+    for state in &states[1..] {
+        skill_bound.retain(|name| state.skill_bound.contains(name));
+    }
     State {
         groups: by_signature.into_values().collect(),
         command_bound,
+        skill_bound,
     }
 }
 
@@ -365,6 +459,7 @@ fn set_loop_binding(state: &mut State, name: &str, uncertain: bool) {
         state.leave_group(name);
     }
     state.command_bound.remove(name);
+    state.skill_bound.remove(name);
 }
 
 /// Move a name in the taint groups and `command_bound`, keeping its group link.
@@ -377,6 +472,9 @@ fn rename_name(state: &mut State, from: &str, to: &str) {
     }
     if state.command_bound.remove(from) {
         state.command_bound.insert(to.to_owned());
+    }
+    if state.skill_bound.remove(from) {
+        state.skill_bound.insert(to.to_owned());
     }
 }
 
@@ -480,6 +578,75 @@ fn emit_inline_oracle_error(expr: &Spanned<Expr>, file: &str, diagnostics: &mut 
     );
 }
 
+/// The common subject of a chain covering `sure`, `unsure` and `unreliable`,
+/// if every clause is on that one value.
+fn three_part_subject(clauses: &[Spanned<crate::ast::WhenClause>]) -> Option<&str> {
+    let mut subject: Option<&str> = None;
+    let mut levels = BTreeSet::new();
+    for clause in clauses {
+        let name = clause.node.predicate.node.subject.node.as_str();
+        if subject.is_none() {
+            subject = Some(name);
+        } else if subject != Some(name) {
+            return None;
+        }
+        levels.insert(level_name(&clause.node.predicate.node.level.node));
+    }
+    if levels.contains("sure") && levels.contains("unsure") && levels.contains("unreliable") {
+        subject
+    } else {
+        None
+    }
+}
+
+fn level_name(level: &ConfLevel) -> &'static str {
+    match level {
+        ConfLevel::Sure(_) => "sure",
+        ConfLevel::Unsure => "unsure",
+        ConfLevel::Unreliable => "unreliable",
+        ConfLevel::Conflicted => "conflicted",
+    }
+}
+
+/// A `skill.*` call: `skill.<ns>.<method>(...)` or `skill.<method>(...)`.
+fn expr_is_skill_call(expr: &Spanned<Expr>) -> bool {
+    let Expr::MethodCall(receiver, _, _) = &strip_parens(expr).node else {
+        return false;
+    };
+    dotted_name(&receiver.node).is_some_and(|path| path == "skill" || path.starts_with("skill."))
+}
+
+fn dotted_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Ident(name) => Some(name.clone()),
+        Expr::FieldAccess(inner, field) => {
+            Some(format!("{}.{}", dotted_name(&inner.node)?, field.node))
+        }
+        Expr::Paren(inner) => dotted_name(&inner.node),
+        _ => None,
+    }
+}
+
+fn emit_unknown_chain_warning(
+    name: &str,
+    span: std::ops::Range<usize>,
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    diagnostics.push(
+        Diagnostic::warning(
+            "W020",
+            file,
+            format!(
+                "when chain on `{name}` covers sure, unsure and unreliable but has no else: when the confidence is unknown, no clause matches and nothing runs"
+            ),
+            span,
+            "this value can come from a model, whose confidence can be unknown",
+        )
+        .with_help("add an else branch for the case where the confidence is unknown"),
+    );
+}
+
 // ── Tests ───────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -499,6 +666,21 @@ mod tests {
     fn diags(src: &str) -> Vec<Diagnostic> {
         let program = parse(src).expect("parse failed");
         check(&program, "test.forge")
+    }
+
+    fn w020_warnings(src: &str) -> Vec<Diagnostic> {
+        diags(src)
+            .into_iter()
+            .filter(|d| d.code == "W020")
+            .collect()
+    }
+
+    fn assert_one_w020(src: &str) {
+        let warns = w020_warnings(src);
+        assert_eq!(warns.len(), 1, "expected one W020, got: {warns:?}");
+        assert!(warns[0].message.contains("unknown"), "{warns:?}");
+        assert!(warns[0].message.contains("no else"), "{warns:?}");
+        assert!(warns[0].help.as_deref().unwrap_or("").contains("else"), "{warns:?}");
     }
 
     fn assert_alias_refused_before_dispatch() {
@@ -1918,5 +2100,206 @@ task t
             msgs.is_empty(),
             "nested loops with the same name must preserve outer a and its alias b: {msgs:?}"
         );
+    }
+
+    // ── W020: three-part when chain without else (#814) ─────────
+
+    #[test]
+    fn w020_task_reason_three_part_chain_without_else() {
+        assert_one_w020(
+            r#"
+task t
+  gives Text
+  do
+    answer = reason "x"
+    when answer.sure -> give answer
+    when answer.unsure -> give "unclear"
+    when answer.unreliable -> give "unreliable"
+"#,
+        );
+    }
+
+    #[test]
+    fn w020_no_warning_with_else_or_shorter_chain_or_certain_value() {
+        let with_else = r#"
+task t
+  gives Text
+  do
+    answer = reason "x"
+    when answer.sure -> give answer
+    when answer.unsure -> give "unclear"
+    when answer.unreliable -> give "unreliable"
+    else -> give "unknown"
+"#;
+        assert!(w020_warnings(with_else).is_empty());
+
+        let short = r#"
+task t
+  gives Text
+  do
+    answer = reason "x"
+    when answer.sure -> give answer
+    when answer.unsure -> give "unclear"
+"#;
+        assert!(w020_warnings(short).is_empty(), "shorter chains do not warn");
+
+        let certain = r#"
+task t
+  gives Text
+  do
+    answer = "text"
+    when answer.sure -> give answer
+    when answer.unsure -> give "unclear"
+    when answer.unreliable -> give "unreliable"
+"#;
+        assert!(w020_warnings(certain).is_empty(), "certain values do not warn");
+    }
+
+    #[test]
+    fn w020_classify_search_skill_and_alias() {
+        let classify = r#"
+task t
+  gives Text
+  do
+    label = classify "x" into ["a", "b"]
+    when label.sure -> give label
+    when label.unsure -> give "unclear"
+    when label.unreliable -> give "unreliable"
+"#;
+        assert_one_w020(classify);
+
+        let search = r#"
+task t
+  gives Text
+  do
+    result = search "x"
+    when result.sure -> give result
+    when result.unsure -> give "unclear"
+    when result.unreliable -> give "unreliable"
+"#;
+        assert_one_w020(search);
+
+        let skill = r#"
+agent a
+  on start
+    report = skill.demo.run("x")
+    when report.sure -> say report
+    when report.unsure -> say "unclear"
+    when report.unreliable -> say "unreliable"
+"#;
+        assert_one_w020(skill);
+
+        let alias = r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = a
+    when b.sure -> give b
+    when b.unsure -> give "unclear"
+    when b.unreliable -> give "unreliable"
+"#;
+        assert_one_w020(alias);
+    }
+
+    #[test]
+    fn w020_handler_endpoint_and_flow_stage() {
+        let handler = r#"
+agent a
+  on start
+    answer = reason "x"
+    when answer.sure -> say answer
+    when answer.unsure -> say "unclear"
+    when answer.unreliable -> say "unreliable"
+"#;
+        assert_one_w020(handler);
+
+        let endpoint = r#"endpoint answer() -> Text
+  answer = reason "x"
+  when answer.sure -> give answer
+  when answer.unsure -> give "unclear"
+  when answer.unreliable -> give "unreliable"
+"#;
+        assert_one_w020(endpoint);
+
+        let flow = r#"
+flow f
+  gives Text
+  stage first
+    answer = reason "x"
+    when answer.sure -> give answer
+    when answer.unsure -> give "unclear"
+    when answer.unreliable -> give "unreliable"
+"#;
+        assert_one_w020(flow);
+    }
+
+    #[test]
+    fn w020_fn_main_single_clause_blocks() {
+        // fn main parses each when line as its own block; the run still warns.
+        assert_one_w020(
+            r#"fn main
+  answer = reason "x"
+  when answer.sure -> say answer
+  when answer.unsure -> say "unclear"
+  when answer.unreliable -> say "unreliable"
+"#,
+        );
+    }
+
+    #[test]
+    fn w020_sure_above_counts_and_mixed_subjects_do_not_warn() {
+        let above = r#"
+task t
+  gives Text
+  do
+    answer = reason "x"
+    when answer.sure(above: 0.9) -> give answer
+    when answer.unsure -> give "unclear"
+    when answer.unreliable -> give "unreliable"
+"#;
+        assert_one_w020(above);
+
+        let mixed = r#"
+task t
+  gives Text
+  do
+    a = reason "x"
+    b = reason "y"
+    when a.sure -> give a
+    when a.unsure -> give "unclear"
+    when b.unreliable -> give "unreliable"
+"#;
+        assert!(w020_warnings(mixed).is_empty(), "one value only");
+    }
+
+    #[test]
+    fn examples_workflows_and_templates_are_free_of_w020() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut stack = vec![
+            root.join("examples"),
+            root.join("workflows"),
+            root.join("templates"),
+        ];
+        let mut checked = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "forge") {
+                    checked += 1;
+                    let src = std::fs::read_to_string(&path).expect("read program");
+                    if let Ok(program) = parse(&src) {
+                        let warns: Vec<_> = check(&program, path.to_str().unwrap_or(""))
+                            .into_iter()
+                            .filter(|d| d.code == "W020")
+                            .collect();
+                        assert!(warns.is_empty(), "{} warns: {warns:?}", path.display());
+                    }
+                }
+            }
+        }
+        assert!(checked > 20, "expected to scan many programs, got {checked}");
     }
 }
