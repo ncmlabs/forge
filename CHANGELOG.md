@@ -565,12 +565,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- Server cost totals no longer miss `llm_response`,
-  `schedule_skipped_budget` or `schedule_skipped_concurrent` events when many
-  trace events arrive at once (#847): the live tracer records those three
-  events directly in the cost aggregator instead of through the 256-place
-  trace broadcast channel, so slow `/__forge/events` readers still lose stream
-  events without affecting `/__forge/inspect/costs` totals or its JSON shape.
+- The cost totals of a server (`/__forge/inspect/costs`) no longer miss model
+  calls when many trace events arrive at once (#847). They are counted when
+  they are traced, not read from the event stream, which drops events for slow
+  readers as before.
 - A running system no longer misses the terminal error of a warden while the
   agent registry is locked by someone else (#841, #844).
 - A warden with idle agents no longer keeps a processor core busy (#841): it
