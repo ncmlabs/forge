@@ -638,11 +638,16 @@ fn generate_agent_cli_main(
 
     // Client-boundary agents never use data.store/data.get (boundary checker
     // forbids them), so skip storage entirely — avoids the misleading
-    // "no [storage] root configured" warning on client binaries.
+    // "no [storage] root configured" warning on client binaries. Every
+    // other agent opens it as `forge send` does, also without
+    // `memory persistent`: state survives between calls, and a file that
+    // cannot be opened stops the command (#854).
     let storage_code = if agent.client_boundary {
         "let storage = None;".to_string()
     } else {
-        r#"let storage = {
+        r#"let storage = if server_url.is_some() && !matches!(cli.command, Command::Repl) {
+        None // the server keeps the state
+    } else {
         let knowledge_store_path: Option<String> = agent_decl.knowledge.as_ref().and_then(|kd| {
             match &kd.node.store_path.node {
                 forge::ast::Expr::Template(parts) => Some(parts
@@ -655,13 +660,14 @@ fn generate_agent_cli_main(
                 _ => None,
             }
         });
-        forge::runtime::storage::ForgeStorage::open_from_config(
-            storage_config.as_ref(),
-            knowledge_store_path.as_deref(),
-            "store.redb",
-        )
-            .ok()
-            .map(|s| std::sync::Arc::new(s))
+        Some(std::sync::Arc::new(
+            forge::runtime::storage::ForgeStorage::open_from_config(
+                storage_config.as_ref(),
+                knowledge_store_path.as_deref(),
+                "store.redb",
+            )
+            .map_err(|e| anyhow::anyhow!("failed to open storage: {}", e))?,
+        ))
     };"#
         .to_string()
     };

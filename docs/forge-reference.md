@@ -1569,6 +1569,23 @@ fallback. A wake refused before the agent starts is reported to its caller
 instead: a webhook returns 500, a schedule is marked failed, and a correlated
 `emit` returns the error (#615).
 
+`forge send`, `forge agent` and generated agent commands refuse saved state
+they cannot read (#854): a damaged memory value, a stored lifecycle state the
+agent's `states` block does not have, or a failed read makes every dispatch
+fail before the handler runs, with the same error every time naming the key,
+the reason, and the storage file. A storage file that cannot be opened at all
+stops the command the same way, before any handler runs. Without storage run
+`forge agent` for an agent without `memory persistent`, generated commands of
+a client-boundary agent, and generated commands sent to a server with
+`--server`. To go on,
+correct the program (for example a renamed state), or move the storage file
+named in the error out of the storage root to start without saved state.
+That file (`<root>/store.redb` for `forge send`, `forge run` and generated
+agent commands, `<root>/server.redb` for `forge serve`) holds the state of
+every agent using it; `server.redb` also holds other data of the server.
+The stored values stay unchanged after the refusal. An agent without saved
+state, or with valid saved state, behaves as before.
+
 State is keyed by declaration name. With storage enabled, starting a second
 live instance of the same declaration while the first is live is rejected
 before any write when the declaration declares memory/states or already has

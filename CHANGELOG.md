@@ -334,6 +334,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- `forge send`, `forge agent` and generated agent commands now refuse saved
+  agent state they cannot read instead of silently starting fresh and
+  overwriting it (#854). A damaged memory value, an unknown stored lifecycle
+  state (for example after a state was renamed, or saved from the wrong
+  `states` block), or a failed read makes every dispatch fail before any
+  handler runs, with the same error every time naming the key, the reason,
+  and the storage file (`store.redb` for `forge send` and `forge run`,
+  `server.redb` for `forge serve`, which also holds other data of the
+  server). A storage file that cannot be opened at all stops a generated
+  agent command the same way. To go on, correct the program, or move the
+  named storage file away to start without saved state; it holds the state
+  of every agent using it. The stored values stay unchanged after a refusal.
+  Valid saved state behaves as before.
 - Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler
@@ -583,8 +596,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent's `lifecycle:` instead of the file's first `states` block (#839). An
   agent without `lifecycle:` gets no states; generated agent programs no
   longer attach the first `states` block to an agent without `lifecycle:`.
-  A state saved from the wrong block is not found in the right one; the agent
-  then starts from the initial state.
+  A state saved from the wrong block is not found in the right one.
 - A running system no longer misses the terminal error of a warden while the
   agent registry is locked by someone else (#841, #844).
 - A warden with idle agents no longer keeps a processor core busy (#841): it

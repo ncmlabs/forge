@@ -3,6 +3,7 @@
 // state machines, timers, events, and requires guards.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -337,6 +338,23 @@ fn storage_error(key: &str, err: impl std::fmt::Display) -> RuntimeError {
     }
 }
 
+/// Storage error for saved agent state that cannot be restored (#854). It says
+/// "move", not "delete": the file holds the state of every agent.
+fn restore_error(key: &str, path: &Path, reason: impl std::fmt::Display) -> RuntimeError {
+    let server_note = if path.file_name().is_some_and(|name| name == "server.redb") {
+        "; it also holds other data of the server"
+    } else {
+        ""
+    };
+    storage_error(
+        key,
+        format!(
+            "{reason}; correct the program (for example a renamed state), or move the storage file '{}' out of the storage root to start without saved state; that file holds the state of every agent using it{server_note}",
+            path.display()
+        ),
+    )
+}
+
 /// True when two live instances of this declaration would share stored state:
 /// it declares memory or a lifecycle, or stored state already exists under its
 /// declaration name.
@@ -373,10 +391,10 @@ pub fn validate_stored_agent_state(
     match storage.get(&memory_key) {
         Ok(Some(json)) => {
             serde_json::from_str::<HashMap<String, ConfidentValue>>(&json)
-                .map_err(|e| storage_error(&memory_key, e))?;
+                .map_err(|e| restore_error(&memory_key, storage.path(), e))?;
         }
         Ok(None) => {}
-        Err(e) => return Err(storage_error(&memory_key, e)),
+        Err(e) => return Err(restore_error(&memory_key, storage.path(), e)),
     }
     if let Some(states_decl) = states {
         let lifecycle_key = format!("agent:{}:lifecycle", decl.name.node);
@@ -384,14 +402,15 @@ pub fn validate_stored_agent_state(
             Ok(Some(saved)) => {
                 let state_machine = StateMachine::new(states_decl);
                 if !state_machine.graph.contains_key(&saved) {
-                    return Err(storage_error(
+                    return Err(restore_error(
                         &lifecycle_key,
+                        storage.path(),
                         format!("unknown lifecycle state '{}'", saved),
                     ));
                 }
             }
             Ok(None) => {}
-            Err(e) => return Err(storage_error(&lifecycle_key, e)),
+            Err(e) => return Err(restore_error(&lifecycle_key, storage.path(), e)),
         }
     }
     Ok(())
@@ -539,11 +558,12 @@ pub struct AgentProcess {
     /// `None` — a standalone or runtime-spawned agent — never waits.
     start_gate: Option<tokio::sync::watch::Receiver<bool>>,
     /// Storage read/parse failure recorded at construction (#601); `run()`
-    /// returns it instead of silently starting fresh.
+    /// returns it, and direct dispatch refuses with it (#854) instead of
+    /// silently starting fresh.
     startup_error: Option<RuntimeError>,
     /// Knowledge-store open failure. Direct dispatch (`forge send`, `forge
-    /// agent`, pool workers, built binaries) rejects it; damaged persistent
-    /// memory remains tolerated by those callers (#614).
+    /// agent`, pool workers, built binaries) rejects it (#614); saved-state
+    /// errors are refused the same way (#854).
     knowledge_error: Option<RuntimeError>,
     /// Memory keys and lifecycle state restored from storage at construction
     /// (#601); `run()` traces them immediately before `AgentStarted` so a
@@ -642,7 +662,7 @@ impl AgentProcess {
                         memory_restored_keys = restored_memory_keys(&json, &decl.memory);
                     }
                     Err(e) => {
-                        let err = storage_error(&key, e);
+                        let err = restore_error(&key, store.path(), e);
                         if let Some(t) = tracer.as_ref() {
                             t.storage_error(&decl.name.node, &key, &err.to_string());
                         }
@@ -651,7 +671,7 @@ impl AgentProcess {
                 },
                 Ok(None) => {}
                 Err(e) => {
-                    let err = storage_error(&key, e);
+                    let err = restore_error(&key, store.path(), e);
                     if let Some(t) = tracer.as_ref() {
                         t.storage_error(&decl.name.node, &key, &err.to_string());
                     }
@@ -669,8 +689,9 @@ impl AgentProcess {
                             sm.set_current(&saved_state);
                             lifecycle_restored = Some(saved_state);
                         } else if startup_error.is_none() {
-                            let err = storage_error(
+                            let err = restore_error(
                                 &key,
+                                store.path(),
                                 format!("unknown lifecycle state '{}'", saved_state),
                             );
                             if let Some(t) = tracer.as_ref() {
@@ -682,7 +703,7 @@ impl AgentProcess {
                     Ok(None) => {}
                     Err(e) => {
                         if startup_error.is_none() {
-                            let err = storage_error(&key, e);
+                            let err = restore_error(&key, store.path(), e);
                             if let Some(t) = tracer.as_ref() {
                                 t.storage_error(&decl.name.node, &key, &err.to_string());
                             }
@@ -1057,11 +1078,14 @@ impl AgentProcess {
     ) -> Result<Option<ConfidentValue>, RuntimeError> {
         // Each handler starts a fresh call chain (#821).
         self.executor.reset_call_depth();
-        // A damaged knowledge store blocks every handler, including direct
-        // dispatch callers that never go through `run()`. Damaged persistent
-        // memory stays tolerated here (#614). Do not consume the error:
-        // repeated dispatches must fail the same way.
+        // A damaged knowledge store or saved state blocks every handler,
+        // including direct dispatch callers (`forge send`, `forge agent`,
+        // generated agent commands) that never go through `run()`. Do not
+        // consume the error: repeated dispatches must fail the same way.
         if let Some(err) = self.knowledge_error.clone() {
+            return Err(err);
+        }
+        if let Some(err) = self.startup_error.clone() {
             return Err(err);
         }
         // Find matching handler

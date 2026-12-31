@@ -140,6 +140,8 @@ fn schedule_key(agent: &str, schedule: &str) -> String {
 /// ACID key-value store backed by redb.
 pub struct ForgeStorage {
     db: Database,
+    /// File this handle opened; restore errors name it (#854).
+    path: PathBuf,
     /// Declarations with a live instance in this storage handle's run (#601).
     /// State is keyed by declaration name, so two simultaneous instances of the
     /// same declaration must not share it.
@@ -312,10 +314,16 @@ impl ForgeStorage {
 
         Ok(Self {
             db,
+            path: path.to_path_buf(),
             live_declarations: Mutex::new(HashSet::new()),
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Path of the file this handle opened.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     #[cfg(test)]
