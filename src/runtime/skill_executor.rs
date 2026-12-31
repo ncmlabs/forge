@@ -16,6 +16,7 @@ use crate::runtime::skill::{
     LoadedSkill, SkillCapabilityExecutor, SkillError, SkillExecutorKind, SkillExecutorResult,
 };
 use crate::runtime::skill_registry::SharedSkillRegistry;
+use crate::runtime::task_owner::RunOwner;
 use crate::tracer::LLMResponseInfo;
 use crate::tracer::Tracer;
 
@@ -126,7 +127,7 @@ impl SkillExecutor {
         method: &str,
         args: &HashMap<String, ConfidentValue>,
     ) -> Result<ConfidentValue, SkillError> {
-        self.execute_with_tracer(skill_name, method, args, self.tracer.as_deref())
+        self.execute_with_tracer(skill_name, method, args, self.tracer.as_deref(), None)
             .await
     }
 
@@ -139,6 +140,7 @@ impl SkillExecutor {
         method: &str,
         args: &HashMap<String, ConfidentValue>,
         tracer: Option<&Tracer>,
+        owner: Option<&RunOwner>,
     ) -> Result<ConfidentValue, SkillError> {
         let skill = {
             let registry = self.skill_registry.lock().unwrap();
@@ -168,7 +170,9 @@ impl SkillExecutor {
         }
 
         let start = std::time::Instant::now();
-        let result = self.execute_with_skill(&skill, method, args, tracer).await;
+        let result = self
+            .execute_with_skill(&skill, method, args, tracer, owner)
+            .await;
         let elapsed = start.elapsed();
 
         if let Some(tracer) = tracer {
@@ -188,6 +192,7 @@ impl SkillExecutor {
         method: &str,
         args: &HashMap<String, ConfidentValue>,
         tracer: Option<&Tracer>,
+        owner: Option<&RunOwner>,
     ) -> Result<ConfidentValue, SkillError> {
         if let Some(executor) = skill
             .manifest
@@ -197,7 +202,7 @@ impl SkillExecutor {
             .and_then(|cap| cap.executor.as_ref())
         {
             return self
-                .execute_deterministic(skill, method, executor, args)
+                .execute_deterministic_with_owner(skill, method, executor, args, owner)
                 .await;
         }
 
@@ -234,6 +239,7 @@ impl SkillExecutor {
                 &tools,
                 &skill.manifest.default_confidence,
                 tracer,
+                owner,
             )
             .await
         })
@@ -248,12 +254,25 @@ impl SkillExecutor {
         }
     }
 
+    #[cfg(test)]
     async fn execute_deterministic(
         &self,
         skill: &LoadedSkill,
         method: &str,
         executor: &SkillCapabilityExecutor,
         args: &HashMap<String, ConfidentValue>,
+    ) -> Result<ConfidentValue, SkillError> {
+        self.execute_deterministic_with_owner(skill, method, executor, args, None)
+            .await
+    }
+
+    async fn execute_deterministic_with_owner(
+        &self,
+        skill: &LoadedSkill,
+        method: &str,
+        executor: &SkillCapabilityExecutor,
+        args: &HashMap<String, ConfidentValue>,
+        owner: Option<&RunOwner>,
     ) -> Result<ConfidentValue, SkillError> {
         match executor.kind {
             SkillExecutorKind::Command => {
@@ -270,7 +289,7 @@ impl SkillExecutor {
                 let output = run_foreground(
                     cmd,
                     Some(Duration::from_secs(skill.manifest.timeout_secs)),
-                    None,
+                    owner,
                 )
                 .await
                 .map_err(|err| match err {
@@ -360,6 +379,7 @@ impl SkillExecutor {
         tools: &[ToolDefinition],
         default_confidence: &f32,
         tracer: Option<&Tracer>,
+        owner: Option<&RunOwner>,
     ) -> Result<ConfidentValue, SkillError> {
         let mut prompt = initial_prompt.to_string();
         // Probabilities are requested until the first tool call in this
@@ -414,7 +434,7 @@ impl SkillExecutor {
             // Execute tool calls and build continuation prompt
             let mut tool_results = Vec::new();
             for tool_call in &response.tool_calls {
-                let result = self.execute_tool(tool_call).await;
+                let result = self.execute_tool(tool_call, owner).await;
                 tool_results.push(format!(
                     "Tool '{}' result: {}",
                     tool_call.name,
@@ -443,6 +463,7 @@ impl SkillExecutor {
     async fn execute_tool(
         &self,
         tool_call: &crate::llm::ToolCallRequest,
+        owner: Option<&RunOwner>,
     ) -> Result<String, SkillError> {
         match tool_call.name.as_str() {
             "bash_exec" => {
@@ -457,7 +478,7 @@ impl SkillExecutor {
 
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.arg("-c").arg(command);
-                let output = run_foreground(cmd, None, None).await.map_err(|e| {
+                let output = run_foreground(cmd, None, owner).await.map_err(|e| {
                     SkillError::ExecutionFailed {
                         name: "bash_exec".to_string(),
                         reason: match e {
