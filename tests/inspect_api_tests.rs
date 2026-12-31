@@ -442,14 +442,18 @@ async fn inspect_mastery_surfaces_aggregator_and_knowledge() {
     let kdir = tempfile::tempdir().unwrap();
     let kpath = kdir.path().join("knowledge.json");
     let mut ks = KnowledgeStore::new(kpath.to_str().unwrap(), Some(100), None).unwrap();
-    ks.learn_direct_categorized(
+    ks.learn_direct(
         "SWARM-MASTERY specialist:planner project:forge-playground level:novice score:50 clean:1 regress:0 total:1 last_task:T1",
-        "mastery-planner-forge-playground",
-    ).unwrap();
-    ks.learn_direct_categorized(
+        Some("mastery-planner-forge-playground"),
+        Some(1.0),
+    )
+    .unwrap();
+    ks.learn_direct(
         "SWARM-MASTERY specialist:planner project:forge-playground level:apprentice score:55 clean:2 regress:0 total:2 last_task:T2",
-        "mastery-planner-forge-playground",
-    ).unwrap();
+        Some("mastery-planner-forge-playground"),
+        Some(1.0),
+    )
+    .unwrap();
     let shared_ks: forge::runtime::knowledge_store::SharedKnowledgeStore = Arc::new(Mutex::new(ks));
 
     // Seed the aggregator with two completed tasks whose review_rounds are

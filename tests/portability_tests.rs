@@ -13,7 +13,7 @@ fn sample_entry(content: &str, confidence: f32) -> KnowledgeEntry {
         id: uuid::Uuid::new_v4().to_string(),
         content: content.to_string(),
         source: KnowledgeSource::Direct,
-        confidence,
+        confidence: Some(confidence),
         category: None,
         superseded_by: None,
         project_id: None,
@@ -54,8 +54,7 @@ fn export_import_round_trip() {
     assert_eq!(added, 2);
     assert_eq!(store.entry_count(), 2);
 
-    // Verify that the prepared entries had their confidence capped at 0.7
-    // (recall confidence is a TF-IDF relevance score, not the entry confidence)
+    // Prepared entries are capped at 0.7, so recall is never more confident.
     let result = store.recall("uncertain types FORGE", 1000);
     assert!(matches!(result.confidence, Some(c) if c > 0.0));
 }
@@ -69,7 +68,7 @@ fn confidence_capping_works() {
     };
     let pkg = build_package("capper", "c-001", None, schema, entries);
     let prepared = prepare_imported_entries(&pkg, 0.5);
-    assert_eq!(prepared[0].confidence, 0.5);
+    assert_eq!(prepared[0].confidence, Some(0.5));
 }
 
 #[test]
