@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
-use crate::llm::{AnswerConfidence, CompletionRequest, ConfidenceOrigin};
+use crate::llm::{AnswerConfidence, CompletionRequest};
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
 use crate::runtime::confidence::{combine_confidence, min_confidence, ConfidentValue, Value};
@@ -5239,8 +5239,6 @@ impl TaskExecutor {
                         .await
                         .map_err(Self::provider_error_to_runtime)?;
                     let confidence = response.confidence.clone();
-                    self.providers
-                        .warn_unknown_confidence(&response.provider_name, &confidence);
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             request_id: &request_id,
@@ -5311,17 +5309,13 @@ impl TaskExecutor {
                     if !confidence.is_old_estimate()
                         && !labels.iter().any(|label| label == &trimmed)
                     {
-                        let origin = match confidence.origin {
-                            ConfidenceOrigin::Unknown { .. } => ConfidenceOrigin::Measured,
-                            other => other,
-                        };
+                        // 0.0 by the label rule, with its own origin, whatever
+                        // the provider's confidence was.
                         confidence = AnswerConfidence {
                             value: Some(0.0),
-                            origin,
+                            origin: crate::llm::ConfidenceOrigin::Label,
                         };
                     }
-                    self.providers
-                        .warn_unknown_confidence(&response.provider_name, &confidence);
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             request_id: &request_id,

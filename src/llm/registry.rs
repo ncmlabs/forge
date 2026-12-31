@@ -6,25 +6,8 @@ use crate::llm::{
     ConfidenceOrigin, LLMProvider, ProviderError,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-
-struct ProviderLogprobs {
-    disabled: AtomicBool,
-    probed: AtomicBool,
-    first: tokio::sync::Mutex<()>,
-}
-
-impl Default for ProviderLogprobs {
-    fn default() -> Self {
-        Self {
-            disabled: AtomicBool::new(false),
-            probed: AtomicBool::new(false),
-            first: tokio::sync::Mutex::new(()),
-        }
-    }
-}
 
 pub struct ProviderRegistry {
     providers: HashMap<String, BoxedProvider>,
@@ -39,8 +22,8 @@ pub struct ProviderRegistry {
     /// chain entry. Bare `reason`/`classify` calls (no phase) still resolve
     /// via the legacy quality-tier path.
     routing: HashMap<String, Vec<String>>,
-    /// Per-provider logprobs state for the one retry without the field (#814).
-    logprobs: Mutex<HashMap<String, Arc<ProviderLogprobs>>>,
+    /// Providers that refused `logprobs`; the field stays out for them (#814).
+    logprobs_disabled: Mutex<HashSet<String>>,
     /// Providers whose unknown-confidence warning was already printed (#814).
     unknown_warned: Mutex<HashSet<String>>,
 }
@@ -65,7 +48,7 @@ impl ProviderRegistry {
             default: config.llm.default.clone(),
             replay_all_mock: false,
             routing,
-            logprobs: Mutex::new(HashMap::new()),
+            logprobs_disabled: Mutex::new(HashSet::new()),
             unknown_warned: Mutex::new(HashSet::new()),
         };
 
@@ -126,7 +109,7 @@ impl ProviderRegistry {
             default: default.to_string(),
             replay_all_mock: false,
             routing: HashMap::new(),
-            logprobs: Mutex::new(HashMap::new()),
+            logprobs_disabled: Mutex::new(HashSet::new()),
             unknown_warned: Mutex::new(HashSet::new()),
         }
     }
@@ -412,7 +395,10 @@ impl ProviderRegistry {
                 .complete_with_logprobs(&current_name, &provider, &request, admission)
                 .await
             {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    self.warn_unknown_confidence(&resp.provider_name, &resp.confidence);
+                    return Ok(resp);
+                }
                 Err(e) => {
                     eprintln!(
                         "[forge] provider '{}' failed: {}. {}",
@@ -433,19 +419,13 @@ impl ProviderRegistry {
         }
     }
 
-    fn logprobs_state(&self, name: &str) -> Arc<ProviderLogprobs> {
-        let mut states = self.logprobs.lock().expect("logprobs state poisoned");
-        states
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(ProviderLogprobs::default()))
-            .clone()
-    }
-
-    /// Run one provider attempt, asking for logprobs when allowed. The first
-    /// probe per provider is serialized so parallel first requests cannot all
-    /// repeat the refusal. If the refusal names `logprobs`, the registry
-    /// repeats once without the field after a fresh budget admission and
+    /// Run one provider attempt, asking for logprobs when allowed. If a
+    /// refusal names `logprobs`, the registry repeats once without the
+    /// field after a fresh budget admission and
     /// leaves it out for this provider for the rest of the run (#814).
+    /// Parallel first requests are not waited on: each may be refused once
+    /// and repeat once, after which the field is marked out for the rest
+    /// of the run.
     async fn complete_with_logprobs(
         &self,
         name: &str,
@@ -453,61 +433,52 @@ impl ProviderRegistry {
         request: &CompletionRequest,
         admission: Option<&CostTracker>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let state = self.logprobs_state(name);
-        let wants = request.logprobs && request.tools.is_empty() && provider.logprobs_enabled();
-        let mut guard = None;
-        if wants && !state.disabled.load(Ordering::Acquire) && !state.probed.load(Ordering::Acquire)
-        {
-            let first = state.first.lock().await;
-            if !state.probed.load(Ordering::Acquire) {
-                guard = Some(first);
-            }
-        }
-        let use_logprobs = wants && !state.disabled.load(Ordering::Acquire);
+        let wants = request.logprobs && request.tools.is_empty();
+        let use_logprobs = wants
+            && !self
+                .logprobs_disabled
+                .lock()
+                .expect("logprobs state poisoned")
+                .contains(name);
         let mut attempt = request.clone();
         attempt.logprobs = use_logprobs;
-        let first = guard.is_some();
         let result = provider.complete(attempt).await;
-        if first {
-            state.probed.store(true, Ordering::Release);
-        }
         match result {
-            Ok(resp) => {
-                drop(guard);
-                Ok(resp)
-            }
+            Ok(resp) => Ok(resp),
             Err(error) => {
                 let names_logprobs = error.to_string().to_ascii_lowercase().contains("logprobs");
                 if use_logprobs && names_logprobs {
-                    state.disabled.store(true, Ordering::Release);
+                    self.logprobs_disabled
+                        .lock()
+                        .expect("logprobs state poisoned")
+                        .insert(name.to_string());
                     if let Some(tracker) = admission {
                         tracker.check_exhausted()?;
                     }
                     let mut retry = request.clone();
                     retry.logprobs = false;
-                    let retried = provider.complete(retry).await;
-                    drop(guard);
-                    retried
+                    provider.complete(retry).await
+                } else if use_logprobs {
+                    Err(add_logprobs_hint(error))
                 } else {
-                    drop(guard);
-                    if use_logprobs {
-                        Err(add_logprobs_hint(error))
-                    } else {
-                        Err(error)
-                    }
+                    Err(error)
                 }
             }
         }
     }
 
     /// Print one stderr line per provider and run when an answer has unknown
-    /// confidence and no `assumed_confidence` filled it (#814). Not for mock
-    /// providers and not with JSON output.
-    pub fn warn_unknown_confidence(&self, provider: &str, confidence: &AnswerConfidence) {
+    /// confidence and no `assumed_confidence` filled it (#814). Called once,
+    /// here, when an answer comes back. Not for mock providers or replays;
+    /// the line goes to stderr, so stdout stays one document.
+    fn warn_unknown_confidence(&self, provider: &str, confidence: &AnswerConfidence) {
         if confidence.value.is_some()
             || !matches!(confidence.origin, ConfidenceOrigin::Unknown { .. })
             || provider == crate::llm::fixtures::MOCK_PROVIDER
-            || json_output()
+            || matches!(
+                crate::llm::fixtures::mode(),
+                Some(crate::llm::fixtures::FixtureMode::Replay(_))
+            )
         {
             return;
         }
@@ -554,15 +525,15 @@ fn add_logprobs_hint(error: ProviderError) -> ProviderError {
             ),
             provider,
         },
+        ProviderError::InvalidResponse { provider, reason } => ProviderError::InvalidResponse {
+            reason: format!(
+                "{} (hint: set `logprobs = false` under [providers.{}] if this endpoint does not support token probabilities)",
+                reason, provider
+            ),
+            provider,
+        },
         other => other,
     }
-}
-
-fn json_output() -> bool {
-    std::env::args().any(|arg| arg == "--json")
-        || std::env::var("FORGE_OUTPUT")
-            .map(|value| value == "json")
-            .unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -99,10 +99,6 @@ impl MockProvider {
         };
         self
     }
-
-    pub fn with_unknown_confidence(self) -> Self {
-        self.with_confidence(None::<f32>)
-    }
 }
 
 #[async_trait]
@@ -112,9 +108,6 @@ impl LLMProvider for MockProvider {
     }
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
-    }
-    fn logprobs_enabled(&self) -> bool {
-        false
     }
 
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {

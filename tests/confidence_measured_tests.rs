@@ -376,6 +376,145 @@ async fn openai_tools_omit_logprobs_and_give_unknown() {
     assert_eq!(response.confidence.origin.name(), "unknown");
 }
 
+fn body_with_entries(content: &str, entries: Value) -> String {
+    json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": content},
+            "logprobs": {"content": entries}
+        }],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        "model": "test-model"
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn openai_token_bytes_join_split_characters_and_fall_back_to_text() {
+    // Emoji split across two tokens: the text is a replacement character,
+    // only `bytes` joins back to the answer.
+    let body = body_with_entries(
+        "😀",
+        json!([
+            {"token": "�", "logprob": -0.1, "bytes": [240, 159]},
+            {"token": "�", "logprob": -0.2, "bytes": [152, 128]}
+        ]),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert!(
+        close(response.confidence.value, (-0.15_f64).exp() as f32),
+        "{:?}",
+        response.confidence
+    );
+    assert_eq!(response.confidence.origin, ConfidenceOrigin::Measured);
+
+    // Romanian word with a diacritic split across byte tokens, after a
+    // reasoning prefix: the byte offset must find the answer start.
+    let body = body_with_entries(
+        "Bună",
+        json!([
+            {"token": "Let me think. ", "logprob": -5.0},
+            {"token": "B", "logprob": -0.1},
+            {"token": "u", "logprob": -0.1},
+            {"token": "n", "logprob": -0.1},
+            {"token": "�", "logprob": -0.2, "bytes": [196]},
+            {"token": "�", "logprob": -0.3, "bytes": [131]}
+        ]),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert!(
+        close(response.confidence.value, (-0.16_f64).exp() as f32),
+        "{:?}",
+        response.confidence
+    );
+
+    // `bytes` missing, null, or malformed falls back to the token text.
+    let byte_cases: Vec<Value> = vec![
+        json!([{"token": "Paris", "logprob": -0.1}]),
+        json!([{"token": "Paris", "logprob": -0.1, "bytes": null}]),
+        json!([{"token": "Paris", "logprob": -0.1, "bytes": [999]}]),
+        json!([{"token": "Paris", "logprob": -0.1, "bytes": ["P"]}]),
+        json!([{"token": "Paris", "logprob": -0.1, "bytes": "Paris"}]),
+        json!([{"token": "Paris", "logprob": -0.1, "bytes": [80.5]}]),
+    ];
+    for entries in byte_cases {
+        let body = body_with_entries("Paris", entries);
+        let server =
+            start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+        let registry = registry_at(&server.base_url, "");
+        let response = complete(&registry, CompletionRequest::simple("q"))
+            .await
+            .unwrap();
+        assert!(
+            close(response.confidence.value, (-0.1_f64).exp() as f32),
+            "bytes fallback must use the text: {:?}",
+            response.confidence
+        );
+    }
+}
+
+#[tokio::test]
+async fn error_body_is_whole_and_truncated_to_2000_chars() {
+    let body = r#"{"error":{"message":"bad request"},"detail":"whole-body-marker"}"#.to_string();
+    let server = start_server(move |_| (400, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let error = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect_err("refusal stays an error");
+    let message = error.to_string();
+    assert!(message.contains("HTTP 400"), "{message}");
+    assert!(message.contains("bad request"), "{message}");
+    assert!(message.contains("whole-body-marker"), "{message}");
+    assert_eq!(server.bodies().len(), 1, "no repeat without `logprobs`");
+
+    // Past 2,000 characters is cut, on a character boundary.
+    let body = format!("{}TAILMARKER", "a".repeat(2000));
+    let server = start_server(move |_| (400, "text/plain".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let error = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect_err("long refusal stays an error");
+    assert!(error.to_string().contains("HTTP 400"), "{error}");
+    assert!(!error.to_string().contains("TAILMARKER"), "{error}");
+
+    // The `logprobs` search works on what is kept: named early, it repeats.
+    let body = format!("logprobs {}", "a".repeat(3000));
+    let server = start_server(move |request| {
+        if request.get("logprobs").is_some() {
+            (400, "text/plain".to_string(), body.clone())
+        } else {
+            (200, "application/json".to_string(), ok_body("answer", None))
+        }
+    })
+    .await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect("kept `logprobs` repeats once");
+    assert_eq!(response.content, "answer");
+    assert_eq!(server.bodies().len(), 2);
+}
+
+#[tokio::test]
+async fn non_json_body_stays_an_error_with_logprobs_hint() {
+    for body in ["NaN", "-Infinity"] {
+        let body = body.to_string();
+        let server = start_server(move |_| (200, "text/plain".to_string(), body.clone())).await;
+        let registry = registry_at(&server.base_url, "");
+        let error = complete(&registry, CompletionRequest::simple("q"))
+            .await
+            .expect_err("a body that is not JSON stays an error");
+        assert!(error.to_string().contains("logprobs = false"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn config_logprobs_false_omits_field_and_assumed_fills_only_unknown() {
     let no_probs = ok_body("answer", None);
@@ -498,9 +637,6 @@ impl LLMProvider for ExhaustingRefusingProvider {
         static CAPS: std::sync::OnceLock<ProviderCapabilities> = std::sync::OnceLock::new();
         CAPS.get_or_init(ProviderCapabilities::default)
     }
-    fn logprobs_enabled(&self) -> bool {
-        true
-    }
     async fn complete(
         &self,
         request: CompletionRequest,
@@ -545,8 +681,48 @@ async fn budget_used_up_before_repeat_returns_budget_error_without_repeating() {
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_parallel_first_requests_overlap_on_slow_server() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let body = ok_body("answer", Some(logprobs_content(&[("answer", -0.1)])));
+    let server = {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        start_server(move |_| {
+            let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(current, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            (200, "application/json".to_string(), body.clone())
+        })
+        .await
+    };
+    let registry = Arc::new(registry_at(&server.base_url, ""));
+    let start = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let registry = Arc::clone(&registry);
+        tasks.push(tokio::spawn(async move {
+            complete(&registry, CompletionRequest::simple("q")).await
+        }));
+    }
+    for task in tasks {
+        let response = task.await.unwrap().expect("parallel call succeeds");
+        assert_eq!(response.content, "answer");
+    }
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) > 1,
+        "parallel first requests must not wait on each other"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1000),
+        "20 x 100ms must overlap, not serialize"
+    );
+}
+
 #[tokio::test]
-async fn twenty_parallel_first_requests_probe_logprobs_once() {
+async fn twenty_parallel_first_requests_refusing_server_repeats_at_most_once_each() {
     let server = start_server(|request| {
         if request.get("logprobs").is_some() {
             (
@@ -561,10 +737,10 @@ async fn twenty_parallel_first_requests_probe_logprobs_once() {
     .await;
     let registry = Arc::new(registry_at(&server.base_url, ""));
     let mut tasks = Vec::new();
-    for _ in 0..20 {
+    for i in 0..20 {
         let registry = Arc::clone(&registry);
         tasks.push(tokio::spawn(async move {
-            complete(&registry, CompletionRequest::simple("q")).await
+            complete(&registry, CompletionRequest::simple(format!("q{i}"))).await
         }));
     }
     for task in tasks {
@@ -572,15 +748,27 @@ async fn twenty_parallel_first_requests_probe_logprobs_once() {
         assert_eq!(response.content, "answer");
     }
     let bodies = server.bodies();
-    assert_eq!(
-        bodies
-            .iter()
-            .filter(|body| body.get("logprobs").is_some())
-            .count(),
-        1,
-        "only one first request may carry logprobs"
+    assert!(
+        (20..=40).contains(&bodies.len()),
+        "each request arrives once or twice: {}",
+        bodies.len()
     );
-    assert_eq!(bodies.len(), 21);
+    let with_logprobs = bodies
+        .iter()
+        .filter(|body| body.get("logprobs").is_some())
+        .count();
+    assert!(
+        (1..=20).contains(&with_logprobs),
+        "at most one logprobs request per caller: {with_logprobs}"
+    );
+    // A later request sends one, without the field.
+    let before = bodies.len();
+    complete(&registry, CompletionRequest::simple("later"))
+        .await
+        .unwrap();
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), before + 1);
+    assert!(bodies.last().unwrap().get("logprobs").is_none());
 }
 
 #[tokio::test]
@@ -656,7 +844,8 @@ async fn program_branches_measured_unknown_and_assumed() {
     let (outputs, log) = run_program(registry, BRANCH_PROGRAM).await;
     assert_eq!(outputs, vec!["sure"]);
     let event = llm_response(&log);
-    assert_eq!(event["origin"], "measured");
+    assert_eq!(event["confidence_origin"], "measured");
+    assert!(event.get("origin").is_none(), "no duplicate origin field");
     assert!(event["confidence"].as_f64().is_some());
 
     let body = ok_body(
@@ -684,7 +873,7 @@ async fn program_branches_measured_unknown_and_assumed() {
     assert_eq!(outputs, vec!["else"]);
     let event = llm_response(&log);
     assert!(event["confidence"].is_null());
-    assert_eq!(event["origin"], "unknown");
+    assert_eq!(event["confidence_origin"], "unknown");
     assert!(event["confidence_reason"].as_str().is_some());
 
     let body = ok_body("answer", None);
@@ -693,7 +882,7 @@ async fn program_branches_measured_unknown_and_assumed() {
     let (outputs, log) = run_program(registry, BRANCH_PROGRAM).await;
     assert_eq!(outputs, vec!["unsure"]);
     let event = llm_response(&log);
-    assert_eq!(event["origin"], "config");
+    assert_eq!(event["confidence_origin"], "config");
     assert!(
         (event["confidence"].as_f64().unwrap() - 0.6).abs() < 1e-6,
         "{event}"
@@ -723,6 +912,23 @@ fn main
     assert_eq!(outputs, vec!["unreliable:maybe"]);
     let event = llm_response(&log);
     assert_eq!(event["confidence"], json!(0.0));
+    assert_eq!(event["confidence_origin"], "label");
+
+    // Unknown and assumed confidences get the label origin too, not the
+    // provider's origin, although the 0.0 comes from the rule.
+    let body = ok_body("maybe", None);
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let (outputs, log) = run_program(registry, source).await;
+    assert_eq!(outputs, vec!["unreliable:maybe"]);
+    assert_eq!(llm_response(&log)["confidence_origin"], "label");
+
+    let body = ok_body("maybe", None);
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "assumed_confidence = 0.6");
+    let (outputs, log) = run_program(registry, source).await;
+    assert_eq!(outputs, vec!["unreliable:maybe"]);
+    assert_eq!(llm_response(&log)["confidence_origin"], "label");
 
     let body = ok_body(" support ", Some(logprobs_content(&[(" support ", -0.1)])));
     let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
@@ -774,7 +980,7 @@ fn main
     let (outputs, log) = run_program(registry, &program_text).await;
     assert_eq!(outputs, vec!["sure:mock response"]);
     let event = llm_response(&log);
-    assert_eq!(event["origin"], "estimate");
+    assert_eq!(event["confidence_origin"], "estimate");
     assert!(
         (event["confidence"].as_f64().unwrap() - 0.85).abs() < 1e-6,
         "{event}"
@@ -949,7 +1155,7 @@ async fn recordings_store_value_and_origin_and_replay_them() {
 }
 
 #[tokio::test]
-async fn stderr_warns_once_per_provider_and_run_but_not_for_json_or_mock() {
+async fn stderr_warns_once_per_provider_and_run_but_not_for_mock() {
     let body = ok_body("answer", None);
     let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
     let dir = tempfile::tempdir().unwrap();
@@ -1000,11 +1206,12 @@ async fn stderr_warns_once_per_provider_and_run_but_not_for_json_or_mock() {
         .await
         .unwrap();
     assert!(run.status.success(), "{run:?}");
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    // The warning goes to stderr, so stdout stays one JSON document.
     assert!(
-        !stderr.contains("returned an unknown confidence"),
-        "JSON mode suppresses the warning: {stderr}"
+        String::from_utf8_lossy(&run.stderr).contains("returned an unknown confidence"),
+        "{run:?}"
     );
+    serde_json::from_slice::<Value>(&run.stdout).expect("stdout is one JSON document");
 
     let mock_config = dir.path().join("mock.config.toml");
     std::fs::write(

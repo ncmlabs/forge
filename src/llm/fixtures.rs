@@ -121,7 +121,10 @@ fn old_estimate(content: &str) -> f32 {
 impl RecordedResponse {
     fn recorded_confidence(&self) -> AnswerConfidence {
         let Some(origin) = &self.origin else {
-            return AnswerConfidence::estimate(old_estimate(&self.content));
+            return AnswerConfidence {
+                value: Some(old_estimate(&self.content)),
+                origin: ConfidenceOrigin::Estimate,
+            };
         };
         let reason = self.confidence_reason.clone().unwrap_or_default();
         let origin = match origin.as_str() {
@@ -129,6 +132,7 @@ impl RecordedResponse {
             "config" => ConfidenceOrigin::Config,
             "mock" => ConfidenceOrigin::Mock,
             "estimate" => ConfidenceOrigin::Estimate,
+            "label" => ConfidenceOrigin::Label,
             "unknown" => ConfidenceOrigin::Unknown {
                 reason: if reason.is_empty() {
                     "recorded unknown".to_string()
@@ -230,9 +234,6 @@ impl LLMProvider for RecordingProvider {
 
     fn capabilities(&self) -> &ProviderCapabilities {
         self.inner.capabilities()
-    }
-    fn logprobs_enabled(&self) -> bool {
-        self.inner.logprobs_enabled()
     }
 
     async fn complete(
@@ -337,9 +338,6 @@ impl LLMProvider for ReplayProvider {
 
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
-    }
-    fn logprobs_enabled(&self) -> bool {
-        false
     }
 
     async fn complete(

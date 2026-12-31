@@ -150,29 +150,23 @@ impl OpenAICompatProvider {
         }
 
         let body = http_resp.text().await.unwrap_or_default();
-        let parsed: Option<serde_json::Value> = serde_json::from_str(&body).ok();
-        let code = parsed
-            .as_ref()
-            .and_then(|v| v.pointer("/error/code"))
-            .and_then(|v| v.as_str());
-        let message = parsed
-            .as_ref()
+        // The whole body is the message: the `logprobs` search in the
+        // registry works on what is kept, so only the parsed code is taken
+        // out separately. Shorten to 2,000 characters on a char boundary.
+        let code = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
             .and_then(|v| {
-                v.pointer("/error/message")
-                    .and_then(|m| m.as_str())
-                    .or_else(|| v.get("error").and_then(|e| e.as_str()))
-                    .or_else(|| v.get("message").and_then(|m| m.as_str()))
-            })
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if body.trim().is_empty() {
-                    format!("HTTP {}", status)
-                } else {
-                    body.trim().to_string()
-                }
+                v.pointer("/error/code")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
             });
-
-        if code == Some("context_length_exceeded") {
+        let text: String = body.trim().chars().take(2000).collect();
+        let message = if text.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {text}")
+        };
+        if code.as_deref() == Some("context_length_exceeded") {
             return ProviderError::ContextTooLong {
                 tokens: 0,
                 max: self.caps.max_context_tokens,
@@ -235,8 +229,10 @@ struct OAIResponse {
 #[derive(Deserialize)]
 struct OAIChoice {
     message: OAIResponseMessage,
+    /// Kept raw so an out-of-range number inside it cannot spoil the
+    /// rest of the response; parsed apart in `confidence_from_logprobs`.
     #[serde(default)]
-    logprobs: Option<serde_json::Value>,
+    logprobs: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -281,14 +277,44 @@ fn is_special_token(token: &str) -> bool {
     token.starts_with("<|") || (token.starts_with('<') && token.ends_with('>'))
 }
 
+/// The bytes a token contributes: its `bytes` array when that is a valid
+/// array of byte values, else the UTF-8 bytes of its `token` text. A token
+/// may hold only part of a character, in which case its text is a
+/// replacement or an escape and only `bytes` joins back to the answer.
+fn token_bytes(entry: &serde_json::Value) -> Vec<u8> {
+    let text = || {
+        entry
+            .get("token")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec()
+    };
+    if let Some(bytes) = entry.get("bytes").and_then(|v| v.as_array()) {
+        if bytes
+            .iter()
+            .all(|byte| byte.as_u64().is_some_and(|byte| byte <= 255))
+        {
+            return bytes
+                .iter()
+                .map(|byte| byte.as_u64().unwrap() as u8)
+                .collect();
+        }
+    }
+    text()
+}
+
 /// Geometric mean of the answer tokens' probabilities (#814). Missing,
 /// malformed, out-of-range or unalignable data is unknown, never an error.
 fn confidence_from_logprobs(
     content: &str,
-    logprobs: Option<&serde_json::Value>,
+    logprobs: Option<&serde_json::value::RawValue>,
 ) -> AnswerConfidence {
     let Some(logprobs) = logprobs else {
         return AnswerConfidence::unknown("endpoint returned no token probabilities");
+    };
+    let Ok(logprobs) = serde_json::from_str::<serde_json::Value>(logprobs.get()) else {
+        return AnswerConfidence::unknown("token probabilities are missing or malformed");
     };
     let Some(entries) = logprobs.get("content").and_then(|v| v.as_array()) else {
         return AnswerConfidence::unknown("token probabilities are missing or malformed");
@@ -296,7 +322,7 @@ fn confidence_from_logprobs(
     if entries.is_empty() {
         return AnswerConfidence::unknown("token probabilities are empty");
     }
-    let mut tokens: Vec<(&str, f64)> = Vec::with_capacity(entries.len());
+    let mut tokens: Vec<(Vec<u8>, &str, f64)> = Vec::with_capacity(entries.len());
     for entry in entries {
         let Some(obj) = entry.as_object() else {
             return AnswerConfidence::unknown("token probabilities are malformed");
@@ -312,33 +338,36 @@ fn confidence_from_logprobs(
                 "token probability is not a finite value at or below 0",
             );
         }
-        tokens.push((token, logprob));
+        tokens.push((token_bytes(entry), token, logprob));
     }
     if content.is_empty() {
         return AnswerConfidence::unknown("answer text is empty");
     }
     while tokens
         .last()
-        .is_some_and(|(token, _)| is_special_token(token) && !content.contains(*token))
+        .is_some_and(|(_, token, _)| is_special_token(token) && !content.contains(*token))
     {
         tokens.pop();
     }
     if tokens.is_empty() {
         return AnswerConfidence::unknown("token probabilities are empty");
     }
-    let joined: String = tokens.iter().map(|(token, _)| *token).collect();
-    if !joined.ends_with(content) {
+    let joined: Vec<u8> = tokens
+        .iter()
+        .flat_map(|(bytes, _, _)| bytes.iter().copied())
+        .collect();
+    if !joined.ends_with(content.as_bytes()) {
         return AnswerConfidence::unknown("token probabilities do not match the answer text");
     }
     let answer_start = joined.len() - content.len();
     let mut offset = 0usize;
     let mut start_idx = None;
-    for (i, (token, _)) in tokens.iter().enumerate() {
+    for (i, (bytes, _, _)) in tokens.iter().enumerate() {
         if offset == answer_start {
             start_idx = Some(i);
             break;
         }
-        offset += token.len();
+        offset += bytes.len();
     }
     let Some(start_idx) = start_idx else {
         return AnswerConfidence::unknown(
@@ -349,64 +378,12 @@ fn confidence_from_logprobs(
     if answer.is_empty() {
         return AnswerConfidence::unknown("token probabilities are empty");
     }
-    let mean = answer.iter().map(|(_, logprob)| *logprob).sum::<f64>() / answer.len() as f64;
+    let mean = answer.iter().map(|(_, _, logprob)| *logprob).sum::<f64>() / answer.len() as f64;
     let value = mean.exp();
     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return AnswerConfidence::unknown("token probabilities produced no valid confidence");
     }
     AnswerConfidence::measured(value as f32)
-}
-
-/// serde_json rejects an out-of-range number for the whole payload. Logprobs
-/// are data, not structure: replace overflowing number literals outside strings
-/// with `null` so the answer still loads and the value reads as unknown (#814).
-fn sanitize_nonfinite_numbers(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_digit() || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
-        {
-            let start = i;
-            while i < bytes.len()
-                && matches!(bytes[i], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
-            {
-                i += 1;
-            }
-            let literal = &text[start..i];
-            let finite = literal.parse::<f64>().map(f64::is_finite).unwrap_or(true);
-            if finite {
-                out.extend_from_slice(literal.as_bytes());
-            } else {
-                out.extend_from_slice(b"null");
-            }
-            continue;
-        }
-        out.push(b);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 // ── Implementation ────────────────────────────────────────────────────────────
@@ -418,9 +395,6 @@ impl LLMProvider for OpenAICompatProvider {
     }
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
-    }
-    fn logprobs_enabled(&self) -> bool {
-        self.logprobs_config != Some(false)
     }
 
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
@@ -493,22 +467,11 @@ impl LLMProvider for OpenAICompatProvider {
                 provider: self.name.clone(),
                 reason: e.to_string(),
             })?;
-        let resp: OAIResponse = match serde_json::from_str(&body_text) {
-            Ok(resp) => resp,
-            Err(first) => {
-                let sanitized = sanitize_nonfinite_numbers(&body_text);
-                if sanitized == body_text {
-                    return Err(ProviderError::InvalidResponse {
-                        provider: self.name.clone(),
-                        reason: first.to_string(),
-                    });
-                }
-                serde_json::from_str(&sanitized).map_err(|_| ProviderError::InvalidResponse {
-                    provider: self.name.clone(),
-                    reason: first.to_string(),
-                })?
-            }
-        };
+        let resp: OAIResponse =
+            serde_json::from_str(&body_text).map_err(|e| ProviderError::InvalidResponse {
+                provider: self.name.clone(),
+                reason: e.to_string(),
+            })?;
 
         let first_choice = resp.choices.into_iter().next();
 
@@ -547,7 +510,7 @@ impl LLMProvider for OpenAICompatProvider {
         } else if !ask_logprobs {
             AnswerConfidence::unknown("token probabilities are disabled for this provider")
         } else {
-            confidence_from_logprobs(&content, logprobs.as_ref())
+            confidence_from_logprobs(&content, logprobs.as_deref())
         };
         let confidence = base_confidence.with_assumed(self.assumed_confidence);
 

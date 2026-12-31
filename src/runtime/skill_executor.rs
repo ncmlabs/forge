@@ -25,13 +25,6 @@ const SLACK_MESSAGE_BLOCK_LIMIT: usize = 50;
 const SLACK_APPROVAL_TRUNCATION_NOTE: &str =
     "_Approval body truncated for Slack Block Kit limits._";
 
-fn answer_confidence(
-    response: &crate::llm::CompletionResponse,
-    default_confidence: f32,
-) -> crate::llm::AnswerConfidence {
-    response.confidence.clone().capped_to(default_confidence)
-}
-
 /// Build a skill result whose whole value and nested fields carry the model
 /// answer's confidence; unknown stays unknown everywhere (#814 contract 6).
 fn skill_confident_value(
@@ -336,9 +329,7 @@ impl SkillExecutor {
             .await
             .map_err(Self::map_provider_error)?;
 
-        let confidence = answer_confidence(&response, *default_confidence);
-        self.providers
-            .warn_unknown_confidence(&response.provider_name, &confidence);
+        let confidence = response.confidence.clone().capped_to(*default_confidence);
         if let Some(tracer) = tracer {
             tracer.llm_response(&LLMResponseInfo {
                 request_id: &request_id,
@@ -387,9 +378,7 @@ impl SkillExecutor {
                 .await
                 .map_err(Self::map_provider_error)?;
 
-            let confidence = answer_confidence(&response, *default_confidence);
-            self.providers
-                .warn_unknown_confidence(&response.provider_name, &confidence);
+            let confidence = response.confidence.clone().capped_to(*default_confidence);
             if let Some(tracer) = tracer {
                 tracer.llm_response(&LLMResponseInfo {
                     request_id: &request_id,

@@ -220,9 +220,6 @@ impl LLMProvider for AnthropicProvider {
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
     }
-    fn logprobs_enabled(&self) -> bool {
-        false
-    }
 
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let tools: Vec<AnthropicTool> = req

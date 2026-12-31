@@ -126,10 +126,14 @@ impl CompletionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfidenceOrigin {
     Measured,
-    Unknown { reason: String },
+    Unknown {
+        reason: String,
+    },
     Config,
     Mock,
     Estimate,
+    /// A `classify` answer outside its labels: 0.0 by the label rule (#814).
+    Label,
 }
 
 impl ConfidenceOrigin {
@@ -140,6 +144,7 @@ impl ConfidenceOrigin {
             ConfidenceOrigin::Config => "config",
             ConfidenceOrigin::Mock => "mock",
             ConfidenceOrigin::Estimate => "estimate",
+            ConfidenceOrigin::Label => "label",
         }
     }
 
@@ -167,24 +172,10 @@ impl AnswerConfidence {
         }
     }
 
-    pub const fn config(value: f32) -> Self {
-        Self {
-            value: Some(value),
-            origin: ConfidenceOrigin::Config,
-        }
-    }
-
     pub const fn mock(value: f32) -> Self {
         Self {
             value: Some(value),
             origin: ConfidenceOrigin::Mock,
-        }
-    }
-
-    pub const fn estimate(value: f32) -> Self {
-        Self {
-            value: Some(value),
-            origin: ConfidenceOrigin::Estimate,
         }
     }
 
@@ -201,7 +192,10 @@ impl AnswerConfidence {
     /// measured or mock value is never replaced (#814).
     pub fn with_assumed(self, assumed: Option<f32>) -> Self {
         match (self.value, assumed) {
-            (None, Some(value)) => Self::config(value),
+            (None, Some(value)) => Self {
+                value: Some(value),
+                origin: ConfidenceOrigin::Config,
+            },
             _ => self,
         }
     }
@@ -308,11 +302,6 @@ pub struct ToolCallRequest {
 pub trait LLMProvider: Send + Sync {
     fn name(&self) -> &str;
     fn capabilities(&self) -> &ProviderCapabilities;
-    /// Whether this provider can ask for token probabilities. The registry
-    /// uses it for the one repeat without `logprobs` (#814).
-    fn logprobs_enabled(&self) -> bool {
-        false
-    }
 
     async fn complete(
         &self,
