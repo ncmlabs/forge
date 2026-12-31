@@ -84,7 +84,9 @@ fn match_with_several_arms_in_fn_main_at_normal_indentation() {
     match &body[0].node {
         Stmt::Match(m) => {
             assert_eq!(m.arms.len(), 3);
-            assert!(matches!(m.arms[0].node.pattern.node, Pattern::Constructor(ref n, _) if n == "Ok"));
+            assert!(
+                matches!(m.arms[0].node.pattern.node, Pattern::Constructor(ref n, _) if n == "Ok")
+            );
             assert!(matches!(m.arms[2].node.pattern.node, Pattern::Wildcard));
         }
         other => panic!("expected Match, got {:?}", other),
@@ -120,9 +122,8 @@ fn consecutive_whens_in_fn_main_are_one_block_and_first_match_wins() {
 
 #[test]
 fn spawn_options_in_fn_main_at_normal_indentation() {
-    let body = main_body(
-        "fn main\n  spawn greeter as \"greeter\"\n    with memory topic: \"hi\"\n",
-    );
+    let body =
+        main_body("fn main\n  spawn greeter as \"greeter\"\n    with memory topic: \"hi\"\n");
     match &body[0].node {
         Stmt::Spawn(s) => {
             assert_eq!(s.template.node, "greeter");
@@ -161,7 +162,8 @@ fn deepest_nesting_in_fn_main() {
         },
         other => panic!("expected IfElse, got {:?}", other),
     }
-    let body = main_body("fn main\n  for i in [7]\n    if true\n      for j in [8]\n        say i\n");
+    let body =
+        main_body("fn main\n  for i in [7]\n    if true\n      for j in [8]\n        say i\n");
     assert!(matches!(body[0].node, Stmt::For(_)));
 }
 
@@ -192,27 +194,26 @@ fn old_indentation_still_parses_with_the_same_shape() {
         }
         other => panic!("expected one When block, got {:?}", other),
     }
-    let body = main_body("fn main\n  match result\n      Ok(v) -> say v\n      _ -> say \"other\"\n");
+    let body =
+        main_body("fn main\n  match result\n      Ok(v) -> say v\n      _ -> say \"other\"\n");
     assert!(matches!(&body[0].node, Stmt::Match(m) if m.arms.len() == 2));
     // Old spawn options at i3.
-    let body = main_body(
-        "fn main\n  spawn greeter as \"greeter\"\n      with memory topic: \"hi\"\n",
-    );
+    let body =
+        main_body("fn main\n  spawn greeter as \"greeter\"\n      with memory topic: \"hi\"\n");
     assert!(matches!(&body[0].node, Stmt::Spawn(s) if s.options.len() == 1));
 }
 
 #[test]
 fn mixed_indentation_stays_one_block() {
     // `when` at i1 with `else` at i2.
-    let body = main_body(
-        "fn main\n  when result.sure -> say \"sure\"\n    else -> say \"unknown\"\n",
-    );
+    let body =
+        main_body("fn main\n  when result.sure -> say \"sure\"\n    else -> say \"unknown\"\n");
     assert_eq!(body.len(), 1);
-    assert!(matches!(&body[0].node, Stmt::When(w) if w.clauses.len() == 1 && w.else_body.is_some()));
-    // `if` body at i2 with `else` at i2.
-    let body = main_body(
-        "fn main\n  if true\n    say \"then\"\n    else\n    say \"else\"\n",
+    assert!(
+        matches!(&body[0].node, Stmt::When(w) if w.clauses.len() == 1 && w.else_body.is_some())
     );
+    // `if` body at i2 with `else` at i2.
+    let body = main_body("fn main\n  if true\n    say \"then\"\n    else\n    say \"else\"\n");
     match &body[0].node {
         Stmt::IfElse(b) => {
             assert_eq!(b.then_body.len(), 1);
@@ -227,9 +228,7 @@ fn mixed_indentation_stays_one_block() {
 #[test]
 fn trailing_comment_inside_fn_main_block() {
     main_body("fn main\n  if true # pick\n    say \"x\" # done\n");
-    main_body(
-        "fn main\n  when result.sure -> say \"sure\" # hit\n  else -> say \"unknown\"\n",
-    );
+    main_body("fn main\n  when result.sure -> say \"sure\" # hit\n  else -> say \"unknown\"\n");
 }
 
 #[test]
@@ -245,7 +244,10 @@ fn parse_error_inside_fn_main_body_is_reported_at_its_place() {
     let diag = err.to_diagnostic("main.forge");
     assert_eq!(diag.code, "E001");
     let line = src[..diag.span.start].matches('\n').count() + 1;
-    assert_eq!(line, 3, "error must point at the body line, not the block: {diag:?}");
+    assert_eq!(
+        line, 3,
+        "error must point at the body line, not the block: {diag:?}"
+    );
 }
 
 // ── Checkers see the new statements ──────────────────────────
@@ -327,11 +329,7 @@ async fn old_indented_fn_main_block_still_runs() {
 fn trace_sees_fn_main_block_statements() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("main.forge");
-    std::fs::write(
-        &file,
-        "fn main\n  for x in [1, 2]\n    say x\n",
-    )
-    .expect("write source");
+    std::fs::write(&file, "fn main\n  for x in [1, 2]\n    say x\n").expect("write source");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
         .args(["trace", file.to_str().unwrap()])
         .env("FORGE_MOCK", "1")

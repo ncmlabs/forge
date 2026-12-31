@@ -2021,9 +2021,7 @@ fn build_statement(pair: Pair) -> anyhow::Result<Spanned<Stmt>> {
         }
         Rule::for_loop | Rule::for_loop_i3 | Rule::for_loop_i1 => build_for_loop(inner),
         Rule::spawn_stmt | Rule::spawn_stmt_i3 | Rule::spawn_stmt_i1 => build_spawn_stmt(inner),
-        Rule::retire_stmt | Rule::retire_stmt_i3 | Rule::retire_stmt_i1 => {
-            build_retire_stmt(inner)
-        }
+        Rule::retire_stmt | Rule::retire_stmt_i3 | Rule::retire_stmt_i1 => build_retire_stmt(inner),
         Rule::bind_stmt => build_bind_stmt(inner),
         Rule::give_stmt => build_give_stmt(inner),
         Rule::say_stmt => build_say_stmt(inner),
