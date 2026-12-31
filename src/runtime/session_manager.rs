@@ -2470,7 +2470,7 @@ fn state_path(base_dir: &Path, session_id: &str) -> PathBuf {
 }
 
 fn write_state(base_dir: &Path, state: &SessionState) -> Result<(), String> {
-    fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
+    crate::runtime::persistence::ensure_directory(base_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
     fs::write(state_path(base_dir, &state.id), json).map_err(|e| e.to_string())
 }
