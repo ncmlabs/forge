@@ -109,10 +109,13 @@ const LIFECYCLE_SOURCE: &str = r#"fn main
   say "done"
 "#;
 
-const HANGING_STOP_SOURCE: &str = r#"fn main
+const HANGING_STOP_SOURCE: &str = r#"#! boundary: server
+fn main
   say "before"
-  pid_path = env.get("FORGE_TEST_BG", "")
-  handle = command "sleep 60 & echo $$ > {pid_path}; wait" background true timeout 120s
+  marker = env.get("FORGE_TEST_MARKER", "")
+  gate = env.get("FORGE_TEST_GATE", "")
+  ready = file.write("{marker}", "started")
+  contents = file.read(gate)
   wait = command "exec sleep 60" timeout 120s
   say "after"
 "#;
@@ -446,14 +449,31 @@ fn second_signal_while_stop_hangs_exits_at_once() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
-        let bg_path = dir.path().join("bg.pid");
+        let gate = dir.path().join("gate");
+        mkfifo(&gate);
+        let marker = dir.path().join("started");
         let mut cmd = program_command(&Program::HangingStop.binary(), dir.path(), &[]);
-        cmd.env("FORGE_TEST_BG", &bg_path);
+        cmd.env("FORGE_TEST_GATE", &gate)
+            .env("FORGE_TEST_MARKER", &marker);
         let mut child = GenProcess::spawn(cmd, false);
-        let bg = wait_pid_file(&bg_path);
+        // Hold the FIFO open so the child's `file.read` stays blocked.
+        let (tx, rx) = mpsc::channel();
+        let gate_path = gate.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&gate_path));
+        });
+        let _gate_handle = rx
+            .recv_timeout(LIMIT)
+            .expect("child opened the gate FIFO")
+            .expect("open gate FIFO");
+        wait_for("marker", || marker.exists());
 
         child.signal(first);
-        process_gone(bg);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            child.try_wait().is_none(),
+            "first signal must not end the blocked stop"
+        );
         let second_start = Instant::now();
         child.signal(second);
         let (status, _stdout, stderr) = child.collect_within(LIMIT);

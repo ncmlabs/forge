@@ -1271,10 +1271,10 @@ mod tests {
     }
 
     /// The timeout arm owes the readers the same drain as the cancel arm
-    /// (issue #659). The 300 ms timeout fires long after the process wrote its
-    /// output, and the newline follows 20 ms after the status turns `TimedOut`:
-    /// by then the pre-fix watcher has already aborted the readers, while the
-    /// drain still has 180 ms to run. Without the fix `ready` is lost.
+    /// (issue #659). The 2 s timeout leaves room for the detached holder to
+    /// start under load; the newline follows 20 ms after the status turns
+    /// `TimedOut`: by then the pre-fix watcher has already aborted the readers,
+    /// while the drain still has 180 ms to run. Without the fix `ready` is lost.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn timeout_keeps_output_the_reader_has_not_delivered_yet() {
@@ -1284,7 +1284,7 @@ mod tests {
         let pid_file = tmp.path().join("pids");
         let mut mgr = CommandManager::new();
         let (handle, state) =
-            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_millis(300)));
+            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_secs(2)));
 
         assert_eq!(first_stdout_line_bounded(&state).await, "first");
         assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
@@ -1402,7 +1402,7 @@ mod tests {
         let pid_file = tmp.path().join("pids");
         let mut mgr = CommandManager::new();
         let (handle, state) =
-            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_millis(300)));
+            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_secs(2)));
         assert_eq!(first_stdout_line_bounded(&state).await, "first");
 
         let (direct_pid, grandchild_pid) = read_pids(&pid_file);
@@ -1604,7 +1604,7 @@ mod tests {
         let pid_file = tmp.path().join("pids");
         let mut mgr = CommandManager::new();
         let (handle, state) =
-            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_millis(300)));
+            spawn_partial_line(&mut mgr, &go, &pid_file, Some(Duration::from_secs(2)));
         assert_eq!(first_stdout_line_bounded(&state).await, "first");
         assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
 

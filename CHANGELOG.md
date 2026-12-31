@@ -347,6 +347,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named storage file away to start without saved state; it holds the state
   of every agent using it. The stored values stay unchanged after a refusal.
   Valid saved state behaves as before.
+- Unix: `command`, `exec`, skills and sessions now start in their own session
+  and process group (`setsid`), and a stop, timeout, cancel escalation or
+  forced session end sends SIGKILL to the group. A command that ends by itself
+  still lets detached children go, background commands keep the program's
+  stdin, and a session cancel or budget stop sends SIGINT to its process group
+  and escalates to SIGKILL after the grace period while a session timeout
+  kills the group at once (#643 slice 5).
 - Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler

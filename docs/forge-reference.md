@@ -1389,8 +1389,9 @@ task has ended, and its warning counts the outstanding tasks and still-owned
 instances. Normal completion stops nothing: it waits for the run's own cleanup
 tasks (worktree removal, command reaping) with one deadline once every other
 part of the run is idle, and reports what is still running as a warning before
-returning. Skill subprocesses are not owned by the run: a stop kills a
-subprocess with the task that started it but does not wait for its exit. Work
+returning. Skill subprocesses are owned by the run like other commands: a stop
+kills their process group with SIGKILL and waits for the group to be reaped
+before the stop returns. Work
 arriving after the stop is refused: `spawn refused`, `flow refused`, `pool …
 refused`, `exec refused`, a foreground `command refused`; a background
 `command` reports `run stopped`. Webhooks answer `503`, and a schedule fire is
@@ -1401,10 +1402,24 @@ error is returned. A stage declared before the failing one that sits inside a
 synchronous call is waited for by the flow's own bounded drain before the run's
 stop starts, so in that case the stop can take two deadlines, about 6 seconds.
 
-**Limit:** only the direct child process of `command` and `exec` is killed, on
-Unix and Windows. A shell command's grandchildren can survive, so use the argv
-form where termination matters (#643). Process groups and signal handling are
-tracked in #643; #613 stays open until that lands.
+**Process groups (Unix):** `command`, `exec`, skills and sessions start in
+their own session and process group (`setsid`). They have no controlling
+terminal, so `sudo` or `ssh` that prompt on `/dev/tty` fail at once with their
+own message instead of hanging; an inherited stdin fd that is a terminal can
+still be read, but terminal-generated signals go to FORGE, not to the command.
+Children start with the default action for SIGINT and SIGTERM and an empty
+signal mask, also when FORGE itself inherited them ignored. A stop, timeout,
+cancel escalation or forced session end sends SIGKILL to the whole group. A
+cancel or budget session stop asks the adapter to cancel with SIGINT to its
+process group and escalates to a group SIGKILL after the cancel grace period;
+a session timeout sends SIGKILL to the group at once.
+A command that ended by itself, with any exit code, is let go, so a detached
+child (`server >/dev/null 2>&1 &`) survives; `command ... background true` is
+the owned form. Background commands keep the program's stdin; foreground
+commands get null stdin. On Windows only the direct child is killed.
+
+**Limit:** when FORGE itself is killed with SIGKILL, nothing runs and its
+children survive.
 
 Under `forge serve`, an agent woken after its system has already finished runs
 unobserved: its budget error is recorded and later paid calls are refused, but
@@ -3534,15 +3549,15 @@ A session goes through `starting`, `running` and `completing`, and ends in `done
 
 A stop is accepted once per session and the first reason wins:
 
-- A cancel asks the adapter to stop, waits `cancel_timeout_secs` (default 5) for a graceful end, then forces the kill; a valid result that is delivered and verified during the grace period still ends the session `done` with its output and `on complete`; a failure or closed event stream after a cancel ends it `cancelled` with the error. After escalation every completion ends `cancelled`.
-- A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. A session whose final cost reaches the run budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the budget error; after an accepted `cancel` the cancel rule above applies instead, and the cost still counts. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
+- A cancel asks the adapter to stop (on Unix, SIGINT to the session's process group), waits `cancel_timeout_secs` (default 5) for a graceful end, then forces the kill (SIGKILL to the process group on Unix); a valid result that is delivered and verified during the grace period still ends the session `done` with its output and `on complete`; a failure or closed event stream after a cancel ends it `cancelled` with the error. After escalation every completion ends `cancelled`.
+- A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. A timeout kills the session's process group with SIGKILL at once. A session whose final cost reaches the run budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the budget error; after an accepted `cancel` the cancel rule above applies instead, and the cost still counts. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
 - A cancel, timeout or budget accepted while the session is starting or resuming is carried to the handle once it arrives; the timeout and run budget are watched from the start of the attempt. The prompt is written in the background while the timeout already runs, so a large prompt to an agent that never reads stdin does not block the start.
 
 A `session` expression succeeds only if the session ends `done`. Any other ending fails the expression with the session's stored error, or `session cancelled` when it has none; `try ... or` catches that error, and there is no default result and no `on complete`. Progress events that arrived before a failed or cancelled ending are still delivered to `on progress` until the first failing hook, which ends delivery: a catchable hook error does not replace the session's error, an uncatchable one (`BudgetExceeded`, `InboxOverflow`) does, and after the run budget is used up no further progress is delivered. A `done` session without an output keeps the default result, and a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session. The run-budget error stays uncatchable (see the Run Budget section above).
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
-When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. For `run`, `trace`, `test`, `send`, `agent`, generated executables and generated agent CLIs, Ctrl-C and SIGTERM stop the run's work the same way and exit `130` or `143` (#643); a second signal exits at once with the second signal's code.
+When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process group the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. For `run`, `trace`, `test`, `send`, `agent`, generated executables and generated agent CLIs, Ctrl-C and SIGTERM stop the run's work the same way and exit `130` or `143` (#643); a second signal kills every live process group at once and exits with the second signal's code.
 
 Generated executables and generated agent CLIs install their signal handlers first and use the same stop on every way out — normal end, `retire`, `exit(code)`, runtime error, failed setup and signal — within the 3-second limit; a signal during setup, including while default sessions are resumed, ends the program before its work starts. On a signal they print one line on stderr, `interrupted by SIGINT: <name> stopped` (or `SIGTERM`), and exit `130` or `143`; writing to a closed stdout or stderr does not panic on that path. A generated agent command with `--server` exits `130`/`143` on a signal with nothing to stop. The generated agent REPL reads input on its own thread so a signal ends it while waiting for input; `quit`, end of input, `retire` and `exit(code)` keep their exit codes.
 

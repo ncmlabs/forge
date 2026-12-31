@@ -428,9 +428,9 @@ fn send_ends_its_background_command_at_the_normal_end() {
     process_gone(bg_pid);
 }
 
-/// A background command whose grandchild holds its stdout pipe: the
-/// watcher waits for end-of-file, so the stop runs until its limit.
-/// (Killing that grandchild is slice 5's process groups.)
+/// A background command whose grandchild holds its stdout pipe. Slice 5's
+/// process groups kill the grandchild, so the stop is fast; kept for the
+/// first-signal report test.
 fn hanging_pipe_program(pid_file: &Path) -> String {
     format!(
         "fn main\n  say \"before\"\n  handle = command \"sleep 60 & echo $$ > {}; wait\" background true timeout 60s\n  wait = command \"sleep 60\"\n  say \"after\"\n",
@@ -438,27 +438,56 @@ fn hanging_pipe_program(pid_file: &Path) -> String {
     )
 }
 
+fn blocked_gate_program(gate: &Path) -> String {
+    format!(
+        "#! boundary: server\nfn main\n  say \"before\"\n  contents = file.read(\"{}\")\n  wait = command \"sleep 60\"\n  say \"after\"\n",
+        gate.display()
+    )
+}
+
+/// Start `args` on a program blocked reading a newly created FIFO, and return
+/// the child with the writer that keeps the read blocked.
+fn spawn_blocked_gate(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (Child, std::fs::File) {
+    let gate = dir.join("gate");
+    let made = Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+    std::fs::write(dir.join("main.forge"), blocked_gate_program(&gate)).unwrap();
+    let child = spawn_forge_env(args, dir, false, envs);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = gate.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&path));
+    });
+    let writer = rx
+        .recv_timeout(LIMIT)
+        .expect("child opened the gate FIFO")
+        .expect("open gate FIFO");
+    (child, writer)
+}
+
 #[test]
 fn second_signal_while_a_hanging_stop_runs_exits_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("pid");
-    std::fs::write(
-        dir.path().join("main.forge"),
-        hanging_pipe_program(&pid_file),
-    )
-    .unwrap();
-    let mut child = spawn_forge(&["run", "--json", "main.forge"], dir.path(), false);
+    let (mut child, _gate_writer) = spawn_blocked_gate(
+        dir.path(),
+        &["run", "--json", "main.forge"],
+        &[("TOKIO_WORKER_THREADS", "1")],
+    );
     let pid = child.id();
-    let bg_pid = wait_pid_file(&pid_file);
     let start = Instant::now();
     signal(pid, libc::SIGINT);
-    // Wait until the stop has begun (the background shell is killed by
-    // shutdown_all) before the second signal: two signals pending at
-    // once are delivered in LIFO order, so back-to-back kills could
-    // record the second signal first.
-    process_gone(bg_pid);
+    // Give the signal thread time to record the first signal; the run stays
+    // blocked in `file.read` while the FIFO writer is held.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "the run ended on one signal while the stop was still blocked"
+    );
     signal(pid, libc::SIGTERM);
-    let (status, stdout, _stderr) = collect(&mut child);
+    let (status, stdout, _stderr) = collect_within(&mut child, LIMIT);
     assert_eq!(status.code(), Some(143), "stdout: {stdout}");
     assert!(
         start.elapsed() < Duration::from_secs(3),
@@ -720,19 +749,14 @@ fn test_expect_with_one_signal() {
 #[test]
 fn test_expect_with_two_signals() {
     let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("pid");
-    std::fs::write(
-        dir.path().join("main.forge"),
-        hanging_pipe_program(&pid_file),
-    )
-    .unwrap();
     std::fs::write(
         dir.path().join("fixtures.json"),
         "{\"version\":1,\"calls\":[]}\n",
     )
     .unwrap();
     std::fs::write(dir.path().join("expected.txt"), "before\n").unwrap();
-    let mut child = spawn_forge(
+    let (mut child, _gate_writer) = spawn_blocked_gate(
+        dir.path(),
         &[
             "test",
             "--json",
@@ -742,23 +766,23 @@ fn test_expect_with_two_signals() {
             "--expect",
             "expected.txt",
         ],
-        dir.path(),
-        false,
+        &[],
     );
     let pid = child.id();
-    let bg_pid = wait_pid_file(&pid_file);
     signal(pid, libc::SIGINT);
-    // Wait until the first signal has been forwarded and the child's
-    // stop has begun (its background shell is killed), then send the
-    // second: it must exit with the second signal's code.
-    process_gone(bg_pid);
+    // Give the first signal time to reach the blocked child; then the second
+    // must exit with the second signal's code.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "the test ended on one signal while the child was still blocked"
+    );
     signal(pid, libc::SIGTERM);
-    let (status, stdout, _stderr) = collect(&mut child);
+    let (status, stdout, _stderr) = collect_within(&mut child, LIMIT);
     assert_eq!(status.code(), Some(143), "stdout: {stdout}");
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
     assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
     assert!(doc["cost"].is_null(), "{doc}");
-    process_gone(bg_pid);
 }
 
 /// A compute-only program: writes its marker, then runs a long `for` loop.
