@@ -461,6 +461,120 @@ async fn openai_token_bytes_join_split_characters_and_fall_back_to_text() {
 }
 
 #[tokio::test]
+async fn openai_fffd_tokens_stand_for_split_non_ascii_characters() {
+    // Real example: the emoji is split over replacement-character tokens,
+    // and the end token uses the full-width bar U+FF5C.
+    let body = body_with_entries(
+        "Verde 🌿",
+        json!([
+            {"token": "Ver", "logprob": -0.1},
+            {"token": "de", "logprob": -0.1},
+            {"token": " \u{FFFD}", "logprob": -0.2, "bytes": [32, 239, 191, 189]},
+            {"token": "\u{FFFD}", "logprob": -0.2, "bytes": [239, 191, 189]},
+            {"token": "<｜end▁of▁sentence｜>", "logprob": -10.0}
+        ]),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert!(
+        close(response.confidence.value, (-0.15_f64).exp() as f32),
+        "end token must be left out: {:?}",
+        response.confidence
+    );
+    assert_eq!(response.confidence.origin, ConfidenceOrigin::Measured);
+
+    // Six replacement tokens for three emoji.
+    let entries: Vec<Value> = (0..6)
+        .map(|_| json!({"token": "\u{FFFD}", "logprob": -0.1, "bytes": [239, 191, 189]}))
+        .collect();
+    let body = body_with_entries("🍕🍣🍎", Value::Array(entries));
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert!(
+        close(response.confidence.value, (-0.1_f64).exp() as f32),
+        "{:?}",
+        response.confidence
+    );
+
+    // A different text in between replacement tokens is unknown.
+    let body = body_with_entries(
+        "Verde 🌿",
+        json!([
+            {"token": "Ver", "logprob": -0.1},
+            {"token": "de", "logprob": -0.1},
+            {"token": " \u{FFFD}", "logprob": -0.1, "bytes": [32, 239, 191, 189]},
+            {"token": "X", "logprob": -0.1},
+            {"token": "\u{FFFD}", "logprob": -0.1, "bytes": [239, 191, 189]}
+        ]),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert_eq!(response.confidence.value, None);
+    assert_eq!(response.confidence.origin.name(), "unknown");
+
+    // Reasoning in front is unknown: all tokens must cover the whole answer.
+    let body = body_with_entries(
+        "🍕",
+        json!([
+            {"token": "Let me think. ", "logprob": -5.0},
+            {"token": "\u{FFFD}", "logprob": -0.1, "bytes": [239, 191, 189]},
+            {"token": "\u{FFFD}", "logprob": -0.1, "bytes": [239, 191, 189]}
+        ]),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert_eq!(response.confidence.value, None);
+    assert_eq!(response.confidence.origin.name(), "unknown");
+
+    // A replacement run does not stand for ASCII text.
+    let body = body_with_entries(
+        "Verde x",
+        json!([
+            {"token": "Verde ", "logprob": -0.1},
+            {"token": "\u{FFFD}", "logprob": -0.1, "bytes": [239, 191, 189]}
+        ]),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert_eq!(response.confidence.value, None);
+
+    // Long answers stay linear: thousands of tokens around one split char.
+    let content = format!("{}🌿{}", "a".repeat(2000), "b".repeat(2000));
+    let mut entries: Vec<Value> = (0..2000)
+        .map(|_| json!({"token": "a", "logprob": -0.1}))
+        .collect();
+    entries.push(json!({"token": "\u{FFFD}", "logprob": -0.1, "bytes": [239, 191, 189]}));
+    entries.push(json!({"token": "\u{FFFD}", "logprob": -0.1, "bytes": [239, 191, 189]}));
+    entries.extend((0..2000).map(|_| json!({"token": "b", "logprob": -0.1})));
+    let body = body_with_entries(&content, Value::Array(entries));
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert!(
+        close(response.confidence.value, (-0.1_f64).exp() as f32),
+        "{:?}",
+        response.confidence
+    );
+}
+
+#[tokio::test]
 async fn openai_tokens_contributing_no_bytes_are_left_out_before_aligning() {
     // Empty-text and `bytes: []` tokens must not count in the mean and must
     // not be the start of the answer.

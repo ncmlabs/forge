@@ -346,6 +346,39 @@ fn token_bytes(entry: &serde_json::Value) -> Vec<u8> {
     text()
 }
 
+/// Whether joined token text matches `content` when a run of U+FFFD stands
+/// for one or more non-ASCII characters. Everything else must match exactly
+/// and the tokens must cover the whole answer. One linear scan: a run
+/// consumes the maximal run of non-ASCII characters that follows it.
+fn fffd_matches(joined: &str, content: &str) -> bool {
+    if !joined.contains('\u{FFFD}') {
+        return false;
+    }
+    let mut joined = joined.chars().peekable();
+    let mut content = content.chars().peekable();
+    while let Some(c) = joined.next() {
+        if c == '\u{FFFD}' {
+            while joined.peek() == Some(&'\u{FFFD}') {
+                joined.next();
+            }
+            let mut consumed = 0;
+            while let Some(&ch) = content.peek() {
+                if ch.is_ascii() {
+                    break;
+                }
+                content.next();
+                consumed += 1;
+            }
+            if consumed == 0 {
+                return false;
+            }
+        } else if content.next() != Some(c) {
+            return false;
+        }
+    }
+    content.next().is_none()
+}
+
 /// Geometric mean of the answer tokens' probabilities (#814). Missing,
 /// malformed, out-of-range or unalignable data is unknown, never an error.
 fn confidence_from_logprobs(
@@ -404,25 +437,36 @@ fn confidence_from_logprobs(
         .iter()
         .flat_map(|(bytes, _, _)| bytes.iter().copied())
         .collect();
-    if !joined.ends_with(content.as_bytes()) {
-        return AnswerConfidence::unknown("token probabilities do not match the answer text");
-    }
-    let answer_start = joined.len() - content.len();
-    let mut offset = 0usize;
-    let mut start_idx = None;
-    for (i, (bytes, _, _)) in tokens.iter().enumerate() {
-        if offset == answer_start {
-            start_idx = Some(i);
-            break;
+    let answer: &[(Vec<u8>, &str, f64)] = if joined.ends_with(content.as_bytes()) {
+        let answer_start = joined.len() - content.len();
+        let mut offset = 0usize;
+        let mut start_idx = None;
+        for (i, (bytes, _, _)) in tokens.iter().enumerate() {
+            if offset == answer_start {
+                start_idx = Some(i);
+                break;
+            }
+            offset += bytes.len();
         }
-        offset += bytes.len();
-    }
-    let Some(start_idx) = start_idx else {
-        return AnswerConfidence::unknown(
-            "answer tokens cannot be told apart from reasoning tokens",
-        );
+        let Some(start_idx) = start_idx else {
+            return AnswerConfidence::unknown(
+                "answer tokens cannot be told apart from reasoning tokens",
+            );
+        };
+        &tokens[start_idx..]
+    } else if fffd_matches(
+        &tokens
+            .iter()
+            .map(|(_, token, _)| *token)
+            .collect::<String>(),
+        content,
+    ) {
+        // Only when the exact comparison fails and the joined tokens
+        // contain U+FFFD: all tokens together cover the whole answer.
+        &tokens[..]
+    } else {
+        return AnswerConfidence::unknown("token probabilities do not match the answer text");
     };
-    let answer = &tokens[start_idx..];
     if answer.is_empty() {
         return AnswerConfidence::unknown("token probabilities are empty");
     }
