@@ -376,10 +376,7 @@ async fn openai_tools_request_logprobs_but_tool_call_is_unknown() {
     assert_eq!(response.confidence.origin.name(), "unknown");
 
     // A tool-offered answer without a tool call is measured.
-    let body = ok_body(
-        "answer",
-        Some(logprobs_content(&[("answer", -0.1)])),
-    );
+    let body = ok_body("answer", Some(logprobs_content(&[("answer", -0.1)])));
     let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
     let registry = registry_at(&server.base_url, "");
     let request = CompletionRequest::simple("answer").with_tools(vec![tool]);
@@ -888,7 +885,10 @@ async fn refusal_naming_logprobs_repeats_only_for_eligible_4xx() {
     let error = complete(&registry, CompletionRequest::simple("q"))
         .await
         .expect_err("rate limit stays an error");
-    assert!(matches!(error, ProviderError::RateLimited { .. }), "{error:?}");
+    assert!(
+        matches!(error, ProviderError::RateLimited { .. }),
+        "{error:?}"
+    );
     assert_eq!(server.bodies().len(), 1, "429 must not repeat");
 }
 
@@ -1394,10 +1394,7 @@ async fn skill_without_tools_uses_measured_capped_and_with_tools_is_unknown_or_a
     }
 
     // An answer with tools offered but no tool call is measured (capped).
-    let body = ok_body(
-        "done",
-        Some(logprobs_content(&[("done", -0.05)])),
-    );
+    let body = ok_body("done", Some(logprobs_content(&[("done", -0.05)])));
     let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
     let registry = registry_at(&server.base_url, "");
     let executor = skill_executor(registry, &with_tools);
