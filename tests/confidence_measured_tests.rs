@@ -716,16 +716,19 @@ async fn api_key_is_redacted_before_truncation_and_in_escaped_form() {
     assert!(message.contains("[redacted]"), "{message}");
 
     // Key appearing JSON-escaped in the body, with short and `\u` escapes.
+    // The second body is cut off, so it is not JSON.
     for spelled in [r#"sk\/\"x"#, r#"sk\u002F\u0022x"#, r#"\u0073k/\"x"#] {
-        let body = format!(r#"{{"error":{{"message":"bad key {spelled} end"}}}}"#);
-        let server =
-            start_server(move |_| (400, "application/json".to_string(), body.clone())).await;
-        let registry = registry_at(&server.base_url, r#"api_key = "sk/\"x""#);
-        let error = complete(&registry, CompletionRequest::simple("q"))
-            .await
-            .expect_err("refusal stays an error");
-        let message = error.to_string();
-        assert!(message.contains("bad key [redacted] end"), "{message}");
+        for tail in [r#" end"}}"#, " end"] {
+            let body = format!(r#"{{"error":{{"message":"bad key {spelled}{tail}"#);
+            let server =
+                start_server(move |_| (400, "application/json".to_string(), body.clone())).await;
+            let registry = registry_at(&server.base_url, r#"api_key = "sk/\"x""#);
+            let error = complete(&registry, CompletionRequest::simple("q"))
+                .await
+                .expect_err("refusal stays an error");
+            let message = error.to_string();
+            assert!(message.contains("bad key [redacted] end"), "{message}");
+        }
     }
 
     // A key that contains the word is not a refusal of the field.
@@ -1042,19 +1045,20 @@ async fn budget_used_up_before_repeat_returns_budget_error_without_repeating() {
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// More threads than requests: the server's answer blocks one while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 24)]
 async fn twenty_parallel_first_requests_do_not_wait_for_the_first_answer() {
     let arrived = Arc::new(AtomicUsize::new(0));
     let body = ok_body("answer", Some(logprobs_content(&[("answer", -0.1)])));
     let server = {
         let arrived = Arc::clone(&arrived);
         start_server(move |_| {
-            // The first answer is held back until a second request is here.
+            // No answer goes out before all requests are here.
             arrived.fetch_add(1, Ordering::SeqCst);
             let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while arrived.load(Ordering::SeqCst) < 2 {
+            while arrived.load(Ordering::SeqCst) < 20 {
                 if std::time::Instant::now() > limit {
-                    let error = r#"{"error":{"message":"no second request came"}}"#;
+                    let error = r#"{"error":{"message":"not all requests came"}}"#;
                     return (500, "application/json".to_string(), error.to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));

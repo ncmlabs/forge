@@ -107,14 +107,15 @@ impl OpenAICompatProvider {
         caps
     }
 
-    /// Never let the configured API key leak through a provider error, neither
-    /// as it is nor escaped as `serde_json` writes it.
+    /// Never let the configured API key leak through a provider error, in no
+    /// JSON spelling either.
     fn redact_key(&self, text: String) -> String {
         if self.api_key.is_empty() {
             return text;
         }
         let quoted = serde_json::Value::from(self.api_key.as_str()).to_string();
-        text.replace(&self.api_key, "[redacted]")
+        plain_escapes(&text.replace(&self.api_key, "[redacted]"))
+            .replace(&self.api_key, "[redacted]")
             .replace(&quoted[1..quoted.len() - 1], "[redacted]")
     }
 
@@ -153,15 +154,10 @@ impl OpenAICompatProvider {
         }
 
         let body = http_resp.text().await.unwrap_or_default();
-        let json = serde_json::from_str::<serde_json::Value>(&body).ok();
-        let code = json
-            .as_ref()
-            .and_then(|v| v.pointer("/error/code"))
-            .and_then(|v| v.as_str());
-        // Written anew, JSON has one spelling for each character, so no escaped
-        // form of the key gets past. Redact before shortening, or a key across
-        // the cut stays partly visible.
-        let body = json.as_ref().map_or(body, |v| v.to_string());
+        let code = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| Some(v.pointer("/error/code")?.as_str()?.to_owned()));
+        // Redact before shortening, or a key across the cut stays partly visible.
         let redacted = self.redact_key(body.trim().to_string());
         let text: String = redacted.chars().take(2000).collect();
         let message = if text.is_empty() {
@@ -169,7 +165,7 @@ impl OpenAICompatProvider {
         } else {
             format!("HTTP {status}: {text}")
         };
-        if code == Some("context_length_exceeded") {
+        if code.as_deref() == Some("context_length_exceeded") {
             return ProviderError::ContextTooLong {
                 tokens: 0,
                 max: self.caps.max_context_tokens,
@@ -205,6 +201,39 @@ impl OpenAICompatProvider {
             self.name
         )
     }
+}
+
+/// `\/` and `\uXXXX` written as the character itself, so that each character
+/// has one spelling, also in a body that is not complete JSON.
+fn plain_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let escape = &rest[at + 1..];
+        let code = escape
+            .strip_prefix('u')
+            .and_then(|hex| hex.get(..4))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        if let Some(c) = code {
+            // A quote or backslash stays escaped, as in the usual spelling.
+            if matches!(c, '"' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+            rest = &escape[5..];
+        } else if escape.starts_with('/') {
+            rest = escape;
+        } else {
+            // Keep the escaped character, so that `\\` is not read twice.
+            let next = escape.chars().next().map_or(0, char::len_utf8);
+            out.push_str(&rest[at..at + 1 + next]);
+            rest = &escape[next..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 // ── OpenAI wire types ─────────────────────────────────────────────────────────
