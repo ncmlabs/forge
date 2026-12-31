@@ -1088,10 +1088,7 @@ impl AgentProcess {
         // Bind memory as a record and lifecycle as current state name
         {
             let ctx = self.context.lock().unwrap();
-            env.bind(
-                "memory",
-                ConfidentValue::deterministic(ctx.memory.to_record()),
-            );
+            env.bind("memory", ctx.memory.to_record());
             if let Some(ref sm) = ctx.state_machine {
                 env.bind(
                     "lifecycle",
@@ -1275,10 +1272,7 @@ impl AgentProcess {
                 // Re-bind memory for stuck policy body
                 {
                     let ctx = self.context.lock().unwrap();
-                    env.bind(
-                        "memory",
-                        ConfidentValue::deterministic(ctx.memory.to_record()),
-                    );
+                    env.bind("memory", ctx.memory.to_record());
                 }
                 let outcome = if recovery_first {
                     let body = self.executor.exec_stmts(&policy.node.body, &mut env);
@@ -1871,10 +1865,7 @@ impl AgentProcess {
                 // within the retry window tripping the circuit breaker.
                 {
                     let ctx = self.context.lock().unwrap();
-                    env.bind(
-                        "memory",
-                        ConfidentValue::deterministic(ctx.memory.to_record()),
-                    );
+                    env.bind("memory", ctx.memory.to_record());
                 }
                 let result = self.executor.eval_expr(filter_expr, &mut env).await?;
                 Ok(truthy(&result))

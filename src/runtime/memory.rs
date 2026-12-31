@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
 use crate::ast::{FieldDef, Spanned, TypeName};
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{min_confidence, ConfidentValue, Value};
 
 /// Agent memory: typed fields initialized from the agent declaration.
 #[derive(Debug, Clone)]
@@ -41,10 +41,13 @@ impl AgentMemory {
         self.fields.insert(field.to_string(), value);
     }
 
-    /// Produce a `Value::Record` for binding as `"memory"` in the executor env.
-    pub fn to_record(&self) -> Value {
+    /// Produce the whole-memory record for binding as `"memory"` in the
+    /// executor env. The record keeps the lowest confidence of its fields
+    /// (#851); reading a field still returns that field's own confidence.
+    pub fn to_record(&self) -> ConfidentValue {
         let record: HashMap<String, ConfidentValue> = self.fields.clone();
-        Value::Record(record)
+        let confidence = min_confidence(record.values());
+        ConfidentValue::combined(Value::Record(record), confidence)
     }
 
     /// Serialize memory for LLM prompt context, respecting a rough token budget.
@@ -192,13 +195,13 @@ mod tests {
         );
         mem.set("count", ConfidentValue::deterministic(Value::Number(3.0)));
         let rec = mem.to_record();
-        match rec {
-            Value::Record(map) => {
-                assert!(matches!(map["topic"].value, Value::Text(ref s) if s == "billing"));
-                assert!(matches!(map["count"].value, Value::Number(n) if n == 3.0));
-            }
-            _ => panic!("expected Record"),
-        }
+        assert_eq!(rec.confidence, Some(1.0));
+        assert_eq!(rec.source, crate::types::ConfidenceSource::Deterministic);
+        let Value::Record(map) = rec.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(map["topic"].value, Value::Text(ref s) if s == "billing"));
+        assert!(matches!(map["count"].value, Value::Number(n) if n == 3.0));
     }
 
     #[test]

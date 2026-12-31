@@ -13,6 +13,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::{EventBus, EventPayload};
+use forge::runtime::executor::RuntimeError;
 use forge::runtime::verification::{extract_implicit_claims, ClaimKind};
 use forge::types::ConfidenceSource;
 
@@ -90,6 +91,14 @@ fn text_of(value: &ConfidentValue) -> &str {
         Value::Text(text) => text,
         other => panic!("expected Text, got {other:?}"),
     }
+}
+
+fn sure_bool(value: bool) -> ConfidentValue {
+    sure(Value::Bool(value))
+}
+
+fn unknown_bool(value: bool) -> ConfidentValue {
+    ConfidentValue::unknown(Value::Bool(value))
 }
 
 fn spanned<T>(node: T) -> Spanned<T> {
@@ -345,6 +354,218 @@ async fn indexed_memory_update_takes_lowest_item_and_index_confidence() {
 
 // ── winning_lines(cells) ────────────────────────────────────────────────────
 
+// ── Whole memory record (`memory`) ───────────────────────────────────────────
+
+const MEMORY_WHOLE_SOURCE: &str = r#"agent worker
+  memory
+    doubtful: Text
+    sure: Text
+
+  on whole(a: Text, b: Text)
+    memory.doubtful = a
+    memory.sure = b
+    when memory.sure -> give "sure"
+    else -> give "not-sure"
+
+  on alias(a: Text, b: Text)
+    memory.doubtful = a
+    memory.sure = b
+    m = memory
+    when m.sure -> give "sure"
+    else -> give "not-sure"
+
+  on rendered(a: Text, b: Text)
+    memory.doubtful = a
+    memory.sure = b
+    t = "{memory}"
+    when t.sure -> give "sure"
+    else -> give "not-sure"
+
+  on given(a: Text, b: Text)
+    memory.doubtful = a
+    memory.sure = b
+    give memory
+
+  on field(a: Text, b: Text)
+    memory.doubtful = a
+    memory.sure = b
+    v = memory.sure
+    when v.sure -> give "field-sure"
+    else -> give "field-not-sure"
+"#;
+
+#[tokio::test]
+async fn whole_memory_takes_lowest_field_confidence() {
+    for (name, a, expected) in [
+        (
+            "doubtful field",
+            unsure(Value::Text("d".into()), 0.7),
+            "not-sure",
+        ),
+        ("unknown field", unknown_text("d"), "not-sure"),
+        ("all sure", sure_text("d"), "sure"),
+    ] {
+        for handler in ["whole", "alias", "rendered"] {
+            let result = dispatch_event(
+                MEMORY_WHOLE_SOURCE,
+                handler,
+                params([("a", a.clone()), ("b", sure_text("s"))]),
+            )
+            .await;
+            assert_eq!(text_of(&result), expected, "{handler} with {name}");
+        }
+
+        let given = dispatch_event(
+            MEMORY_WHOLE_SOURCE,
+            "given",
+            params([("a", a.clone()), ("b", sure_text("s"))]),
+        )
+        .await;
+        let Value::Record(fields) = &given.value else {
+            panic!("expected Record, got {:?}", given.value);
+        };
+        assert_eq!(fields["doubtful"].confidence, a.confidence, "{name}");
+        assert_eq!(fields["sure"].confidence, Some(1.0), "{name}");
+        match name {
+            "doubtful field" => {
+                assert_eq!(given.confidence, Some(0.7));
+                assert_eq!(given.source, ConfidenceSource::Derived(0.7));
+            }
+            "unknown field" => {
+                assert_eq!(given.confidence, None);
+                assert_eq!(given.source, ConfidenceSource::Unknown);
+            }
+            "all sure" => {
+                assert_eq!(given.confidence, Some(1.0));
+                assert_eq!(given.source, ConfidenceSource::Deterministic);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Reading one field keeps that field's own confidence.
+    assert_eq!(
+        text_of(
+            &dispatch_event(
+                MEMORY_WHOLE_SOURCE,
+                "field",
+                params([("a", unknown_text("d")), ("b", sure_text("s"))])
+            )
+            .await
+        ),
+        "field-sure"
+    );
+    assert_eq!(
+        text_of(
+            &dispatch_event(
+                MEMORY_WHOLE_SOURCE,
+                "field",
+                params([("a", sure_text("d")), ("b", unknown_text("s"))])
+            )
+            .await
+        ),
+        "field-not-sure"
+    );
+}
+
+// ── memory.field in a transition condition ───────────────────────────────────
+
+const TRANSITION_MEMORY_SOURCE: &str = r#"states Life
+  idle -> busy when memory.ready
+  busy -> idle
+
+agent worker
+  lifecycle: Life
+  memory
+    ready: Bool
+    note: Text
+
+  on go(note: Text, ready: Bool)
+    memory.note = note
+    memory.ready = ready
+    transition to busy
+    give "moved"
+"#;
+
+async fn dispatch_with_states(
+    source: &str,
+    event: &str,
+    params: HashMap<String, ConfidentValue>,
+) -> (Result<Option<ConfidentValue>, RuntimeError>, String) {
+    let program = forge::parser::parse(source).expect("parse should succeed");
+    let states_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::States(states) => Some(states.clone()),
+            _ => None,
+        })
+        .expect("states in program");
+    let agent_decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent in program");
+    let agent = AgentProcess::new(
+        agent_decl,
+        Some(&states_decl),
+        mock_registry(),
+        None,
+        program,
+        None,
+        None,
+        None,
+    );
+    let result = agent.dispatch(event, params).await;
+    let state = agent
+        .context()
+        .lock()
+        .unwrap()
+        .state_machine
+        .as_ref()
+        .unwrap()
+        .current
+        .clone();
+    (result, state)
+}
+
+#[tokio::test]
+async fn transition_condition_reads_the_sure_field_not_the_whole_memory() {
+    // One doubtful field, one sure field: the condition reads the sure one.
+    let (result, state) = dispatch_with_states(
+        TRANSITION_MEMORY_SOURCE,
+        "go",
+        params([("note", unknown_text("n")), ("ready", sure_bool(true))]),
+    )
+    .await;
+    assert_eq!(text_of(&result.expect("dispatch").expect("value")), "moved");
+    assert_eq!(state, "busy");
+
+    let (result, state) = dispatch_with_states(
+        TRANSITION_MEMORY_SOURCE,
+        "go",
+        params([("note", sure_text("n")), ("ready", sure_bool(true))]),
+    )
+    .await;
+    assert_eq!(text_of(&result.expect("dispatch").expect("value")), "moved");
+    assert_eq!(state, "busy");
+
+    // The condition's own field doubtful: the transition is refused.
+    let (result, state) = dispatch_with_states(
+        TRANSITION_MEMORY_SOURCE,
+        "go",
+        params([("note", sure_text("n")), ("ready", unknown_bool(true))]),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(state, "idle");
+}
+
+// ── winning_lines(cells) ────────────────────────────────────────────────────
+
 const LINES_SOURCE: &str = r#"agent worker
   on result(board: Text[])
     lines = winning_lines(board)
@@ -459,6 +680,89 @@ async fn winning_lines_takes_lowest_cell_confidence() {
     };
     assert_eq!(first_line[0].confidence, None);
     assert_eq!(first_line[1].confidence, Some(1.0));
+}
+
+// ── Flow stage output used as a whole ───────────────────────────────────────
+
+#[tokio::test]
+async fn winning_lines_takes_board_confidence() {
+    let cells = || (0..9).map(|_| sure_text("_")).collect::<Vec<_>>();
+
+    // A doubtful board with sure cells: every line and the result doubt it.
+    let doubtful_board = unsure(Value::Array(cells()), 0.7);
+    assert_eq!(
+        text_of(
+            &dispatch_event(
+                LINES_SOURCE,
+                "result",
+                params([("board", doubtful_board.clone())])
+            )
+            .await
+        ),
+        "not-sure"
+    );
+    assert_eq!(
+        text_of(
+            &dispatch_event(
+                LINES_SOURCE,
+                "line",
+                params([
+                    ("board", doubtful_board.clone()),
+                    ("i", sure(Value::Number(0.0))),
+                ]),
+            )
+            .await
+        ),
+        "line-not-sure"
+    );
+    let lines = dispatch_event(LINES_SOURCE, "lines", params([("board", doubtful_board)])).await;
+    assert_eq!(lines.confidence, Some(0.7));
+    assert_eq!(lines.source, ConfidenceSource::Derived(0.7));
+    let Value::Array(lines) = &lines.value else {
+        panic!("expected Array of lines, got {:?}", lines.value);
+    };
+    assert_eq!(lines.len(), 8);
+    for line in lines {
+        assert_eq!(line.confidence, Some(0.7));
+        assert_eq!(line.source, ConfidenceSource::Derived(0.7));
+    }
+
+    // An unknown board with sure cells: every line and the result is unknown.
+    let unknown_board = ConfidentValue::unknown(Value::Array(cells()));
+    assert_eq!(
+        text_of(
+            &dispatch_event(
+                LINES_SOURCE,
+                "result",
+                params([("board", unknown_board.clone())])
+            )
+            .await
+        ),
+        "not-sure"
+    );
+    let lines = dispatch_event(LINES_SOURCE, "lines", params([("board", unknown_board)])).await;
+    assert_eq!(lines.confidence, None);
+    assert_eq!(lines.source, ConfidenceSource::Unknown);
+    let Value::Array(lines) = &lines.value else {
+        panic!("expected Array of lines, got {:?}", lines.value);
+    };
+    for line in lines {
+        assert_eq!(line.confidence, None);
+        assert_eq!(line.source, ConfidenceSource::Unknown);
+    }
+
+    // A sure board with sure cells stays Deterministic.
+    let sure_board = sure(Value::Array(cells()));
+    let lines = dispatch_event(LINES_SOURCE, "lines", params([("board", sure_board)])).await;
+    assert_eq!(lines.confidence, Some(1.0));
+    assert_eq!(lines.source, ConfidenceSource::Deterministic);
+    let Value::Array(lines) = &lines.value else {
+        panic!("expected Array of lines, got {:?}", lines.value);
+    };
+    for line in lines {
+        assert_eq!(line.confidence, Some(1.0));
+        assert_eq!(line.source, ConfidenceSource::Deterministic);
+    }
 }
 
 // ── Flow stage output used as a whole ───────────────────────────────────────

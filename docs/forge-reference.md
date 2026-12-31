@@ -641,7 +641,8 @@ else -> <statement>
 - Each branch contains a single statement (use indentation for compound statements)
 - Derived values keep the lowest confidence of the values they used, including
   templates, combined values, indexing, indexed memory updates,
-  `winning_lines`, `join`, flow stage records, the whole `event` record, and
+  `winning_lines`, `join`, flow stage records, the whole `event` record, the
+  whole `memory` record, and
   the "tests passed" claim built from `tests_run` and `tests_passed`. Inputs
   that are all sure produce a sure value as before.
 

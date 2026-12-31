@@ -2759,7 +2759,7 @@ impl TaskExecutor {
             }
         };
         let mut condition_env = Env::new();
-        condition_env.bind("memory", ConfidentValue::deterministic(memory));
+        condition_env.bind("memory", memory);
         let mut permitted = false;
         let mut false_conditions = Vec::new();
         for edge in &edges {
@@ -3121,10 +3121,7 @@ impl TaskExecutor {
                         }
                         // Re-bind memory in env so subsequent reads see the update
                         let ctx = ctx_arc.lock().unwrap();
-                        env.bind(
-                            "memory",
-                            ConfidentValue::deterministic(ctx.memory.to_record()),
-                        );
+                        env.bind("memory", ctx.memory.to_record());
                         // Write-through for persistent memory (issue #57)
                         if self.memory_persistent {
                             if let (Some(ref storage), Some(ref name)) =
@@ -4879,10 +4876,14 @@ impl TaskExecutor {
                                     })
                                     .collect();
                                 let confidence = min_confidence(&line);
-                                ConfidentValue::combined(Value::Array(line), confidence)
+                                ConfidentValue::combined(
+                                    Value::Array(line),
+                                    combine_confidence(board.confidence, confidence),
+                                )
                             })
                             .collect();
-                        let confidence = min_confidence(&lines);
+                        let confidence =
+                            combine_confidence(board.confidence, min_confidence(&lines));
                         Ok(ConfidentValue::combined(Value::Array(lines), confidence))
                     } else {
                         Err(RuntimeError::NotCallable { name: name.clone() })
