@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
 use crate::ast::{FieldDef, Spanned, TypeName};
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{min_confidence, ConfidentValue, Value};
 
 /// Agent memory: typed fields initialized from the agent declaration.
 #[derive(Debug, Clone)]
@@ -41,10 +41,13 @@ impl AgentMemory {
         self.fields.insert(field.to_string(), value);
     }
 
-    /// Produce a `Value::Record` for binding as `"memory"` in the executor env.
-    pub fn to_record(&self) -> Value {
+    /// Produce the whole-memory record for binding as `"memory"` in the
+    /// executor env. The record keeps the lowest confidence of its fields
+    /// (#851); reading a field still returns that field's own confidence.
+    pub fn to_record(&self) -> ConfidentValue {
         let record: HashMap<String, ConfidentValue> = self.fields.clone();
-        Value::Record(record)
+        let confidence = min_confidence(record.values());
+        ConfidentValue::combined(Value::Record(record), confidence)
     }
 
     /// Serialize memory for LLM prompt context, respecting a rough token budget.
@@ -192,13 +195,13 @@ mod tests {
         );
         mem.set("count", ConfidentValue::deterministic(Value::Number(3.0)));
         let rec = mem.to_record();
-        match rec {
-            Value::Record(map) => {
-                assert!(matches!(map["topic"].value, Value::Text(ref s) if s == "billing"));
-                assert!(matches!(map["count"].value, Value::Number(n) if n == 3.0));
-            }
-            _ => panic!("expected Record"),
-        }
+        assert_eq!(rec.confidence, Some(1.0));
+        assert_eq!(rec.source, crate::types::ConfidenceSource::Deterministic);
+        let Value::Record(map) = rec.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(map["topic"].value, Value::Text(ref s) if s == "billing"));
+        assert!(matches!(map["count"].value, Value::Number(n) if n == 3.0));
     }
 
     #[test]
@@ -294,5 +297,30 @@ mod tests {
         assert!(matches!(mem.get("name").unwrap().value, Value::Text(ref s) if s == "Eve"));
         // count should keep its default (0.0)
         assert!(matches!(mem.get("count").unwrap().value, Value::Number(n) if n == 0.0));
+    }
+
+    #[test]
+    fn stored_list_loads_without_migration_and_keeps_item_confidence() {
+        let fields = vec![spanned(FieldDef {
+            name: "cells".to_string(),
+            type_name: spanned(TypeName::Array(Box::new(TypeName::Text), None)),
+        })];
+        // A list stored before #851: outer confidence 1.0, one item at 0.7.
+        let json = r#"{"cells":{"value":{"Array":[{"value":{"Text":"a"},"confidence":1.0,"source":"Deterministic"},{"value":{"Text":"b"},"confidence":0.7,"source":{"LLMDirect":0.7}}]},"confidence":1.0,"source":"Deterministic"}}"#;
+        let mut mem = AgentMemory::new(&fields);
+        mem.restore_from_json(json).unwrap();
+        let cells = mem.get("cells").unwrap();
+        assert_eq!(cells.confidence, Some(1.0));
+        assert_eq!(cells.source, crate::types::ConfidenceSource::Deterministic);
+        let Value::Array(items) = &cells.value else {
+            panic!("expected Array, got {:?}", cells.value);
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].confidence, Some(1.0));
+        assert_eq!(items[1].confidence, Some(0.7));
+        assert_eq!(
+            items[1].source,
+            crate::types::ConfidenceSource::LLMDirect(0.7)
+        );
     }
 }
