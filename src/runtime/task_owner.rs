@@ -37,6 +37,7 @@ struct Inner {
     cleanup_ids: HashSet<u64>,
     next_task_id: u64,
     empty_tx: watch::Sender<usize>,
+    stop_tx: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -107,6 +108,7 @@ impl RunOwner {
                 cleanup_ids: HashSet::new(),
                 next_task_id: 0,
                 empty_tx,
+                stop_tx: watch::channel(false).0,
             })),
             stopped: Arc::new(AtomicBool::new(false)),
         }
@@ -145,6 +147,7 @@ impl RunOwner {
         let mut inner = lock_inner(&self.inner);
         inner.admission = Admission::Stopped;
         self.stopped.store(true, Ordering::SeqCst);
+        inner.stop_tx.send_replace(true);
         for (id, abort) in inner.tasks.iter() {
             if inner.cleanup_ids.contains(id) {
                 continue;
@@ -220,6 +223,26 @@ impl RunOwner {
         fut: impl Future<Output = T> + Send + 'static,
     ) -> Option<JoinHandle<T>> {
         self.spawn_async(fut, false)
+    }
+
+    /// Poll `fut` inline under this owner's admission, without spawning a
+    /// task. `None` means the owner refused it or sealed it while it ran;
+    /// dropping the future (a client disconnect) cancels it as before.
+    pub async fn run_owned<T>(&self, fut: impl Future<Output = T>) -> Option<T> {
+        let mut stop_rx = lock_inner(&self.inner).stop_tx.subscribe();
+        let id = self.reserve_task(false)?;
+        let _guard = TaskGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        };
+        if *stop_rx.borrow() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => None,
+            out = fut => Some(out),
+        }
     }
 
     /// Spawn `fut` into `set` under this owner's admission. `None` means the

@@ -12,8 +12,9 @@ use forge::portability::{
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::command_manager::CommandManager;
 use forge::runtime::confidence::{ConfidentValue, Value};
-use forge::runtime::executor::RuntimeError;
+use forge::runtime::executor::{ProgramStop, RuntimeError};
 use forge::runtime::knowledge_store::{open_server_stores, KnowledgeStore};
+use forge::runtime::server_wiring::{serve_server, ServerSetup};
 
 /// Result of building an executor: (executor, config, skill_sigs, skill_exec).
 type BuildResult = (
@@ -3365,6 +3366,27 @@ async fn serve_program(
     cli_port: Option<u16>,
     manifest_path: Option<&Path>,
 ) -> anyhow::Result<()> {
+    forge::cli_signal::install();
+    match serve_setup(file, sources, cli_host, cli_port, manifest_path).await {
+        Ok(setup) => serve_server(setup).await,
+        Err(e) => {
+            stop_run_for_exit(&ProgramStop {
+                sessions: true,
+                ..Default::default()
+            })
+            .await;
+            Err(e)
+        }
+    }
+}
+
+async fn serve_setup(
+    file: &Path,
+    sources: &[PathBuf],
+    cli_host: Option<String>,
+    cli_port: Option<u16>,
+    manifest_path: Option<&Path>,
+) -> anyhow::Result<ServerSetup> {
     // Auto-discover forge.config.toml next to the served file when FORGE_CONFIG is not set.
     if std::env::var_os("FORGE_CONFIG").is_none() {
         if let Some(parent) = file.parent() {
@@ -3496,24 +3518,19 @@ async fn serve_program(
         executor
     };
 
-    let server = forge::runtime::server_wiring::wire_server(
+    Ok(ServerSetup {
+        config,
         executor,
-        &config,
         event_bus,
         events_tx,
         instance_registry,
         warden_snapshots,
         inspect_storage,
         wake_storage,
-        cli_host,
-        cli_port,
-    )
-    .await;
-
-    let result = server.run().await;
-    forge::runtime::executor::stop_sessions_for_exit().await;
-    drop(declared_stores);
-    result
+        host: cli_host,
+        port: cli_port,
+        declared_stores,
+    })
 }
 
 /// Seed markdown files from `content/` directory into storage.
