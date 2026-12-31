@@ -578,6 +578,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Derived lists, records and text keep the lowest confidence of the values
+  they used (#851): indexing caps the selected element or field by the index
+  or key, indexed memory updates keep the index and item confidence and
+  recompute the list, `winning_lines`, `join`, flow stage records, the whole
+  event record, the whole `memory` record and the "tests passed" claim all
+  keep what their inputs left.
+  All-sure inputs give the same result as before, and `when x.sure` can now
+  take the other branch for a doubtful derived value.
 - The cost totals of a server (`/__forge/inspect/costs`) no longer miss model
   calls when many trace events arrive at once (#847). They are counted when
   they are traced, not read from the event stream, which drops events for slow

@@ -13,7 +13,7 @@ use crate::llm::registry::ProviderRegistry;
 use crate::llm::CompletionRequest;
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
-use crate::runtime::confidence::{combine_confidence, ConfidentValue, Value};
+use crate::runtime::confidence::{combine_confidence, min_confidence, ConfidentValue, Value};
 use crate::runtime::instance_registry::{
     detached_terminal, InstanceInfo, InstanceRegistry, InstanceStatus, SharedInstanceRegistry,
 };
@@ -2759,7 +2759,7 @@ impl TaskExecutor {
             }
         };
         let mut condition_env = Env::new();
-        condition_env.bind("memory", ConfidentValue::deterministic(memory));
+        condition_env.bind("memory", memory);
         let mut permitted = false;
         let mut false_conditions = Vec::new();
         for edge in &edges {
@@ -3100,11 +3100,13 @@ impl TaskExecutor {
                                                 len: items.len(),
                                             });
                                         }
-                                        items[i] = val;
-                                        ctx.memory.set(
-                                            &field.node,
-                                            ConfidentValue::deterministic(Value::Array(items)),
+                                        items[i] = val.capped(idx_val.confidence);
+                                        let confidence = min_confidence(&items);
+                                        let updated = ConfidentValue::combined(
+                                            Value::Array(items),
+                                            confidence,
                                         );
+                                        ctx.memory.set(&field.node, updated);
                                     }
                                     _ => {
                                         return Err(RuntimeError::TypeError {
@@ -3119,10 +3121,7 @@ impl TaskExecutor {
                         }
                         // Re-bind memory in env so subsequent reads see the update
                         let ctx = ctx_arc.lock().unwrap();
-                        env.bind(
-                            "memory",
-                            ConfidentValue::deterministic(ctx.memory.to_record()),
-                        );
+                        env.bind("memory", ctx.memory.to_record());
                         // Write-through for persistent memory (issue #57)
                         if self.memory_persistent {
                             if let (Some(ref storage), Some(ref name)) =
@@ -3844,12 +3843,7 @@ impl TaskExecutor {
                             }
                         }
                     }
-                    let value = Value::Text(result);
-                    if matches!(min_conf, Some(c) if c >= 1.0) {
-                        Ok(ConfidentValue::deterministic(value))
-                    } else {
-                        Ok(ConfidentValue::derived(value, min_conf))
-                    }
+                    Ok(ConfidentValue::combined(Value::Text(result), min_conf))
                 }
 
                 Expr::ArrayLit(elems) => {
@@ -3860,11 +3854,7 @@ impl TaskExecutor {
                         min_conf = combine_confidence(min_conf, val.confidence);
                         items.push(val);
                     }
-                    if matches!(min_conf, Some(c) if c >= 1.0) {
-                        Ok(ConfidentValue::deterministic(Value::Array(items)))
-                    } else {
-                        Ok(ConfidentValue::derived(Value::Array(items), min_conf))
-                    }
+                    Ok(ConfidentValue::combined(Value::Array(items), min_conf))
                 }
 
                 Expr::Paren(inner) => self.eval_expr(inner, env).await,
@@ -3880,11 +3870,7 @@ impl TaskExecutor {
                         let rval = self.eval_expr(right, env).await?;
                         let min_conf = combine_confidence(acc.confidence, rval.confidence);
                         let result = eval_binop(&acc.value, &op.node, &rval.value)?;
-                        acc = if matches!(min_conf, Some(c) if c >= 1.0) {
-                            ConfidentValue::deterministic(result)
-                        } else {
-                            ConfidentValue::derived(result, min_conf)
-                        };
+                        acc = ConfidentValue::combined(result, min_conf);
                     }
                     Ok(acc)
                 }
@@ -3902,11 +3888,7 @@ impl TaskExecutor {
                             })
                         }
                     };
-                    if matches!(val.confidence, Some(c) if c >= 1.0) {
-                        Ok(ConfidentValue::deterministic(result))
-                    } else {
-                        Ok(ConfidentValue::derived(result, val.confidence))
-                    }
+                    Ok(ConfidentValue::combined(result, val.confidence))
                 }
 
                 // ── Access expressions ────────────────────────────────────────
@@ -3966,16 +3948,23 @@ impl TaskExecutor {
                     match (&obj.value, &idx.value) {
                         (Value::Array(items) | Value::List(items), Value::Number(n)) => {
                             let i = *n as usize;
-                            items.get(i).cloned().ok_or(RuntimeError::IndexOutOfBounds {
-                                index: i,
-                                len: items.len(),
-                            })
+                            items
+                                .get(i)
+                                .cloned()
+                                .map(|item| item.capped(idx.confidence))
+                                .ok_or(RuntimeError::IndexOutOfBounds {
+                                    index: i,
+                                    len: items.len(),
+                                })
                         }
-                        (Value::Record(fields), Value::Text(key)) => {
-                            Ok(fields.get(key).cloned().unwrap_or_else(|| {
+                        (Value::Record(fields), Value::Text(key)) => Ok(fields
+                            .get(key)
+                            .cloned()
+                            .map(|value| value.capped(idx.confidence))
+                            .unwrap_or_else(|| {
                                 ConfidentValue::deterministic(Value::Text(String::new()))
-                            }))
-                        }
+                                    .capped(idx.confidence)
+                            })),
                         _ => Err(RuntimeError::TypeError {
                             expected: "Array[Number] or Record[Text]".to_string(),
                             got: format!("{}[{}]", obj.value, idx.value),
@@ -4749,7 +4738,10 @@ impl TaskExecutor {
                                 .join(&delimiter);
                             (
                                 ConfidentValue::deterministic(Value::Text(joined)),
-                                combine_confidence(obj.confidence, delim_val.confidence),
+                                combine_confidence(
+                                    combine_confidence(obj.confidence, delim_val.confidence),
+                                    min_confidence(items.iter()),
+                                ),
                             )
                         }
                         other => {
@@ -4843,12 +4835,7 @@ impl TaskExecutor {
                                 ConfidentValue::deterministic(Value::Text(name.clone())),
                             );
                             wrapper.insert("_value".to_string(), inner);
-                            let result = ConfidentValue::deterministic(Value::Record(wrapper));
-                            Ok(if matches!(min_conf, Some(c) if c >= 1.0) {
-                                result
-                            } else {
-                                ConfidentValue::derived(result.value, min_conf)
-                            })
+                            Ok(ConfidentValue::combined(Value::Record(wrapper), min_conf))
                         }
                     } else if name == "winning_lines" {
                         // Built-in: returns the 8 triplets for tic-tac-toe win detection
@@ -4888,10 +4875,16 @@ impl TaskExecutor {
                                         )
                                     })
                                     .collect();
-                                ConfidentValue::deterministic(Value::Array(line))
+                                let confidence = min_confidence(&line);
+                                ConfidentValue::combined(
+                                    Value::Array(line),
+                                    combine_confidence(board.confidence, confidence),
+                                )
                             })
                             .collect();
-                        Ok(ConfidentValue::deterministic(Value::Array(lines)))
+                        let confidence =
+                            combine_confidence(board.confidence, min_confidence(&lines));
+                        Ok(ConfidentValue::combined(Value::Array(lines), confidence))
                     } else {
                         Err(RuntimeError::NotCallable { name: name.clone() })
                     }
@@ -4917,12 +4910,7 @@ impl TaskExecutor {
                         let conf = combine_confidence(merged.confidence, min_conf);
                         return Ok(ConfidentValue::derived(merged.value, conf));
                     }
-                    let result = ConfidentValue::deterministic(Value::Record(fields));
-                    Ok(if matches!(min_conf, Some(c) if c >= 1.0) {
-                        result
-                    } else {
-                        ConfidentValue::derived(result.value, min_conf)
-                    })
+                    Ok(ConfidentValue::combined(Value::Record(fields), min_conf))
                 }
 
                 // ── CLI execution (issue #40) ────────────────────────────────
@@ -5876,9 +5864,10 @@ impl TaskExecutor {
                     .collect(),
             };
 
+            let confidence = min_confidence(record.values());
             env.bind(
                 dep_stage,
-                ConfidentValue::deterministic(Value::Record(record)),
+                ConfidentValue::combined(Value::Record(record), confidence),
             );
         }
 
@@ -6022,15 +6011,6 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Unit, Value::Unit) => true,
         _ => false,
     }
-}
-
-/// Lowest confidence among `values`; `Some(1.0)` when there are none (#827).
-/// Unknown wins over any number except `Some(0.0)`, via `combine_confidence`.
-fn min_confidence<'a>(values: impl IntoIterator<Item = &'a ConfidentValue>) -> Option<f32> {
-    values
-        .into_iter()
-        .map(|value| value.confidence)
-        .fold(Some(1.0), combine_confidence)
 }
 
 /// Render a built-in argument as text without allocating when it is already Text.
