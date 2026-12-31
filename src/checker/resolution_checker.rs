@@ -100,6 +100,18 @@ struct Index {
     event_fields: HashMap<String, HashSet<String>>,
     /// Declared pool names — valid as the receiver of `.send(...)`.
     pools: HashSet<String>,
+    /// Declared type names and `gives` variants — capitalized names a
+    /// transition condition may use.
+    variants: HashSet<String>,
+    /// `states` declaration name -> agents whose `lifecycle` binds to it.
+    bound_agents: HashMap<String, Vec<BoundAgent>>,
+}
+
+/// An agent bound to a `states` block, with its declared memory fields.
+#[derive(Clone)]
+struct BoundAgent {
+    name: String,
+    fields: HashSet<String>,
 }
 
 impl Index {
@@ -126,17 +138,21 @@ impl Index {
             states: HashMap::new(),
             event_fields: HashMap::new(),
             pools: HashSet::new(),
+            variants: HashSet::new(),
+            bound_agents: HashMap::new(),
         };
         // Collect declared type names first: a `gives` can precede its `type`.
         for item in &program.items {
             if let TopLevel::TypeDef(d) = &item.node {
                 index.types.insert(d.name.node.clone());
+                index.variants.insert(d.name.node.clone());
             }
         }
         for item in &program.items {
             match &item.node {
                 TopLevel::Task(d) => {
                     index.callable.insert(d.name.node.clone());
+                    collect_output_variants(&d.gives, &mut index.variants);
                     if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
                     }
@@ -146,6 +162,7 @@ impl Index {
                 }
                 TopLevel::Pure(d) => {
                     index.callable.insert(d.name.node.clone());
+                    collect_output_variants(&d.gives, &mut index.variants);
                     if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
                     }
@@ -155,6 +172,7 @@ impl Index {
                 }
                 TopLevel::Flow(d) => {
                     index.callable.insert(d.name.node.clone());
+                    collect_output_variants(&d.gives, &mut index.variants);
                     if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
                     }
@@ -164,6 +182,16 @@ impl Index {
                     index.pools.insert(d.name.node.clone());
                 }
                 TopLevel::Agent(d) => {
+                    if let Some(lifecycle) = &d.lifecycle {
+                        index
+                            .bound_agents
+                            .entry(lifecycle.node.clone())
+                            .or_default()
+                            .push(BoundAgent {
+                                name: d.name.node.clone(),
+                                fields: d.memory.iter().map(|f| f.node.name.clone()).collect(),
+                            });
+                    }
                     for webhook in &d.webhooks {
                         if let Some(emit) = &webhook.node.emit {
                             webhook_emits.insert(emit.node.clone());
@@ -186,8 +214,10 @@ impl Index {
                         states.insert(transition.node.to.node.clone());
                     }
                 }
-                TopLevel::Endpoint(_)
-                | TopLevel::Warden(_)
+                TopLevel::Endpoint(d) => {
+                    collect_output_variants(&d.return_type, &mut index.variants);
+                }
+                TopLevel::Warden(_)
                 | TopLevel::Contract(_)
                 | TopLevel::TypeDef(_)
                 | TopLevel::System(_)
@@ -229,6 +259,18 @@ impl Index {
     }
 }
 
+/// Extra state for walking a transition condition (#835): the edge it
+/// belongs to, the `states` block's state names, and the memory fields its
+/// bound agents declare.
+#[derive(Clone)]
+struct ConditionInfo {
+    from: String,
+    to: String,
+    state_names: HashSet<String>,
+    bound_agents: Vec<BoundAgent>,
+    reported_fields: HashSet<(String, String)>,
+}
+
 /// State threaded through one body walk: the names and bound values visible at
 /// the current point, the diagnostics sink, and whether E168 applies.
 struct Ctx<'a> {
@@ -245,6 +287,7 @@ struct Ctx<'a> {
     pool_args: bool,
     file: &'a str,
     diagnostics: &'a mut Vec<Diagnostic>,
+    condition: Option<ConditionInfo>,
 }
 
 impl<'a> Ctx<'a> {
@@ -267,6 +310,27 @@ impl<'a> Ctx<'a> {
             pool_args,
             file,
             diagnostics,
+            condition: None,
+        }
+    }
+
+    fn new_condition(
+        condition: ConditionInfo,
+        file: &'a str,
+        diagnostics: &'a mut Vec<Diagnostic>,
+    ) -> Self {
+        Ctx {
+            bindings: HashMap::new(),
+            types: HashMap::new(),
+            expected: None,
+            names: HashSet::new(),
+            reported: HashSet::new(),
+            check_names: false,
+            event_args: false,
+            pool_args: false,
+            file,
+            diagnostics,
+            condition: Some(condition),
         }
     }
 
@@ -285,6 +349,7 @@ impl<'a> Ctx<'a> {
             pool_args: self.pool_args,
             file: self.file,
             diagnostics: &mut *self.diagnostics,
+            condition: self.condition.clone(),
         }
     }
 
@@ -299,9 +364,13 @@ impl<'a> Ctx<'a> {
             names,
             types,
             reported,
+            condition,
             ..
         } = child;
         self.reported.extend(reported);
+        if let (Some(parent), Some(child)) = (self.condition.as_mut(), condition) {
+            parent.reported_fields.extend(child.reported_fields);
+        }
         (names, types)
     }
 }
@@ -474,16 +543,6 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
             TopLevel::Import(d) => {
                 index.run_expr_no_names(&d.source, file, &mut diagnostics);
             }
-            TopLevel::States(d) => {
-                for t in &d.transitions {
-                    if let Some(cond) = &t.node.condition {
-                        // Transition guards are not evaluated by the runtime
-                        // yet (`StateMachine::new` drops them), so there is no
-                        // Env to resolve names against.
-                        index.run_expr_no_names(cond, file, &mut diagnostics);
-                    }
-                }
-            }
             TopLevel::System(d) => {
                 let mut initial = HashSet::new();
                 for binding in &d.bindings {
@@ -501,7 +560,47 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
             | TopLevel::Warden(_)
             | TopLevel::Contract(_)
             | TopLevel::Event(_)
+            | TopLevel::States(_)
             | TopLevel::TypeDef(_) => {}
+        }
+    }
+    diagnostics
+}
+
+/// Resolve names inside every transition condition (#835). Called by the
+/// states checker so both a direct `states_checker::check` and `check_all`
+/// report E046/E047 (and E160/E163) for conditions once.
+pub fn check_conditions(program: &Program, file: &str) -> Vec<Diagnostic> {
+    let index = Index::build(program);
+    let mut diagnostics = Vec::new();
+    for item in &program.items {
+        let TopLevel::States(states) = &item.node else {
+            continue;
+        };
+        let Some(state_names) = index.states.get(&states.name.node) else {
+            continue;
+        };
+        let bound_agents = index
+            .bound_agents
+            .get(&states.name.node)
+            .cloned()
+            .unwrap_or_default();
+        for transition in &states.transitions {
+            let Some(condition) = &transition.node.condition else {
+                continue;
+            };
+            let mut ctx = Ctx::new_condition(
+                ConditionInfo {
+                    from: transition.node.from.node.clone(),
+                    to: transition.node.to.node.clone(),
+                    state_names: state_names.clone(),
+                    bound_agents: bound_agents.clone(),
+                    reported_fields: HashSet::new(),
+                },
+                file,
+                &mut diagnostics,
+            );
+            index.expr_with(condition, &mut ctx);
         }
     }
     diagnostics
@@ -850,6 +949,115 @@ impl Index {
         ctx.diagnostics.push(diag);
     }
 
+    /// E046 — a name read in a transition condition. Only `memory.<field>`
+    /// and declared variants are visible; bare names are errors with a
+    /// `memory.<name>` hint when a bound agent declares that field.
+    fn check_condition_ident(&self, name: &str, span: Span, ctx: &mut Ctx) {
+        if ctx.condition.is_none() {
+            self.check_name_read(name, span, ctx);
+            return;
+        }
+        if ctx.names.contains(name) {
+            return;
+        }
+        // `skill` and pool references are reported by the pure checker as
+        // forbidden operations (E048).
+        if name == "skill" || self.pools.contains(name) {
+            return;
+        }
+        let (message, help) = if name == "memory" {
+            (
+                "`memory` must be used as `memory.<field>` in a transition condition".to_string(),
+                "read a field such as `memory.<field>`".to_string(),
+            )
+        } else if name.starts_with(|c: char| c.is_uppercase()) {
+            if self.variants.contains(name) {
+                return;
+            }
+            (
+                format!("variant `{name}` is not declared in this program"),
+                "a capitalized name in a transition condition must be a variant declared by a `gives` clause or `type` declaration"
+                    .to_string(),
+            )
+        } else {
+            let condition = ctx.condition.as_ref().expect("condition checked above");
+            let is_state = condition.state_names.contains(name);
+            let has_field = condition
+                .bound_agents
+                .iter()
+                .any(|agent| agent.fields.contains(name));
+            (
+                if is_state {
+                    format!("state name `{name}` is not visible in a transition condition")
+                } else {
+                    format!("name `{name}` is not visible in a transition condition")
+                },
+                if has_field {
+                    format!("use `memory.{name}` to read the agent's memory field")
+                } else {
+                    "conditions cannot read handler parameters, locals, `lifecycle` or state names; read `memory.<field>` instead"
+                        .to_string()
+                },
+            )
+        };
+        if !ctx.reported.insert(name.to_string()) {
+            return;
+        }
+        ctx.diagnostics.push(
+            Diagnostic::error(
+                "E046",
+                ctx.file,
+                message,
+                span.start..span.end,
+                "not visible in a transition condition",
+            )
+            .with_help(help),
+        );
+    }
+
+    /// E047 — every agent bound to the `states` block must declare the
+    /// `memory.<field>` the condition reads.
+    fn check_condition_memory_field(&self, field: &Spanned<String>, ctx: &mut Ctx) {
+        let Some(condition) = ctx.condition.as_ref() else {
+            return;
+        };
+        let missing: Vec<String> = condition
+            .bound_agents
+            .iter()
+            .filter(|agent| !agent.fields.contains(&field.node))
+            .map(|agent| agent.name.clone())
+            .collect();
+        let from = condition.from.clone();
+        let to = condition.to.clone();
+        for agent in missing {
+            let first = ctx
+                .condition
+                .as_mut()
+                .expect("condition checked above")
+                .reported_fields
+                .insert((agent.clone(), field.node.clone()));
+            if !first {
+                continue;
+            }
+            ctx.diagnostics.push(
+                Diagnostic::error(
+                    "E047",
+                    ctx.file,
+                    format!(
+                        "condition of transition from '{from}' to '{to}' reads `memory.{}`, which agent `{agent}` does not declare",
+                        field.node
+                    ),
+                    field.span.start..field.span.end,
+                    "memory field not declared by a bound agent",
+                )
+                .with_help(format!(
+                    "add `{}` to agent `{agent}`'s memory or use a field every bound agent declares",
+                    field.node
+                )),
+            );
+        }
+    }
+
     /// E160 — a plain call whose target resolves to nothing, and E168 — a
     /// plain name read before any path in the same body can bind it.
     fn expr_with(&self, expr: &Spanned<Expr>, ctx: &mut Ctx) {
@@ -857,6 +1065,11 @@ impl Index {
             if !self.is_callable(&call.name.node) {
                 ctx.diagnostics
                     .push(undefined_call(&call.name, self, ctx.file));
+            } else if ctx.condition.is_some()
+                && call.name.node.starts_with(|c: char| c.is_uppercase())
+                && !self.variants.contains(&call.name.node)
+            {
+                self.check_condition_ident(&call.name.node, call.name.span, ctx);
             }
         }
         self.walk_expr(expr, ctx);
@@ -866,7 +1079,7 @@ impl Index {
         match &expr.node {
             Expr::NumberLit(_) | Expr::BoolLit(_) => {}
             Expr::Ident(name) => {
-                self.check_name_read(name, expr.span, ctx);
+                self.check_condition_ident(name, expr.span, ctx);
             }
             Expr::TypeAccess(type_name, _) => {
                 push_removed_type(type_name, ctx.file, ctx.diagnostics)
@@ -947,7 +1160,13 @@ impl Index {
             Expr::UnaryOp(_, e) => {
                 self.expr_with(e, ctx);
             }
-            Expr::FieldAccess(e, _) => {
+            Expr::FieldAccess(e, field) => {
+                if ctx.condition.is_some()
+                    && matches!(&e.node, Expr::Ident(name) if name == "memory")
+                {
+                    self.check_condition_memory_field(field, ctx);
+                    return;
+                }
                 if !matches!(&e.node, Expr::Ident(name) if name == "skill") {
                     self.expr_with(e, ctx);
                 }
@@ -1279,6 +1498,27 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
 }
 
 /// Declared `gives` types to check; opaque built-ins and removed types are unchecked.
+/// Capitalized names a transition condition may use: every custom type name
+/// in a task/pure/flow/endpoint output type (`gives Winner or Draw`).
+fn collect_output_variants(output: &Option<Spanned<OutputType>>, variants: &mut HashSet<String>) {
+    let Some(output) = output else {
+        return;
+    };
+    for ty in &output.node.types {
+        collect_type_variant(&ty.node, variants);
+    }
+}
+
+fn collect_type_variant(ty: &TypeName, variants: &mut HashSet<String>) {
+    match ty {
+        TypeName::Custom(name) => {
+            variants.insert(name.clone());
+        }
+        TypeName::Array(inner, _) => collect_type_variant(inner, variants),
+        _ => {}
+    }
+}
+
 fn declared_types(
     ot: &Option<Spanned<OutputType>>,
     known: &HashSet<String>,

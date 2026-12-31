@@ -204,6 +204,11 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         }
     }
 
+    // Transition conditions resolve names against `memory` only (#835).
+    diagnostics.extend(crate::checker::resolution_checker::check_conditions(
+        program, file,
+    ));
+
     diagnostics
 }
 
