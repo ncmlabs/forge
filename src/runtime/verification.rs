@@ -190,10 +190,17 @@ impl Claim {
                 _ => None,
             })
             .unwrap_or_default();
-        let confidence = fields.get("confidence").and_then(|cv| match &cv.value {
-            Value::Number(n) => Some(n.clamp(0.0, 1.0) as f32),
-            _ => None,
-        });
+        // Only the `Value::Unit` form written by `to_value` for an unknown
+        // confidence reads back as unknown (#814); other non-numbers keep
+        // the old 0.0.
+        let confidence = match fields.get("confidence") {
+            None => Some(0.0),
+            Some(cv) => match &cv.value {
+                Value::Number(n) => Some(*n as f32),
+                Value::Unit if cv.confidence.is_none() => None,
+                _ => Some(0.0),
+            },
+        };
         Some(Self {
             kind,
             description,
@@ -351,10 +358,16 @@ impl Evidence {
                 _ => None,
             })
             .unwrap_or_default();
-        let confidence = fields.get("confidence").and_then(|cv| match &cv.value {
-            Value::Number(n) => Some(n.clamp(0.0, 1.0) as f32),
-            _ => None,
-        });
+        // Same rule as `Claim::from_value`: only `Value::Unit` with unknown
+        // confidence is read back as unknown (#814).
+        let confidence = match fields.get("confidence") {
+            None => Some(0.0),
+            Some(cv) => match &cv.value {
+                Value::Number(n) => Some(*n as f32),
+                Value::Unit if cv.confidence.is_none() => None,
+                _ => Some(0.0),
+            },
+        };
         Some(Self {
             kind,
             description,
@@ -736,6 +749,21 @@ pub fn inject_pending_verification(meta: &mut HashMap<String, ConfidentValue>, c
 mod tests {
     use super::*;
 
+    fn with_confidence_field(value: Value, cv: Option<ConfidentValue>) -> Value {
+        let Value::Record(mut fields) = value else {
+            panic!("expected Record");
+        };
+        match cv {
+            Some(cv) => {
+                fields.insert("confidence".to_string(), cv);
+            }
+            None => {
+                fields.remove("confidence");
+            }
+        }
+        Value::Record(fields)
+    }
+
     // -- RiskClass --
 
     #[test]
@@ -815,6 +843,61 @@ mod tests {
     }
 
     #[test]
+    fn claim_from_value_non_number_or_missing_confidence_is_zero() {
+        let claim = Claim::new(
+            ClaimKind::Other,
+            "test",
+            0.5,
+            ConfidenceSource::Deterministic,
+        );
+        let non_number = with_confidence_field(
+            claim.to_value(),
+            Some(ConfidentValue::deterministic(Value::Text("high".into()))),
+        );
+        let restored = Claim::from_value(&non_number).expect("should parse");
+        assert_eq!(restored.confidence, Some(0.0));
+        assert_eq!(restored.source, ConfidenceSource::Derived(0.0));
+
+        let missing = with_confidence_field(claim.to_value(), None);
+        let restored = Claim::from_value(&missing).expect("should parse");
+        assert_eq!(restored.confidence, Some(0.0));
+        assert_eq!(restored.source, ConfidenceSource::Derived(0.0));
+
+        let unknown_text = with_confidence_field(
+            claim.to_value(),
+            Some(ConfidentValue::unknown(Value::Text("high".into()))),
+        );
+        let restored = Claim::from_value(&unknown_text).expect("should parse");
+        assert_eq!(restored.confidence, Some(0.0));
+        assert_eq!(restored.source, ConfidenceSource::Derived(0.0));
+    }
+
+    #[test]
+    fn claim_from_value_number_keeps_base_conversion() {
+        let claim = Claim::new(
+            ClaimKind::Other,
+            "test",
+            0.5,
+            ConfidenceSource::Deterministic,
+        );
+        for n in [1.5_f64, -0.5, f64::NAN] {
+            let value = with_confidence_field(
+                claim.to_value(),
+                Some(ConfidentValue::deterministic(Value::Number(n))),
+            );
+            let c = Claim::from_value(&value)
+                .expect("should parse")
+                .confidence
+                .unwrap();
+            if n.is_nan() {
+                assert!(c.is_nan());
+            } else {
+                assert_eq!(c, n as f32);
+            }
+        }
+    }
+
+    #[test]
     fn claim_to_value_from_value_round_trip() {
         let original = Claim::new(
             ClaimKind::FilesChanged,
@@ -888,6 +971,55 @@ mod tests {
         assert_eq!(restored.kind, original.kind);
         assert_eq!(restored.polarity, original.polarity);
         assert_eq!(restored.description, original.description);
+    }
+
+    #[test]
+    fn evidence_from_value_non_number_missing_and_number_confidence() {
+        let evidence = Evidence::new(EvidenceKind::Other, "test", EvidencePolarity::Neutral, 0.5);
+        let non_number = with_confidence_field(
+            evidence.to_value(),
+            Some(ConfidentValue::deterministic(Value::Text("high".into()))),
+        );
+        assert_eq!(
+            Evidence::from_value(&non_number)
+                .expect("should parse")
+                .confidence,
+            Some(0.0)
+        );
+        let missing = with_confidence_field(evidence.to_value(), None);
+        assert_eq!(
+            Evidence::from_value(&missing)
+                .expect("should parse")
+                .confidence,
+            Some(0.0)
+        );
+        let unknown = Evidence {
+            kind: EvidenceKind::Other,
+            description: "test".to_string(),
+            polarity: EvidencePolarity::Neutral,
+            confidence: None,
+        };
+        assert_eq!(
+            Evidence::from_value(&unknown.to_value())
+                .expect("should parse")
+                .confidence,
+            None
+        );
+        for n in [1.5_f64, -0.5, f64::NAN] {
+            let value = with_confidence_field(
+                evidence.to_value(),
+                Some(ConfidentValue::deterministic(Value::Number(n))),
+            );
+            let c = Evidence::from_value(&value)
+                .expect("should parse")
+                .confidence
+                .unwrap();
+            if n.is_nan() {
+                assert!(c.is_nan());
+            } else {
+                assert_eq!(c, n as f32);
+            }
+        }
     }
 
     // -- ContradictionSeverity --

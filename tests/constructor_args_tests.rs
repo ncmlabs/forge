@@ -125,6 +125,21 @@ fn main
 }
 
 #[tokio::test]
+async fn agent_result_non_number_confidence_is_zero() {
+    let source = r#"task check
+  gives Text
+  do
+    r = AgentResult(plan: "x", confidence: "high")
+    when r.unreliable -> give "unreliable"
+    else -> give "other"
+
+fn main
+  say check()
+"#;
+    assert_eq!(run_program(source).await, vec!["unreliable"]);
+}
+
+#[tokio::test]
 async fn constructor_labels_positions_and_match_are_unchanged() {
     let source = r#"type Row
   v: Text

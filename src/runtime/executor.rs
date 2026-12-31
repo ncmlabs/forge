@@ -2126,16 +2126,9 @@ impl TaskExecutor {
         result: ConfidentValue,
         total_cost_usd: f32,
     ) -> ConfidentValue {
-        let unknown = result.confidence.is_none();
-        let finish = |fields: HashMap<String, ConfidentValue>| {
-            let mut converted = ConfidentValue::from_agent_result(fields);
-            if unknown {
-                // The `confidence` field is a Number and cannot hold
-                // unknown; the wrapper carries it instead (#814).
-                converted.confidence = None;
-                converted.source = crate::types::ConfidenceSource::Unknown;
-            }
-            converted
+        let confidence_field = match result.confidence {
+            Some(c) => ConfidentValue::deterministic(Value::Number(c as f64)),
+            None => ConfidentValue::unknown(Value::Number(0.0)),
         };
         match result.value {
             Value::Record(mut fields) => {
@@ -2145,14 +2138,9 @@ impl TaskExecutor {
                         ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                     );
                     if !fields.contains_key("confidence") {
-                        if let Some(c) = result.confidence {
-                            fields.insert(
-                                "confidence".to_string(),
-                                ConfidentValue::deterministic(Value::Number(c as f64)),
-                            );
-                        }
+                        fields.insert("confidence".to_string(), confidence_field);
                     }
-                    finish(fields)
+                    ConfidentValue::from_agent_result(fields)
                 } else {
                     let record_text = format!("{}", Value::Record(fields));
                     let mut defaults = ConfidentValue::default_agent_result_fields();
@@ -2168,13 +2156,8 @@ impl TaskExecutor {
                         "cost_usd".to_string(),
                         ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                     );
-                    if let Some(c) = result.confidence {
-                        defaults.insert(
-                            "confidence".to_string(),
-                            ConfidentValue::deterministic(Value::Number(c as f64)),
-                        );
-                    }
-                    finish(defaults)
+                    defaults.insert("confidence".to_string(), confidence_field);
+                    ConfidentValue::from_agent_result(defaults)
                 }
             }
             other => {
@@ -2192,13 +2175,8 @@ impl TaskExecutor {
                     "cost_usd".to_string(),
                     ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                 );
-                if let Some(c) = result.confidence {
-                    fields.insert(
-                        "confidence".to_string(),
-                        ConfidentValue::deterministic(Value::Number(c as f64)),
-                    );
-                }
-                finish(fields)
+                fields.insert("confidence".to_string(), confidence_field);
+                ConfidentValue::from_agent_result(fields)
             }
         }
     }
@@ -4934,19 +4912,9 @@ impl TaskExecutor {
                     }
                     // AgentResult: merge with defaults and sync confidence
                     if matches!(ctor.type_name.node, TypeName::AgentResult) {
-                        let mut defaults = ConfidentValue::default_agent_result_fields();
-                        for (k, v) in fields {
-                            defaults.insert(k, v);
-                        }
-                        let wrapper_conf =
-                            defaults.get("confidence").and_then(|cv| match &cv.value {
-                                Value::Number(n) => Some(*n as f32),
-                                _ => None,
-                            });
-                        return Ok(ConfidentValue::derived(
-                            Value::Record(defaults),
-                            combine_confidence(wrapper_conf, min_conf),
-                        ));
+                        let merged = ConfidentValue::from_agent_result(fields);
+                        let conf = combine_confidence(merged.confidence, min_conf);
+                        return Ok(ConfidentValue::derived(merged.value, conf));
                     }
                     let result = ConfidentValue::deterministic(Value::Record(fields));
                     Ok(if matches!(min_conf, Some(c) if c >= 1.0) {
@@ -7206,6 +7174,21 @@ fn main
         );
         assert_eq!(result.confidence, None);
         assert!(!result.sure());
+        let confidence_field = |result: &ConfidentValue| match &result.value {
+            Value::Record(fields) => fields["confidence"].clone(),
+            _ => panic!("expected Record"),
+        };
+        let field = confidence_field(&result);
+        assert_eq!(field.confidence, None);
+        assert!(matches!(field.value, Value::Number(n) if n == 0.0));
+
+        // A second conversion keeps both the field and the record unknown.
+        let result = executor.coerce_session_result_to_agent_result(result, 0.0);
+        assert_eq!(result.confidence, None);
+        let field = confidence_field(&result);
+        assert_eq!(field.confidence, None);
+        assert!(matches!(field.value, Value::Number(n) if n == 0.0));
+
         let coerced_text = executor.coerce_session_result_to_text(result);
         assert_eq!(coerced_text.confidence, None);
     }

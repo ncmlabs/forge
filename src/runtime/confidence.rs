@@ -321,13 +321,17 @@ impl ConfidentValue {
         for (k, v) in fields {
             result_fields.insert(k, v);
         }
-        // Sync wrapper confidence from the confidence field
-        let conf = result_fields
-            .get("confidence")
-            .and_then(|cv| match &cv.value {
-                Value::Number(n) => Some(clamp_confidence(*n as f32)),
-                _ => None,
-            });
+        // Sync wrapper confidence from the confidence field. A field whose
+        // own confidence is unknown makes the wrapper unknown (#814); any
+        // other non-number field keeps the old 0.0.
+        let conf = match result_fields.get("confidence") {
+            None => Some(0.0),
+            Some(cv) if cv.confidence.is_none() => None,
+            Some(cv) => Some(match &cv.value {
+                Value::Number(n) => clamp_confidence(*n as f32),
+                _ => 0.0,
+            }),
+        };
         Self {
             value: Value::Record(result_fields),
             confidence: conf,
@@ -694,17 +698,16 @@ mod tests {
     #[test]
     fn combine_confidence_all_pairs() {
         let values: [Option<f32>; 5] = [Some(0.0), Some(0.3), Some(0.7), Some(1.0), None];
-        for a in values {
-            for b in values {
-                let expected = if a == Some(0.0) || b == Some(0.0) {
-                    Some(0.0)
-                } else {
-                    match (a, b) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        _ => None,
-                    }
-                };
-                assert_eq!(combine_confidence(a, b), expected, "{a:?} + {b:?}");
+        let expected: [[Option<f32>; 5]; 5] = [
+            [Some(0.0), Some(0.0), Some(0.0), Some(0.0), Some(0.0)],
+            [Some(0.0), Some(0.3), Some(0.3), Some(0.3), None],
+            [Some(0.0), Some(0.3), Some(0.7), Some(0.7), None],
+            [Some(0.0), Some(0.3), Some(0.7), Some(1.0), None],
+            [Some(0.0), None, None, None, None],
+        ];
+        for (i, a) in values.iter().copied().enumerate() {
+            for (j, b) in values.iter().copied().enumerate() {
+                assert_eq!(combine_confidence(a, b), expected[i][j], "{a:?} + {b:?}");
             }
         }
     }
@@ -763,12 +766,37 @@ mod tests {
     }
 
     #[test]
-    fn from_agent_result_non_number_confidence_is_unknown() {
+    fn from_agent_result_non_number_confidence_is_zero() {
         let mut fields = HashMap::new();
         fields.insert(
             "confidence".to_string(),
             ConfidentValue::deterministic(Value::Text("high".into())),
         );
-        assert_eq!(ConfidentValue::from_agent_result(fields).confidence, None);
+        let cv = ConfidentValue::from_agent_result(fields);
+        assert_eq!(cv.confidence, Some(0.0));
+        assert_eq!(cv.source, ConfidenceSource::Derived(0.0));
+    }
+
+    #[test]
+    fn from_agent_result_missing_confidence_is_zero() {
+        let cv = ConfidentValue::from_agent_result(HashMap::new());
+        assert_eq!(cv.confidence, Some(0.0));
+    }
+
+    #[test]
+    fn from_agent_result_unknown_confidence_field_is_unknown() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "confidence".to_string(),
+            ConfidentValue::unknown(Value::Number(0.0)),
+        );
+        let cv = ConfidentValue::from_agent_result(fields);
+        assert_eq!(cv.confidence, None);
+        assert_eq!(cv.source, ConfidenceSource::Unknown);
+        if let Value::Record(f) = &cv.value {
+            assert_eq!(f["confidence"].confidence, None);
+        } else {
+            panic!("expected Record");
+        }
     }
 }
