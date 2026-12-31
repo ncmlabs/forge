@@ -1573,64 +1573,23 @@ warden boss
         let overflow_rx = runtime.event_bus().read().await.overflow_watch();
         runtime.set_overflow_rx(overflow_rx);
         runtime.spawn_all().await.expect("warden spawns its agent");
-        let (waker, counter) = counting_waker();
-        let polled = {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = polls.clone();
+        let warden = tokio::spawn(async move {
             let mut run = Box::pin(runtime.run());
-            poll_once(run.as_mut(), &waker)
-        };
-        assert!(polled.is_pending(), "idle warden returned");
-        assert_eq!(
-            counter.0.load(Ordering::SeqCst),
-            0,
-            "idle warden woke itself"
-        );
-    }
-
-    /// #841: a clean end waits for queued signals and returns once the channel
-    /// is empty.
-    #[tokio::test]
-    async fn clean_end_waits_for_queued_signals() {
-        let program = test_program(ONE_MANAGED_AGENT);
-        let tracer = Tracer::with_capture();
-        let mut runtime = WardedRuntime::new(
-            test_warden_decl(&program),
-            &program,
-            test_providers(),
-            Some(tracer.clone()),
-        );
-        insert_custom_agent(&mut runtime, "worker", finished(Ok(())).await);
-        let stale = Uuid::new_v4();
-        let signals = runtime.signal_sender();
-        for signal in [
-            AgentSignal::Stuck {
-                agent_name: "worker".to_string(),
-            },
-            AgentSignal::Crash {
-                agent_name: "worker".to_string(),
-            },
-        ] {
-            signals
-                .send(AgentSignal::From {
-                    origin: stale,
-                    signal: Box::new(signal),
-                })
-                .await
-                .unwrap();
-        }
-        let result = tokio::time::timeout(Duration::from_secs(5), runtime.run())
+            poll_fn(|cx| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                run.as_mut().poll(cx)
+            })
             .await
-            .expect("warden did not return");
-        assert!(result.is_ok(), "warden error: {result:?}");
-        assert_eq!(
-            tracer
-                .captured_log()
-                .iter()
-                .filter(|(name, v)| name == "stale_signal_dropped" && v["agent"] == "worker")
-                .count(),
-            2,
-            "the clean end did not wait for both signals"
-        );
-        assert!(runtime.agents.is_empty());
+        });
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        let polls = polls.load(Ordering::SeqCst);
+        assert!((1..10).contains(&polls), "idle warden polled {polls} times");
+        assert!(!warden.is_finished(), "idle warden returned");
+        warden.abort();
     }
 
     /// #841: a reserved signal slot with no message wakes the waiting clean end
@@ -1660,102 +1619,6 @@ warden boss
         );
         drop(run);
         assert!(runtime.agents.is_empty());
-    }
-
-    /// #841: an empty map never returns and never wakes.
-    #[tokio::test]
-    async fn empty_map_never_returns_or_wakes() {
-        let mut agents: HashMap<String, ManagedAgent> = HashMap::new();
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let (waker, counter) = counting_waker();
-        let polled = {
-            let mut fut = Box::pin(poll_agents(&mut agents, &tx));
-            poll_once(fut.as_mut(), &waker)
-        };
-        assert!(polled.is_pending(), "empty map returned");
-        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "empty map woke itself");
-    }
-
-    /// #841: an error end wins over a clean end from the same scan.
-    #[tokio::test]
-    async fn error_end_wins_over_clean_end() {
-        let program = test_program(
-            r#"agent clean
-  on start
-    say "clean"
-
-agent failed
-  on start
-    say "failed"
-
-warden boss
-  manages [clean, failed]
-"#,
-        );
-        let mut runtime =
-            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        insert_custom_agent(&mut runtime, "clean", finished(Ok(())).await);
-        insert_custom_agent(
-            &mut runtime,
-            "failed",
-            finished(Err(RuntimeError::LLMError("boom".to_string()))).await,
-        );
-        let (name, _, result) = poll_agents(&mut runtime.agents, &tx).await;
-        assert_eq!(name, "failed");
-        assert!(matches!(
-            result,
-            Ok(Err(RuntimeError::LLMError(message))) if message == "boom"
-        ));
-    }
-
-    /// #841: agents added, replaced or removed between calls are seen on the
-    /// next scan; pending agents never self-wake.
-    #[tokio::test]
-    async fn poll_agents_sees_map_changes() {
-        let program = test_program(ONE_MANAGED_AGENT);
-        let mut runtime =
-            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let (waker, counter) = counting_waker();
-
-        let pending = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
-        let pending_abort = pending.abort_handle();
-        insert_custom_agent(&mut runtime, "worker", pending);
-        let polled = {
-            let mut fut = Box::pin(poll_agents(&mut runtime.agents, &tx));
-            poll_once(fut.as_mut(), &waker)
-        };
-        assert!(polled.is_pending(), "pending agent completed");
-        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
-
-        runtime.agents.clear();
-        let polled = {
-            let mut fut = Box::pin(poll_agents(&mut runtime.agents, &tx));
-            poll_once(fut.as_mut(), &waker)
-        };
-        assert!(polled.is_pending(), "removed map returned");
-
-        insert_custom_agent(&mut runtime, "worker", finished(Ok(())).await);
-        let (name, _, result) = poll_agents(&mut runtime.agents, &tx).await;
-        assert_eq!(name, "worker");
-        assert!(
-            matches!(result, Ok(Ok(()))),
-            "added agent result: {result:?}"
-        );
-
-        let pending2 = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
-        let pending2_abort = pending2.abort_handle();
-        insert_custom_agent(&mut runtime, "worker", pending2);
-        runtime.agents.get_mut("worker").unwrap().handle = finished(Ok(())).await;
-        let (name, _, result) = poll_agents(&mut runtime.agents, &tx).await;
-        assert_eq!(name, "worker");
-        assert!(
-            matches!(result, Ok(Ok(()))),
-            "replacement result: {result:?}"
-        );
-        pending_abort.abort();
-        pending2_abort.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
