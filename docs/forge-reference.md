@@ -328,7 +328,7 @@ The following cause **compiler errors** in pure function bodies:
 
 ### Confidence
 
-Pure functions are deterministic: same input, same output, no model call. Their result confidence is at most the lowest confidence of their arguments: sure arguments (`1.0`) give confidence **1.0** (deterministic), while an argument of `0.7` caps the result at `0.7`, whether or not the body uses that argument. A lower confidence from the body is kept (a failed `json.parse` is `0.0`). The pure built-ins (`text.to_number`, `text.replace`, `toml.parse`, `json.parse`) follow the same rule. Unknown stays unknown when values are combined, except that `0.0` stays `0.0`. No confidence annotation is required. At check time a value computed from an unsure one (method, template, built-in or call) still needs no `when` before `give`; the runtime carries the lower confidence. A pure built-in may still fail at run time: `text.to_number` on unreadable text raises a runtime error, which propagates out of the `pure` function (see Section 23).
+Pure functions are deterministic: same input, same output, no model call. Their result confidence is at most the lowest confidence of their arguments: sure arguments (`1.0`) give confidence **1.0** (deterministic), while an argument of `0.7` caps the result at `0.7`, whether or not the body uses that argument. A lower confidence from the body is kept (a failed `json.parse` is `0.0`). The pure built-ins (`text.to_number`, `text.replace`, `toml.parse`, `json.parse`) follow the same rule. No confidence annotation is required. At check time a value computed from an unsure one (method, template, built-in or call) still needs no `when` before `give`; the runtime carries the lower confidence. A pure built-in may still fail at run time: `text.to_number` on unreadable text raises a runtime error, which propagates out of the `pure` function (see Section 23).
 
 ### Examples
 
@@ -665,9 +665,9 @@ else -> <statement>
   that are all sure produce a sure value as before.
   Unknown stays unknown when values are combined, except that `0.0` stays
   `0.0`. A pure function cannot turn unknown into a number.
-  A chain covering `sure`, `unsure` and `unreliable` on one model value with
-  no `else` warns as `W020`: it matches nothing when the confidence is
-  unknown.
+  A chain covering `sure`, `unsure` and `unreliable` on one value that can
+  have unknown confidence with no `else` warns as `W020`: it matches nothing
+  when the confidence is unknown.
 
 ### Custom Thresholds
 
@@ -1278,7 +1278,7 @@ others, or the data is missing or malformed, the confidence is unknown.
 A measured number says how sure the model was of its wording, not whether
 the answer is true: a fluent wrong answer can be `sure`. Long texts say
 little: the mean covers the whole text, so one doubtful statement can hide
-in it.
+in it. Long texts were not measured.
 
 Otherwise the confidence is **unknown**, a state of its own, not a number.
 `sure`, `unsure` and `unreliable` do not match and `else` runs. One line on
@@ -1290,11 +1290,12 @@ stderr per provider and run says why and what to do:
 
 The `openai`, `openai-compat`, `ollama`, `vllm` and `lmstudio` providers ask
 for probabilities unless `logprobs = false` is set. `anthropic` never returns
-them. If an endpoint refuses the request and its error text names
-`logprobs`, FORGE repeats the request once without the field and leaves the
-field out for that provider for the rest of the run. Any other refusal stays
-an error, with a hint to set `logprobs = false`. An answer without
-probabilities is unknown and is not repeated.
+them. If an endpoint refuses the request with a 4xx status other than 401,
+403 and 404, and its error text names `logprobs`, FORGE repeats the request
+once without the field and leaves the field out for that provider for the
+rest of the run. Any other refusal stays an error, with a hint to set
+`logprobs = false`. An answer without probabilities is unknown and is not
+repeated.
 
 `assumed_confidence = <0..1>` in a `[providers.<name>]` section fills in an
 unknown value for that provider. It never replaces a measured value, and
@@ -3991,8 +3992,10 @@ Model skills (the LLM-mediated loop) get confidence as `reason` does:
 measured from token probabilities, or unknown, capped at the skill's
 `default_confidence` (0.85 when the skill sets none). After the first tool
 call, no probabilities are requested, so the result is unknown, or the
-provider's `assumed_confidence`, still capped. Deterministic (command)
-skills return their `default_confidence` number as before.
+provider's `assumed_confidence`, still capped; the mock provider still
+returns 0.85 and old version 1 recordings replay their old estimate.
+Deterministic (command) skills return their `default_confidence` number as
+before.
 
 ```yaml
 capabilities:
