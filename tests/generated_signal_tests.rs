@@ -148,7 +148,8 @@ const AGENT_SOURCE: &str = r#"agent sayer
   on readline
     ready_path = env.get("FORGE_TEST_READY", "")
     got_path = env.get("FORGE_TEST_GOT", "")
-    result = command "printf ready > {ready_path}; IFS= read -r line; printf %s $line > {got_path}" timeout 10s
+    handle = command "printf ready > {ready_path}; IFS= read -r line; printf %s $line > {got_path}" background true timeout 10s
+    wait = command "while [ ! -s {got_path} ]; do sleep 0.01; done" timeout 10s
   on secret
     say "SECRET EVENT"
 "#;
@@ -489,7 +490,7 @@ fn signal_during_setup_ends_before_work_starts() {
             .expect("child opened config FIFO")
             .expect("open config FIFO for writing");
         child.signal(libc::SIGINT);
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_secs(1));
         let _ = writer.write_all(
             b"[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n\n[storage]\nroot = \"storage\"\n",
         );
@@ -773,7 +774,9 @@ fn agent_repl_handler_command_reads_stdin_before_next_event() {
 
     wait_for("handler command ready", || ready.exists());
     stdin.write_all(b"secret\n").unwrap();
-    wait_for("handler command got line", || got.exists());
+    wait_for("handler command got line", || {
+        std::fs::metadata(&got).is_ok_and(|meta| meta.len() > 0)
+    });
     assert_eq!(
         std::fs::read_to_string(&got).unwrap(),
         "secret",

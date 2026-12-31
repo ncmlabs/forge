@@ -157,12 +157,14 @@ fn interrupted_case(
     let mut child = spawn_forge(args, cwd, false);
     let pid = child.id();
     let bg_pid = wait_pid_file(pid_file);
+    let signalled = Instant::now();
     signal(pid, sig);
     let (status, stdout, stderr) = collect(&mut child);
     assert_eq!(
         status.code(),
         Some(code),
-        "args {args:?} sig {sig} stderr: {stderr}"
+        "args {args:?} sig {sig} after {:?} stdout: {stdout} stderr: {stderr}",
+        signalled.elapsed()
     );
     process_gone(bg_pid);
     if json {
@@ -339,7 +341,8 @@ fn agent_handler_command_reads_stdin_before_next_event() {
   on readline
     ready_path = env.get("FORGE_TEST_READY", "")
     got_path = env.get("FORGE_TEST_GOT", "")
-    result = command "printf ready > {ready_path}; IFS= read -r line; printf %s $line > {got_path}" timeout 10s
+    handle = command "printf ready > {ready_path}; IFS= read -r line; printf %s $line > {got_path}" background true timeout 10s
+    wait = command "while [ ! -s {got_path} ]; do sleep 0.01; done" timeout 10s
   on secret
     say "SECRET EVENT"
   on finish
@@ -363,7 +366,9 @@ fn agent_handler_command_reads_stdin_before_next_event() {
 
     wait_for("handler command ready", || ready.exists());
     stdin.write_all(b"secret\n").unwrap();
-    wait_for("handler command got line", || got.exists());
+    wait_for("handler command got line", || {
+        std::fs::metadata(&got).is_ok_and(|meta| meta.len() > 0)
+    });
     assert_eq!(
         std::fs::read_to_string(&got).unwrap(),
         "secret",

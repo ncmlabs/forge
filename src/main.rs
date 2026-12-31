@@ -3644,8 +3644,8 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     println!("  quit");
     println!();
 
-    // REPL loop. The thread reads a line only when asked, so a command in a
-    // handler can read stdin and the wait for a line still races the first
+    // REPL loop. The thread reads a line only when asked, so a background
+    // command can read stdin and the wait for a line still races the first
     // signal (#643).
     let mut line_rx = forge::cli_signal::stdin_lines();
 
