@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::ast::{Expr, Pattern, Program, Spanned, Stmt, TaskBody, TopLevel};
 use crate::ast::ConfLevel;
+use crate::ast::{Expr, Pattern, Program, Spanned, Stmt, TaskBody, TopLevel};
 use crate::diagnostic::Diagnostic;
 
 // ── Public API ──────────────────────────────────────────────────
@@ -44,7 +44,11 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 }
             }
             TopLevel::Endpoint(d) => {
-                check_body(&d.body, &mut State::default(), file, &mut diagnostics);
+                // Endpoints were not E020-checked before #814; keep it that
+                // way and surface only the W020 unknown-chain warning.
+                let mut endpoint_diags = Vec::new();
+                check_body(&d.body, &mut State::default(), file, &mut endpoint_diags);
+                diagnostics.extend(endpoint_diags.into_iter().filter(|d| d.code == "W020"));
             }
             TopLevel::FnMain(d) => {
                 check_body(&d.body, &mut State::default(), file, &mut diagnostics);
@@ -369,7 +373,15 @@ fn check_body(
                     if next_when.clauses.len() != 1 || next_when.else_body.is_some() {
                         break;
                     }
-                    run.push(next_when.clauses[0].node.predicate.node.subject.node.clone());
+                    run.push(
+                        next_when.clauses[0]
+                            .node
+                            .predicate
+                            .node
+                            .subject
+                            .node
+                            .clone(),
+                    );
                     next += 1;
                 }
                 if run.len() >= 2
@@ -680,7 +692,10 @@ mod tests {
         assert_eq!(warns.len(), 1, "expected one W020, got: {warns:?}");
         assert!(warns[0].message.contains("unknown"), "{warns:?}");
         assert!(warns[0].message.contains("no else"), "{warns:?}");
-        assert!(warns[0].help.as_deref().unwrap_or("").contains("else"), "{warns:?}");
+        assert!(
+            warns[0].help.as_deref().unwrap_or("").contains("else"),
+            "{warns:?}"
+        );
     }
 
     fn assert_alias_refused_before_dispatch() {
@@ -2141,7 +2156,10 @@ task t
     when answer.sure -> give answer
     when answer.unsure -> give "unclear"
 "#;
-        assert!(w020_warnings(short).is_empty(), "shorter chains do not warn");
+        assert!(
+            w020_warnings(short).is_empty(),
+            "shorter chains do not warn"
+        );
 
         let certain = r#"
 task t
@@ -2152,7 +2170,10 @@ task t
     when answer.unsure -> give "unclear"
     when answer.unreliable -> give "unreliable"
 "#;
-        assert!(w020_warnings(certain).is_empty(), "certain values do not warn");
+        assert!(
+            w020_warnings(certain).is_empty(),
+            "certain values do not warn"
+        );
     }
 
     #[test]
@@ -2235,6 +2256,27 @@ flow f
     }
 
     #[test]
+    fn endpoint_warns_w020_without_enforcing_e020() {
+        // Endpoints were not E020-checked before #814: an undispatch give
+        // stays unchecked, only the unknown-chain warning surfaces.
+        let undispatch = r#"endpoint answer() -> Text
+  answer = reason "x"
+  give answer
+"#;
+        assert!(diags(undispatch).is_empty(), "got: {:?}", diags(undispatch));
+
+        let chain = r#"endpoint answer() -> Text
+  answer = reason "x"
+  when answer.sure -> give answer
+  when answer.unsure -> give "unclear"
+  when answer.unreliable -> give "unreliable"
+"#;
+        let all = diags(chain);
+        assert_eq!(all.len(), 1, "expected only the W020, got: {all:?}");
+        assert_eq!(all[0].code, "W020");
+    }
+
+    #[test]
     fn w020_fn_main_single_clause_blocks() {
         // fn main parses each when line as its own block; the run still warns.
         assert_one_w020(
@@ -2300,6 +2342,9 @@ task t
                 }
             }
         }
-        assert!(checked > 20, "expected to scan many programs, got {checked}");
+        assert!(
+            checked > 20,
+            "expected to scan many programs, got {checked}"
+        );
     }
 }
