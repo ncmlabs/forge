@@ -149,7 +149,9 @@ fn fn_main_with_nested_blocks() {
 #[test]
 fn boundary_use_and_import() {
     assert_same_ast("#! boundary: server\nuse\n  llm.reason\n  web.search\n");
-    assert_same_ast("import knowledge from \"./core.forge\" as core\ntask t\n  do\n    say \"hi\"\n");
+    assert_same_ast(
+        "import knowledge from \"./core.forge\" as core\ntask t\n  do\n    say \"hi\"\n",
+    );
 }
 
 // ── Nested blocks, before else, between when and match arms ──
@@ -168,9 +170,13 @@ fn blank_and_comment_lines_before_else_and_between_when_lines() {
         }
         other => panic!("expected When, got {:?}", other),
     }
-    let body = main_body("fn main\n  if true\n    say \"then\"\n\n  # else branch\n  else\n    say \"else\"\n");
+    let body = main_body(
+        "fn main\n  if true\n    say \"then\"\n\n  # else branch\n  else\n    say \"else\"\n",
+    );
     assert_eq!(body.len(), 1);
-    assert!(matches!(&body[0].node, Stmt::IfElse(b) if b.else_body.as_ref().is_some_and(|v| v.len() == 1)));
+    assert!(
+        matches!(&body[0].node, Stmt::IfElse(b) if b.else_body.as_ref().is_some_and(|v| v.len() == 1))
+    );
 }
 
 #[test]
@@ -191,7 +197,10 @@ fn blank_and_comment_lines_between_match_arms() {
 fn blank_lines_do_not_extend_a_body() {
     // Trailing blank/comment lines before the next declaration belong
     // to neither body.
-    let prog = parse("task one\n  do\n    say \"one\"\n\n\n# between\n\ntask two\n  do\n    say \"two\"\n").unwrap();
+    let prog = parse(
+        "task one\n  do\n    say \"one\"\n\n\n# between\n\ntask two\n  do\n    say \"two\"\n",
+    )
+    .unwrap();
     assert_eq!(prog.items.len(), 2);
     let TopLevel::Task(first) = &prog.items[0].node else {
         panic!("expected first Task");
@@ -253,7 +262,9 @@ fn endpoint_for_match_and_when_at_normal_indentation() {
         "endpoint hi(req: Text) -> Text\n  when req.sure -> give \"sure\"\n  when req.unsure -> give \"unsure\"\n  else -> give \"unknown\"\n",
     );
     assert_eq!(body.len(), 1, "consecutive whens are one block");
-    assert!(matches!(&body[0].node, Stmt::When(w) if w.clauses.len() == 2 && w.else_body.is_some()));
+    assert!(
+        matches!(&body[0].node, Stmt::When(w) if w.clauses.len() == 2 && w.else_body.is_some())
+    );
 }
 
 #[test]
@@ -261,11 +272,15 @@ fn endpoint_old_indentation_still_parses() {
     let body = endpoint_body(
         "endpoint hi(req: Text) -> Text\n  if req == \"a\"\n      give \"a\"\n    else\n      give \"other\"\n",
     );
-    assert!(matches!(&body[0].node, Stmt::IfElse(b) if b.then_body.len() == 1 && b.else_body.as_ref().is_some_and(|v| v.len() == 1)));
+    assert!(
+        matches!(&body[0].node, Stmt::IfElse(b) if b.then_body.len() == 1 && b.else_body.as_ref().is_some_and(|v| v.len() == 1))
+    );
     let body = endpoint_body(
         "endpoint hi(req: Text) -> Text\n  when req.sure -> give \"sure\"\n    else -> give \"unknown\"\n",
     );
-    assert!(matches!(&body[0].node, Stmt::When(w) if w.clauses.len() == 1 && w.else_body.is_some()));
+    assert!(
+        matches!(&body[0].node, Stmt::When(w) if w.clauses.len() == 1 && w.else_body.is_some())
+    );
     let body = endpoint_body(
         "endpoint hi(req: Text) -> Text\n  match label\n      Question -> say \"q\"\n      _ -> say \"other\"\n",
     );
@@ -283,7 +298,16 @@ fn endpoint_with_blank_and_comment_lines() {
 
 #[test]
 fn comment_or_blank_line_last_with_and_without_a_newline() {
-    for suffix in ["", "\n", "\n\n", "\n# end", "\n# end\n", "\n   ", "\n\n# end", "\n   # end"] {
+    for suffix in [
+        "",
+        "\n",
+        "\n\n",
+        "\n# end",
+        "\n# end\n",
+        "\n   ",
+        "\n\n# end",
+        "\n   # end",
+    ] {
         parse(&format!("fn main\n  say \"x\"\n{suffix}"))
             .unwrap_or_else(|e| panic!("suffix {suffix:?} failed: {e}"));
     }
@@ -310,7 +334,8 @@ fn boundary_directive_stays_on_line_1() {
 
 #[test]
 fn hash_and_blank_lines_inside_a_multiline_string() {
-    let body = main_body("fn main\n  say \"a # not a comment\n\nb {x}\"\n\n  # between\n  say \"next\"\n");
+    let body =
+        main_body("fn main\n  say \"a # not a comment\n\nb {x}\"\n\n  # between\n  say \"next\"\n");
     match &body[0].node {
         Stmt::Say(expr) => match &expr.node {
             forge::ast::Expr::Template(parts) => {
@@ -344,7 +369,10 @@ fn mistakes_after_a_blank_line_are_reported_at_their_place() {
         let diag = err.to_diagnostic("main.forge");
         assert_eq!(diag.code, "E001");
         let got = src[..diag.span.start].matches('\n').count() + 1;
-        assert_eq!(got, line, "error must point at the mistake: {diag:?}\nsource:\n{src}");
+        assert_eq!(
+            got, line,
+            "error must point at the mistake: {diag:?}\nsource:\n{src}"
+        );
     }
 }
 
@@ -352,10 +380,17 @@ fn mistakes_after_a_blank_line_are_reported_at_their_place() {
 
 #[test]
 fn twenty_thousand_blank_or_comment_lines_stay_fast() {
-    let src = format!("fn main\n  say \"a\"\n{}\n  say \"b\"\n", "\n# note\n".repeat(10_000));
+    let src = format!(
+        "fn main\n  say \"a\"\n{}\n  say \"b\"\n",
+        "\n# note\n".repeat(10_000)
+    );
     let start = std::time::Instant::now();
     parse(&src).expect("20k blank/comment lines must parse");
-    assert!(start.elapsed().as_secs() < 5, "parse took {:?}", start.elapsed());
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "parse took {:?}",
+        start.elapsed()
+    );
 
     let src = format!("fn main\n  say \"a\"\n{}\n  say 1 +\n", "\n".repeat(20_000));
     let err = parse(&src).expect_err("mistake after blank lines must fail");
