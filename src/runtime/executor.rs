@@ -13,7 +13,7 @@ use crate::llm::registry::ProviderRegistry;
 use crate::llm::CompletionRequest;
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{combine_confidence, ConfidentValue, Value};
 use crate::runtime::instance_registry::{
     detached_terminal, InstanceInfo, InstanceRegistry, InstanceStatus, SharedInstanceRegistry,
 };
@@ -714,7 +714,7 @@ impl SearchAccounting<'_> {
                 tokens_in: self.tokens_in,
                 tokens_out: 0,
                 cost_usd: self.cost_usd,
-                confidence,
+                confidence: Some(confidence),
                 agent_name: self.executor.agent_name.as_deref(),
                 phase: None,
             });
@@ -1499,7 +1499,7 @@ impl TaskExecutor {
         } else {
             Ok(ConfidentValue {
                 value: Value::Text(String::new()),
-                confidence: 0.0,
+                confidence: Some(0.0),
                 source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
             })
         }
@@ -1512,7 +1512,7 @@ impl TaskExecutor {
         } else {
             Ok(ConfidentValue {
                 value: Value::List(Vec::new()),
-                confidence: 0.0,
+                confidence: Some(0.0),
                 source: crate::types::ConfidenceSource::KnowledgeRecall(0.0),
             })
         }
@@ -2090,7 +2090,18 @@ impl TaskExecutor {
                     source,
                 }
             }
-            other => ConfidentValue::from_skill(Value::Text(format!("{}", other)), confidence),
+            other => match confidence {
+                Some(c) => ConfidentValue::from_skill(Value::Text(format!("{}", other)), c),
+                None => ConfidentValue::unknown(Value::Text(format!("{}", other))),
+            },
+        }
+    }
+
+    /// Skill-tagged text, or unknown when the source confidence is unknown.
+    fn skill_text(text: String, confidence: Option<f32>) -> ConfidentValue {
+        match confidence {
+            Some(c) => ConfidentValue::from_skill(Value::Text(text), c),
+            None => ConfidentValue::unknown(Value::Text(text)),
         }
     }
 
@@ -2115,6 +2126,11 @@ impl TaskExecutor {
         result: ConfidentValue,
         total_cost_usd: f32,
     ) -> ConfidentValue {
+        let incoming_confidence = result.confidence;
+        let confidence_field = match incoming_confidence {
+            Some(c) => ConfidentValue::deterministic(Value::Number(c as f64)),
+            None => ConfidentValue::unknown(Value::Unit),
+        };
         match result.value {
             Value::Record(mut fields) => {
                 if fields.contains_key("cost_usd") {
@@ -2123,35 +2139,26 @@ impl TaskExecutor {
                         ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                     );
                     if !fields.contains_key("confidence") {
-                        fields.insert(
-                            "confidence".to_string(),
-                            ConfidentValue::deterministic(Value::Number(result.confidence as f64)),
-                        );
+                        fields.insert("confidence".to_string(), confidence_field);
                     }
-                    ConfidentValue::from_agent_result(fields)
+                    ConfidentValue::from_agent_result_keeping_unknown(fields, incoming_confidence)
                 } else {
                     let record_text = format!("{}", Value::Record(fields));
                     let mut defaults = ConfidentValue::default_agent_result_fields();
                     defaults.insert(
                         "plan".to_string(),
-                        ConfidentValue::from_skill(
-                            Value::Text(record_text.clone()),
-                            result.confidence,
-                        ),
+                        Self::skill_text(record_text.clone(), result.confidence),
                     );
                     defaults.insert(
                         "patch_summary".to_string(),
-                        ConfidentValue::from_skill(Value::Text(record_text), result.confidence),
+                        Self::skill_text(record_text, result.confidence),
                     );
                     defaults.insert(
                         "cost_usd".to_string(),
                         ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                     );
-                    defaults.insert(
-                        "confidence".to_string(),
-                        ConfidentValue::deterministic(Value::Number(result.confidence as f64)),
-                    );
-                    ConfidentValue::from_agent_result(defaults)
+                    defaults.insert("confidence".to_string(), confidence_field);
+                    ConfidentValue::from_agent_result_keeping_unknown(defaults, incoming_confidence)
                 }
             }
             other => {
@@ -2159,21 +2166,18 @@ impl TaskExecutor {
                 let mut fields = ConfidentValue::default_agent_result_fields();
                 fields.insert(
                     "plan".to_string(),
-                    ConfidentValue::from_skill(Value::Text(text.clone()), result.confidence),
+                    Self::skill_text(text.clone(), result.confidence),
                 );
                 fields.insert(
                     "patch_summary".to_string(),
-                    ConfidentValue::from_skill(Value::Text(text), result.confidence),
+                    Self::skill_text(text, result.confidence),
                 );
                 fields.insert(
                     "cost_usd".to_string(),
                     ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                 );
-                fields.insert(
-                    "confidence".to_string(),
-                    ConfidentValue::deterministic(Value::Number(result.confidence as f64)),
-                );
-                ConfidentValue::from_agent_result(fields)
+                fields.insert("confidence".to_string(), confidence_field);
+                ConfidentValue::from_agent_result_keeping_unknown(fields, incoming_confidence)
             }
         }
     }
@@ -2774,12 +2778,15 @@ impl TaskExecutor {
             };
             if !value.sure() {
                 emit(&from, "refused", Some("condition_unsure"));
+                let confidence = match value.confidence {
+                    Some(c) => format!("(confidence {c:.2})"),
+                    None => "(confidence unknown)".to_string(),
+                };
                 return Err(RuntimeError::FlowError(format!(
-                    "condition for transition from '{}' to '{}' is not sure \
-                     (confidence {:.2}){}",
+                    "condition for transition from '{}' to '{}' is not sure {}{}",
                     from,
                     state.node,
-                    value.confidence,
+                    confidence,
                     location(condition.span)
                 )));
             }
@@ -3819,13 +3826,13 @@ impl TaskExecutor {
 
                 Expr::Template(parts) => {
                     let mut result = String::new();
-                    let mut min_conf: f32 = 1.0;
+                    let mut min_conf: Option<f32> = Some(1.0);
                     for part in parts {
                         match &part.node {
                             TemplatePart::Text(s) => result.push_str(s),
                             TemplatePart::Interp(inner_expr) => {
                                 let val = self.eval_expr(inner_expr, env).await?;
-                                min_conf = min_conf.min(val.confidence);
+                                min_conf = combine_confidence(min_conf, val.confidence);
                                 result.push_str(&format!("{}", val.value));
                             }
                             TemplatePart::RawInterp(_) => {
@@ -3838,7 +3845,7 @@ impl TaskExecutor {
                         }
                     }
                     let value = Value::Text(result);
-                    if min_conf >= 1.0 {
+                    if matches!(min_conf, Some(c) if c >= 1.0) {
                         Ok(ConfidentValue::deterministic(value))
                     } else {
                         Ok(ConfidentValue::derived(value, min_conf))
@@ -3847,13 +3854,13 @@ impl TaskExecutor {
 
                 Expr::ArrayLit(elems) => {
                     let mut items = Vec::new();
-                    let mut min_conf: f32 = 1.0;
+                    let mut min_conf: Option<f32> = Some(1.0);
                     for elem in elems {
                         let val = self.eval_expr(elem, env).await?;
-                        min_conf = min_conf.min(val.confidence);
+                        min_conf = combine_confidence(min_conf, val.confidence);
                         items.push(val);
                     }
-                    if min_conf >= 1.0 {
+                    if matches!(min_conf, Some(c) if c >= 1.0) {
                         Ok(ConfidentValue::deterministic(Value::Array(items)))
                     } else {
                         Ok(ConfidentValue::derived(Value::Array(items), min_conf))
@@ -3871,9 +3878,9 @@ impl TaskExecutor {
                     let mut acc = self.eval_expr(first, env).await?;
                     for (_, op, right) in steps {
                         let rval = self.eval_expr(right, env).await?;
-                        let min_conf = acc.confidence.min(rval.confidence);
+                        let min_conf = combine_confidence(acc.confidence, rval.confidence);
                         let result = eval_binop(&acc.value, &op.node, &rval.value)?;
-                        acc = if min_conf >= 1.0 {
+                        acc = if matches!(min_conf, Some(c) if c >= 1.0) {
                             ConfidentValue::deterministic(result)
                         } else {
                             ConfidentValue::derived(result, min_conf)
@@ -3895,7 +3902,7 @@ impl TaskExecutor {
                             })
                         }
                     };
-                    if val.confidence >= 1.0 {
+                    if matches!(val.confidence, Some(c) if c >= 1.0) {
                         Ok(ConfidentValue::deterministic(result))
                     } else {
                         Ok(ConfidentValue::derived(result, val.confidence))
@@ -4275,7 +4282,7 @@ impl TaskExecutor {
                                             tokens_in: resp.tokens_used,
                                             tokens_out: 0,
                                             cost_usd: resp.cost_usd,
-                                            confidence: 1.0,
+                                            confidence: Some(1.0),
                                             agent_name: self.agent_name.as_deref(),
                                             phase: None,
                                         });
@@ -4417,7 +4424,7 @@ impl TaskExecutor {
                                     // Confidence derived from best cosine similarity score
                                     return Ok(ConfidentValue::derived(
                                         Value::List(items),
-                                        best_score,
+                                        Some(best_score),
                                     ));
                                 }
                                 other => {
@@ -4574,7 +4581,7 @@ impl TaskExecutor {
                             };
                             (
                                 ConfidentValue::deterministic(Value::Bool(found)),
-                                obj.confidence.min(needle.confidence),
+                                combine_confidence(obj.confidence, needle.confidence),
                             )
                         }
                         "all_same" => {
@@ -4624,7 +4631,7 @@ impl TaskExecutor {
                             };
                             (
                                 ConfidentValue::deterministic(Value::Bool(none)),
-                                obj.confidence.min(needle.confidence),
+                                combine_confidence(obj.confidence, needle.confidence),
                             )
                         }
                         "lower" => {
@@ -4706,7 +4713,7 @@ impl TaskExecutor {
                                 .collect();
                             (
                                 ConfidentValue::deterministic(Value::Array(parts)),
-                                obj.confidence.min(delim_val.confidence),
+                                combine_confidence(obj.confidence, delim_val.confidence),
                             )
                         }
                         "join" => {
@@ -4742,7 +4749,7 @@ impl TaskExecutor {
                                 .join(&delimiter);
                             (
                                 ConfidentValue::deterministic(Value::Text(joined)),
-                                obj.confidence.min(delim_val.confidence),
+                                combine_confidence(obj.confidence, delim_val.confidence),
                             )
                         }
                         other => {
@@ -4812,9 +4819,9 @@ impl TaskExecutor {
                     } else if name.starts_with(|c: char| c.is_uppercase()) {
                         // Uppercase names not in task/pure/flow/pool maps are type constructors
                         let mut fields = HashMap::new();
-                        let mut min_conf = 1.0_f32;
+                        let mut min_conf: Option<f32> = Some(1.0);
                         for (i, (arg, val)) in call.args.iter().zip(arg_vals).enumerate() {
-                            min_conf = min_conf.min(val.confidence);
+                            min_conf = combine_confidence(min_conf, val.confidence);
                             let key = arg
                                 .node
                                 .label
@@ -4837,7 +4844,7 @@ impl TaskExecutor {
                             );
                             wrapper.insert("_value".to_string(), inner);
                             let result = ConfidentValue::deterministic(Value::Record(wrapper));
-                            Ok(if min_conf >= 1.0 {
+                            Ok(if matches!(min_conf, Some(c) if c >= 1.0) {
                                 result
                             } else {
                                 ConfidentValue::derived(result.value, min_conf)
@@ -4892,10 +4899,10 @@ impl TaskExecutor {
 
                 Expr::Constructor(ctor) => {
                     let mut fields = HashMap::new();
-                    let mut min_conf = 1.0_f32;
+                    let mut min_conf: Option<f32> = Some(1.0);
                     for (i, arg) in ctor.args.iter().enumerate() {
                         let val = self.eval_expr(&arg.node.value, env).await?;
-                        min_conf = min_conf.min(val.confidence);
+                        min_conf = combine_confidence(min_conf, val.confidence);
                         let key = arg
                             .node
                             .label
@@ -4906,26 +4913,12 @@ impl TaskExecutor {
                     }
                     // AgentResult: merge with defaults and sync confidence
                     if matches!(ctor.type_name.node, TypeName::AgentResult) {
-                        let mut defaults = ConfidentValue::default_agent_result_fields();
-                        for (k, v) in fields {
-                            defaults.insert(k, v);
-                        }
-                        let wrapper_conf = defaults
-                            .get("confidence")
-                            .and_then(|cv| match &cv.value {
-                                Value::Number(n) => Some(*n as f32),
-                                _ => None,
-                            })
-                            .unwrap_or(0.0);
-                        let conf = wrapper_conf.clamp(0.0, 1.0).min(min_conf);
-                        return Ok(ConfidentValue {
-                            value: Value::Record(defaults),
-                            confidence: conf,
-                            source: crate::types::ConfidenceSource::Derived(conf),
-                        });
+                        let merged = ConfidentValue::from_agent_result(fields);
+                        let conf = combine_confidence(merged.confidence, min_conf);
+                        return Ok(ConfidentValue::derived(merged.value, conf));
                     }
                     let result = ConfidentValue::deterministic(Value::Record(fields));
-                    Ok(if min_conf >= 1.0 {
+                    Ok(if matches!(min_conf, Some(c) if c >= 1.0) {
                         result
                     } else {
                         ConfidentValue::derived(result.value, min_conf)
@@ -5267,7 +5260,7 @@ impl TaskExecutor {
                             tokens_in: response.tokens_in,
                             tokens_out: response.tokens_out,
                             cost_usd: response.cost_usd,
-                            confidence,
+                            confidence: Some(confidence),
                             agent_name: self.agent_name.as_deref(),
                             phase: phase.as_deref(),
                         });
@@ -5330,7 +5323,7 @@ impl TaskExecutor {
                             tokens_in: response.tokens_in,
                             tokens_out: response.tokens_out,
                             cost_usd: response.cost_usd,
-                            confidence,
+                            confidence: Some(confidence),
                             agent_name: self.agent_name.as_deref(),
                             phase: phase.as_deref(),
                         });
@@ -5463,7 +5456,10 @@ impl TaskExecutor {
                     for part in parts {
                         results.push(self.eval_expr(part, env).await?);
                     }
-                    let min_conf = results.iter().map(|r| r.confidence).fold(1.0_f32, f32::min);
+                    let min_conf = results
+                        .iter()
+                        .map(|r| r.confidence)
+                        .fold(Some(1.0_f32), combine_confidence);
                     Ok(ConfidentValue::derived(Value::Array(results), min_conf))
                 }
             }
@@ -6028,12 +6024,13 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Lowest confidence among `values`; `1.0` when there are none (#827).
-fn min_confidence<'a>(values: impl IntoIterator<Item = &'a ConfidentValue>) -> f32 {
+/// Lowest confidence among `values`; `Some(1.0)` when there are none (#827).
+/// Unknown wins over any number except `Some(0.0)`, via `combine_confidence`.
+fn min_confidence<'a>(values: impl IntoIterator<Item = &'a ConfidentValue>) -> Option<f32> {
     values
         .into_iter()
         .map(|value| value.confidence)
-        .fold(1.0, f32::min)
+        .fold(Some(1.0), combine_confidence)
 }
 
 /// Render a built-in argument as text without allocating when it is already Text.
@@ -6348,7 +6345,7 @@ fn main
         let (result, _) = run_forge(src).await;
         let val = result.unwrap();
         assert!(matches!(val.value, Value::Number(n) if (n - 7.0).abs() < f64::EPSILON));
-        assert_eq!(val.confidence, 1.0);
+        assert_eq!(val.confidence, Some(1.0));
         assert!(matches!(val.source, ConfidenceSource::Deterministic));
     }
 
@@ -6365,7 +6362,7 @@ fn main
         .await;
         let val = result.unwrap();
         assert!(matches!(val.value, Value::Text(ref s) if s == "The answer is 42."));
-        assert!(val.confidence > 0.0);
+        assert!(matches!(val.confidence, Some(c) if c > 0.0));
         assert!(matches!(val.source, ConfidenceSource::LLMDirect(_)));
     }
 
@@ -7170,11 +7167,125 @@ fn main
     }
 
     #[test]
+    fn coerce_session_result_to_agent_result_keeps_unknown() {
+        let executor = test_executor();
+        let result = executor.coerce_session_result_to_agent_result(
+            ConfidentValue::unknown(Value::Text("done".into())),
+            0.0,
+        );
+        assert_eq!(result.confidence, None);
+        assert!(!result.sure());
+        let confidence_field = |result: &ConfidentValue| match &result.value {
+            Value::Record(fields) => fields["confidence"].clone(),
+            _ => panic!("expected Record"),
+        };
+        let field = confidence_field(&result);
+        assert_eq!(field.confidence, None);
+        assert!(matches!(field.value, Value::Unit));
+        assert_eq!(
+            crate::cli_output::value_json(&field.value),
+            serde_json::Value::Null
+        );
+
+        // A second conversion keeps both the field and the record unknown.
+        let result = executor.coerce_session_result_to_agent_result(result, 0.0);
+        assert_eq!(result.confidence, None);
+        let field = confidence_field(&result);
+        assert_eq!(field.confidence, None);
+        assert!(matches!(field.value, Value::Unit));
+
+        let coerced_text = executor.coerce_session_result_to_text(result);
+        assert_eq!(coerced_text.confidence, None);
+    }
+
+    #[test]
+    fn coerce_session_result_to_agent_result_keeps_unknown_record() {
+        let executor = test_executor();
+        let confidence_field = |result: &ConfidentValue| match &result.value {
+            Value::Record(fields) => fields["confidence"].clone(),
+            _ => panic!("expected Record"),
+        };
+        for with_number in [false, true] {
+            let mut fields = HashMap::new();
+            fields.insert("plan".to_string(), text_confident("done", 0.7));
+            fields.insert(
+                "cost_usd".to_string(),
+                ConfidentValue::deterministic(Value::Number(0.0)),
+            );
+            if with_number {
+                fields.insert(
+                    "confidence".to_string(),
+                    ConfidentValue::deterministic(Value::Number(0.9)),
+                );
+            }
+            let mut result = ConfidentValue::unknown(Value::Record(fields));
+            for pass in 0..2 {
+                result = executor.coerce_session_result_to_agent_result(result, 0.12);
+                assert_eq!(result.confidence, None, "pass {pass} number {with_number}");
+                assert_eq!(result.source, ConfidenceSource::Unknown);
+                let field = confidence_field(&result);
+                if with_number {
+                    assert!(matches!(field.value, Value::Number(n) if (n - 0.9).abs() < 1e-9));
+                    assert_eq!(field.confidence, Some(1.0));
+                } else {
+                    assert!(matches!(field.value, Value::Unit));
+                    assert_eq!(field.confidence, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coerce_session_result_to_agent_result_known_record_matches_base() {
+        let executor = test_executor();
+        let fields = |confidence: Option<ConfidentValue>| {
+            let mut fields = HashMap::new();
+            fields.insert("plan".to_string(), text_confident("done", 0.7));
+            fields.insert(
+                "cost_usd".to_string(),
+                ConfidentValue::from_skill(Value::Number(0.1), 0.85),
+            );
+            if let Some(cv) = confidence {
+                fields.insert("confidence".to_string(), cv);
+            }
+            fields
+        };
+
+        let existing = ConfidentValue::from_llm(
+            Value::Record(fields(Some(ConfidentValue::deterministic(Value::Number(
+                0.9,
+            ))))),
+            0.6,
+        );
+        let coerced = executor.coerce_session_result_to_agent_result(existing, 0.25);
+        assert_eq!(coerced.confidence, Some(0.9));
+        assert_eq!(coerced.source, ConfidenceSource::Derived(0.9));
+        let Value::Record(record) = &coerced.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(record["cost_usd"].value, Value::Number(n) if n == 0.25));
+        assert_eq!(record["cost_usd"].confidence, Some(1.0));
+        assert!(matches!(record["confidence"].value, Value::Number(n) if n == 0.9));
+        assert_eq!(record["confidence"].confidence, Some(1.0));
+        assert_eq!(record["plan"].confidence, Some(0.7));
+
+        let missing = ConfidentValue::from_llm(Value::Record(fields(None)), 0.6);
+        let coerced = executor.coerce_session_result_to_agent_result(missing, 0.25);
+        assert_eq!(coerced.confidence, Some(0.6));
+        assert_eq!(coerced.source, ConfidenceSource::Derived(0.6));
+        let Value::Record(record) = &coerced.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(record["confidence"].value, Value::Number(n) if (n - 0.6).abs() < 1e-6));
+        assert_eq!(record["confidence"].confidence, Some(1.0));
+    }
+
+    #[test]
     fn coerce_session_result_to_text_uses_plan_for_agent_result() {
         let result = agent_result_with_fields("done", "patched", 0.9);
         let coerced = test_executor().coerce_session_result_to_text(result);
         assert_eq!(coerced.value.to_string(), "done");
-        assert_eq!(coerced.confidence, 0.9);
+        assert_eq!(coerced.confidence, Some(0.9));
         assert!(matches!(coerced.value, Value::Text(_)));
     }
 
@@ -7183,7 +7294,7 @@ fn main
         let result = agent_result_with_fields("", "patched", 0.9);
         let coerced = test_executor().coerce_session_result_to_text(result);
         assert_eq!(coerced.value.to_string(), "patched");
-        assert_eq!(coerced.confidence, 0.9);
+        assert_eq!(coerced.confidence, Some(0.9));
     }
 
     #[test]
@@ -7191,7 +7302,7 @@ fn main
         let result = agent_result_with_fields("", "", 0.9);
         let coerced = test_executor().coerce_session_result_to_text(result);
         assert_eq!(coerced.value.to_string(), "");
-        assert_eq!(coerced.confidence, 0.9);
+        assert_eq!(coerced.confidence, Some(0.9));
     }
 
     #[test]
@@ -7202,7 +7313,7 @@ fn main
         let result = ConfidentValue::from_skill(Value::Record(fields), 0.75);
         let coerced = test_executor().coerce_session_result_to_text(result);
         assert_eq!(coerced.value.to_string(), "one\ntwo");
-        assert_eq!(coerced.confidence, 0.75);
+        assert_eq!(coerced.confidence, Some(0.75));
     }
 
     #[test]
@@ -7211,7 +7322,7 @@ fn main
         let text = text_confident("already text", 0.85);
         let coerced_text = executor.coerce_session_result_to_text(text);
         assert_eq!(coerced_text.value.to_string(), "already text");
-        assert_eq!(coerced_text.confidence, 0.85);
+        assert_eq!(coerced_text.confidence, Some(0.85));
         assert!(matches!(
             coerced_text.source,
             ConfidenceSource::SkillInvocation(_)
@@ -7220,7 +7331,7 @@ fn main
         let number = ConfidentValue::from_skill(Value::Number(42.5), 0.85);
         let coerced_number = executor.coerce_session_result_to_text(number);
         assert_eq!(coerced_number.value.to_string(), "42.5");
-        assert_eq!(coerced_number.confidence, 0.85);
+        assert_eq!(coerced_number.confidence, Some(0.85));
     }
 
     #[test]

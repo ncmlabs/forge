@@ -957,7 +957,7 @@ fn knowledge_supersede_export_and_import_see_only_current_entries() {
         reloaded.export_entries()[0].content,
         "NEWONLY current export fact"
     );
-    assert_eq!(reloaded.recall("OLDONLY", 1000).confidence, 0.0);
+    assert_eq!(reloaded.recall("OLDONLY", 1000).confidence, Some(0.0));
     assert!(format!("{}", reloaded.recall("NEWONLY", 1000).value)
         .contains("NEWONLY current export fact"));
 }

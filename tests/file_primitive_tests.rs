@@ -124,7 +124,7 @@ async fn file_read_returns_contents_for_existing_file() {
     );
     let result = run(&src).await;
     assert_eq!(format!("{}", result.value), "hi from disk");
-    assert!(result.confidence >= 0.99);
+    assert!(matches!(result.confidence, Some(c) if c >= 0.99));
 
     std::fs::remove_file(&path).ok();
     std::fs::remove_dir(&dir).ok();
@@ -137,7 +137,7 @@ async fn file_read_missing_file_returns_zero_confidence() {
   give contents
 "#;
     let result = run(src).await;
-    assert_eq!(result.confidence, 0.0);
+    assert_eq!(result.confidence, Some(0.0));
     let msg = format!("{}", result.value);
     assert!(
         msg.contains("file.read"),
@@ -218,7 +218,7 @@ fn main
   give cfg
 "#;
     let result = run(src).await;
-    assert_eq!(result.confidence, 0.0);
+    assert_eq!(result.confidence, Some(0.0));
     let msg = format!("{}", result.value);
     assert!(
         msg.contains("port"),
@@ -233,7 +233,7 @@ async fn toml_parse_unknown_type_returns_zero_confidence() {
   give cfg
 "#;
     let result = run(src).await;
-    assert_eq!(result.confidence, 0.0);
+    assert_eq!(result.confidence, Some(0.0));
     let msg = format!("{}", result.value);
     assert!(
         msg.contains("NeverDeclared"),
@@ -251,7 +251,7 @@ fn main
   give cfg
 "#;
     let result = run(src).await;
-    assert_eq!(result.confidence, 0.0);
+    assert_eq!(result.confidence, Some(0.0));
     let msg = format!("{}", result.value);
     assert!(msg.contains("toml parse error"), "got: {msg}");
 }
@@ -338,7 +338,7 @@ fn main
         forge_path(&path)
     );
     let result = run(&src).await;
-    assert_eq!(result.confidence, 0.0);
+    assert_eq!(result.confidence, Some(0.0));
     let msg = format!("{}", result.value);
     assert!(msg.contains("json parse error"), "got: {msg}");
 

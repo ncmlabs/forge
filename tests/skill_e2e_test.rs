@@ -160,8 +160,8 @@ async fn skill_e2e_mock_tool_use() {
 
     // Confidence should be capped at skill default (0.99)
     assert!(
-        cv.confidence <= 0.99,
-        "confidence should be capped at 0.99, got: {}",
+        matches!(cv.confidence, Some(c) if c <= 0.99),
+        "confidence should be capped at 0.99, got: {:?}",
         cv.confidence
     );
 }

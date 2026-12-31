@@ -11,7 +11,7 @@ use crate::ast::*;
 use crate::llm::cost_tracker::{BudgetError, CostTracker};
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::agent::{jaccard_similarity, AgentProcess};
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{combine_confidence, compare_confidence, ConfidentValue, Value};
 use crate::runtime::executor::{is_fatal_state_error, RuntimeError, TaskExecutor};
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::task_owner::RunOwner;
@@ -561,8 +561,12 @@ impl PoolExecutor {
                     if cv.sure() {
                         return Ok(cv);
                     }
-                    // Track highest confidence as fallback
-                    if best.as_ref().is_none_or(|b| cv.confidence > b.confidence) {
+                    // Track highest confidence as fallback; a known value
+                    // always goes before unknown.
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| compare_confidence(cv.confidence, b.confidence).is_gt())
+                    {
                         best = Some(cv);
                     }
                 }
@@ -610,7 +614,10 @@ impl PoolExecutor {
             )));
         }
 
-        let min_conf = results.iter().map(|r| r.confidence).fold(1.0_f32, f32::min);
+        let min_conf = results
+            .iter()
+            .map(|r| r.confidence)
+            .fold(Some(1.0_f32), combine_confidence);
         Ok(ConfidentValue::derived(Value::Array(results), min_conf))
     }
 
@@ -636,12 +643,7 @@ impl PoolExecutor {
         let agreement = largest.len() as f32 / total as f32;
         let best_idx = *largest
             .iter()
-            .max_by(|&&a, &&b| {
-                results[a]
-                    .confidence
-                    .partial_cmp(&results[b].confidence)
-                    .unwrap()
-            })
+            .max_by(|&&a, &&b| compare_confidence(results[a].confidence, results[b].confidence))
             .unwrap();
         Ok(ConfidentValue::from_consensus(
             results[best_idx].value.clone(),
@@ -663,12 +665,7 @@ impl PoolExecutor {
             let agreement = cluster.len() as f32 / results.len() as f32;
             let best_idx = *cluster
                 .iter()
-                .max_by(|&&a, &&b| {
-                    results[a]
-                        .confidence
-                        .partial_cmp(&results[b].confidence)
-                        .unwrap()
-                })
+                .max_by(|&&a, &&b| compare_confidence(results[a].confidence, results[b].confidence))
                 .unwrap();
             Ok(ConfidentValue::from_consensus(
                 results[best_idx].value.clone(),
@@ -708,7 +705,7 @@ impl PoolExecutor {
 
         results
             .into_iter()
-            .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap())
+            .max_by(|a, b| compare_confidence(a.confidence, b.confidence))
             .ok_or_else(|| {
                 RuntimeError::PoolError(format!(
                     "pool '{}': fewer than {} workers succeeded{}",
@@ -1001,6 +998,62 @@ fn main
             ),
             "the blocked worker must be aborted"
         );
+    }
+
+    #[tokio::test]
+    async fn unknown_confidence_never_wins_a_pool_pick() {
+        let pool = unit_pool();
+        let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+        join_set.spawn(async { Ok(ConfidentValue::unknown(Value::Text("unknown".into()))) });
+        join_set.spawn(async { Ok(ConfidentValue::from_llm(Value::Text("known".into()), 0.4)) });
+        // `fastest` returns early only for `sure`; the known fallback wins.
+        let fastest = pool.resolve_fastest(&mut join_set).await.expect("fastest");
+        assert_eq!(fastest.confidence, Some(0.4));
+
+        let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+        join_set.spawn(async { Ok(ConfidentValue::unknown(Value::Text("unknown".into()))) });
+        join_set.spawn(async { Ok(ConfidentValue::from_llm(Value::Text("known".into()), 0.9)) });
+        let first = pool.resolve_first(2, &mut join_set).await.expect("first");
+        assert_eq!(first.confidence, Some(0.9));
+
+        let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+        join_set.spawn(async { Ok(ConfidentValue::unknown(Value::Text("unknown".into()))) });
+        join_set.spawn(async { Ok(ConfidentValue::from_llm(Value::Text("known".into()), 0.9)) });
+        let all = pool.resolve_all(&mut join_set).await.expect("all");
+        assert_eq!(all.confidence, None);
+
+        // Unknown against a known zero in both completion orders: known wins.
+        async fn pick(
+            pool: &PoolExecutor,
+            fastest: bool,
+            first: ConfidentValue,
+            second: ConfidentValue,
+        ) -> ConfidentValue {
+            let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+            let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
+            join_set.spawn(async move {
+                let _ = first_done_tx.send(());
+                Ok(first)
+            });
+            join_set.spawn(async move {
+                let _ = first_done_rx.await;
+                Ok(second)
+            });
+            if fastest {
+                pool.resolve_fastest(&mut join_set).await.expect("fastest")
+            } else {
+                pool.resolve_first(2, &mut join_set).await.expect("first")
+            }
+        }
+        let unknown = || ConfidentValue::unknown(Value::Text("unknown".into()));
+        let known_zero = || ConfidentValue::from_llm(Value::Text("known".into()), 0.0);
+        for (first, second) in [(unknown(), known_zero()), (known_zero(), unknown())] {
+            for fastest in [true, false] {
+                let picked = pick(&pool, fastest, first.clone(), second.clone()).await;
+                assert_eq!(picked.value.to_string(), "known", "fastest {fastest}");
+                assert_eq!(picked.confidence, Some(0.0), "fastest {fastest}");
+            }
+        }
     }
 
     fn unit_pool() -> PoolExecutor {

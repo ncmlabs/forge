@@ -256,6 +256,21 @@ mod tests {
     }
 
     #[test]
+    fn memory_unknown_confidence_survives_save_and_load() {
+        let fields = vec![text_field("name")];
+        let mut mem = AgentMemory::new(&fields);
+        mem.set("name", ConfidentValue::unknown(Value::Text("Alice".into())));
+        let json = mem.to_json().unwrap();
+        assert!(json.contains("\"confidence\":null"), "{json}");
+        let mut mem2 = AgentMemory::new(&fields);
+        mem2.restore_from_json(&json).unwrap();
+        let restored = mem2.get("name").unwrap();
+        assert_eq!(restored.confidence, None);
+        assert_eq!(restored.source, crate::types::ConfidenceSource::Unknown);
+        assert!(matches!(&restored.value, Value::Text(s) if s == "Alice"));
+    }
+
+    #[test]
     fn memory_restore_ignores_unknown_fields() {
         let fields = vec![text_field("name")];
         let mut mem = AgentMemory::new(&fields);
@@ -274,6 +289,8 @@ mod tests {
             r#"{"name":{"value":{"Text":"Eve"},"confidence":1.0,"source":"Deterministic"}}"#,
         )
         .unwrap();
+        // Base-version JSON: a numeric confidence loads as a known value.
+        assert_eq!(mem.get("name").unwrap().confidence, Some(1.0));
         assert!(matches!(mem.get("name").unwrap().value, Value::Text(ref s) if s == "Eve"));
         // count should keep its default (0.0)
         assert!(matches!(mem.get("count").unwrap().value, Value::Number(n) if n == 0.0));

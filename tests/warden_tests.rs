@@ -893,17 +893,17 @@ fn stuck_detector_hallucination_detection() {
     // Add turns with very low confidence
     sd.record_turn(TurnRecord {
         response_text: "I don't know".to_string(),
-        confidence: 0.1,
+        confidence: Some(0.1),
         memory_hash: 1,
     });
     sd.record_turn(TurnRecord {
         response_text: "Maybe something".to_string(),
-        confidence: 0.2,
+        confidence: Some(0.2),
         memory_hash: 2,
     });
     sd.record_turn(TurnRecord {
         response_text: "Not sure at all".to_string(),
-        confidence: 0.15,
+        confidence: Some(0.15),
         memory_hash: 3,
     });
 
@@ -919,17 +919,17 @@ fn stuck_detector_not_hallucinating_with_mixed_confidence() {
 
     sd.record_turn(TurnRecord {
         response_text: "Good answer".to_string(),
-        confidence: 0.9,
+        confidence: Some(0.9),
         memory_hash: 1,
     });
     sd.record_turn(TurnRecord {
         response_text: "Unsure".to_string(),
-        confidence: 0.2,
+        confidence: Some(0.2),
         memory_hash: 2,
     });
     sd.record_turn(TurnRecord {
         response_text: "Another good one".to_string(),
-        confidence: 0.8,
+        confidence: Some(0.8),
         memory_hash: 3,
     });
 

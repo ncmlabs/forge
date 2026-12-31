@@ -126,7 +126,7 @@ fn assert_schema(event: &EventPayload, name: &str) {
             .fields
             .get(*field)
             .unwrap_or_else(|| panic!("missing field '{field}' in {name}"));
-        assert_eq!(value.confidence, 1.0, "{field} must be deterministic");
+        assert_eq!(value.confidence, Some(1.0), "{field} must be deterministic");
         assert_eq!(value.source, ConfidenceSource::Deterministic);
         match type_name {
             TypeName::Number => assert!(
@@ -1659,7 +1659,7 @@ async fn seed_recovery_stuck(
     for _ in 0..6 {
         ctx.stuck_detector.record_turn(TurnRecord {
             response_text: "same".to_string(),
-            confidence,
+            confidence: Some(confidence),
             memory_hash: 9,
         });
     }
