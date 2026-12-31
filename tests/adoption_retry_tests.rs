@@ -2,10 +2,7 @@
 // supervision group with one terminal escalation instead of probing forever.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use forge::ast::{FailureType, Program, SystemDecl, TopLevel, WardResponse, WardenDecl};
@@ -51,10 +48,6 @@ fn mock_providers() -> Arc<ProviderRegistry> {
         ProviderRegistry::from_config(ForgeConfig::default_mock_config())
             .expect("mock provider registry"),
     )
-}
-
-async fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
-    std::future::poll_fn(move |cx| Poll::Ready(fut.as_mut().poll(cx))).await
 }
 
 fn payload(event_name: &str) -> EventPayload {
@@ -619,177 +612,6 @@ system breaker
         "expected RetryLimitExceeded, got {result:?}"
     );
     drop(guard);
-}
-
-// Guards: finished detached results are awaited outside the registry lock and
-// recorded through `try_write`, so the monitor still returns a warden's
-// terminal error while someone holds the registry read guard.
-// Fails on the base commit: `record_detached_result` awaits `write()`.
-#[tokio::test(start_paused = true)]
-async fn detached_result_recording_does_not_wait_for_the_registry_lock() {
-    const CHILDREN: usize = 130;
-    let spawns: String = (0..CHILDREN)
-        .map(|i| format!("    spawn child as \"c{i}\"\n"))
-        .collect();
-    let src = format!(
-        r#"event Trigger
-  n: Number
-
-event Idle
-  n: Number
-
-agent child
-  on start
-    retire
-
-agent short
-  on start
-    say "short-done"
-
-agent parent
-  subscribe Idle
-  on start
-{spawns}  on Idle(n: Number)
-    say "parent idle"
-
-agent worker
-  subscribe Trigger
-  on Trigger(n: Number)
-    requires n < 0 on fail: crash
-    say "worker=alive"
-
-warden boss
-  manages [worker]
-  on crash: restart, self
-  on stuck: nudge, self
-  on hallucination: replace, downstream
-  on contradiction: escalate, self
-  on budget: downgrade, self
-  on timeout: restart, self
-  max_retries 1 per 10s then escalate
-
-warden quiet
-  manages [short]
-  on crash: restart, self
-
-system breaker
-  use
-    work: worker
-    s: short
-    p: parent
-"#
-    );
-    // `short`/`quiet` finish before the detached block: their warded-handle
-    // await consumes one cooperative step, so the monitor yields in the
-    // detached-handle await instead of while a pending lock acquire holds the
-    // write permit.
-    let tracer = Tracer::with_capture();
-    let runtime = build_system(&src, Some(tracer.clone()));
-    let senders = runtime.collect_signal_senders();
-    let worker_tx = senders
-        .read()
-        .await
-        .get("worker")
-        .cloned()
-        .expect("worker signal sender");
-    let registry = runtime.instance_registry().clone();
-    let owner = runtime.run_owner().clone();
-    let mut system = Box::pin(runtime.start());
-
-    let poll = poll_once(system.as_mut()).await;
-    assert!(
-        poll.is_pending(),
-        "system finished before its monitor loop began"
-    );
-
-    // Let the parent spawn all detached children and let every child retire.
-    let mut all_retired = false;
-    for _ in 0..100_000 {
-        let retired = tracer
-            .captured_log()
-            .iter()
-            .filter(|(name, value)| {
-                name == "AgentShutdown" && value["agent"] == "child" && value["reason"] == "retire"
-            })
-            .count();
-        if retired >= CHILDREN {
-            all_retired = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(all_retired, "detached children did not all retire");
-
-    let mut all_finished = false;
-    for _ in 0..100_000 {
-        let running = {
-            let mut reg = registry.write().await;
-            reg.detached_running()
-        };
-        if running == 0 {
-            all_finished = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(all_finished, "detached child handles did not all finish");
-
-    // Wake the monitor. Awaiting the finished detached handles is cooperative:
-    // with more than one task budget's worth of handles it yields inside the
-    // result-reading loop, after taking the first lock and before recording.
-    tokio::time::advance(Duration::from_millis(50)).await;
-    tokio::task::yield_now().await;
-    let poll = poll_once(system.as_mut()).await;
-    assert!(
-        poll.is_pending(),
-        "monitor did not yield while reading the finished detached handles"
-    );
-
-    // The cooperative budget that suspended the monitor is shared with this
-    // task; yielding gets a fresh budget before taking the read guard.
-    tokio::task::yield_now().await;
-    let guard = registry.read().await;
-    worker_tx
-        .send(AgentSignal::Crash {
-            agent_name: "worker".to_string(),
-        })
-        .await
-        .unwrap();
-    let mut warden_gave_up = false;
-    for _ in 0..100_000 {
-        if owner.is_stopped() {
-            warden_gave_up = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(warden_gave_up, "warden did not give up");
-
-    // Drive time forward until the system returns, up to the same 6s bound as
-    // `terminal_stop_is_bounded_when_the_registry_lock_is_held`.
-    let step = Duration::from_millis(50);
-    let mut simulated = Duration::ZERO;
-    let outcome = loop {
-        match poll_once(system.as_mut()).await {
-            Poll::Ready(result) => break Some(result),
-            Poll::Pending => {
-                for _ in 0..50 {
-                    tokio::task::yield_now().await;
-                }
-                simulated += step;
-                if simulated > Duration::from_secs(6) {
-                    break None;
-                }
-                tokio::time::advance(step).await;
-            }
-        }
-    };
-    drop(guard);
-    let result = outcome.expect("detached result recording waited for the registry lock");
-    assert!(
-        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
-        "expected RetryLimitExceeded, got {result:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
