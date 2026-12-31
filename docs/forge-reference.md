@@ -3449,7 +3449,7 @@ Background `status()` and `output()` confidence follow the process outcome, like
 
 A background command's terminal status (`completed`, `cancelled` or `timed_out`) is published only after its output readers have drained within the 200 ms bound and stopped, so once `command.status(handle)` leaves `running`, `command.output(handle)` is final; on a natural exit a grandchild that keeps the pipes open cannot keep the readers alive past the bound, and what it writes later is not captured.
 
-When a run stops, only the direct child process of `command` and `exec` is killed; see the run-ownership notes under Run Budget in §6 for the shell-grandchildren limit.
+When a run stops, `command` and `exec` are killed with their process group on Unix; see **Process groups** under Run Budget in §6.
 
 ### Deterministic Gate (E150)
 

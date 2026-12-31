@@ -487,38 +487,57 @@ fn computing_fn_main_stops_on_each_signal() {
     }
 }
 
+/// The stop hangs only until the output readers give up (200 ms). A second
+/// signal sent later than that finds a finished stop and the first signal's
+/// exit code: the case was not hit, so it is tried again. A second signal that
+/// is ignored never gives `expected` and fails.
+fn until_second_signal_hits(first_code: i32, expected: i32, case: impl Fn() -> Option<i32>) {
+    for _ in 0..10 {
+        let code = case();
+        if code != Some(first_code) {
+            assert_eq!(code, Some(expected));
+            return;
+        }
+    }
+    panic!("the second signal never decided the exit code");
+}
+
 #[test]
 fn second_signal_while_stop_hangs_exits_at_once() {
     cargo_target_dir();
-    for (first, second, code) in [
-        (libc::SIGINT, libc::SIGTERM, 143),
-        (libc::SIGTERM, libc::SIGINT, 130),
+    for (first, first_code, second, code) in [
+        (libc::SIGINT, 130, libc::SIGTERM, 143),
+        (libc::SIGTERM, 143, libc::SIGINT, 130),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        write_config(dir.path());
-        let bg_path = dir.path().join("bg.pid");
-        let holder_path = dir.path().join("holder.pid");
-        let mut cmd = program_command(&Program::HangingStop.binary(), dir.path(), &[]);
-        cmd.env("FORGE_TEST_BG", &bg_path)
-            .env("FORGE_TEST_HOLDER", &holder_path);
-        let mut child = GenProcess::spawn(cmd, false);
-        let bg = wait_pid_file(&bg_path);
-        let holder = HolderGuard::new(wait_pid_file(&holder_path));
-
-        child.signal(first);
-        process_gone(bg);
-        let second_start = Instant::now();
-        child.signal(second);
-        let (status, _stdout, stderr) = child.collect_within(LIMIT);
-        assert_eq!(status.code(), Some(code), "stderr: {stderr}");
-        assert!(
-            second_start.elapsed() < STOP_LIMIT - TIMING_MARGIN,
-            "second signal took {:?}",
-            second_start.elapsed()
-        );
-        assert!(!stderr.contains("panicked"), "stderr: {stderr}");
-        holder.finish();
+        until_second_signal_hits(first_code, code, || second_signal_case(first, second));
     }
+}
+
+fn second_signal_case(first: libc::c_int, second: libc::c_int) -> Option<i32> {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    let bg_path = dir.path().join("bg.pid");
+    let holder_path = dir.path().join("holder.pid");
+    let mut cmd = program_command(&Program::HangingStop.binary(), dir.path(), &[]);
+    cmd.env("FORGE_TEST_BG", &bg_path)
+        .env("FORGE_TEST_HOLDER", &holder_path);
+    let mut child = GenProcess::spawn(cmd, false);
+    let bg = wait_pid_file(&bg_path);
+    let holder = HolderGuard::new(wait_pid_file(&holder_path));
+
+    child.signal(first);
+    process_gone(bg);
+    let second_start = Instant::now();
+    child.signal(second);
+    let (status, _stdout, stderr) = child.collect_within(LIMIT);
+    assert!(
+        second_start.elapsed() < STOP_LIMIT - TIMING_MARGIN,
+        "second signal took {:?}",
+        second_start.elapsed()
+    );
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    holder.finish();
+    status.code()
 }
 
 #[test]

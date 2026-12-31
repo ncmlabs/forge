@@ -466,8 +466,27 @@ impl Drop for HolderGuard {
     }
 }
 
+/// The stop hangs only until the output readers give up (200 ms). A second
+/// signal sent later than that finds a finished stop and the first signal's
+/// exit code: the case was not hit, so it is tried again. A second signal that
+/// is ignored never gives `expected` and fails.
+fn until_second_signal_hits(first_code: i32, expected: i32, case: impl Fn() -> Option<i32>) {
+    for _ in 0..10 {
+        let code = case();
+        if code != Some(first_code) {
+            assert_eq!(code, Some(expected));
+            return;
+        }
+    }
+    panic!("the second signal never decided the exit code");
+}
+
 #[test]
 fn second_signal_while_a_hanging_stop_runs_exits_at_once() {
+    until_second_signal_hits(130, 143, second_signal_case);
+}
+
+fn second_signal_case() -> Option<i32> {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
     let holder_file = dir.path().join("holder.pid");
@@ -489,13 +508,15 @@ fn second_signal_while_a_hanging_stop_runs_exits_at_once() {
     process_gone(bg_pid);
     signal(pid, libc::SIGTERM);
     let (status, stdout, _stderr) = collect(&mut child);
-    assert_eq!(status.code(), Some(143), "stdout: {stdout}");
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "second signal must not wait for the stop limit"
     );
-    assert!(stdout.is_empty(), "no document may be begun: {stdout}");
+    if status.code() == Some(143) {
+        assert!(stdout.is_empty(), "no document may be begun: {stdout}");
+    }
     holder.finish();
+    status.code()
 }
 
 #[test]
@@ -753,6 +774,10 @@ fn test_expect_with_one_signal() {
 
 #[test]
 fn test_expect_with_two_signals() {
+    until_second_signal_hits(130, 143, test_expect_two_signals_case);
+}
+
+fn test_expect_two_signals_case() -> Option<i32> {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
     let holder_file = dir.path().join("holder.pid");
@@ -790,12 +815,12 @@ fn test_expect_with_two_signals() {
     process_gone(bg_pid);
     signal(pid, libc::SIGTERM);
     let (status, stdout, _stderr) = collect(&mut child);
-    assert_eq!(status.code(), Some(143), "stdout: {stdout}");
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
     assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
     assert!(doc["cost"].is_null(), "{doc}");
     process_gone(bg_pid);
     holder.finish();
+    status.code()
 }
 
 /// A compute-only program: writes its marker, then runs a long `for` loop.

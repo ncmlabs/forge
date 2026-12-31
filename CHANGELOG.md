@@ -991,9 +991,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   children, wake-created agents, pool workers, flow stages, timers and
   commands — within the single deadline, and late wakes publish nothing (part
   of #613). Stopping one run no longer sweeps a registry shared with another
-  run. Only the direct child process of `command`/`exec` is killed, on Unix and
-  Windows; a shell command's grandchildren can survive, so use the argv form
-  where termination matters. A background `command` still running when `fn
+  run. A background `command` still running when `fn
   main` completes is ended with the run; a successful run waits for its cleanup
   (worktree removal, command reaping) before returning, and stop warnings count
   outstanding tasks and still-owned instances. Any error raised by the `fn
@@ -1003,9 +1001,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the wake service to stop at the seal, and a warden handles no signal queued
   before it (#655). A warden's terminal stop aborts every agent it manages, not
   only the ones the run owner tracks, so an agent spawned before the owner was
-  attached cannot outlive it. A skill subprocess is not owned by the run: a stop
-  kills a subprocess with the task that started it but does not wait for its
-  exit. #613 stays open on #643.
+  attached cannot outlive it.
 - A `fn main` run now owns an instance registry, so a budget or retry-limit
   error raised by a descendant spawned from an agent handler fails the run
   instead of being dropped, and a successful run waits for every detached
