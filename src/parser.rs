@@ -2925,7 +2925,7 @@ fn build_fn_main_decl(pair: Pair) -> anyhow::Result<Spanned<TopLevel>> {
     let span = to_span(&pair);
     let mut body = Vec::new();
     for child in pair.into_inner() {
-        if child.as_rule() == Rule::statement_i1 || child.as_rule() == Rule::statement {
+        if child.as_rule() == Rule::statement_i1 {
             body.push(build_statement(child)?);
         }
     }
