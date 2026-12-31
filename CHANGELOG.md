@@ -565,6 +565,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge send` and `forge agent` now use the `states` block named by the
+  agent's `lifecycle:` instead of the file's first `states` block (#839). An
+  agent without `lifecycle:` gets no states; generated agent programs no
+  longer attach the first `states` block to an agent without `lifecycle:`.
+  A state saved from the wrong block is not found in the right one; the agent
+  then starts from the initial state.
 - A running system no longer misses the terminal error of a warden while the
   agent registry is locked by someone else (#841, #844).
 - A warden with idle agents no longer keeps a processor core busy (#841): it
