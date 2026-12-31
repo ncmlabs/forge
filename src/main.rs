@@ -1,10 +1,11 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use forge::ast::TopLevel;
+use forge::cli_signal::{guarded, stop_agent_for_exit, stop_run_for_exit};
 use forge::portability::{
     build_package, inspect_package, load_package, prepare_imported_entries, verify_integrity,
     AgentSchema, SchemaField, SchemaKnowledgeConfig,
@@ -1895,64 +1896,6 @@ fn end_run_with_exit(
     out.done_with_code(&env.with_warnings(warnings), code)
 }
 
-/// Race `work` against the first signal (#643 slice 2). On the signal,
-/// `stop_program_work` ends the work within `STOP_LIMIT` (dropped for
-/// `fn main`, awaited for a system). The signal is polled first every time:
-/// after compute yields (cooperative budget), the signal future must be
-/// polled with budget left, or `watch::wait_for` yields and never sees it.
-async fn guarded<T: Send>(
-    work: impl std::future::Future<Output = T> + Send,
-    stop: &forge::runtime::executor::ProgramStop,
-) -> Result<T, forge::cli_signal::SignalKind> {
-    let mut signal = std::pin::pin!(forge::cli_signal::wait_first());
-    if let Some(kind) = tokio::select! {
-        biased;
-        kind = &mut signal => Some(kind),
-        _ = std::future::ready(()) => None,
-    } {
-        let mut no_run: Option<forge::runtime::executor::RunFuture<'_>> = None;
-        let _ = forge::runtime::executor::stop_program_work(
-            stop,
-            forge::cli_signal::STOP_LIMIT,
-            &mut no_run,
-        )
-        .await;
-        return Err(kind);
-    }
-    let mut result = None;
-    let mut run: Option<forge::runtime::executor::RunFuture<'_>> = Some(Box::pin(async {
-        result = Some(work.await);
-        Ok(())
-    }));
-    let outcome = tokio::select! {
-        biased;
-        kind = &mut signal => {
-            let _ = forge::runtime::executor::stop_program_work(
-                stop,
-                forge::cli_signal::STOP_LIMIT,
-                &mut run,
-            )
-            .await;
-            Err(kind)
-        }
-        _ = run.as_mut().unwrap() => Ok(()),
-    };
-    drop(run);
-    outcome.map(|()| result.take().expect("guarded work completed"))
-}
-
-/// The common stop for a prepared run, at a normal or error end: owners,
-/// command managers and sessions, within `STOP_LIMIT`.
-async fn stop_run_for_exit(stop: &forge::runtime::executor::ProgramStop) {
-    let mut no_run: Option<forge::runtime::executor::RunFuture<'_>> = None;
-    let _ = forge::runtime::executor::stop_program_work(
-        stop,
-        forge::cli_signal::STOP_LIMIT,
-        &mut no_run,
-    )
-    .await;
-}
-
 /// One interrupted CLI entry point: one `--json` document (`error.type`
 /// `interrupted`, `data` from the entry point, `cost` when known) or one
 /// stderr line, then exit with the signal's code.
@@ -1977,8 +1920,7 @@ fn interrupted(
         };
         out.done_with_code(&env, kind.code())
     } else {
-        eprintln!("interrupted by {}: {command} stopped", kind.name());
-        std::process::exit(kind.code())
+        forge::cli_signal::interrupted_line(command, kind)
     }
 }
 
@@ -3582,14 +3524,6 @@ fn seed_content_recursive(
     }
 }
 
-/// The common stop for an `AgentProcess`, at a normal or error end: its
-/// command manager, its owners and the sessions, within `STOP_LIMIT`.
-async fn stop_agent_for_exit(agent: &forge::runtime::agent::AgentProcess) {
-    let mut stop = agent.stop_handle();
-    stop.sessions = true;
-    stop_run_for_exit(&stop).await;
-}
-
 fn agent_interrupted(
     file: &Path,
     agent: &forge::runtime::agent::AgentProcess,
@@ -3710,23 +3644,10 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     println!("  quit");
     println!();
 
-    // REPL loop. Input is read on its own thread so the wait for a line
-    // can race the first signal (#643); end of input closes the channel
-    // and the loop ends as before.
-    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    std::thread::spawn(move || {
-        let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(line) => {
-                    if line_tx.send(line).is_err() {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            }
-        }
-    });
+    // REPL loop. The thread reads a line only when asked, so a background
+    // command can read stdin and the wait for a line still races the first
+    // signal (#643).
+    let mut line_rx = forge::cli_signal::stdin_lines();
 
     loop {
         print!("> ");
@@ -3737,8 +3658,12 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
 
         let mut recv_stop = agent.stop_handle();
         recv_stop.sessions = true;
-        let line = match guarded(line_rx.recv(), &recv_stop).await {
-            Ok(Some(line)) => line,
+        let line = match guarded(line_rx.next_line(), &recv_stop).await {
+            Ok(Some(Ok(line))) => line,
+            Ok(Some(Err(e))) => {
+                stop_agent_for_exit(&agent).await;
+                return Err(e.into());
+            }
             Ok(None) => break,
             Err(kind) => agent_interrupted(file, &agent, kind),
         };
