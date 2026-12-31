@@ -196,15 +196,21 @@ confidence predicts a correct answer; it chooses no design. Everything lives in
 
 ```
 bench/confidence/
-  questions.json   120 questions: 60 `reason`, 60 `classify`; 20 unanswerable, 40 hard
+  questions.json   120 questions: 60 `reason`, 60 `classify`; 20 easy, 80 hard, 20 unanswerable
   ask.forge        one FORGE program: asks one question, prints the answer
   run.py           Python 3 standard-library harness; `--self-check` runs offline
 ```
 
-`questions.json` holds each question's fixed label list (classify) and
-indisputable expected answer; hard questions carry a one-line `hard_reason`,
-unanswerable ones expect `unknown` (or the `unknown` label). No question is
-copied from a known benchmark.
+`questions.json` holds 20 easy questions (10 per kind), 80 hard questions (40
+per kind) and 20 unanswerable ones (10 per kind, 10 of them tempting
+near-answerable inputs). Hard questions carry a one-line `hard_reason` and a
+`check` record; `--self-check` recomputes all 80 hard answers from those
+records (multiplication, remainder, letter lookup and count, sorting, reversal,
+weekday, unit conversion, word count, unique ordering, digit-sum, divisibility,
+e-count and text-classification rules). Classify questions carry their fixed
+label list; expected answers are unambiguous and `accept` lists accepted aliases
+where more than one answer is correct; unanswerable questions expect `unknown`
+(or the `unknown` label). No question is copied from a known benchmark.
 
 `ask.forge` asks one question per run: `CONF_KIND` selects `reason` or
 `classify`, `CONF_INPUT` is the prompt/input, and the script substitutes the
@@ -224,25 +230,32 @@ python3 bench/confidence/run.py --self-check   # offline, hand-calculated
 The run asks every question N times (default 5, parallel limit 4), writes one
 JSON file with the raw answers and derived metrics, and writes the Markdown table
 beside it as `<out>.md` (also on stdout). Every method is scored against the same
-expected answers; the logprobs request also returns the answer whose confidence
-it measures, and that answer is graded on its own:
+expected answers. A graded answer has surrounding whitespace, trailing full
+stops, wrapping `**` and wrapping quotes stripped, thousands separators removed
+from numeric answers, and is case-folded; it must equal the expected answer or
+one of `accept`, never merely contain it. Agreement uses the same normalization;
+a classify answer outside its label list is `wrong_format`:
 
 | Method | Confidence | Extra model calls per answer |
 | ------ | ---------- | ---------------------------- |
 | `today (baseline)` | FORGE's reported confidence for that answer | 0 |
-| `agreement` | share of the N attempts whose trimmed, case-folded text equals the most frequent answer | N - 1 |
-| `token logprobs` | `exp(mean(answer token logprob))` from one direct request to the same OpenAI-compatible endpoint, prompt, temperature and `max_tokens` as the runtime; the request's answer is stored as `logprob_answer` and graded separately | 1 |
+| `agreement` | share of the N attempts whose normalized text equals the most frequent normalized answer | N - 1 |
+| `token logprobs` | `exp(mean(answer token logprob))` from one direct request to the same OpenAI-compatible endpoint, prompt, temperature and `max_tokens` as the runtime | 1 |
+| `token logprobs (min)` | `exp(minimum single-token logprob)` from the same direct request | 1 (same request) |
 
-If the endpoint returns no logprob data the logprobs rows print `not available`
-and the direct requests stop after the probe. Rows are split into `reason`,
+Both logprob rows come from the same direct request per answer; that request's
+answer is stored as `logprob_answer` and graded separately for both rows (the
+logprobs rows score `logprob_correct`, not the FORGE answer's correctness). If
+the endpoint returns no logprob data the logprobs rows print `not available` and
+the direct requests stop after the probe. Rows are split into `reason`,
 `classify` and `unanswerable`. Each row reports questions, answers and scored
-answers, the share of correct answers (trimmed, case-folded match; a classify
-answer outside its label list is `wrong_format`), the share with confidence
->= 0.8 and `correct/total` among those, Brier score, tie-aware ROC AUC (n/a when
-there is no correct or no wrong answer), and a 95% interval from 1000 cluster
-bootstrap resamples of questions with seed 814. Provider errors have no
-confidence: they count as incorrect in the correct share and in the failures
-table, and are left out of the confidence metrics.
+answers, the share of correct answers, the share with confidence >= 0.8 and
+`correct/total` among those, Brier score, tie-aware ROC AUC with the number of
+wrong scored answers beside it, and a 95% interval from 1000 cluster bootstrap
+resamples of questions with seed 814. AUC is `n/a` unless there are at least 10
+correct and 10 wrong scored answers. Provider errors have no confidence: they
+count as incorrect in the correct share and in the failures table, and are left
+out of the confidence metrics.
 
 Failures are never dropped: provider errors, empty answers, wrong formats and
 runtime errors are counted per subset and by sanitized error category, and every
@@ -254,12 +267,19 @@ The config needs `[llm] default` naming a provider. Baseline and agreement work
 with any provider, including `bench/mock.config.toml` offline. Token logprobs
 need an OpenAI-compatible provider (`openai`, `openai-compat`, `ollama`, `vllm`,
 `lmstudio`) with `model` and `base_url` (plus `api_key` when required; `${VAR}`
-expansion is honored). Results and logs name only the model: keys, hostnames,
-URLs and machine paths are never written to them.
+expansion is honored). Model labels strip any provider/gateway prefix: a config
+`model = "<prefix>/<name>"` appears as `<name>` in the results JSON, table, logs,
+default filename and resume checks, while the direct logprobs request sends the
+full configured model string. Results and logs never name providers or gateways,
+and keys, hostnames, URLs and machine paths are never written to them.
 
 `--self-check` verifies the measures against fixed raw answers with
-hand-calculated values: mixed baseline (Brier 1.75/6, AUC 0.25), agreement with
-case/space trimming (0.6 and 0.4, Brier 0.3, AUC 0.1875), all-correct,
-all-wrong, equal confidence everywhere (AUC 0.5), logprob `exp(mean)`, failure
-counts and the `not available` table path. A complete mock run exercises the
+hand-calculated values: mixed baseline (scaled to 10 wrong: Brier 1.75/6, AUC
+0.25), agreement with case/space trimming (0.6 and 0.4, Brier 0.3, AUC 0.1875),
+all-correct, all-wrong, equal confidence everywhere (AUC 0.5, 10 wrong), logprob
+mean `exp(mean)` and min `exp(min)`, failure counts, normalization and `accept`
+aliases without substring matching, model prefix stripping, the AUC threshold,
+default filename, resume and existing-result validation checks, the rendered
+table (wrong counts, both logprob rows, `not available`, failures), and
+recomputation of all 80 `check` answers. A complete mock run exercises the
 120-question pipeline offline (600 answers, token logprobs not available).
