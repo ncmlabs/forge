@@ -1043,6 +1043,15 @@ fn cli_refuses_one_past_the_limits_with_e001_not_an_abort() {
 
 #[cfg(target_os = "linux")]
 fn run_under_address_limit(args: &[&str], limit_bytes: u64) -> std::process::Output {
+    run_under_address_limit_with_env(args, limit_bytes, &[])
+}
+
+#[cfg(target_os = "linux")]
+fn run_under_address_limit_with_env(
+    args: &[&str],
+    limit_bytes: u64,
+    env: &[(&str, &str)],
+) -> std::process::Output {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -1054,7 +1063,11 @@ fn run_under_address_limit(args: &[&str], limit_bytes: u64) -> std::process::Out
     command
         .args(args)
         .env("FORGE_MOCK", "1")
-        .env_remove("RUST_MIN_STACK")
+        .env_remove("RUST_MIN_STACK");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
         .stdout(Stdio::from(
             std::fs::File::create(&stdout_path).expect("stdout file"),
         ))
@@ -1142,5 +1155,41 @@ fn startup_under_low_address_space_limits_is_a_clean_error() {
                 "forge {args:?} under {limit} bytes panicked: {stderr}"
             );
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tokio_worker_threads_env_one_allows_startup_below_the_default_worker_limit() {
+    const LIMIT: u64 = 450 * 1024 * 1024;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = write_program(&dir, "one.forge", "fn main\n  say 1\n");
+    let path = file.to_str().unwrap();
+
+    let one =
+        run_under_address_limit_with_env(&["run", path], LIMIT, &[("TOKIO_WORKER_THREADS", "1")]);
+    assert!(
+        one.status.success(),
+        "TOKIO_WORKER_THREADS=1 must start under {LIMIT} bytes: status={:?} stderr={}",
+        one.status.code(),
+        String::from_utf8_lossy(&one.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&one.stdout).contains('1'),
+        "output: {}",
+        String::from_utf8_lossy(&one.stdout)
+    );
+
+    let default_workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if default_workers > 1 {
+        let default = run_under_address_limit(&["run", path], LIMIT);
+        assert_eq!(
+            default.status.code(),
+            Some(1),
+            "default workers must fail under {LIMIT} bytes"
+        );
+        let stderr = String::from_utf8_lossy(&default.stderr);
+        assert!(stderr.contains("runtime worker threads"), "stderr={stderr}");
+        assert!(!stderr.contains("panicked"), "stderr={stderr}");
     }
 }

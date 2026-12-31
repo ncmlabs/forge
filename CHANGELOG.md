@@ -548,16 +548,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workers of a pool now appear in the trace as `task_call` and `task_return`,
   like other task calls; error texts stay out of the trace.
 - Startup under a low address-space limit (#833): when the forge thread, a
-  runtime worker or the runtime cannot be created (for example under
-  `ulimit -v`), `forge` (including `--version` and `--help`) and generated
-  programs now print a clear error and exit `1` instead of panicking or
-  hanging. Before building the tokio runtime, `run_on_big_stack` proves the
-  worker threads can be created at the 64 MiB stack size, and under a finite
-  address-space limit on glibc it caps malloc arenas so the reservation is
-  predictable. A panic in the program's own future still reaches the caller.
-  Workers keep 64 MiB stacks: the deepest non-growing work reachable on a
-  worker in the stack-safety tests needs 23 MiB in debug and 6 MiB in release,
-  so 64 MiB keeps a factor of at least 2.
+  runtime worker or the runtime cannot be created (e.g. under `ulimit -v`),
+  `forge` and generated programs print a clear error and exit `1` instead of
+  panicking or hanging; workers keep 64 MiB stacks with a >=2x measured margin.
 - Deepest programs allowed by the existing limits no longer abort (#821): the
   CLI and generated binaries run on a 256 MiB stack with 64 MiB tokio worker
   stacks (`forge::run_on_big_stack`), so 64 nested parentheses with 256 postfix
