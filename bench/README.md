@@ -249,13 +249,18 @@ with confidence >= 0.8 and `correct/total` among those, Brier score, tie-aware
 ROC AUC with the number of wrong scored answers beside it, and a 95% interval
 from 1000 cluster bootstrap resamples of questions with seed 814. AUC is `n/a`
 unless there are at least 10 correct and 10 wrong scored answers. Provider
-errors and unknown confidences have no number: they count as incorrect in the
-correct share and in the failures table, and are left out of the confidence
-metrics.
+errors and other failures have no number: they count as incorrect in the
+correct share and in the failures table. An answer with unknown confidence can
+be correct and is no failure: it stays in the correct share and is left out
+only of the confidence columns (high-confidence share, precision, Brier and
+AUC).
 
 Acceptance for #814: the FORGE confidence row scores AUC > 0.8 for `reason`
-and for `classify`. Earlier results under the direct-request method are kept
-in `results/` with a note marking the method; they do not count toward this.
+and for `classify`. The 2027-01-01 result in `results/` reaches it (AUC 0.900
+for `reason`, 0.936 for `classify`), but it measures one model only, and 41 of
+201 `sure` `reason` answers were wrong. Earlier results under the
+direct-request method are kept in `results/` with `confidence.source` naming
+that earlier method; they do not count toward this.
 
 Failures are never dropped: provider errors, empty answers, wrong formats and
 runtime errors are counted per subset and by sanitized error category, and every
