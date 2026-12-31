@@ -252,13 +252,13 @@ flow_decl = {
     "flow" ~ _s ~ ident ~ nl ~
     (blank_lines ~ i1 ~ needs_clause ~ nl)? ~
     (blank_lines ~ i1 ~ gives_clause ~ nl)? ~
-    (blank_lines ~ stage_block)+
+    (blank_lines ~ stage_block)*
 }
 
 stage_block = {
     i1 ~ "stage" ~ _s ~ ident ~ nl ~
     (blank_lines ~ i2 ~ "needs" ~ _s ~ needs_ref_list ~ nl)? ~
-    (blank_lines ~ i2 ~ statement ~ nl)+
+    (blank_lines ~ i2 ~ statement ~ nl)*
 }
 
 needs_ref_list = { needs_ref ~ (_s_opt ~ "," ~ _s_opt ~ needs_ref)* }
@@ -277,7 +277,7 @@ agent_decl = {
     (blank_lines ~ i1 ~ webhook_block)* ~
     (blank_lines ~ i1 ~ subscribe_line ~ nl)* ~
     (blank_lines ~ i1 ~ warden_override_block)? ~
-    (blank_lines ~ on_handler)+ ~
+    (blank_lines ~ on_handler)* ~
     (blank_lines ~ i1 ~ stuck_policy)?
 }
 

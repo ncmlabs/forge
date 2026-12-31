@@ -294,6 +294,18 @@ fn endpoint_with_blank_and_comment_lines() {
     );
 }
 
+#[test]
+fn blocks_with_no_lines_still_parse() {
+    // A blank line used to satisfy these repetitions by itself, so a
+    // handler-less agent, a stage-less flow and a statement-less stage
+    // parsed only when a blank line followed. Blank lines mean
+    // nothing, so the same programs parse without one.
+    parse("agent worker\n  subscribe ping\n\nwarden boss\n  manages [worker]\n").unwrap();
+    parse("agent worker\n  subscribe ping\nwarden boss\n  manages [worker]\n").unwrap();
+    parse("flow f\n  needs x: Text\n\ntask t\n  do\n    say \"hi\"\n").unwrap();
+    parse("flow f\n  stage one\n    needs other.*\n  stage two\n    say \"hi\"\n").unwrap();
+}
+
 // ── End of file ───────────────────────────────────────────────
 
 #[test]
