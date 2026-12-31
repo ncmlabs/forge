@@ -6,6 +6,7 @@ mod common;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use forge::build::BuildPipeline;
@@ -85,6 +86,8 @@ fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
     listener.local_addr().unwrap().port()
 }
+
+static BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvGuard {
     key: &'static str,
@@ -223,12 +226,15 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
         .join("target")
         .join("forge-build-test");
     std::fs::create_dir_all(&target_dir).expect("create build target directory");
-    let _target_guard = EnvGuard::set_path("CARGO_TARGET_DIR", &target_dir);
-    let built = BuildPipeline::new(manifest, dir.path().to_path_buf())
-        .release(false)
-        .output_dir(Some(bin_dir))
-        .build()
-        .expect("build server binary");
+    let built = {
+        let _lock = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _target_guard = EnvGuard::set_path("CARGO_TARGET_DIR", &target_dir);
+        BuildPipeline::new(manifest, dir.path().to_path_buf())
+            .release(false)
+            .output_dir(Some(bin_dir))
+            .build()
+            .expect("build server binary")
+    };
 
     // Store the wake secret the same way an operator does; the built server
     // must find it in the storage it opens.
@@ -334,5 +340,488 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
     assert!(
         !err.contains("System runtime error"),
         "built server reported a system runtime error: {err}"
+    );
+}
+
+const FULL_SOURCE: &str = r#"#! boundary: server
+
+use
+  data.store
+  data.get
+  data.embed
+  data.search
+
+event Pinged
+  value: Text
+
+agent hooker
+  knowledge store: "knowledge"
+  webhook ping
+    mode: wake
+    emit: Pinged
+  on Pinged(value: Text)
+    say "webhook:{value}"
+
+system built_full
+  use
+    h: hooker
+
+endpoint embed() -> Text
+  id = data.embed("hello world")
+  give id
+
+task semantic_search_text
+  gives Text
+  do
+    results = data.search("hello world", 3)
+    items = []
+    for r in results
+      items = items + ["{r.id}: {r.content}"]
+    give items.join("\n")
+
+endpoint semantic_search() -> Text
+  give semantic_search_text()
+
+endpoint page(slug: Text) -> Text
+  give data.get("page:{slug}")
+"#;
+
+fn write_full_project(dir: &Path) -> PathBuf {
+    std::fs::write(dir.join("server.forge"), FULL_SOURCE).expect("write server source");
+    std::fs::write(
+        dir.join("forge.project.toml"),
+        r#"[project]
+name = "builtfull"
+version = "0.1.0"
+
+[build]
+entry = "server.forge"
+"#,
+    )
+    .expect("write manifest");
+    let config = dir.join("forge.config.toml");
+    std::fs::write(
+        &config,
+        r#"[llm]
+default = "mock"
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[embeddings]
+provider = "mock"
+dimensions = 4
+"#,
+    )
+    .expect("write config");
+    let content = dir.join("content");
+    std::fs::create_dir_all(content.join("guides")).expect("create guides");
+    std::fs::create_dir_all(content.join("reference")).expect("create reference");
+    std::fs::write(content.join("alpha.md"), "Alpha content\n").expect("write alpha");
+    std::fs::write(content.join("guides/beta.md"), "Beta from guides\n").expect("write beta");
+    std::fs::write(content.join("reference/beta.md"), "Beta from reference\n")
+        .expect("write duplicate beta");
+    std::fs::write(content.join("guides/qu\"ote.md"), "Quoted page\n").expect("write quoted slug");
+    config
+}
+
+fn clean_env(cmd: &mut Command, dir: &Path, config: Option<&Path>) {
+    cmd.current_dir(dir).env("HOME", dir);
+    match config {
+        Some(config) => cmd.env("FORGE_CONFIG", config),
+        None => cmd.env_remove("FORGE_CONFIG"),
+    };
+    for key in [
+        "FORGE_APP_CONFIG",
+        "FORGE_OUTPUT",
+        "FORGE_PROVIDER",
+        "FORGE_TRACE",
+        "FORGE_STORAGE_ROOT",
+        "FORGE_BUDGET",
+        "FORGE_MOCK",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+fn forge_cmd(dir: &Path, config: Option<&Path>, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    cmd.args(args);
+    clean_env(&mut cmd, dir, config);
+    cmd
+}
+
+fn write_skill(dir: &Path, name: &str, capability: &str) {
+    let skill = dir.join("skills").join(name);
+    std::fs::create_dir_all(&skill).expect("create skill dir");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        format!(
+            "---\nname: {name}\ndescription: Test skill.\ncapabilities:\n  - name: {capability}\n    inputs: [Text]\n    output: Text\n---\n\nReturn the input.\n"
+        ),
+    )
+    .expect("write SKILL.md");
+}
+
+#[tokio::test]
+async fn built_server_has_embeddings_content_wake_secrets_and_knowledge_store() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_path = write_full_project(dir.path());
+
+    let manifest_path = dir.path().join("forge.project.toml");
+    let manifest = ProjectManifest::load(&manifest_path).expect("load manifest");
+    let bin_dir = dir.path().join("bin");
+    let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("forge-build-test");
+    std::fs::create_dir_all(&target_dir).expect("create build target directory");
+    let built = {
+        let _lock = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _target_guard = EnvGuard::set_path("CARGO_TARGET_DIR", &target_dir);
+        BuildPipeline::new(manifest, dir.path().to_path_buf())
+            .release(false)
+            .output_dir(Some(bin_dir))
+            .build()
+            .expect("build server binary")
+    };
+
+    let mut rotate = forge_cmd(
+        dir.path(),
+        Some(&config_path),
+        &["wake", "rotate", "--agent", "hooker", "--trigger", "ping"],
+    );
+    let rotated = rotate.output().await.expect("run forge wake rotate");
+    assert!(
+        rotated.status.success(),
+        "forge wake rotate failed: {}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let secret = String::from_utf8(rotated.stdout)
+        .expect("secret utf8")
+        .trim()
+        .to_string();
+    assert!(!secret.is_empty(), "forge wake rotate printed no secret");
+    assert!(
+        dir.path().join(".forge-data/store.redb").is_file(),
+        "wake rotate must write the canonical wake store"
+    );
+
+    let port = free_port();
+    let mut child = server_command(&built.binary_path, dir.path(), &config_path, port)
+        .spawn()
+        .expect("spawn built server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    let mut stderr = child.stderr.take().expect("server stderr");
+    let mut process = ServerProcess { child: Some(child) };
+    let stderr_task = tokio::spawn(async move {
+        let mut err = String::new();
+        let _ = stderr.read_to_string(&mut err).await;
+        err
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+
+    let embed = reqwest::get(format!("{base}/embed"))
+        .await
+        .expect("embed request");
+    assert_eq!(embed.status(), 200);
+    let embed_body = embed.text().await.unwrap();
+    assert!(
+        embed_body.starts_with("emb_"),
+        "data.embed should use the mock embedding provider: {embed_body}"
+    );
+    let search = reqwest::get(format!("{base}/semantic_search"))
+        .await
+        .expect("search request");
+    assert_eq!(search.status(), 200);
+    let search_body = search.text().await.unwrap();
+    assert!(
+        search_body.contains("hello world") && search_body.starts_with("emb_"),
+        "data.search should find the embedded page: {search_body}"
+    );
+    assert!(
+        dir.path().join("knowledge/vectors.json").is_file(),
+        "the built server's vector index must live in its storage root"
+    );
+
+    let alpha = reqwest::get(format!("{base}/page?slug=alpha"))
+        .await
+        .expect("alpha page");
+    assert_eq!(alpha.text().await.unwrap(), "Alpha content\n");
+    let beta = reqwest::get(format!("{base}/page?slug=beta"))
+        .await
+        .expect("beta page");
+    assert_eq!(
+        beta.text().await.unwrap(),
+        "Beta from reference\n",
+        "duplicate slugs must resolve in deterministic path order"
+    );
+    let quoted = reqwest::get(format!("{base}/page?slug=qu%22ote"))
+        .await
+        .expect("quoted slug page");
+    assert_eq!(quoted.text().await.unwrap(), "Quoted page\n");
+
+    assert!(
+        dir.path().join("knowledge/store.redb").is_file(),
+        "runtime data storage stays at the resolved storage root"
+    );
+    assert!(
+        dir.path().join(".forge-data/store.redb").is_file(),
+        "wake secrets stay at the wake rotate location"
+    );
+
+    let body = br#"{"value":"hello"}"#;
+    let signature = format!("sha256={}", hmac_hex(&secret, body));
+    let response = reqwest::Client::new()
+        .post(format!("{base}/wake/hooker/ping"))
+        .header("Content-Type", "application/json")
+        .header("X-Hub-Signature-256", signature)
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("webhook request");
+    assert_eq!(
+        response.status(),
+        202,
+        "signed webhook must use the secret written by forge wake rotate: {}",
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_line(&mut lines, "webhook:hello", Duration::from_secs(15)).await;
+
+    process.stop().await;
+    let err = stderr_task.await.expect("stderr reader task");
+    assert!(
+        !err.contains("System runtime error"),
+        "built server reported a system runtime error: {err}"
+    );
+    assert!(
+        err.contains("Seeded 4 content pages"),
+        "built server must seed packed content at startup: {err}"
+    );
+}
+
+#[tokio::test]
+async fn forge_serve_keeps_its_content_embeddings_and_wake_behavior() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_path = write_full_project(dir.path());
+
+    let mut rotate = forge_cmd(
+        dir.path(),
+        Some(&config_path),
+        &["wake", "rotate", "--agent", "hooker", "--trigger", "ping"],
+    );
+    let rotated = rotate.output().await.expect("run forge wake rotate");
+    assert!(rotated.status.success());
+    let secret = String::from_utf8(rotated.stdout)
+        .expect("secret utf8")
+        .trim()
+        .to_string();
+
+    let port = free_port();
+    let mut serve = forge_cmd(
+        dir.path(),
+        Some(&config_path),
+        &[
+            "serve",
+            "server.forge",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ],
+    );
+    let mut child = serve
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn forge serve");
+    let stdout = child.stdout.take().expect("serve stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    let mut stderr = child.stderr.take().expect("serve stderr");
+    let mut process = ServerProcess { child: Some(child) };
+    let stderr_task = tokio::spawn(async move {
+        let mut err = String::new();
+        let _ = stderr.read_to_string(&mut err).await;
+        err
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let alpha = reqwest::get(format!("{base}/page?slug=alpha"))
+        .await
+        .expect("alpha page");
+    assert_eq!(alpha.text().await.unwrap(), "Alpha content\n");
+    let beta = reqwest::get(format!("{base}/page?slug=beta"))
+        .await
+        .expect("beta page");
+    assert_eq!(beta.text().await.unwrap(), "Beta from reference\n");
+    let quoted = reqwest::get(format!("{base}/page?slug=qu%22ote"))
+        .await
+        .expect("quoted slug page");
+    assert_eq!(quoted.text().await.unwrap(), "Quoted page\n");
+
+    let embed = reqwest::get(format!("{base}/embed"))
+        .await
+        .expect("embed request");
+    assert_eq!(embed.status(), 200);
+    assert!(embed.text().await.unwrap().starts_with("emb_"));
+    assert!(
+        dir.path().join(".forge-data/vectors.json").is_file(),
+        "forge serve keeps its vector index next to the served file"
+    );
+
+    let body = br#"{"value":"hello"}"#;
+    let signature = format!("sha256={}", hmac_hex(&secret, body));
+    let response = reqwest::Client::new()
+        .post(format!("{base}/wake/hooker/ping"))
+        .header("Content-Type", "application/json")
+        .header("X-Hub-Signature-256", signature)
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("webhook request");
+    assert_eq!(response.status(), 202);
+
+    process.stop().await;
+    let err = stderr_task.await.expect("stderr reader task");
+    assert!(
+        !err.contains("System runtime error"),
+        "forge serve reported a system runtime error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn build_refuses_skills_for_executable_agent_and_server_before_cargo() {
+    let dir = TempDir::new().expect("tempdir");
+    write_skill(dir.path(), "demo", "run");
+    let config = dir.path().join("forge.config.toml");
+    std::fs::write(
+        &config,
+        "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\n\n[skills]\nskill_dirs = [\"skills\"]\n",
+    )
+    .expect("write config");
+    let cases = [
+        (
+            "executable.forge",
+            "use\n  skill.demo.run\n\nfn main\n  result = try skill.demo.run(\"x\") or \"uncertain\"\n  say result\n",
+        ),
+        (
+            "agent.forge",
+            "use\n  skill.demo.run\n\nagent worker\n  on start(who: Text)\n    result = skill.demo.run(who)\n    when result.sure -> say result\n    else -> say \"uncertain\"\n",
+        ),
+        (
+            "server.forge",
+            "#! boundary: server\n\nuse\n  skill.demo.run\n\nendpoint run() -> Text\n  result = try skill.demo.run(\"x\") or \"uncertain\"\n  give result\n",
+        ),
+    ];
+    for (file, source) in cases {
+        std::fs::write(dir.path().join(file), source).expect("write source");
+        let check = forge_cmd(dir.path(), Some(&config), &["check", file])
+            .output()
+            .await
+            .expect("run forge check");
+        assert!(
+            check.status.success(),
+            "check should accept the skill in {file}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let target = dir.path().join(format!("target-{file}"));
+        let out = dir.path().join(format!("out-{file}"));
+        let mut build = forge_cmd(dir.path(), Some(&config), &["build", file]);
+        build.arg("-o").arg(&out).env("CARGO_TARGET_DIR", &target);
+        let output = build.output().await.expect("run forge build");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{file} build must fail: {stderr}");
+        assert!(
+            stderr.contains("E172") && stderr.contains("skill.demo.run"),
+            "{file} build must name the skill with E172: {stderr}"
+        );
+        assert!(
+            !stderr.contains("E010"),
+            "{file} build must not report E010 for a resolved skill: {stderr}"
+        );
+        assert!(
+            stderr.contains(file) && stderr.contains("forge run") && stderr.contains("forge serve"),
+            "{file} build must name the place and what to do: {stderr}"
+        );
+        assert!(!out.exists(), "{file} must not produce a binary");
+        assert!(
+            !target.exists(),
+            "{file} build must stop before starting cargo: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn manifest_skill_build_reports_e172_not_e010() {
+    let dir = TempDir::new().expect("tempdir");
+    let skill = dir.path().join(".agents/skills/repo_check");
+    std::fs::create_dir_all(&skill).expect("create manifest skill dir");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: repo_check\ndescription: Check a repo.\ncapabilities:\n  - name: analyze\n    inputs: [Text]\n    output: Text\n---\n\nAnalyze the input.\n",
+    )
+    .expect("write manifest SKILL.md");
+    std::fs::write(
+        dir.path().join("forge.project.toml"),
+        "[project]\nname = \"manifest_skill\"\n\n[build]\nentry = \"main.forge\"\n\n[skills]\nrepo_check = {}\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        dir.path().join("main.forge"),
+        "use\n  skill.repo_check.analyze\n\nagent checker\n  on start(who: Text)\n    result = skill.repo_check.analyze(who)\n    when result.sure -> say result\n    else -> say \"uncertain\"\n",
+    )
+    .expect("write main source");
+
+    let check = forge_cmd(
+        dir.path(),
+        None,
+        &["check", "--manifest", "forge.project.toml"],
+    )
+    .output()
+    .await
+    .expect("run forge check --manifest");
+    assert!(
+        check.status.success(),
+        "forge check --manifest must accept the declared skill: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let target = dir.path().join("target");
+    let mut build = forge_cmd(
+        dir.path(),
+        None,
+        &["build", "--manifest", "forge.project.toml"],
+    );
+    build.env("CARGO_TARGET_DIR", &target);
+    let output = build.output().await.expect("run forge build");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "manifest skill build must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("E172") && stderr.contains("skill.repo_check.analyze"),
+        "manifest skill build must name the skill with E172: {stderr}"
+    );
+    assert!(
+        !stderr.contains("E010"),
+        "manifest skill build must not report E010: {stderr}"
+    );
+    assert!(
+        stderr.contains("main.forge")
+            && stderr.contains("forge run")
+            && stderr.contains("forge serve"),
+        "manifest skill build must name the place and what to do: {stderr}"
+    );
+    assert!(
+        !target.exists(),
+        "manifest skill build must stop before starting cargo: {stderr}"
     );
 }

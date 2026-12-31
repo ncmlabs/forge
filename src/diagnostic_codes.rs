@@ -26,6 +26,7 @@
 //! | E169        | emit checker          |
 //! | E170        | duplicate checker     |
 //! | E171        | resolution checker    |
+//! | E172        | build                 |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -1970,6 +1971,20 @@ pure f
   gives Text
   do
     give "42""#,
+    },
+    CodeInfo {
+        code: "E172",
+        title: "skill in a built program",
+        explain: r#"`forge build` packs program sources, not skills. A program that uses a skill cannot be built; run it with `forge run` or `forge serve` instead.
+
+Wrong:
+agent worker
+  on start
+    say skill.demo.run("x")
+
+Right:
+fn main
+  say "no skill""#,
     },
 ];
 
