@@ -1654,7 +1654,9 @@ lifecycle, after the state changed or the transition was refused. It carries
 `reason` (`no_such_transition`, `condition_false`, `condition_unsure`,
 `condition_error` or `state_changed`). It never carries memory values,
 condition text or error text, adds no run-summary row or model/cost totals, and
-is not emitted outside an agent or without a lifecycle.
+is not emitted outside an agent or without a lifecycle. A handler that is
+cancelled or times out while a condition is evaluated writes none: the state is
+unchanged and nothing was refused.
 
 Every successful LLM call emits an `llm_request` and a matching `llm_response`
 with the same `request_id` (a fresh UUID string) and `operation` (`reason`,
