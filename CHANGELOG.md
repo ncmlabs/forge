@@ -338,13 +338,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
-- Model answers now carry a measured confidence from token probabilities or are
-  unknown (#814): unknown matches no `sure`/`unsure`/`unreliable` predicate, so
-  `else` runs, and the trace says why and where the value came from. Programs on
-  Anthropic and other providers without probabilities must handle `else`, set
-  `assumed_confidence` (0..1) in the provider section, or use a pool. An older
-  FORGE cannot read agent memory that contains an unknown confidence. Old
-  recordings keep their branches; new recordings store value and origin.
+- **Breaking: model answers carry a measured confidence or none at all
+  (#814).** The wording-based estimate (0.85, less for hedging phrases) is
+  gone. A `reason` or `classify` answer now takes the geometric mean of the
+  answer tokens' probabilities when the provider returns them, and is
+  otherwise **unknown** — a state, not a number: `sure`, `unsure` and
+  `unreliable` all fail to match, so `else` runs. That is new for providers
+  without probabilities (Anthropic always; others when they return none, or
+  when `logprobs = false`), and for skill answers after the first tool call.
+  Confidence now says how sure the model was of its wording, not whether the
+  answer is true: a fluent wrong answer can be `sure`. One config line fills
+  unknown with a fixed value: `assumed_confidence = <0..1>` in
+  `[providers.<name>]`; it applies only when no number was measured, and
+  `logprobs = false` stops asking. Providers that ask for probabilities and
+  refuse once get one retry without the field. A `classify` label outside the
+  given list is known wrong (0.0), and the mock provider reports a fixed 0.85.
+  The trace's `llm_response` records the number or `null`, plus
+  `confidence_origin` and, for unknown, `confidence_reason`. A three-part
+  `when` chain (`sure`/`unsure`/`unreliable`) on a model value with no `else`
+  now warns as `W020`, since unknown matches nothing in it. Pools keep
+  working: `majority`/`quorum` use agreement, `fastest` waits unless a result
+  is sure, and an unknown member makes an `all` result unknown. Supervision
+  low-confidence signs need a full window of known values. Skills cap
+  measured confidence at their `default_confidence` (0.85). Recordings
+  written now store the confidence and its origin and replay it; version 1
+  recordings keep the old estimate, marked `estimate`, so existing `forge
+  test` branches do not change. An older FORGE cannot read agent memory that
+  contains an unknown confidence.
 - `forge send`, `forge agent` and generated agent commands now refuse saved
   agent state they cannot read instead of silently starting fresh and
   overwriting it (#854). A damaged memory value, an unknown stored lifecycle
