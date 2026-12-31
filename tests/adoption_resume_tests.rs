@@ -1,7 +1,9 @@
 // Regression tests for #601: `forge run` resumes stored agent state.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use forge::ast::{Program, SystemDecl, TopLevel};
@@ -1311,7 +1313,7 @@ async fn wake_rejects_corrupt_stored_memory_without_registering() {
 }
 
 #[tokio::test]
-async fn send_style_dispatch_restores_lifecycle_despite_corrupt_memory() {
+async fn dispatch_refuses_corrupt_memory_even_with_valid_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let store_path = dir.path().join("store.redb");
     let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
@@ -1319,6 +1321,10 @@ async fn send_style_dispatch_restores_lifecycle_despite_corrupt_memory() {
         .store("agent:worker:memory", "{ not memory json")
         .unwrap();
     storage.store("agent:worker:lifecycle", "closed").unwrap();
+    let before = (
+        storage.get("agent:worker:memory").unwrap(),
+        storage.get("agent:worker:lifecycle").unwrap(),
+    );
 
     let src = r#"states Phase
   waiting -> closed
@@ -1354,13 +1360,38 @@ agent worker
         mock_providers(),
         None,
         program,
-        Some(storage),
+        Some(storage.clone()),
         None,
         None,
     );
-    let result = agent.dispatch("report", HashMap::new()).await.unwrap();
-    let value = result.expect("handler must give a value");
-    assert_eq!(format!("{}", value.value), "closed=closed note=");
+    let first = agent
+        .dispatch("report", HashMap::new())
+        .await
+        .expect_err("corrupt stored memory must refuse dispatch");
+    let second = agent
+        .dispatch("report", HashMap::new())
+        .await
+        .expect_err("corrupt stored memory must refuse every dispatch");
+    assert_eq!(
+        first.to_string(),
+        second.to_string(),
+        "two dispatches in one process must return the same error"
+    );
+    assert_refusal_error(&first, "agent:worker:memory", "line 1 column");
+    assert!(
+        agent.outputs().is_empty(),
+        "handler must not run: {:?}",
+        agent.outputs()
+    );
+    drop(agent);
+    assert_eq!(
+        (
+            storage.get("agent:worker:memory").unwrap(),
+            storage.get("agent:worker:lifecycle").unwrap(),
+        ),
+        before,
+        "stored bytes must stay unchanged after refusal and process end"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1550,4 +1581,548 @@ agent worker
         storage.get("agent:worker:lifecycle").unwrap().as_deref(),
         Some("ready")
     );
+}
+
+// ── #854: direct dispatch refuses saved state it cannot read ─────────────────
+
+const REFUSAL_PROGRAM: &str = r#"states Phase
+  waiting -> ready
+  ready -> waiting
+
+agent worker
+  lifecycle: Phase
+  memory persistent
+    note: Text
+  on ping
+    seen = "{lifecycle}:{memory.note}"
+    say "HANDLER-RAN"
+    memory.note = "changed"
+    give seen
+"#;
+
+const VALID_MEMORY_JSON: &str =
+    r#"{"note":{"value":{"Text":"kept"},"confidence":1.0,"source":"Deterministic"}}"#;
+
+fn seed_stored_state(store_path: &Path, memory: Option<&str>, lifecycle: Option<&str>) {
+    if let Some(parent) = store_path.parent() {
+        std::fs::create_dir_all(parent).expect("create storage root");
+    }
+    let storage = ForgeStorage::open(store_path).expect("open storage");
+    if let Some(memory) = memory {
+        storage
+            .store("agent:worker:memory", memory)
+            .expect("seed memory");
+    }
+    if let Some(lifecycle) = lifecycle {
+        storage
+            .store("agent:worker:lifecycle", lifecycle)
+            .expect("seed lifecycle");
+    }
+}
+
+fn stored_agent_state(store_path: &Path) -> (Option<String>, Option<String>) {
+    let storage = ForgeStorage::open(store_path).expect("open storage");
+    (
+        storage.get("agent:worker:memory").expect("read memory"),
+        storage
+            .get("agent:worker:lifecycle")
+            .expect("read lifecycle"),
+    )
+}
+
+fn assert_refusal_text(text: &str, key: &str, reason: &str) {
+    assert!(
+        text.contains(&format!("storage error for key '{key}'")),
+        "error must name key '{key}': {text}"
+    );
+    assert!(
+        text.contains(reason),
+        "error must name reason '{reason}': {text}"
+    );
+    assert!(
+        text.contains("correct the program"),
+        "error must say to correct the program: {text}"
+    );
+    assert!(
+        text.contains("remove the stored state"),
+        "error must say to remove the stored state: {text}"
+    );
+    assert!(
+        text.contains("storage root") && text.contains("FORGE_STORAGE_ROOT"),
+        "error must name how to remove the stored state for forge send: {text}"
+    );
+    assert!(
+        !text.contains("--reset"),
+        "forge send has no --reset option: {text}"
+    );
+}
+
+fn assert_refusal_error(err: &RuntimeError, key: &str, reason: &str) {
+    assert!(
+        matches!(err, RuntimeError::Storage { key: k, .. } if k == key),
+        "expected storage error naming '{key}', got {err:?}"
+    );
+    assert_refusal_text(&err.to_string(), key, reason);
+}
+
+fn clean_env_command(
+    binary: &Path,
+    args: &[&str],
+    cwd: &Path,
+    home: &Path,
+    storage_root: &Path,
+) -> std::process::Command {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mock_config = format!("{root}/tests/fixtures/engineering_team/mock.config.toml");
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("FORGE_CONFIG", &mock_config)
+        .env("HOME", home)
+        .env("FORGE_MOCK", "1")
+        .env("FORGE_STORAGE_ROOT", storage_root)
+        .env_remove("FORGE_APP_CONFIG")
+        .env_remove("FORGE_PROVIDER")
+        .env_remove("FORGE_OUTPUT")
+        .env_remove("FORGE_TRACE")
+        .env_remove("FORGE_BUDGET")
+        .env_remove("FORGE_HANDLER_TIMEOUT_SECS");
+    cmd
+}
+
+fn cli_workspace(
+    memory: Option<&str>,
+    lifecycle: Option<&str>,
+) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("cwd");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let storage_root = dir.path().join("storage");
+    let store_path = storage_root.join("store.redb");
+    seed_stored_state(&store_path, memory, lifecycle);
+    (dir, cwd, home, storage_root, store_path)
+}
+
+fn assert_send_refused(
+    json: bool,
+    memory: Option<&str>,
+    lifecycle: Option<&str>,
+    key: &str,
+    reason: &str,
+) {
+    let (dir, cwd, home, storage_root, store_path) = cli_workspace(memory, lifecycle);
+    let program = dir.path().join("worker.forge");
+    std::fs::write(&program, REFUSAL_PROGRAM).unwrap();
+    let before = stored_agent_state(&store_path);
+    let program_arg = program.to_str().unwrap();
+    let args: &[&str] = if json {
+        &["send", "--json", program_arg, "ping"]
+    } else {
+        &["send", program_arg, "ping"]
+    };
+    let output = clean_env_command(
+        Path::new(env!("CARGO_BIN_EXE_forge")),
+        args,
+        &cwd,
+        &home,
+        &storage_root,
+    )
+    .output()
+    .expect("run forge send");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if json {
+        let doc: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("expected one JSON document ({e}): {stdout}"));
+        assert_eq!(doc["status"], "error");
+        assert_eq!(doc["command"], "send");
+        assert_eq!(doc["error"]["type"], "runtime");
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert_refusal_text(message, key, reason);
+        assert_eq!(doc["data"]["output"], serde_json::json!([]));
+        assert!(
+            !doc.to_string().contains("HANDLER-RAN"),
+            "handler must not run: {doc}"
+        );
+    } else {
+        assert!(
+            !stdout.contains("HANDLER-RAN") && !stdout.contains("pong"),
+            "handler must not run: {stdout}"
+        );
+        assert_eq!(
+            stderr.matches("error:").count(),
+            1,
+            "one error line expected: {stderr}"
+        );
+        assert_refusal_text(&stderr, key, reason);
+    }
+    assert_eq!(
+        stored_agent_state(&store_path),
+        before,
+        "stored bytes must stay unchanged after refusal and process end"
+    );
+}
+
+fn assert_agent_refused(memory: Option<&str>, lifecycle: Option<&str>, key: &str, reason: &str) {
+    let (dir, cwd, home, storage_root, store_path) = cli_workspace(memory, lifecycle);
+    let program = dir.path().join("worker.forge");
+    std::fs::write(&program, REFUSAL_PROGRAM).unwrap();
+    let before = stored_agent_state(&store_path);
+    let mut cmd = clean_env_command(
+        Path::new(env!("CARGO_BIN_EXE_forge")),
+        &["agent", program.to_str().unwrap()],
+        &cwd,
+        &home,
+        &storage_root,
+    );
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn forge agent");
+    let mut stdin = child.stdin.take().expect("agent stdin");
+    stdin
+        .write_all(b"ping\nping\nquit\n")
+        .expect("write agent stdin");
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait for forge agent");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("HANDLER-RAN"),
+        "handler must not run: {stdout}"
+    );
+    assert!(stdout.contains("bye!"), "REPL must end normally: {stdout}");
+    assert_eq!(
+        stdout.matches("> ").count(),
+        3,
+        "the prompt must go on after each refused event: {stdout}"
+    );
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("error: "))
+        .collect();
+    assert_eq!(
+        errors.len(),
+        2,
+        "each of two events must be refused once: {stderr}"
+    );
+    assert_eq!(errors[0], errors[1], "same error every dispatch: {stderr}");
+    assert_refusal_text(errors[0], key, reason);
+    assert_eq!(
+        stored_agent_state(&store_path),
+        before,
+        "stored bytes must stay unchanged after refusal and process end"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_refuses_unknown_lifecycle_state_with_same_error_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
+    storage
+        .store("agent:worker:memory", VALID_MEMORY_JSON)
+        .unwrap();
+    storage
+        .store("agent:worker:lifecycle", "not-a-declared-state")
+        .unwrap();
+    let before = (
+        storage.get("agent:worker:memory").unwrap(),
+        storage.get("agent:worker:lifecycle").unwrap(),
+    );
+    let program = parse_program(REFUSAL_PROGRAM);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+    let states = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::States(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("states decl");
+    let agent = AgentProcess::new(
+        decl,
+        Some(&states),
+        mock_providers(),
+        None,
+        program,
+        Some(storage.clone()),
+        None,
+        None,
+    );
+    let first = agent
+        .dispatch("ping", HashMap::new())
+        .await
+        .expect_err("unknown stored lifecycle state must refuse dispatch");
+    let second = agent
+        .dispatch("ping", HashMap::new())
+        .await
+        .expect_err("unknown stored lifecycle state must refuse every dispatch");
+    assert_eq!(
+        first.to_string(),
+        second.to_string(),
+        "two dispatches in one process must return the same error"
+    );
+    assert_refusal_error(
+        &first,
+        "agent:worker:lifecycle",
+        "unknown lifecycle state 'not-a-declared-state'",
+    );
+    assert!(
+        agent.outputs().is_empty(),
+        "handler must not run: {:?}",
+        agent.outputs()
+    );
+    drop(agent);
+    assert_eq!(
+        (
+            storage.get("agent:worker:memory").unwrap(),
+            storage.get("agent:worker:lifecycle").unwrap(),
+        ),
+        before,
+        "stored bytes must stay unchanged after refusal and process end"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_restores_valid_saved_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store.redb");
+    let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
+    storage
+        .store("agent:worker:memory", VALID_MEMORY_JSON)
+        .unwrap();
+    storage.store("agent:worker:lifecycle", "ready").unwrap();
+    let program = parse_program(REFUSAL_PROGRAM);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+    let states = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::States(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("states decl");
+    let agent = AgentProcess::new(
+        decl,
+        Some(&states),
+        mock_providers(),
+        None,
+        program,
+        Some(storage),
+        None,
+        None,
+    );
+    let value = agent
+        .dispatch("ping", HashMap::new())
+        .await
+        .expect("valid saved state must dispatch")
+        .expect("handler must give a value");
+    assert_eq!(format!("{}", value.value), "ready:kept");
+    assert!(
+        agent.outputs().iter().any(|line| line == "HANDLER-RAN"),
+        "handler must run with valid saved state: {:?}",
+        agent.outputs()
+    );
+}
+
+#[test]
+fn send_text_refuses_damaged_memory() {
+    assert_send_refused(
+        false,
+        Some("{ not memory json"),
+        Some("ready"),
+        "agent:worker:memory",
+        "line 1 column",
+    );
+}
+
+#[test]
+fn send_json_refuses_damaged_memory() {
+    assert_send_refused(
+        true,
+        Some("{ not memory json"),
+        Some("ready"),
+        "agent:worker:memory",
+        "line 1 column",
+    );
+}
+
+#[test]
+fn agent_repl_refuses_damaged_memory() {
+    assert_agent_refused(
+        Some("{ not memory json"),
+        Some("ready"),
+        "agent:worker:memory",
+        "line 1 column",
+    );
+}
+
+#[test]
+fn send_text_refuses_unknown_lifecycle_state() {
+    assert_send_refused(
+        false,
+        Some(VALID_MEMORY_JSON),
+        Some("not-a-declared-state"),
+        "agent:worker:lifecycle",
+        "unknown lifecycle state 'not-a-declared-state'",
+    );
+}
+
+#[test]
+fn send_json_refuses_unknown_lifecycle_state() {
+    assert_send_refused(
+        true,
+        Some(VALID_MEMORY_JSON),
+        Some("not-a-declared-state"),
+        "agent:worker:lifecycle",
+        "unknown lifecycle state 'not-a-declared-state'",
+    );
+}
+
+#[test]
+fn agent_repl_refuses_unknown_lifecycle_state() {
+    assert_agent_refused(
+        Some(VALID_MEMORY_JSON),
+        Some("not-a-declared-state"),
+        "agent:worker:lifecycle",
+        "unknown lifecycle state 'not-a-declared-state'",
+    );
+}
+
+struct TargetDirGuard {
+    old: Option<std::ffi::OsString>,
+}
+
+impl TargetDirGuard {
+    fn set(path: &Path) -> Self {
+        let old = std::env::var_os("CARGO_TARGET_DIR");
+        std::env::set_var("CARGO_TARGET_DIR", path);
+        Self { old }
+    }
+}
+
+impl Drop for TargetDirGuard {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(value) => std::env::set_var("CARGO_TARGET_DIR", value),
+            None => std::env::remove_var("CARGO_TARGET_DIR"),
+        }
+    }
+}
+
+#[test]
+fn generated_agent_command_refuses_saved_state_it_cannot_read() {
+    use forge::build::BuildPipeline;
+    use forge::manifest::ProjectManifest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let cwd = dir.path().join("cwd");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(project.join("worker.forge"), REFUSAL_PROGRAM).unwrap();
+    std::fs::write(
+        project.join("forge.project.toml"),
+        r#"[project]
+name = "savedstateagent"
+version = "0.1.0"
+
+[build]
+entry = "worker.forge"
+"#,
+    )
+    .unwrap();
+    let manifest =
+        ProjectManifest::load(&project.join("forge.project.toml")).expect("load manifest");
+    let bin_dir = dir.path().join("bin");
+    let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("forge-build-test");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let _target_guard = TargetDirGuard::set(&target_dir);
+    let built = BuildPipeline::new(manifest, project.clone())
+        .release(false)
+        .output_dir(Some(bin_dir))
+        .build()
+        .expect("build generated agent binary");
+
+    let cases = [
+        (
+            "damaged-memory",
+            Some("{ not memory json"),
+            Some("ready"),
+            "agent:worker:memory",
+            "line 1 column",
+        ),
+        (
+            "unknown-lifecycle",
+            Some(VALID_MEMORY_JSON),
+            Some("not-a-declared-state"),
+            "agent:worker:lifecycle",
+            "unknown lifecycle state 'not-a-declared-state'",
+        ),
+    ];
+    for (label, memory, lifecycle, key, reason) in cases {
+        let storage_root = dir.path().join(format!("{label}-storage"));
+        let store_path = storage_root.join("store.redb");
+        seed_stored_state(&store_path, memory, lifecycle);
+        let before = stored_agent_state(&store_path);
+        let output = clean_env_command(&built.binary_path, &["ping"], &cwd, &home, &storage_root)
+            .output()
+            .expect("run generated agent command");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains("HANDLER-RAN") && !stdout.contains("pong"),
+            "{label}: handler must not run: {stdout}"
+        );
+        assert_eq!(
+            stderr.matches("error:").count(),
+            1,
+            "{label}: one error line expected: {stderr}"
+        );
+        assert_refusal_text(&stderr, key, reason);
+        assert_eq!(
+            stored_agent_state(&store_path),
+            before,
+            "{label}: stored bytes must stay unchanged after refusal and process end"
+        );
+    }
 }

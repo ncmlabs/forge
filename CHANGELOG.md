@@ -332,6 +332,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- `forge send`, `forge agent` and generated agent commands now refuse saved
+  agent state they cannot read instead of silently starting fresh and
+  overwriting it (#854). A damaged memory value, an unknown stored lifecycle
+  state (for example after a state was renamed, or saved from the wrong
+  `states` block), or a failed read makes every dispatch fail before any
+  handler runs or anything is written, with the same error every time naming
+  the key and the reason. The error says to correct the program or remove the
+  stored state on purpose by deleting the storage root (`FORGE_STORAGE_ROOT`
+  or `[storage] root`) or the storage file under it; `forge send` has no reset
+  option. Stored bytes stay unchanged, and an agent without saved state or
+  with valid saved state behaves as before. `forge run` and spawn paths still
+  fail with the same startup error as before.
 - Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler
@@ -569,8 +581,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent's `lifecycle:` instead of the file's first `states` block (#839). An
   agent without `lifecycle:` gets no states; generated agent programs no
   longer attach the first `states` block to an agent without `lifecycle:`.
-  A state saved from the wrong block is not found in the right one; the agent
-  then starts from the initial state.
+  A state saved from the wrong block is not found in the right one.
 - A running system no longer misses the terminal error of a warden while the
   agent registry is locked by someone else (#841, #844).
 - A warden with idle agents no longer keeps a processor core busy (#841): it
