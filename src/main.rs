@@ -3372,42 +3372,12 @@ async fn serve_setup(
 
     // Build embedding provider and open the vector index before storage is
     // opened or content seeded, so a damaged index stops startup (#708).
-    let executor = if let Some(ref embed_config) = config.embeddings {
-        match config.providers.get(&embed_config.provider) {
-            Some(provider_config) => {
-                match forge::llm::providers::build_embedding_provider(provider_config, embed_config)
-                {
-                    Ok(embed_provider) => {
-                        let dimensions = embed_provider.embedding_dimensions();
-                        let vectors_path = file
-                            .parent()
-                            .unwrap_or(std::path::Path::new("."))
-                            .join(".forge-data/vectors.json");
-                        let vector_index = std::sync::Arc::new(tokio::sync::Mutex::new(
-                            forge::runtime::vector_index::VectorIndex::new(
-                                dimensions,
-                                Some(&vectors_path),
-                            )?,
-                        ));
-                        executor.with_embeddings(embed_provider, vector_index)
-                    }
-                    Err(e) => {
-                        eprintln!("Warning: could not build embedding provider: {e}");
-                        executor
-                    }
-                }
-            }
-            None => {
-                eprintln!(
-                    "Warning: [embeddings] references unknown provider '{}'",
-                    embed_config.provider
-                );
-                executor
-            }
-        }
-    } else {
-        executor
-    };
+    let vectors_path = file
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(".forge-data/vectors.json");
+    let executor =
+        forge::runtime::server_wiring::configure_embeddings(executor, &config, &vectors_path)?;
 
     // Create shared infrastructure for both HTTP server and system runtime (#140).
     // Inject the executor's tracer so agent-originated emits reach SSE (#325):
@@ -3432,7 +3402,19 @@ async fn serve_setup(
         "server.redb",
     ) {
         Ok(storage) => {
-            seed_content_dir(file, &storage);
+            let content_dir = file
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("content");
+            if content_dir.is_dir() {
+                let count = forge::runtime::server_wiring::seed_content_dir(&storage, &content_dir);
+                if count > 0 {
+                    eprintln!(
+                        "  Seeded {count} content pages from {}",
+                        content_dir.display()
+                    );
+                }
+            }
             let shared = std::sync::Arc::new(storage);
             inspect_storage = Some(shared.clone());
             executor.with_storage(shared)
@@ -3473,55 +3455,6 @@ async fn serve_setup(
         port: cli_port,
         declared_stores,
     })
-}
-
-/// Seed markdown files from `content/` directory into storage.
-/// Files are stored as `page:<slug>` keys (e.g., `content/getting-started.md` → `page:getting-started`).
-/// Subdirectories use the filename only (e.g., `content/reference/task.md` → `page:task`).
-fn seed_content_dir(file: &Path, storage: &forge::runtime::storage::ForgeStorage) {
-    let content_dir = file
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join("content");
-    if !content_dir.is_dir() {
-        return;
-    }
-    let mut count = 0;
-    seed_content_recursive(&content_dir, storage, &mut count);
-    if count > 0 {
-        eprintln!(
-            "  Seeded {count} content pages from {}",
-            content_dir.display()
-        );
-    }
-}
-
-fn seed_content_recursive(
-    dir: &Path,
-    storage: &forge::runtime::storage::ForgeStorage,
-    count: &mut usize,
-) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            seed_content_recursive(&path, storage, count);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            let slug = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if slug.is_empty() {
-                continue;
-            }
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                let key = format!("page:{slug}");
-                if storage.store(&key, &content).is_ok() {
-                    *count += 1;
-                }
-            }
-        }
-    }
 }
 
 fn agent_interrupted(

@@ -8,6 +8,7 @@
 // system runtime.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +22,7 @@ use crate::runtime::executor::{ProgramOwner, ProgramStop, RunFuture, TaskExecuto
 use crate::runtime::http_server::ForgeServer;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
-use crate::runtime::storage::SharedStorage;
+use crate::runtime::storage::{ForgeStorage, SharedStorage};
 use crate::runtime::system::SystemRuntime;
 use crate::runtime::task_history_aggregator::TaskHistoryAggregator;
 use crate::runtime::task_owner::RunOwner;
@@ -352,4 +353,90 @@ pub async fn serve_server(setup: ServerSetup) -> anyhow::Result<()> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// Build the configured embedding provider and open the vector index (#795).
+/// A provider failure warns as in `forge serve`; a damaged index is an error.
+pub fn configure_embeddings(
+    executor: TaskExecutor,
+    config: &ForgeConfig,
+    vectors_path: &Path,
+) -> anyhow::Result<TaskExecutor> {
+    let Some(embed_config) = config.embeddings.as_ref() else {
+        return Ok(executor);
+    };
+    let Some(provider_config) = config.providers.get(&embed_config.provider) else {
+        eprintln!(
+            "Warning: [embeddings] references unknown provider '{}'",
+            embed_config.provider
+        );
+        return Ok(executor);
+    };
+    let embed_provider =
+        match crate::llm::providers::build_embedding_provider(provider_config, embed_config) {
+            Ok(provider) => provider,
+            Err(e) => {
+                eprintln!("Warning: could not build embedding provider: {e}");
+                return Ok(executor);
+            }
+        };
+    let dimensions = embed_provider.embedding_dimensions();
+    let vector_index = Arc::new(tokio::sync::Mutex::new(
+        crate::runtime::vector_index::VectorIndex::new(dimensions, Some(vectors_path))?,
+    ));
+    Ok(executor.with_embeddings(embed_provider, vector_index))
+}
+
+/// Read every `*.md` under `dir` in deterministic path order as `(slug,
+/// content)`. Duplicate slugs resolve identically for `forge serve` and built
+/// servers because both use this order (#795).
+pub fn content_pages(dir: &Path) -> Vec<(String, String)> {
+    fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                files.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(dir, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let slug = path.file_stem()?.to_str()?.to_string();
+            if slug.is_empty() {
+                return None;
+            }
+            let content = std::fs::read_to_string(&path).ok()?;
+            Some((slug, content))
+        })
+        .collect()
+}
+
+/// Seed `page:<slug>` keys from `(slug, content)` pages, returning how many
+/// writes succeeded. Shared by `forge serve` and built servers (#795).
+pub fn seed_content_pages(storage: &ForgeStorage, pages: &[(&str, &str)]) -> usize {
+    pages
+        .iter()
+        .filter(|(slug, content)| {
+            !slug.is_empty() && storage.store(&format!("page:{slug}"), content).is_ok()
+        })
+        .count()
+}
+
+/// Seed every `*.md` page under `dir`.
+pub fn seed_content_dir(storage: &ForgeStorage, dir: &Path) -> usize {
+    let pages = content_pages(dir);
+    let refs: Vec<(&str, &str)> = pages
+        .iter()
+        .map(|(slug, content)| (slug.as_str(), content.as_str()))
+        .collect();
+    seed_content_pages(storage, &refs)
 }
