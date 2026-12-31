@@ -1100,7 +1100,7 @@ async fn handle_inspect_costs(State(state): State<AppState>) -> Response {
             serde_json::json!({"totals": {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}, "by_operation": {}, "by_provider_model": {}, "by_agent": {}, "confidence_histogram": [0,0,0,0,0,0,0,0,0,0], "uptime_secs": 0.0, "tokens_per_sec": 0.0}),
         );
     };
-    let snapshot = agg.read().await.snapshot();
+    let snapshot = agg.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
     json_response(StatusCode::OK, snapshot)
 }
 
