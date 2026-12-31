@@ -1565,7 +1565,7 @@ fn recall_knowledge(
     fact: &str,
 ) -> Vec<String> {
     let handler = format!(
-        "    prior = recall \"{fact}\"\n    when prior.sure -> say \"RECALLED:{{prior}}\"\n    when prior.unsure -> say \"RECALLED:{{prior}}\"\n    else -> say \"MISSING\""
+        "    prior = recall \"{fact}\"\n    when prior.sure -> say \"SURE:{{prior}}\"\n    when prior.unsure -> say \"UNSURE:{{prior}}\"\n    else -> say \"MISSING\""
     );
     run_knowledge_agent(dir, label, store, project_id, &handler)
 }
@@ -1629,8 +1629,10 @@ fn import_without_project_id_into_unscoped_store_is_recallable() {
 
     let recalled = recall_knowledge(&dir, "recall-unscoped", &target_store, None, fact);
     assert!(
-        recalled.iter().any(|line| line.contains(fact)),
-        "unscoped agent must recall the imported entry: {recalled:?}"
+        recalled
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "unscoped agent must recall the imported entry as unsure: {recalled:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1660,8 +1662,10 @@ fn import_with_project_id_scopes_entries_for_recall() {
 
     let recalled_b = recall_knowledge(&dir, "recall-repo-b", &target_store, Some("repo-b"), fact);
     assert!(
-        recalled_b.iter().any(|line| line.contains(fact)),
-        "repo-b must recall the imported entry: {recalled_b:?}"
+        recalled_b
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "repo-b must recall the imported entry as unsure: {recalled_b:?}"
     );
 
     let recalled_c = recall_knowledge(&dir, "recall-repo-c", &target_store, Some("repo-c"), fact);
@@ -1707,8 +1711,10 @@ fn import_with_owner_name_project_id_scopes_entries_for_recall() {
         fact,
     );
     assert!(
-        recalled.iter().any(|line| line.contains(fact)),
-        "owner/name must recall the imported entry: {recalled:?}"
+        recalled
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "owner/name must recall the imported entry as unsure: {recalled:?}"
     );
 
     let other = recall_knowledge(
@@ -1761,8 +1767,10 @@ fn import_accepts_scope_with_normal_punctuation_and_recalls_it() {
         fact,
     );
     assert!(
-        recalled.iter().any(|line| line.contains(fact)),
-        "{scope} must recall the imported entry: {recalled:?}"
+        recalled
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "{scope} must recall the imported entry as unsure: {recalled:?}"
     );
 
     let human_store = dir.join("human");
@@ -1955,8 +1963,10 @@ fn import_unscoped_package_into_unscoped_store_is_unchanged() {
 
     let recalled = recall_knowledge(&dir, "recall-unscoped", &target_store, None, fact);
     assert!(
-        recalled.iter().any(|line| line.contains(fact)),
-        "unscoped agent must recall an unscoped import: {recalled:?}"
+        recalled
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "unscoped agent must recall an unscoped import as unsure: {recalled:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1998,8 +2008,10 @@ fn import_package_with_duplicate_content_reports_and_stores_one_entry() {
 
     let recalled = recall_knowledge(&dir, "recall-duplicate", &target_store, None, fact);
     assert!(
-        recalled.iter().any(|line| line.contains(fact)),
-        "target must recall the single imported entry: {recalled:?}"
+        recalled
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "target must recall the single imported entry as unsure: {recalled:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2050,8 +2062,10 @@ fn import_adds_content_held_under_another_project_id_and_recall_finds_it() {
 
     let recalled = recall_knowledge(&dir, "recall-repo-b", &target_store, Some("repo-b"), fact);
     assert!(
-        recalled.iter().any(|line| line.contains(fact)),
-        "repo-b must recall the imported entry: {recalled:?}"
+        recalled
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "repo-b must recall the imported entry as unsure: {recalled:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2096,8 +2110,10 @@ fn importing_the_same_package_twice_adds_nothing_the_second_time() {
     );
     let recalled = recall_knowledge(&dir, "recall-twice", &target_store, Some("repo-b"), fact);
     assert!(
-        recalled.iter().any(|line| line.contains(fact)),
-        "repo-b must still recall the imported entry: {recalled:?}"
+        recalled
+            .iter()
+            .any(|line| line.starts_with("UNSURE:") && line.contains(fact)),
+        "repo-b must still recall the imported entry as unsure: {recalled:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

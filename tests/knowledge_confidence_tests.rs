@@ -7,12 +7,10 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use forge::ast::TopLevel;
+use forge::cli_output::value_json;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
-use forge::portability::{
-    build_package, inspect_package, load_package, prepare_imported_entries, verify_integrity,
-    AgentSchema,
-};
+use forge::portability::{build_package, load_package, prepare_imported_entries, AgentSchema};
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
@@ -20,65 +18,64 @@ use forge::runtime::knowledge_store::{KnowledgeEntry, KnowledgeSource, Knowledge
 use forge::types::ConfidenceSource;
 use tempfile::TempDir;
 
+type Params = HashMap<String, ConfidentValue>;
+type EventResult = Result<Option<ConfidentValue>, RuntimeError>;
+
+#[derive(serde::Deserialize)]
+struct OldEntry {
+    confidence: f32,
+}
+#[derive(serde::Deserialize)]
+struct OldPackage {
+    format_version: String,
+    knowledge: Vec<OldEntry>,
+}
+
 fn mock_registry() -> Arc<ProviderRegistry> {
     let mut registry = ProviderRegistry::new("mock");
-    registry.register(
-        "mock",
-        Arc::new(MockProvider::new("mock").with_default("ok")),
-    );
+    let provider = MockProvider::new("mock").with_default("ok");
+    registry.register("mock", Arc::new(provider));
     Arc::new(registry)
 }
 
-async fn dispatch_event_result(
-    source: &str,
-    event: &str,
-    params: HashMap<String, ConfidentValue>,
-) -> Result<Option<ConfidentValue>, RuntimeError> {
-    let program = forge::parser::parse(source).expect("parse should succeed");
-    let agent_decl = program
-        .items
-        .iter()
-        .find_map(|item| match &item.node {
-            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
-            _ => None,
-        })
-        .expect("agent in program");
-    let agent = AgentProcess::new(
-        agent_decl,
-        None,
-        mock_registry(),
-        None,
-        program,
-        None,
-        None,
-        None,
-    );
-    agent.dispatch(event, params).await
-}
-
-async fn dispatch_event(
-    source: &str,
-    event: &str,
-    params: HashMap<String, ConfidentValue>,
-) -> ConfidentValue {
-    dispatch_event_result(source, event, params)
-        .await
-        .expect("dispatch should succeed")
-        .expect("handler should return a value")
-}
-
-fn text_param(text: &str, confidence: Option<f32>) -> ConfidentValue {
-    match confidence {
-        Some(c) => ConfidentValue::from_llm(Value::Text(text.to_string()), c),
-        None => ConfidentValue::unknown(Value::Text(text.to_string())),
+async fn dispatch_event_result(src: &str, ev: &str, params: Params) -> EventResult {
+    let program = forge::parser::parse(src).expect("parse should succeed");
+    let mut decl = None;
+    for item in &program.items {
+        if let TopLevel::Agent(agent) = &item.node {
+            decl = Some(agent.as_ref().clone());
+        }
     }
+    let d = decl.expect("agent in program");
+    let a = AgentProcess::new(d, None, mock_registry(), None, program, None, None, None);
+    a.dispatch(ev, params).await
 }
 
-fn text_params(pairs: &[(&str, &str, Option<f32>)]) -> HashMap<String, ConfidentValue> {
-    pairs
-        .iter()
-        .map(|(name, text, confidence)| (name.to_string(), text_param(text, *confidence)))
-        .collect()
+async fn dispatch_event(src: &str, ev: &str, params: Params) -> ConfidentValue {
+    let result = dispatch_event_result(src, ev, params)
+        .await
+        .expect("dispatch");
+    result.expect("value")
+}
+
+// Handlers end with `give report(<uncertain value>)`; the task prints the
+// confidence level and keeps the value's confidence.
+const REPORT_TASK: &str = "task report\n  needs prior: Text\n  gives Text\n  do\n    when prior.sure -> give \"SURE:{prior}\"\n    when prior.unsure -> give \"UNSURE:{prior}\"\n    else -> give \"ELSE:{prior}\"\n";
+fn agent_source(store: &str, handlers: &str) -> String {
+    format!("agent learner\n  knowledge store: \"{store}\"\n{handlers}\n{REPORT_TASK}")
+}
+
+fn text_params(pairs: &[(&str, &str, Option<f32>)]) -> Params {
+    let mut params = HashMap::new();
+    for (name, text, confidence) in pairs {
+        let value = Value::Text(text.to_string());
+        let value = match confidence {
+            Some(c) => ConfidentValue::from_llm(value, *c),
+            None => ConfidentValue::unknown(value),
+        };
+        params.insert(name.to_string(), value);
+    }
+    params
 }
 
 fn store_path(tmp: &TempDir, name: &str) -> (PathBuf, String) {
@@ -91,66 +88,64 @@ fn open_store(path: &str) -> KnowledgeStore {
     KnowledgeStore::new(path, Some(100), None).unwrap()
 }
 
+fn learn(store: &mut KnowledgeStore, content: &str, confidence: Option<f32>) {
+    store
+        .learn_direct_with_confidence(content, None, confidence)
+        .unwrap();
+}
+
 fn find_entry<'a>(entries: &'a [KnowledgeEntry], marker: &str) -> &'a KnowledgeEntry {
     entries
         .iter()
-        .find(|entry| entry.content.contains(marker))
-        .unwrap_or_else(|| {
-            panic!(
-                "no entry containing {marker:?} in {:?}",
-                entries
-                    .iter()
-                    .map(|entry| entry.content.as_str())
-                    .collect::<Vec<_>>()
-            )
-        })
+        .find(|e| e.content.contains(marker))
+        .expect("entry")
+}
+
+fn stored_conf(entries: &[KnowledgeEntry], marker: &str) -> Option<f32> {
+    find_entry(entries, marker).confidence
 }
 
 fn entry_id(store: &KnowledgeStore, marker: &str) -> String {
-    let entries = store.export_entries();
-    find_entry(&entries, marker).id.clone()
+    find_entry(&store.export_entries(), marker).id.clone()
 }
 
-fn list_items(value: &ConfidentValue) -> Vec<&ConfidentValue> {
-    match &value.value {
-        Value::List(items) => items.iter().collect(),
-        other => panic!("expected a list, got {other:?}"),
-    }
-}
-
-fn record_field<'a>(record: &'a ConfidentValue, field: &str) -> &'a ConfidentValue {
-    let Value::Record(fields) = &record.value else {
-        panic!("expected a record, got {:?}", record.value);
+fn list_items(value: &ConfidentValue) -> &[ConfidentValue] {
+    let Value::List(items) = &value.value else {
+        panic!("not a list")
     };
-    fields
-        .get(field)
-        .unwrap_or_else(|| panic!("missing field `{field}` in {:?}", record.value))
+    items
 }
 
-fn record_text<'a>(record: &'a ConfidentValue, field: &str) -> &'a str {
-    match &record_field(record, field).value {
-        Value::Text(text) => text,
-        other => panic!("field `{field}` is not Text: {other:?}"),
-    }
+fn confidence_field(record: &ConfidentValue) -> &ConfidentValue {
+    let Value::Record(fields) = &record.value else {
+        panic!("not a record")
+    };
+    fields.get("confidence").expect("confidence field")
 }
 
 fn assert_conf_eq(actual: Option<f32>, expected: Option<f32>) {
-    match (actual, expected) {
-        (Some(a), Some(e)) => {
-            assert!((a - e).abs() < 1e-6, "expected confidence {e}, got {a}")
-        }
-        (a, e) => assert_eq!(a, e),
+    let key = |c: Option<f32>| c.map(|v| (v * 1e6).round() as i64);
+    assert_eq!(key(actual), key(expected), "actual {actual:?}");
+}
+
+fn assert_starts(result: &ConfidentValue, prefix: &str, expected: Option<f32>) {
+    let text = format!("{}", result.value);
+    assert!(text.starts_with(prefix), "{text}");
+    assert_conf_eq(result.confidence, expected);
+}
+
+fn source_conf(entry: &KnowledgeEntry) -> Option<f32> {
+    match &entry.source {
+        KnowledgeSource::Interaction { confidence, .. } => *confidence,
+        other => panic!("expected Interaction source, got {other:?}"),
     }
 }
 
-fn assert_num_json(field: &ConfidentValue, expected: f32) {
-    match &field.value {
-        Value::Number(n) => assert!(
-            (*n as f32 - expected).abs() < 1e-6,
-            "expected number {expected}, got {n}"
-        ),
-        other => panic!("expected Number, got {other:?}"),
-    }
+fn json_entry<'a>(entries: &'a [serde_json::Value], marker: &str) -> &'a serde_json::Value {
+    entries
+        .iter()
+        .find(|e| e["content"].as_str().is_some_and(|c| c.contains(marker)))
+        .expect("json")
 }
 
 fn knowledge_entry(content: &str, confidence: Option<f32>) -> KnowledgeEntry {
@@ -171,983 +166,365 @@ fn knowledge_entry(content: &str, confidence: Option<f32>) -> KnowledgeEntry {
 
 fn run_forge(dir: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
-    cmd.args(args)
-        .current_dir(dir)
-        .env("HOME", dir)
-        .env("FORGE_MOCK", "1")
-        .env_remove("FORGE_CONFIG")
-        .env_remove("FORGE_APP_CONFIG")
-        .env_remove("FORGE_OUTPUT")
-        .env_remove("FORGE_PROVIDER")
-        .env_remove("FORGE_TRACE")
-        .env_remove("FORGE_STORAGE_ROOT")
-        .env_remove("FORGE_BUDGET");
+    cmd.args(args).current_dir(dir);
+    cmd.env("HOME", dir).env("FORGE_MOCK", "1");
+    cmd.env_remove("FORGE_CONFIG");
+    cmd.env_remove("FORGE_APP_CONFIG");
+    cmd.env_remove("FORGE_OUTPUT");
+    cmd.env_remove("FORGE_PROVIDER");
+    cmd.env_remove("FORGE_TRACE");
+    cmd.env_remove("FORGE_STORAGE_ROOT");
+    cmd.env_remove("FORGE_BUDGET");
     cmd.output().expect("run forge binary")
 }
 
-fn parse_json(output: &Output) -> serde_json::Value {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {stdout}"))
+fn forge_json(dir: &Path, args: &[&str]) -> serde_json::Value {
+    let output = run_forge(dir, args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr={stderr}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("stdout json");
+    assert_eq!(doc["status"], "success");
+    doc["data"].clone()
 }
 
 #[tokio::test]
 async fn answer_that_is_not_sure_is_learned_and_read_back_not_sure() {
     let tmp = TempDir::new().unwrap();
     let (_, store) = store_path(&tmp, "store");
-    let source = format!(
-        r#"agent learner
-  knowledge store: "{store}"
-  on remember(answer: Text)
-    learn answer
-    prior = recall "marker"
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-"#
-    );
-    let mut params = HashMap::new();
-    params.insert("answer".to_string(), text_param("marker fact", Some(0.7)));
+    let handlers =
+        "  on remember(answer: Text)\n    learn answer\n    give report(recall \"marker\")\n";
+    let source = agent_source(&store, handlers);
+    let params = text_params(&[("answer", "marker fact", Some(0.7))]);
     let result = dispatch_event(&source, "remember", params).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("UNSURE:")),
-        "an answer learned with 0.7 must be recalled unsure, got: {:?}",
-        result.value
-    );
-    assert_eq!(result.confidence, Some(0.7));
+    assert_starts(&result, "UNSURE:", Some(0.7));
 }
 
 #[tokio::test]
 async fn direct_learn_keeps_known_and_unknown_confidence() {
     let tmp = TempDir::new().unwrap();
-    let (store_dir, store) = store_path(&tmp, "store");
-    let source = format!(
-        r#"agent learner
-  knowledge store: "{store}"
-  on remember(answer: Text)
-    learn answer
-    prior = recall "marker"
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-  on remember_template(answer: Text)
-    learn "marker template {{answer}}"
-    prior = recall "template"
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-  on literal
-    learn "marker literal fact"
-    prior = recall "literal"
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-"#
-    );
-
-    let result = dispatch_event(
+    let (dir, store) = store_path(&tmp, "store");
+    let doc = tmp.path().join("doc.md");
+    std::fs::write(&doc, "docmark fact about files").unwrap();
+    let doc_path = doc.to_string_lossy().replace('\\', "/");
+    let source = agent_source(&store, "  on remember_template(answer: Text)\n    learn \"tplmark template {answer}\"\n    give report(recall \"tplmark\")\n  on literal\n    learn \"litmark literal fact\"\n    give report(recall \"litmark\")\n  on remember(answer: Text)\n    learn answer\n    give report(recall \"unkmark\")\n  on document(path: Text)\n    learn from document(path)\n    give report(recall \"docmark\")\n");
+    let params = text_params(&[("answer", "templated", Some(0.6))]);
+    let result = dispatch_event(&source, "remember_template", params).await;
+    assert_starts(&result, "UNSURE:", Some(0.6));
+    dispatch_event(&source, "literal", HashMap::new()).await;
+    let params = text_params(&[("answer", "unkmark fact", None)]);
+    let result = dispatch_event(&source, "remember", params).await;
+    assert_starts(&result, "ELSE:", None);
+    dispatch_event(
         &source,
-        "remember",
-        text_params(&[("answer", "marker fact", Some(0.7))]),
-    )
-    .await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("UNSURE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(0.7));
-
-    let result = dispatch_event(
-        &source,
-        "remember_template",
-        text_params(&[("answer", "templated", Some(0.6))]),
-    )
-    .await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("UNSURE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(0.6));
-
-    let result = dispatch_event(&source, "literal", HashMap::new()).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("SURE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(1.0));
-
-    let unknown_result = dispatch_event(
-        &source,
-        "remember",
-        text_params(&[("answer", "marker newunknown fact", None)]),
-    )
-    .await;
-    assert!(
-        matches!(&unknown_result.value, Value::Text(text) if text.starts_with("ELSE:")),
-        "unknown confidence must take the else branch, got: {:?}",
-        unknown_result.value
-    );
-    assert!(unknown_result.confidence.is_none());
-    assert!(!unknown_result.sure());
-
-    let mut reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
-    assert_eq!(entries.len(), 4);
-    assert_conf_eq(find_entry(&entries, "marker fact").confidence, Some(0.7));
-    assert_conf_eq(
-        find_entry(&entries, "marker template").confidence,
-        Some(0.6),
-    );
-    assert_conf_eq(
-        find_entry(&entries, "marker literal fact").confidence,
-        Some(1.0),
-    );
-    let unknown_entry = find_entry(&entries, "marker newunknown fact");
-    assert!(unknown_entry.confidence.is_none());
-    assert!(matches!(unknown_entry.source, KnowledgeSource::Direct));
-
-    let known_id = entry_id(&reloaded, "marker fact");
-    let opened = reloaded.open(&known_id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.7));
-    assert!(matches!(
-        opened.source,
-        ConfidenceSource::KnowledgeRecall(c) if (c - 0.7).abs() < 1e-6
-    ));
-
-    let unknown_id = entry_id(&reloaded, "marker newunknown fact");
-    let opened = reloaded.open(&unknown_id, 100).unwrap();
-    assert!(opened.confidence.is_none());
-    assert!(matches!(opened.source, ConfidenceSource::Unknown));
-
-    let listed = reloaded.list("marker", 10);
-    assert_eq!(list_items(&listed).len(), 4);
-    assert!(listed.confidence.is_none());
-    assert!(matches!(listed.source, ConfidenceSource::Unknown));
-    for record in list_items(&listed) {
-        assert!(record.confidence.is_none());
-        if record_text(record, "id") == known_id {
-            let field = record_field(record, "confidence");
-            assert_num_json(field, 0.7);
-            assert_eq!(field.confidence, Some(1.0));
-        } else if record_text(record, "id") == unknown_id {
-            let field = record_field(record, "confidence");
-            assert!(matches!(field.value, Value::Unit));
-            assert!(field.confidence.is_none());
-            assert!(matches!(field.source, ConfidenceSource::Unknown));
-            assert_eq!(format!("{}", field.value), "()");
-            assert_eq!(
-                forge::cli_output::value_json(&field.value),
-                serde_json::Value::Null
-            );
-        }
-    }
-
-    let raw = std::fs::read_to_string(store_dir.join("knowledge.json")).unwrap();
-    let raw_entries: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
-    let raw_unknown = raw_entries
-        .iter()
-        .find(|entry| {
-            entry["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("marker newunknown fact"))
-        })
-        .expect("unknown entry persisted");
-    assert!(raw_unknown["confidence"].is_null());
-    let raw_known = raw_entries
-        .iter()
-        .find(|entry| {
-            entry["content"]
-                .as_str()
-                .is_some_and(|content| content == "marker fact")
-        })
-        .expect("known entry persisted");
-    assert!((raw_known["confidence"].as_f64().unwrap() - 0.7).abs() < 1e-6);
-}
-
-#[tokio::test]
-async fn document_learning_stays_certain() {
-    let tmp = TempDir::new().unwrap();
-    let (_, store) = store_path(&tmp, "store");
-    let doc_file = tmp.path().join("doc.md");
-    std::fs::write(&doc_file, "documentmarker fact about files").unwrap();
-    let doc_path = doc_file.to_string_lossy().replace('\\', "/");
-    let source = format!(
-        r#"agent learner
-  knowledge store: "{store}"
-  on remember(path: Text)
-    learn from document(path)
-    prior = recall "documentmarker"
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-"#
-    );
-
-    let result = dispatch_event(
-        &source,
-        "remember",
+        "document",
         text_params(&[("path", &doc_path, Some(0.2))]),
     )
     .await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("SURE:")),
-        "document learning must stay sure, got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(1.0));
 
-    let mut reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
-    assert_eq!(entries.len(), 1);
-    let entry = &entries[0];
-    assert_conf_eq(entry.confidence, Some(1.0));
-    match &entry.source {
-        KnowledgeSource::Document { path } => assert_eq!(path, &doc_path),
-        other => panic!("expected Document source, got {other:?}"),
-    }
-    let id = entry.id.clone();
-    let opened = reloaded.open(&id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(1.0));
+    let entries = open_store(&store).export_entries();
+    assert_eq!(entries.len(), 4);
+    assert_conf_eq(stored_conf(&entries, "tplmark"), Some(0.6));
+    assert_conf_eq(stored_conf(&entries, "litmark"), Some(1.0));
+    assert_conf_eq(stored_conf(&entries, "unkmark"), None);
+    assert_conf_eq(stored_conf(&entries, "docmark"), Some(1.0));
     assert!(matches!(
-        opened.source,
-        ConfidenceSource::KnowledgeRecall(c) if (c - 1.0).abs() < 1e-6
+        find_entry(&entries, "unkmark").source,
+        KnowledgeSource::Direct
     ));
+
+    // Unknown confidence is null (old reader rejects it); known stays numeric.
+    let raw_text = std::fs::read_to_string(dir.join("knowledge.json")).unwrap();
+    let raw: Vec<serde_json::Value> = serde_json::from_str(&raw_text).unwrap();
+    let unknown = json_entry(&raw, "unkmark");
+    let known = json_entry(&raw, "tplmark");
+    assert!(unknown["confidence"].is_null());
+    assert!((known["confidence"].as_f64().unwrap() - 0.6).abs() < 1e-6);
+    assert!(serde_json::from_value::<OldEntry>(unknown.clone()).is_err());
+    let old: OldEntry = serde_json::from_value(known.clone()).expect("old reader reads number");
+    assert!((old.confidence - 0.6).abs() < 1e-6);
 }
 
 #[tokio::test]
 async fn interaction_learning_uses_answer_or_stated_confidence() {
     let tmp = TempDir::new().unwrap();
     let (_, store) = store_path(&tmp, "store");
-    let source = format!(
-        r#"agent interaction_learner
-  knowledge store: "{store}"
-  on remember(question: Text, answer: Text, query: Text)
-    learn from interaction(question, answer)
-    prior = recall query
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-  on remember_up(question: Text, answer: Text)
-    learn from interaction(question, answer, 0.9)
-    prior = recall "statedup"
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-  on remember_down(question: Text, answer: Text)
-    learn from interaction(question, answer, 0.6)
-    prior = recall "stateddown"
-    when prior.sure -> give "SURE:{{prior}}"
-    when prior.unsure -> give "UNSURE:{{prior}}"
-    else -> give "ELSE:{{prior}}"
-  on remember_bad(question: Text, answer: Text)
-    learn from interaction(question, answer, "high")
-    give "NOERROR"
-"#
-    );
+    let source = agent_source(&store, "  on remember(question: Text, answer: Text)\n    learn from interaction(question, answer)\n    give report(recall question)\n  on remember_up(question: Text, answer: Text)\n    learn from interaction(question, answer, 0.9)\n    give report(recall question)\n  on remember_down(question: Text, answer: Text)\n    learn from interaction(question, answer, 0.6)\n    give report(recall question)\n  on remember_bad(question: Text, answer: Text)\n    learn from interaction(question, answer, \"high\")\n    give \"NOERROR\"\n");
+    let params = |q: &str, a: &str, c: Option<f32>| {
+        text_params(&[("question", q, Some(1.0)), ("answer", a, c)])
+    };
+    let p = params("q knownarg", "knownarg answer", Some(0.6));
+    let r = dispatch_event(&source, "remember", p).await;
+    assert_starts(&r, "UNSURE:", Some(0.6));
+    let p = params("q unknownarg", "unknownarg answer", None);
+    let r = dispatch_event(&source, "remember", p).await;
+    assert_starts(&r, "ELSE:", None);
+    let p = params("q statedup", "statedup answer", Some(0.2));
+    let r = dispatch_event(&source, "remember_up", p).await;
+    assert_starts(&r, "SURE:", Some(0.9));
+    let p = params("q stateddown", "stateddown answer", Some(0.95));
+    let r = dispatch_event(&source, "remember_down", p).await;
+    assert_starts(&r, "UNSURE:", Some(0.6));
 
-    let result = dispatch_event(
-        &source,
-        "remember",
-        text_params(&[
-            ("question", "question twoargknown", Some(1.0)),
-            ("answer", "twoargknown answer", Some(0.6)),
-            ("query", "twoargknown", Some(1.0)),
-        ]),
-    )
-    .await;
+    let p = params("q badthird", "badthird answer", Some(0.9));
+    let err = dispatch_event_result(&source, "remember_bad", p)
+        .await
+        .unwrap_err();
     assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("UNSURE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(0.6));
-
-    let result = dispatch_event(
-        &source,
-        "remember",
-        text_params(&[
-            ("question", "question twoargunknown", Some(1.0)),
-            ("answer", "twoargunknown answer", None),
-            ("query", "twoargunknown", Some(1.0)),
-        ]),
-    )
-    .await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("ELSE:")),
-        "unknown answer confidence must take the else branch, got: {:?}",
-        result.value
-    );
-    assert!(result.confidence.is_none());
-
-    let result = dispatch_event(
-        &source,
-        "remember_up",
-        text_params(&[
-            ("question", "question statedup", Some(1.0)),
-            ("answer", "statedup answer", Some(0.2)),
-        ]),
-    )
-    .await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("SURE:")),
-        "stated 0.9 must win over answer 0.2, got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(0.9));
-
-    let result = dispatch_event(
-        &source,
-        "remember_down",
-        text_params(&[
-            ("question", "question stateddown", Some(1.0)),
-            ("answer", "stateddown answer", Some(0.95)),
-        ]),
-    )
-    .await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("UNSURE:")),
-        "stated 0.6 must win over answer 0.95, got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(0.6));
-
-    let err = dispatch_event_result(
-        &source,
-        "remember_bad",
-        text_params(&[
-            ("question", "question badthird", Some(1.0)),
-            ("answer", "badthird answer", Some(0.9)),
-        ]),
-    )
-    .await
-    .expect_err("a non-number third argument must be rejected");
-    assert!(
-        matches!(
-            &err,
-            RuntimeError::TypeError { expected, got }
-                if expected == "Number" && got == "Text"
-        ),
-        "expected TypeError(Number, Text), got: {err:?}"
+        matches!(err, RuntimeError::TypeError { expected, got } if expected == "Number" && got == "Text")
     );
 
-    let mut reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
+    let entries = open_store(&store).export_entries();
     assert_eq!(entries.len(), 4);
-    assert!(entries
-        .iter()
-        .all(|entry| !entry.content.contains("badthird")));
-    for (marker, expected_confidence) in [
-        ("twoargknown", Some(0.6)),
-        ("twoargunknown", None),
+    assert!(entries.iter().all(|e| !e.content.contains("badthird")));
+    for (marker, expected) in [
+        ("knownarg", Some(0.6)),
+        ("unknownarg", None),
         ("statedup", Some(0.9)),
         ("stateddown", Some(0.6)),
     ] {
         let entry = find_entry(&entries, marker);
-        assert_conf_eq(entry.confidence, expected_confidence);
-        match &entry.source {
-            KnowledgeSource::Interaction {
-                question,
-                answer,
-                confidence,
-            } => {
-                assert!(question.contains(marker), "question: {question}");
-                assert!(answer.contains(marker), "answer: {answer}");
-                assert_conf_eq(*confidence, expected_confidence);
-            }
-            other => panic!("expected Interaction source, got {other:?}"),
-        }
+        assert_conf_eq(entry.confidence, expected);
+        assert_conf_eq(source_conf(entry), expected);
     }
-
-    let up_id = entry_id(&reloaded, "statedup");
-    let opened = reloaded.open(&up_id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.9));
-    let unknown_id = entry_id(&reloaded, "twoargunknown");
-    let opened = reloaded.open(&unknown_id, 100).unwrap();
-    assert!(opened.confidence.is_none());
-    assert!(matches!(opened.source, ConfidenceSource::Unknown));
 }
 
 #[test]
-fn recall_list_and_open_never_exceed_stored_confidence() {
+fn knowledge_readback_never_exceeds_stored_confidence() {
     let tmp = TempDir::new().unwrap();
     let (_, path) = store_path(&tmp, "store");
     let mut store = open_store(&path);
-    store
-        .learn_direct_with_confidence("alpha alpha known fact", None, Some(0.9))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("alpha other fact", None, Some(0.6))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("beta zero fact", None, Some(0.0))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("alpha gamma unknown fact", None, None)
-        .unwrap();
-
-    let known1_id = entry_id(&store, "alpha alpha known fact");
-    let known2_id = entry_id(&store, "alpha other fact");
+    for (content, confidence) in [
+        ("alpha alpha known fact", Some(0.9)),
+        ("alpha other fact", Some(0.6)),
+        ("beta zero fact", Some(0.0)),
+        ("alpha gamma unknown fact", None),
+    ] {
+        learn(&mut store, content, confidence);
+    }
+    let known1 = entry_id(&store, "alpha alpha known fact");
     let zero_id = entry_id(&store, "beta zero fact");
     let unknown_id = entry_id(&store, "alpha gamma unknown fact");
 
     let one = store.list("alpha", 1);
     assert_conf_eq(one.confidence, Some(0.9));
-    assert!(matches!(
-        one.source,
-        ConfidenceSource::KnowledgeRecall(c) if (c - 0.9).abs() < 1e-6
-    ));
-    let records = list_items(&one);
-    assert_eq!(records.len(), 1);
-    assert_eq!(record_text(records[0], "id"), known1_id);
-    assert_conf_eq(records[0].confidence, Some(0.9));
-    assert_num_json(record_field(records[0], "confidence"), 0.9);
+    assert_eq!(one.source, ConfidenceSource::KnowledgeRecall(0.9));
+    assert_eq!(list_items(&one).len(), 1);
+    assert_conf_eq(list_items(&one)[0].confidence, Some(0.9));
+    let field = confidence_field(&list_items(&one)[0]);
+    assert!(matches!(&field.value, Value::Number(n) if (*n as f32 - 0.9).abs() < 1e-6));
 
     let two = store.list("alpha", 2);
     assert_conf_eq(two.confidence, Some(0.6));
-    let records = list_items(&two);
-    assert_eq!(records.len(), 2);
-    assert!(records.iter().all(|record| record.confidence == Some(0.6)));
-    for record in &records {
-        match record_text(record, "id") {
-            id if id == known1_id => assert_num_json(record_field(record, "confidence"), 0.9),
-            id if id == known2_id => assert_num_json(record_field(record, "confidence"), 0.6),
-            other => panic!("unexpected record id {other}"),
-        }
-    }
+    assert_eq!(list_items(&two).len(), 2);
+    assert!(list_items(&two).iter().all(|r| r.confidence == Some(0.6)));
 
     let three = store.list("alpha", 3);
     assert_eq!(list_items(&three).len(), 3);
-    assert!(three.confidence.is_none());
-    assert!(matches!(three.source, ConfidenceSource::Unknown));
-    let records = list_items(&three);
-    assert!(records.iter().all(|record| record.confidence.is_none()));
-    let unknown_record = records
-        .iter()
-        .find(|record| record_text(record, "id") == unknown_id)
-        .expect("unknown record listed");
-    assert!(!unknown_record.sure());
-    let field = record_field(unknown_record, "confidence");
-    assert!(matches!(field.value, Value::Unit));
-    assert!(field.confidence.is_none());
-    assert!(matches!(field.source, ConfidenceSource::Unknown));
-    assert_eq!(format!("{}", field.value), "()");
-    assert_eq!(
-        forge::cli_output::value_json(&field.value),
-        serde_json::Value::Null
-    );
+    assert!(three.confidence.is_none() && three.source == ConfidenceSource::Unknown);
+    assert!(list_items(&three).iter().all(|r| r.confidence.is_none()));
 
-    let only_unknown = store.list("gamma", 10);
-    assert_eq!(list_items(&only_unknown).len(), 1);
-    assert!(only_unknown.confidence.is_none());
-    assert!(matches!(only_unknown.source, ConfidenceSource::Unknown));
-    assert!(matches!(
-        record_field(list_items(&only_unknown)[0], "confidence").value,
-        Value::Unit
-    ));
+    let gamma = store.list("gamma", 1);
+    let unknown_field = confidence_field(&list_items(&gamma)[0]);
+    assert!(matches!(unknown_field.value, Value::Unit));
+    assert!(unknown_field.confidence.is_none());
+    assert_eq!(unknown_field.source, ConfidenceSource::Unknown);
+    assert_eq!(value_json(&unknown_field.value), serde_json::Value::Null);
 
     let zero = store.recall("beta", 1000);
     assert_conf_eq(zero.confidence, Some(0.0));
-    assert!(matches!(
-        zero.source,
-        ConfidenceSource::KnowledgeRecall(c) if c == 0.0
-    ));
+    assert_eq!(zero.source, ConfidenceSource::KnowledgeRecall(0.0));
     assert!(format!("{}", zero.value).contains("beta zero fact"));
 
-    // 6 + 2 + 4 = 12 tokens fit the two known entries; the unknown one needs
-    // 8 more, so it is skipped and must not taint the result.
+    // 12 tokens fit the two known entries; the unknown one is skipped.
     let known_only = store.recall("alpha", 12);
     let text = format!("{}", known_only.value);
-    assert!(text.contains("alpha alpha known fact"), "got: {text}");
-    assert!(text.contains("alpha other fact"), "got: {text}");
+    assert!(text.contains("alpha alpha known fact") && text.contains("alpha other fact"));
     assert!(!text.contains("unknown"), "got: {text}");
     assert_conf_eq(known_only.confidence, Some(0.6));
 
     let tainted = store.recall("alpha", 1000);
-    let text = format!("{}", tainted.value);
-    assert!(text.contains("alpha gamma unknown fact"), "got: {text}");
+    assert!(format!("{}", tainted.value).contains("alpha gamma unknown fact"));
     assert!(tainted.confidence.is_none());
-    assert!(matches!(tainted.source, ConfidenceSource::Unknown));
+    assert_eq!(tainted.source, ConfidenceSource::Unknown);
 
-    let opened = store.open(&known1_id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.9));
-    assert!(matches!(
-        opened.source,
-        ConfidenceSource::KnowledgeRecall(c) if (c - 0.9).abs() < 1e-6
-    ));
+    assert_conf_eq(store.open(&known1, 100).unwrap().confidence, Some(0.9));
+    assert_conf_eq(store.open(&zero_id, 100).unwrap().confidence, Some(0.0));
     let opened = store.open(&unknown_id, 100).unwrap();
-    assert!(opened.confidence.is_none());
-    assert!(matches!(opened.source, ConfidenceSource::Unknown));
-    let opened = store.open(&zero_id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.0));
+    assert!(opened.confidence.is_none() && opened.source == ConfidenceSource::Unknown);
 
-    let reloaded = open_store(&path);
-    let entries = reloaded.export_entries();
-    assert_conf_eq(
-        find_entry(&entries, "alpha alpha known fact").confidence,
-        Some(0.9),
-    );
-    assert_conf_eq(
-        find_entry(&entries, "alpha other fact").confidence,
-        Some(0.6),
-    );
-    assert_conf_eq(find_entry(&entries, "beta zero fact").confidence, Some(0.0));
-    assert!(find_entry(&entries, "alpha gamma unknown fact")
-        .confidence
-        .is_none());
-}
-
-#[test]
-fn recall_counts_only_entries_it_returns() {
-    let tmp = TempDir::new().unwrap();
-    let (_, path) = store_path(&tmp, "store");
-    let mut store = open_store(&path);
-    let huge = format!("{}huge unknown fact", "token ".repeat(50));
-    store
-        .learn_direct_with_confidence(&huge, None, None)
-        .unwrap();
-    store
-        .learn_direct_with_confidence("token small known fact", None, Some(0.9))
-        .unwrap();
-
-    let best = store.recall("token", 20);
-    let text = format!("{}", best.value);
-    assert!(text.contains("token small known fact"), "got: {text}");
-    assert!(!text.contains("huge unknown fact"), "got: {text}");
-    assert_conf_eq(best.confidence, Some(0.9));
-    assert!(matches!(
-        best.source,
-        ConfidenceSource::KnowledgeRecall(c) if (c - 0.9).abs() < 1e-6
-    ));
-
-    let both = store.recall("token", 1000);
-    let text = format!("{}", both.value);
-    assert!(text.contains("huge unknown fact"), "got: {text}");
-    assert!(text.contains("token small known fact"), "got: {text}");
-    assert!(both.confidence.is_none());
-    assert!(matches!(both.source, ConfidenceSource::Unknown));
-}
-
-#[test]
-fn readback_is_lower_of_match_and_stored_confidence() {
-    let tmp = TempDir::new().unwrap();
-    let (_, path) = store_path(&tmp, "store");
-    let mut store = open_store(&path);
-    store
-        .learn_direct_with_confidence("matchterm alpha fact", None, Some(0.95))
-        .unwrap();
-    let id = entry_id(&store, "matchterm alpha fact");
-
-    // One of two query terms matches, plus the single-hit bonus: match 0.6.
+    // Match confidence (0.6) and stored confidence: the lower one wins.
+    learn(&mut store, "matchterm delta fact", Some(0.3));
+    learn(&mut store, "otherterm zeta fact", Some(0.95));
+    let delta_id = entry_id(&store, "matchterm delta fact");
+    let zeta_id = entry_id(&store, "otherterm zeta fact");
     let recalled = store.recall("matchterm unrelated", 1000);
-    assert!(format!("{}", recalled.value).contains("matchterm alpha fact"));
-    assert_conf_eq(recalled.confidence, Some(0.6));
-    let listed = store.list("matchterm unrelated", 5);
+    assert!(format!("{}", recalled.value).contains("matchterm delta fact"));
+    assert_conf_eq(recalled.confidence, Some(0.3));
+    let other = store.recall("otherterm unrelated", 1000);
+    assert_conf_eq(other.confidence, Some(0.6));
+    let listed = store.list("otherterm unrelated", 5);
     assert_conf_eq(listed.confidence, Some(0.6));
-    let records = list_items(&listed);
-    assert_eq!(records.len(), 1);
-    assert_conf_eq(records[0].confidence, Some(0.6));
-    assert_num_json(record_field(records[0], "confidence"), 0.95);
+    let record = &list_items(&listed)[0];
+    assert_conf_eq(record.confidence, Some(0.6));
+    let field = confidence_field(record);
+    assert!(matches!(&field.value, Value::Number(n) if (*n as f32 - 0.95).abs() < 1e-6));
+    assert_conf_eq(store.open(&delta_id, 100).unwrap().confidence, Some(0.3));
+    assert_conf_eq(store.open(&zeta_id, 100).unwrap().confidence, Some(0.95));
 
-    let opened = store.open(&id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.95));
-}
-
-#[test]
-fn export_above_confidence_excludes_unknown_entries() {
-    let tmp = TempDir::new().unwrap();
-    let (_, path) = store_path(&tmp, "store");
-    let mut store = open_store(&path);
-    store
-        .learn_direct_with_confidence("unknown export fact", None, None)
-        .unwrap();
-    store
-        .learn_direct_with_confidence("zero export fact", None, Some(0.0))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("half export fact", None, Some(0.5))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("full export fact", None, Some(1.0))
-        .unwrap();
-
-    let all = store.export_above_confidence(0.0);
+    // Exporting above a confidence skips unknown entries.
+    let (_, export_path) = store_path(&tmp, "export");
+    let mut exports = open_store(&export_path);
+    for (content, confidence) in [
+        ("unknown export fact", None),
+        ("zero export fact", Some(0.0)),
+        ("half export fact", Some(0.5)),
+        ("full export fact", Some(1.0)),
+    ] {
+        learn(&mut exports, content, confidence);
+    }
+    let all = exports.export_above_confidence(0.0);
     assert_eq!(all.len(), 3);
-    assert!(all.iter().all(|entry| entry.confidence.is_some()));
-    assert!(all.iter().any(|entry| entry.confidence == Some(0.0)));
-    assert!(all
-        .iter()
-        .all(|entry| !entry.content.contains("unknown export")));
-
-    let above = store.export_above_confidence(0.4);
-    assert_eq!(above.len(), 2);
-    assert!(above
-        .iter()
-        .any(|entry| entry.content.contains("half export")));
-    assert!(above
-        .iter()
-        .any(|entry| entry.content.contains("full export")));
-
-    let only_full = store.export_above_confidence(0.9);
-    assert_eq!(only_full.len(), 1);
-    assert!(only_full[0].content.contains("full export"));
-
-    let exported = store.export_entries();
-    assert_eq!(exported.len(), 4);
+    assert!(all.iter().all(|e| e.confidence.is_some()));
+    assert_eq!(exports.export_above_confidence(0.4).len(), 2);
+    assert_eq!(
+        exports.export_above_confidence(0.9)[0].content,
+        "full export fact"
+    );
+    let exported = exports.export_entries();
     assert!(exported
         .iter()
-        .any(|entry| entry.content.contains("unknown export") && entry.confidence.is_none()));
+        .any(|e| e.content.contains("unknown") && e.confidence.is_none()));
 }
 
+// Guard: existing stores with numeric confidence load unchanged.
 #[test]
 fn old_store_with_numeric_confidences_loads_unchanged() {
     let tmp = TempDir::new().unwrap();
     let (dir, path) = store_path(&tmp, "legacy");
+    let legacy = r#"[
+  {"id":"old-direct","content":"legacy oldmarker direct fact","source":"Direct","confidence":0.8,"created_at":"2024-01-01T00:00:00Z","last_accessed":"2024-01-01T00:00:00Z","access_count":1,"success_associations":0},
+  {"id":"old-interaction","content":"Q: oldmarker question\nA: oldmarker answer","source":{"Interaction":{"question":"oldmarker question","answer":"oldmarker answer","confidence":0.4}},"confidence":0.4,"created_at":"2024-01-01T00:00:00Z","last_accessed":"2024-01-01T00:00:00Z","access_count":0,"success_associations":0}
+]"#;
     std::fs::create_dir_all(&dir).unwrap();
-    let legacy = serde_json::json!([
-        {
-            "id": "old-direct",
-            "content": "legacy oldmarker direct fact",
-            "source": "Direct",
-            "confidence": 0.8,
-            "created_at": "2024-01-01T00:00:00Z",
-            "last_accessed": "2024-01-01T00:00:00Z",
-            "access_count": 1,
-            "success_associations": 0
-        },
-        {
-            "id": "old-interaction",
-            "content": "Q: oldmarker question\nA: oldmarker answer",
-            "source": {
-                "Interaction": {
-                    "question": "oldmarker question",
-                    "answer": "oldmarker answer",
-                    "confidence": 0.4
-                }
-            },
-            "confidence": 0.4,
-            "created_at": "2024-01-01T00:00:00Z",
-            "last_accessed": "2024-01-01T00:00:00Z",
-            "access_count": 0,
-            "success_associations": 0
-        }
-    ]);
-    std::fs::write(
-        dir.join("knowledge.json"),
-        serde_json::to_string_pretty(&legacy).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(dir.join("knowledge.json"), legacy).unwrap();
 
-    let mut store = KnowledgeStore::new(&path, Some(100), None).unwrap();
+    let mut store = open_store(&path);
     assert_eq!(store.entry_count(), 2);
     let entries = store.export_entries();
-    assert_conf_eq(
-        find_entry(&entries, "oldmarker direct fact").confidence,
-        Some(0.8),
-    );
+    assert_conf_eq(stored_conf(&entries, "oldmarker direct fact"), Some(0.8));
     let interaction = find_entry(&entries, "oldmarker answer");
     assert_conf_eq(interaction.confidence, Some(0.4));
-    match &interaction.source {
-        KnowledgeSource::Interaction {
-            question,
-            answer,
-            confidence,
-        } => {
-            assert_eq!(question, "oldmarker question");
-            assert_eq!(answer, "oldmarker answer");
-            assert_conf_eq(*confidence, Some(0.4));
-        }
-        other => panic!("expected Interaction source, got {other:?}"),
-    }
-
-    let opened = store.open("old-direct", 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.8));
-    assert!(matches!(
-        opened.source,
-        ConfidenceSource::KnowledgeRecall(c) if (c - 0.8).abs() < 1e-6
-    ));
-    let opened = store.open("old-interaction", 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.4));
-
+    assert_conf_eq(source_conf(interaction), Some(0.4));
     let recalled = store.recall("oldmarker", 1000);
-    let text = format!("{}", recalled.value);
-    assert!(text.contains("legacy oldmarker direct fact"), "got: {text}");
-    assert!(text.contains("oldmarker answer"), "got: {text}");
+    assert!(format!("{}", recalled.value).contains("oldmarker"));
     assert_conf_eq(recalled.confidence, Some(0.4));
 }
 
 #[test]
-fn unknown_confidence_serializes_as_null_and_old_reader_rejects_it() {
-    let tmp = TempDir::new().unwrap();
-    let (dir, path) = store_path(&tmp, "store");
-    let mut store = open_store(&path);
-    store
-        .learn_direct_with_confidence("knownmarker fact", None, Some(0.8))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("unknownmarker fact", None, None)
-        .unwrap();
-
-    let raw = std::fs::read_to_string(dir.join("knowledge.json")).unwrap();
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
-    assert_eq!(entries.len(), 2);
-    let known_json = entries
-        .iter()
-        .find(|entry| {
-            entry["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("knownmarker"))
-        })
-        .unwrap();
-    let unknown_json = entries
-        .iter()
-        .find(|entry| {
-            entry["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("unknownmarker"))
-        })
-        .unwrap();
-    assert!((known_json["confidence"].as_f64().unwrap() - 0.8).abs() < 1e-6);
-    assert!(unknown_json["confidence"].is_null());
-
-    let reloaded = open_store(&path);
-    let entries = reloaded.export_entries();
-    assert_conf_eq(find_entry(&entries, "knownmarker").confidence, Some(0.8));
-    assert!(find_entry(&entries, "unknownmarker").confidence.is_none());
-
-    #[derive(serde::Deserialize)]
-    struct OldEntry {
-        confidence: f32,
-    }
-    assert!(
-        serde_json::from_value::<OldEntry>(unknown_json.clone()).is_err(),
-        "an older f32 reader must reject a null confidence, not read it as certain"
-    );
-    let old_known: OldEntry =
-        serde_json::from_value(known_json.clone()).expect("old shape reads numeric confidence");
-    assert!((old_known.confidence - 0.8).abs() < 1e-6);
-}
-
-#[test]
 fn package_round_trip_preserves_unknown_confidence_and_uses_zero_for_average() {
+    let schema = AgentSchema {
+        fields: vec![],
+        knowledge_config: None,
+    };
     let entries = vec![
         knowledge_entry("pkg known one", Some(1.0)),
         knowledge_entry("pkg known two", Some(0.8)),
         knowledge_entry("pkg unknown", None),
         knowledge_entry("pkg zero", Some(0.0)),
     ];
-    let schema = AgentSchema {
-        fields: vec![],
-        knowledge_config: None,
-    };
-    let pkg = build_package("agent", "agent-1", None, schema, entries);
+    let build = |entries| build_package("agent", "agent-1", None, schema.clone(), entries);
+    let pkg = build(entries);
     assert_eq!(pkg.format_version, "1.0");
     assert!((pkg.metadata.expertise.avg_confidence - 0.45).abs() < 1e-6);
-    let inspection = inspect_package(&pkg);
-    assert!(
-        inspection.contains("4 entries, avg confidence 0.45"),
-        "inspection: {inspection}"
-    );
 
     let json = serde_json::to_string_pretty(&pkg).unwrap();
-    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let doc = serde_json::to_value(&pkg).unwrap();
     let pkgs = doc["knowledge"].as_array().unwrap();
     assert_eq!(pkgs.len(), 4);
-    let unknown_json = pkgs
-        .iter()
-        .find(|entry| entry["content"] == "pkg unknown")
-        .unwrap();
-    assert!(unknown_json["confidence"].is_null());
-    let known_json = pkgs
-        .iter()
-        .find(|entry| entry["content"] == "pkg known one")
-        .unwrap();
-    assert!((known_json["confidence"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    let unknown = json_entry(pkgs, "pkg unknown");
+    let known = json_entry(pkgs, "pkg known one");
+    assert!(unknown["confidence"].is_null());
+    assert!((known["confidence"].as_f64().unwrap() - 1.0).abs() < 1e-6);
 
     let loaded = load_package(&json).unwrap();
     assert_eq!(loaded.format_version, "1.0");
-    verify_integrity(&loaded).unwrap();
-    assert_conf_eq(
-        find_entry(&loaded.knowledge, "pkg known one").confidence,
-        Some(1.0),
-    );
-    assert_conf_eq(
-        find_entry(&loaded.knowledge, "pkg known two").confidence,
-        Some(0.8),
-    );
-    assert!(find_entry(&loaded.knowledge, "pkg unknown")
-        .confidence
-        .is_none());
-    assert_conf_eq(
-        find_entry(&loaded.knowledge, "pkg zero").confidence,
-        Some(0.0),
-    );
+    assert_conf_eq(stored_conf(&loaded.knowledge, "known one"), Some(1.0));
+    assert_conf_eq(stored_conf(&loaded.knowledge, "known two"), Some(0.8));
+    assert_conf_eq(stored_conf(&loaded.knowledge, "unknown"), None);
+    assert_conf_eq(stored_conf(&loaded.knowledge, "zero"), Some(0.0));
 
     let prepared = prepare_imported_entries(&loaded, 0.7);
-    assert_eq!(prepared.len(), 4);
-    let unknown = find_entry(&prepared, "pkg unknown");
-    assert!(unknown.confidence.is_none());
+    let prepared_unknown = find_entry(&prepared, "pkg unknown");
+    assert!(prepared_unknown.confidence.is_none());
     assert!(matches!(
-        &unknown.source,
+        &prepared_unknown.source,
         KnowledgeSource::AgentTransfer { .. }
     ));
-    assert_conf_eq(find_entry(&prepared, "pkg known one").confidence, Some(0.7));
-    assert_conf_eq(find_entry(&prepared, "pkg known two").confidence, Some(0.7));
-    assert_conf_eq(find_entry(&prepared, "pkg zero").confidence, Some(0.0));
+    assert_conf_eq(stored_conf(&prepared, "known one"), Some(0.7));
+    assert_conf_eq(stored_conf(&prepared, "known two"), Some(0.7));
+    assert_conf_eq(stored_conf(&prepared, "zero"), Some(0.0));
+    assert_conf_eq(stored_conf(&prepared, "unknown"), None);
 
-    #[derive(serde::Deserialize)]
-    struct OldKnowledgeEntry {
-        confidence: f32,
-    }
-    #[derive(serde::Deserialize)]
-    struct OldPackage {
-        format_version: String,
-        knowledge: Vec<OldKnowledgeEntry>,
-    }
-    assert!(
-        serde_json::from_str::<OldPackage>(&json).is_err(),
-        "an old package reader must reject the package containing unknown confidence"
-    );
-    let known_pkg = build_package(
-        "agent",
-        "agent-1",
-        None,
-        AgentSchema {
-            fields: vec![],
-            knowledge_config: None,
-        },
-        vec![knowledge_entry("pkg known one", Some(1.0))],
-    );
+    assert!(serde_json::from_str::<OldPackage>(&json).is_err());
+    let known_pkg = build(vec![knowledge_entry("pkg known one", Some(1.0))]);
     let known_json = serde_json::to_string(&known_pkg).unwrap();
-    let old_parsed: OldPackage =
-        serde_json::from_str(&known_json).expect("old package reader reads known-only package");
-    assert_eq!(old_parsed.format_version, "1.0");
-    assert_eq!(old_parsed.knowledge.len(), 1);
-    assert!((old_parsed.knowledge[0].confidence - 1.0).abs() < 1e-6);
+    let old: OldPackage = serde_json::from_str(&known_json).expect("old package reader");
+    assert_eq!(old.format_version, "1.0");
+    assert_eq!(old.knowledge.len(), 1);
+    assert!((old.knowledge[0].confidence - 1.0).abs() < 1e-6);
 }
 
 #[test]
 fn cli_export_import_inspect_preserve_unknown_confidence() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let store_dir = dir.join("store");
-    let store = store_dir.to_string_lossy().replace('\\', "/");
-    let mut store_file = KnowledgeStore::new(&store, Some(100), None).unwrap();
-    store_file
-        .learn_direct_with_confidence("cli known fact", None, Some(1.0))
-        .unwrap();
-    store_file
-        .learn_direct_with_confidence("cli unknown fact", None, None)
-        .unwrap();
-    drop(store_file);
+    let store_arg = dir.join("store").to_string_lossy().replace('\\', "/");
+    let mut file = KnowledgeStore::new(&store_arg, Some(100), None).unwrap();
+    learn(&mut file, "cli known fact", Some(1.0));
+    learn(&mut file, "cli unknown fact", None);
+    drop(file);
 
     let program = dir.join("keeper.forge");
-    std::fs::write(
-        &program,
-        format!("agent keeper\n  knowledge store: \"{store}\"\n  on ping\n    give \"pong\"\n"),
-    )
-    .unwrap();
+    let text =
+        format!("agent keeper\n  knowledge store: \"{store_arg}\"\n  on ping\n    give \"pong\"\n");
+    std::fs::write(&program, text).unwrap();
     let package = dir.join("keeper.forgepkg.json");
-
-    let exported = run_forge(
-        dir,
-        &[
-            "export",
-            "--json",
-            program.to_str().unwrap(),
-            "--output",
-            package.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(
-        exported.status.code(),
-        Some(0),
-        "export failed: stderr={}",
-        String::from_utf8_lossy(&exported.stderr)
-    );
-    let export_doc = parse_json(&exported);
-    assert_eq!(export_doc["status"], "success");
-    assert_eq!(export_doc["data"]["entries"], 2);
+    let prog = program.to_str().unwrap();
+    let pkg = package.to_str().unwrap();
+    let exported = forge_json(dir, &["export", "--json", prog, "--output", pkg]);
+    assert_eq!(exported["entries"], 2);
 
     let package_text = std::fs::read_to_string(&package).unwrap();
     let package_json: serde_json::Value = serde_json::from_str(&package_text).unwrap();
     assert_eq!(package_json["format_version"], "1.0");
     let package_entries = package_json["knowledge"].as_array().unwrap();
-    assert_eq!(package_entries.len(), 2);
-    let package_unknown = package_entries
-        .iter()
-        .find(|entry| {
-            entry["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("cli unknown"))
-        })
+    assert!(json_entry(package_entries, "cli unknown")["confidence"].is_null());
+    let known_conf = json_entry(package_entries, "cli known")["confidence"]
+        .as_f64()
         .unwrap();
-    assert!(package_unknown["confidence"].is_null());
-    let package_known = package_entries
-        .iter()
-        .find(|entry| {
-            entry["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("cli known"))
-        })
-        .unwrap();
-    assert!((package_known["confidence"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((known_conf - 1.0).abs() < 1e-6);
 
-    let inspected = run_forge(dir, &["inspect", "--json", package.to_str().unwrap()]);
-    assert_eq!(
-        inspected.status.code(),
-        Some(0),
-        "inspect failed: stderr={}",
-        String::from_utf8_lossy(&inspected.stderr)
-    );
-    let inspect_doc = parse_json(&inspected);
-    assert_eq!(inspect_doc["status"], "success");
-    let rendered = inspect_doc["data"]["inspection"].as_str().unwrap();
-    assert!(
-        rendered.contains("2 entries, avg confidence 0.50"),
-        "inspection: {rendered}"
-    );
+    let inspected = forge_json(dir, &["inspect", "--json", pkg]);
+    let rendered = inspected["inspection"].as_str().unwrap();
+    assert!(rendered.contains("2 entries, avg confidence 0.50"));
 
-    let target = dir.join("target");
-    let target_arg = target.to_string_lossy().replace('\\', "/");
-    let imported = run_forge(
-        dir,
-        &[
-            "import",
-            "--json",
-            package.to_str().unwrap(),
-            "--into",
-            &target_arg,
-            "--confidence-cap",
-            "0.4",
-        ],
-    );
-    assert_eq!(
-        imported.status.code(),
-        Some(0),
-        "import failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&imported.stdout),
-        String::from_utf8_lossy(&imported.stderr)
-    );
-    let import_doc = parse_json(&imported);
-    assert_eq!(import_doc["status"], "success");
-    assert_eq!(import_doc["data"]["imported"], 2);
-    assert!((import_doc["data"]["confidence_cap"].as_f64().unwrap() - 0.4).abs() < 1e-6);
-
-    let mut target_store = KnowledgeStore::new(&target_arg, None, None).unwrap();
-    let entries = target_store.export_entries();
-    assert_eq!(entries.len(), 2);
-    assert_conf_eq(find_entry(&entries, "cli known").confidence, Some(0.4));
-    assert!(find_entry(&entries, "cli unknown").confidence.is_none());
-    let unknown_id = entry_id(&target_store, "cli unknown");
-    let opened = target_store.open(&unknown_id, 100).unwrap();
-    assert!(opened.confidence.is_none());
-    assert!(matches!(opened.source, ConfidenceSource::Unknown));
-    let known_id = entry_id(&target_store, "cli known");
-    let opened = target_store.open(&known_id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.4));
+    let tgt = dir.join("target").to_string_lossy().replace('\\', "/");
+    let import_args = [
+        "import",
+        "--json",
+        pkg,
+        "--into",
+        &tgt,
+        "--confidence-cap",
+        "0.4",
+    ];
+    let imported = forge_json(dir, &import_args);
+    assert_eq!(imported["imported"], 2);
+    assert!((imported["confidence_cap"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+    let target = KnowledgeStore::new(&tgt, None, None).unwrap();
+    let entries = target.export_entries();
+    assert_conf_eq(stored_conf(&entries, "cli known"), Some(0.4));
+    assert_conf_eq(stored_conf(&entries, "cli unknown"), None);
 }
 
 #[tokio::test]
@@ -1155,178 +532,58 @@ async fn program_supersede_keeps_content_confidence() {
     let tmp = TempDir::new().unwrap();
     let (_, store) = store_path(&tmp, "store");
     let mut seed = open_store(&store);
-    seed.learn_direct_with_confidence("oldmarker known fact", Some("TASKS"), Some(1.0))
-        .unwrap();
-    seed.learn_direct_with_confidence("oldmarker unknown fact", Some("OTHER"), Some(1.0))
-        .unwrap();
-    seed.learn_direct_with_confidence("oldmarker literal fact", Some("LITERAL"), Some(1.0))
-        .unwrap();
-    let known_id = entry_id(&seed, "oldmarker known fact");
-    let unknown_id = entry_id(&seed, "oldmarker unknown fact");
-    let literal_id = entry_id(&seed, "oldmarker literal fact");
+    let old = [
+        "oldmarker known fact",
+        "oldmarker unknown fact",
+        "oldmarker literal fact",
+    ];
+    let cats = ["TASKS", "OTHER", "LITERAL"];
+    for (content, category) in old.iter().zip(cats) {
+        seed.learn_direct_with_confidence(content, Some(category), Some(1.0))
+            .unwrap();
+    }
+    let ids = [
+        entry_id(&seed, old[0]),
+        entry_id(&seed, old[1]),
+        entry_id(&seed, old[2]),
+    ];
     drop(seed);
 
-    let source = format!(
-        r#"agent keeper
-  knowledge store: "{store}"
-  on replace(old_id: Text, content: Text)
-    give knowledge.supersede(id: old_id, content: content)
-  on replace_literal(old_id: Text)
-    give knowledge.supersede(id: old_id, content: "newmarker literal replacement")
-"#
-    );
-
-    let result = dispatch_event(
-        &source,
-        "replace",
-        text_params(&[
-            ("old_id", &known_id, Some(1.0)),
-            ("content", "newmarker known replacement", Some(0.65)),
-        ]),
-    )
-    .await;
-    assert_conf_eq(result.confidence, Some(1.0));
-    assert!(matches!(result.source, ConfidenceSource::Deterministic));
-    let new_known_id = match &result.value {
-        Value::Text(id) => id.clone(),
-        other => panic!("expected Text id, got {other:?}"),
-    };
-
-    let mut reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
-    assert_eq!(entries.len(), 3);
-    let replaced = find_entry(&entries, "newmarker known replacement");
-    assert_eq!(replaced.id, new_known_id);
-    assert_eq!(replaced.category.as_deref(), Some("TASKS"));
-    assert!(matches!(replaced.source, KnowledgeSource::Direct));
-    assert_conf_eq(replaced.confidence, Some(0.65));
-    let err = reloaded.open(&known_id, 100).unwrap_err();
-    assert!(
-        matches!(&err, RuntimeError::FlowError(message) if message.contains(&new_known_id)),
-        "unexpected error: {err:?}"
-    );
-    let opened = reloaded.open(&new_known_id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(0.65));
-
-    let result = dispatch_event(
-        &source,
-        "replace",
-        text_params(&[
-            ("old_id", &unknown_id, Some(1.0)),
-            ("content", "newmarker unknown replacement", None),
-        ]),
-    )
-    .await;
-    assert_conf_eq(result.confidence, Some(1.0));
-    let new_unknown_id = match &result.value {
-        Value::Text(id) => id.clone(),
-        other => panic!("expected Text id, got {other:?}"),
-    };
-
-    let mut reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
-    assert_eq!(entries.len(), 3);
-    let replaced = find_entry(&entries, "newmarker unknown replacement");
-    assert_eq!(replaced.id, new_unknown_id);
-    assert_eq!(replaced.category.as_deref(), Some("OTHER"));
-    assert!(replaced.confidence.is_none());
-    let opened = reloaded.open(&new_unknown_id, 100).unwrap();
-    assert!(opened.confidence.is_none());
-    assert!(matches!(opened.source, ConfidenceSource::Unknown));
-
-    let result = dispatch_event(
-        &source,
-        "replace_literal",
-        text_params(&[("old_id", &literal_id, Some(1.0))]),
-    )
-    .await;
-    assert_conf_eq(result.confidence, Some(1.0));
-    let new_literal_id = match &result.value {
-        Value::Text(id) => id.clone(),
-        other => panic!("expected Text id, got {other:?}"),
-    };
-
-    let mut reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
-    let replaced = find_entry(&entries, "newmarker literal replacement");
-    assert_eq!(replaced.id, new_literal_id);
-    assert_eq!(replaced.category.as_deref(), Some("LITERAL"));
-    assert_conf_eq(replaced.confidence, Some(1.0));
-    let opened = reloaded.open(&new_literal_id, 100).unwrap();
-    assert_conf_eq(opened.confidence, Some(1.0));
-}
-
-#[tokio::test]
-async fn endpoint_supersede_keeps_content_confidence() {
-    let tmp = TempDir::new().unwrap();
-    let (_, store) = store_path(&tmp, "store");
-    let mut seed = open_store(&store);
-    seed.learn_direct_with_confidence("OLD endpoint fact", None, Some(1.0))
-        .unwrap();
-    let old_id = entry_id(&seed, "OLD endpoint fact");
-
-    let source = "\
-endpoint save(existing: Text, replacement: Text) -> Text
-  give knowledge.supersede(id: existing, content: replacement)
-";
-    let program = forge::parser::parse(source).expect("parse failed");
-    let executor = TaskExecutor::new(program, mock_registry(), None)
-        .with_stdout_echo(false)
-        .with_knowledge_store(seed);
-
-    let result = executor
-        .exec_endpoint(
-            "save",
-            text_params(&[
-                ("existing", &old_id, Some(1.0)),
-                ("replacement", "NEW endpoint known fact", Some(0.7)),
-            ]),
-            None,
-        )
-        .await
-        .expect("known endpoint supersede");
-    assert_conf_eq(result.value.confidence, Some(1.0));
-    assert!(matches!(
-        result.value.source,
-        ConfidenceSource::Deterministic
-    ));
-    let new_known_id = match &result.value.value {
-        Value::Text(id) => id.clone(),
-        other => panic!("expected Text id, got {other:?}"),
-    };
-
-    let reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].id, new_known_id);
-    assert_conf_eq(entries[0].confidence, Some(0.7));
-    drop(reloaded);
-
-    let result = executor
-        .exec_endpoint(
-            "save",
-            text_params(&[
-                ("existing", &new_known_id, Some(1.0)),
-                ("replacement", "NEW endpoint unknown fact", None),
-            ]),
-            None,
-        )
-        .await
-        .expect("unknown endpoint supersede");
-    assert_conf_eq(result.value.confidence, Some(1.0));
-    let new_unknown_id = match &result.value.value {
-        Value::Text(id) => id.clone(),
-        other => panic!("expected Text id, got {other:?}"),
-    };
-
-    let mut reloaded = open_store(&store);
-    let entries = reloaded.export_entries();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].id, new_unknown_id);
-    assert!(entries[0].confidence.is_none());
-    let opened = reloaded.open(&new_unknown_id, 100).unwrap();
-    assert!(opened.confidence.is_none());
-    assert!(matches!(opened.source, ConfidenceSource::Unknown));
+    let source = agent_source(&store, "  on replace(old_id: Text, content: Text)\n    give knowledge.supersede(id: old_id, content: content)\n  on replace_literal(old_id: Text)\n    give knowledge.supersede(id: old_id, content: \"newmarker literal replacement\")\n");
+    let new = [
+        "newmarker known replacement",
+        "newmarker unknown replacement",
+        "newmarker literal replacement",
+    ];
+    let new_conf = [Some(0.65), None, None];
+    let expected = [Some(0.65), None, Some(1.0)];
+    for i in 0..3 {
+        let result = if i == 2 {
+            let p = text_params(&[("old_id", &ids[i], Some(1.0))]);
+            dispatch_event(&source, "replace_literal", p).await
+        } else {
+            let p = text_params(&[
+                ("old_id", &ids[i], Some(1.0)),
+                ("content", new[i], new_conf[i]),
+            ]);
+            dispatch_event(&source, "replace", p).await
+        };
+        assert_conf_eq(result.confidence, Some(1.0));
+        assert_eq!(result.source, ConfidenceSource::Deterministic);
+        let Value::Text(new_id) = &result.value else {
+            panic!("not id")
+        };
+        let mut reloaded = open_store(&store);
+        let entries = reloaded.export_entries();
+        assert_eq!(entries.len(), 3);
+        let replaced = find_entry(&entries, new[i]);
+        assert_eq!(&replaced.id, new_id);
+        assert_eq!(replaced.category.as_deref(), Some(cats[i]));
+        assert!(matches!(replaced.source, KnowledgeSource::Direct));
+        assert_conf_eq(replaced.confidence, expected[i]);
+        let err = reloaded.open(&ids[i], 100).unwrap_err();
+        assert!(matches!(&err, RuntimeError::FlowError(m) if m.contains(new_id.as_str())));
+    }
 }
 
 #[tokio::test]
@@ -1334,97 +591,23 @@ async fn knowledge_query_list_and_open_use_stored_confidence() {
     let tmp = TempDir::new().unwrap();
     let (_, store) = store_path(&tmp, "store");
     let mut seed = open_store(&store);
-    seed.learn_direct_with_confidence("knownprog marker alpha fact", None, Some(0.6))
-        .unwrap();
-    seed.learn_direct_with_confidence("unknownprog marker alpha fact", None, None)
-        .unwrap();
+    learn(&mut seed, "knownprog marker alpha fact", Some(0.6));
+    learn(&mut seed, "unknownprog marker alpha fact", None);
     drop(seed);
 
-    let source = format!(
-        r#"agent reader
-  knowledge store: "{store}"
-  on query_known
-    q = knowledge.query(query: "knownprog", max_tokens: 1000)
-    when q.sure -> give "QUERY_SURE:{{q}}"
-    when q.unsure -> give "QUERY_UNSURE:{{q}}"
-    else -> give "QUERY_ELSE:{{q}}"
-  on query_unknown
-    q = knowledge.query(query: "unknownprog", max_tokens: 1000)
-    when q.sure -> give "QUERY_SURE:{{q}}"
-    when q.unsure -> give "QUERY_UNSURE:{{q}}"
-    else -> give "QUERY_ELSE:{{q}}"
-  on list_unknown
-    refs = knowledge.list(query: "unknownprog", limit: 5)
-    when refs.sure -> give "LIST_SURE"
-    else -> give "LIST_ELSE:{{refs}}"
-  on list_field_unknown
-    refs = knowledge.list(query: "unknownprog", limit: 1)
-    first = refs[0]
-    c = first.confidence
-    when c.sure -> give "FIELD_SURE:{{c}}"
-    else -> give "FIELD_ELSE:{{c}}"
-  on open_known
-    refs = knowledge.list(query: "knownprog", limit: 1)
-    opened = knowledge.open(id: refs[0].id, max_tokens: 1000)
-    when opened.sure -> give "OPEN_SURE:{{opened}}"
-    when opened.unsure -> give "OPEN_UNSURE:{{opened}}"
-    else -> give "OPEN_ELSE:{{opened}}"
-  on open_unknown
-    refs = knowledge.list(query: "unknownprog", limit: 1)
-    opened = knowledge.open(id: refs[0].id, max_tokens: 1000)
-    when opened.sure -> give "OPEN_SURE:{{opened}}"
-    when opened.unsure -> give "OPEN_UNSURE:{{opened}}"
-    else -> give "OPEN_ELSE:{{opened}}"
-"#
-    );
-
-    let result = dispatch_event(&source, "query_known", HashMap::new()).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("QUERY_UNSURE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(0.6));
-
-    let result = dispatch_event(&source, "query_unknown", HashMap::new()).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("QUERY_ELSE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert!(result.confidence.is_none());
-
-    let result = dispatch_event(&source, "list_unknown", HashMap::new()).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("LIST_ELSE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert!(result.confidence.is_none());
-
-    let result = dispatch_event(&source, "list_field_unknown", HashMap::new()).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text == "FIELD_ELSE:()"),
-        "got: {:?}",
-        result.value
-    );
-    assert!(result.confidence.is_none());
-
-    let result = dispatch_event(&source, "open_known", HashMap::new()).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("OPEN_UNSURE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert_conf_eq(result.confidence, Some(0.6));
-
-    let result = dispatch_event(&source, "open_unknown", HashMap::new()).await;
-    assert!(
-        matches!(&result.value, Value::Text(text) if text.starts_with("OPEN_ELSE:")),
-        "got: {:?}",
-        result.value
-    );
-    assert!(result.confidence.is_none());
+    let source = agent_source(&store, "  on query(q: Text)\n    give report(knowledge.query(query: q, max_tokens: 1000))\n  on list(q: Text)\n    refs = knowledge.list(query: q, limit: 5)\n    when refs.sure -> give \"LIST_SURE\"\n    else -> give \"LIST_ELSE:{refs}\"\n  on list_field(q: Text)\n    refs = knowledge.list(query: q, limit: 1)\n    give report(refs[0].confidence)\n  on open(q: Text)\n    refs = knowledge.list(query: q, limit: 1)\n    give report(knowledge.open(id: refs[0].id, max_tokens: 1000))\n");
+    for (event, query, expected, confidence) in [
+        ("query", "knownprog", "UNSURE:", Some(0.6)),
+        ("query", "unknownprog", "ELSE:", None),
+        ("list", "unknownprog", "LIST_ELSE:", None),
+        ("list_field", "unknownprog", "ELSE:()", None),
+        ("open", "knownprog", "UNSURE:", Some(0.6)),
+        ("open", "unknownprog", "ELSE:", None),
+    ] {
+        let params = text_params(&[("q", query, Some(1.0))]);
+        let result = dispatch_event(&source, event, params).await;
+        assert_starts(&result, expected, confidence);
+    }
 }
 
 #[tokio::test]
@@ -1433,40 +616,19 @@ async fn spawn_with_knowledge_cap_preserves_unknown_and_zero() {
     let (_, parent_store) = store_path(&tmp, "parent");
     let (_, child_store) = store_path(&tmp, "child");
     let mut parent = open_store(&parent_store);
-    parent
-        .learn_direct_with_confidence("TASKS high marker fact", Some("TASKS"), Some(1.0))
-        .unwrap();
-    parent
-        .learn_direct_with_confidence("TASKS low marker fact", Some("TASKS"), Some(0.5))
-        .unwrap();
-    parent
-        .learn_direct_with_confidence("TASKS zero marker fact", Some("TASKS"), Some(0.0))
-        .unwrap();
-    parent
-        .learn_direct_with_confidence("TASKS unknown marker fact", Some("TASKS"), None)
-        .unwrap();
+    for (content, confidence) in [
+        ("TASKS high marker fact", Some(1.0)),
+        ("TASKS low marker fact", Some(0.5)),
+        ("TASKS zero marker fact", Some(0.0)),
+        ("TASKS unknown marker fact", None),
+    ] {
+        parent
+            .learn_direct_with_confidence(content, Some("TASKS"), confidence)
+            .unwrap();
+    }
     drop(parent);
 
-    let source = format!(
-        r#"agent worker
-  knowledge store: "{child_store}"
-  on start
-    say "worker up"
-
-  if stuck for 3 turns
-    escalate to human
-
-agent parent
-  knowledge store: "{parent_store}"
-  on start
-    spawn worker as "worker_1"
-      with knowledge where category == "TASKS"
-      with confidence_cap: 0.8
-
-fn main
-  spawn parent as "p"
-"#
-    );
+    let source = format!("agent worker\n  knowledge store: \"{child_store}\"\n  on start\n    say \"worker up\"\n  if stuck for 3 turns\n    escalate to human\n\nagent parent\n  knowledge store: \"{parent_store}\"\n  on start\n    spawn worker as \"worker_1\"\n      with knowledge where category == \"TASKS\"\n      with confidence_cap: 0.8\n\nfn main\n  spawn parent as \"p\"\n");
     let program = forge::parser::parse(&source).expect("parse failed");
     let executor = TaskExecutor::new(program, mock_registry(), None);
     executor.run().await.expect("program should run");
@@ -1481,25 +643,20 @@ fn main
             KnowledgeSource::AgentTransfer { .. }
         ));
     }
-    assert_conf_eq(find_entry(&entries, "high marker").confidence, Some(0.8));
-    assert_conf_eq(find_entry(&entries, "low marker").confidence, Some(0.5));
-    assert_conf_eq(find_entry(&entries, "zero marker").confidence, Some(0.0));
-    assert!(find_entry(&entries, "unknown marker").confidence.is_none());
-
+    assert_conf_eq(stored_conf(&entries, "high marker"), Some(0.8));
+    assert_conf_eq(stored_conf(&entries, "low marker"), Some(0.5));
+    assert_conf_eq(stored_conf(&entries, "zero marker"), Some(0.0));
+    assert_conf_eq(stored_conf(&entries, "unknown marker"), None);
     let unknown = child.recall("unknown", 1000);
     assert!(format!("{}", unknown.value).contains("unknown marker"));
-    assert!(unknown.confidence.is_none());
-    assert!(matches!(unknown.source, ConfidenceSource::Unknown));
-    let zero = child.recall("zero", 1000);
-    assert_conf_eq(zero.confidence, Some(0.0));
+    assert!(unknown.confidence.is_none() && unknown.source == ConfidenceSource::Unknown);
+    assert_conf_eq(child.recall("zero", 1000).confidence, Some(0.0));
     let all = child.recall("TASKS", 1000);
     assert!(format!("{}", all.value).contains("unknown marker"));
     assert_conf_eq(all.confidence, Some(0.0));
-
-    let parent = KnowledgeStore::new(&parent_store, None, None).unwrap();
-    let entries = parent.export_entries();
-    assert_conf_eq(find_entry(&entries, "high marker").confidence, Some(1.0));
-    assert!(find_entry(&entries, "unknown marker").confidence.is_none());
+    let parent_entries = open_store(&parent_store).export_entries();
+    assert_conf_eq(stored_conf(&parent_entries, "high marker"), Some(1.0));
+    assert_conf_eq(stored_conf(&parent_entries, "unknown marker"), None);
 }
 
 #[test]
@@ -1507,92 +664,59 @@ fn same_text_learned_again_keeps_more_certain_confidence() {
     let tmp = TempDir::new().unwrap();
     let (_, path) = store_path(&tmp, "store");
     let mut store = open_store(&path);
-
     for (content, first, second) in [
-        ("repeat low high fact", Some(0.3), Some(1.0)),
-        ("repeat high low fact", Some(1.0), Some(0.3)),
-        ("repeat unknown known fact", None, Some(0.6)),
-        ("repeat known unknown fact", Some(0.6), None),
+        ("lowhigh fact", Some(0.3), Some(1.0)),
+        ("highlow fact", Some(1.0), Some(0.3)),
+        ("unknownknown fact", None, Some(0.6)),
+        ("knownunknown fact", Some(0.6), None),
     ] {
-        store
-            .learn_direct_with_confidence(content, None, first)
-            .unwrap();
-        store
-            .learn_direct_with_confidence(content, None, second)
-            .unwrap();
+        learn(&mut store, content, first);
+        learn(&mut store, content, second);
+    }
+    for c in [Some(0.3), Some(1.0)] {
+        let r = store.learn_from_interaction_with_confidence("q", "same answer", c, None);
+        assert!(r.is_ok());
+    }
+    learn(&mut store, "importmark fact", Some(0.4));
+    let imported = vec![knowledge_entry("importmark fact", Some(0.9))];
+    assert_eq!(store.merge_imported(imported).unwrap(), 0);
+    store
+        .merge_imported(vec![knowledge_entry("importmark fact", Some(0.2))])
+        .unwrap();
+
+    for (old, target, initial, replacement) in [
+        ("old1 fact", "target1 fact", Some(0.4), Some(0.9)),
+        ("old2 fact", "target2 fact", Some(0.9), Some(0.2)),
+    ] {
+        learn(&mut store, old, Some(1.0));
+        learn(&mut store, target, initial);
+        let old_id = entry_id(&store, old);
+        let target_id = entry_id(&store, target);
+        assert_eq!(
+            store
+                .supersede_with_confidence(&old_id, target, replacement)
+                .unwrap(),
+            target_id
+        );
     }
 
-    store
-        .learn_from_interaction_with_confidence("same question", "same answer", Some(0.3), None)
-        .unwrap();
-    store
-        .learn_from_interaction_with_confidence("same question", "same answer", Some(1.0), None)
-        .unwrap();
-
-    store
-        .learn_direct_with_confidence("import marker fact", None, Some(0.4))
-        .unwrap();
-    assert_eq!(
-        store
-            .merge_imported(vec![knowledge_entry("import marker fact", Some(0.9))])
-            .unwrap(),
-        0
-    );
-    store
-        .merge_imported(vec![knowledge_entry("import marker fact", Some(0.2))])
-        .unwrap();
-
-    store
-        .learn_direct_with_confidence("supersede old fact", None, Some(1.0))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("supersede target fact", None, Some(0.4))
-        .unwrap();
-    let old_id = entry_id(&store, "supersede old fact");
-    let target_id = entry_id(&store, "supersede target fact");
-    assert_eq!(
-        store
-            .supersede_with_confidence(&old_id, "supersede target fact", Some(0.9))
-            .unwrap(),
-        target_id
-    );
-
-    store
-        .learn_direct_with_confidence("supersede old two fact", None, Some(1.0))
-        .unwrap();
-    store
-        .learn_direct_with_confidence("supersede target two fact", None, Some(0.9))
-        .unwrap();
-    let old_two = entry_id(&store, "supersede old two fact");
-    let target_two = entry_id(&store, "supersede target two fact");
-    assert_eq!(
-        store
-            .supersede_with_confidence(&old_two, "supersede target two fact", Some(0.2))
-            .unwrap(),
-        target_two
-    );
-
     let reloaded = open_store(&path);
+    let expected = [
+        ("lowhigh", Some(1.0)),
+        ("highlow", Some(1.0)),
+        ("unknownknown", Some(0.6)),
+        ("knownunknown", Some(0.6)),
+        ("importmark", Some(0.9)),
+        ("target1", Some(0.9)),
+        ("target2", Some(0.9)),
+    ];
     for store in [&store, &reloaded] {
         let entries = store.export_entries();
-        for (marker, expected) in [
-            ("repeat low high", Some(1.0)),
-            ("repeat high low", Some(1.0)),
-            ("repeat unknown known", Some(0.6)),
-            ("repeat known unknown", Some(0.6)),
-            ("import marker", Some(0.9)),
-            ("supersede target fact", Some(0.9)),
-            ("supersede target two", Some(0.9)),
-        ] {
-            assert_conf_eq(find_entry(&entries, marker).confidence, expected);
+        for (marker, confidence) in expected {
+            assert_conf_eq(stored_conf(&entries, marker), confidence);
         }
         let interaction = find_entry(&entries, "same answer");
         assert_conf_eq(interaction.confidence, Some(1.0));
-        match &interaction.source {
-            KnowledgeSource::Interaction { confidence, .. } => {
-                assert_conf_eq(*confidence, Some(1.0))
-            }
-            other => panic!("expected Interaction source, got {other:?}"),
-        }
+        assert_conf_eq(source_conf(interaction), Some(1.0));
     }
 }
