@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Trace event `StateTransition` (#838): each `transition to` of an agent writes
+  its old and new state and whether it was `changed` or `refused`, with the
+  reason. It contains no memory content.
 - Checker (`E171`): `forge check` now rejects a `give` whose type is
   certain and cannot be the declared type — literals, templates,
   comparisons, arithmetic, array literals, record constructors, `needs`
