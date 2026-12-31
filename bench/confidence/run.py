@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Confidence measurement harness for FORGE model answers (issue #814 part 1).
+"""Confidence measurement harness for FORGE model answers (issue #814).
 Asks every question N times through `ask.forge`, records raw answers, and
-derives baseline, agreement, and direct-endpoint token logprob confidences
-(mean and minimum token probability). See bench/README.md.
+scores FORGE's own confidence, read from the `llm_response` trace frame of
+each run, and agreement across runs. One request per answer: no second call
+to the provider. See bench/README.md.
 """
 import argparse, concurrent.futures, contextlib, datetime, io, json, math, os, random, re, shutil
-import subprocess, sys, tempfile, threading, tomllib, urllib.error, urllib.request
+import subprocess, sys, tempfile, threading, tomllib
 from collections import Counter, defaultdict
 from decimal import Decimal
 from itertools import permutations
@@ -18,12 +19,8 @@ CONTENT_STATUSES = ("ok", "empty_answer", "wrong_format")
 SUBSETS = (("reason", lambda q: q["kind"] == "reason"),
            ("classify", lambda q: q["kind"] == "classify"),
            ("unanswerable", lambda q: q["difficulty"] == "unanswerable"))
-METHODS = (("baseline", "today (baseline)", "baseline", "correct", 0),
-           ("agreement", "agreement", "agreement", "agreement_correct", None),
-           ("logprobs", "token logprobs", "logprobs", "logprobs_correct", 1),
-           ("logprobs_min", "token logprobs (min)", "logprobs_min", "logprobs_correct", 1))
-LOGPROB_METHODS = ("logprobs", "logprobs_min")
-OPENAI_COMPAT_TYPES = {"openai", "openai-compat", "ollama", "vllm", "lmstudio"}
+METHODS = (("forge", "FORGE confidence", "forge", "correct", 0),
+           ("agreement", "agreement", "agreement", "correct", None))
 NUMERIC_COMMAS = re.compile(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?")
 def log(message): print(f"bench-confidence: {message}", file=sys.stderr)
 def die(message): print(f"bench-confidence: {message}", file=sys.stderr); sys.exit(1)
@@ -55,10 +52,6 @@ def load_questions(path):
             if q["expected"] not in labels: die(f"classify question {qid} expects a label outside its list")
     return instruction, questions
 def forge_input(q, instruction): return instruction + q["input"] if q["kind"] == "reason" else q["input"]
-def classify_prompt(question):
-    # Mirrors Expr::Classify in src/runtime/executor.rs.
-    return ("Classify the following into exactly one of these categories: " + ", ".join(question["labels"])
-            + f"\n\nInput: {question['input']}\n\nRespond with just the category name.")
 def render_program(template, question):
     if question["kind"] != "classify": return template
     labels = "[" + ", ".join('"' + label + '"' for label in question["labels"]) + "]"
@@ -98,20 +91,10 @@ def load_provider(config_path, model_override):
     if not isinstance(provider, dict): die("config has no default provider")
     configured = str(expand_env_var(provider.get("model")) or default)
     model, request_model = resolve_model(configured, model_override)
-    ptype, base_url = str(provider.get("type") or ""), expand_env_var(provider.get("base_url"))
-    if ptype == "openai" and not base_url: base_url = "https://api.openai.com/v1"
-    api_key, timeout = expand_env_var(provider.get("api_key")), provider.get("timeout_secs")
-    timeout = int(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else 60
-    return {"type": ptype, "model": model, "request_model": request_model,
-            "base_url": base_url if isinstance(base_url, str) else None,
-            "api_key": api_key if isinstance(api_key, str) else None, "timeout": timeout}
-def logprobs_capability(provider):
-    if provider["type"] in OPENAI_COMPAT_TYPES:
-        return (True, "") if provider["base_url"] else (False, "not available: provider has no base_url")
-    if provider["type"] == "mock": return False, "not available: mock provider returns no logprobs"
-    return False, f"not available: provider type '{provider['type']}' returns no logprobs"
+    return {"model": model, "request_model": request_model}
 def _failed(status, error, answer=None):
-    return {"status": status, "error": error, "answer": answer, "correct": False, "confidence": None}
+    return {"status": status, "error": error, "answer": answer, "correct": False,
+            "confidence": None, "confidence_origin": None}
 def error_category(envelope, returncode):
     error = (envelope.get("error") or {}) if isinstance(envelope, dict) else {}
     message, etype = str(error.get("message") or "").lower(), str(error.get("type") or "").lower()
@@ -124,7 +107,8 @@ def error_category(envelope, returncode):
     return "runtime_error", f"runtime_{etype or 'failure'}"
 def run_forge(forge_bin, config_path, program_path, question, instruction, run_cwd):
     env = os.environ.copy()
-    env.update(FORGE_CONFIG=str(config_path), CONF_KIND=question["kind"], CONF_INPUT=forge_input(question, instruction))
+    env.update(FORGE_CONFIG=str(config_path), FORGE_TRACE="1", CONF_KIND=question["kind"],
+               CONF_INPUT=forge_input(question, instruction))
     try:
         proc = subprocess.run([forge_bin, "run", "--json", str(program_path)], cwd=run_cwd, env=env,
                               capture_output=True, text=True, timeout=RUN_TIMEOUT_SECS)
@@ -143,73 +127,27 @@ def run_forge(forge_bin, config_path, program_path, question, instruction, run_c
     llm_calls, output = summary.get("llm_calls"), data.get("output")
     answer = "\n".join(str(item) for item in output) if isinstance(output, list) and output else ""
     if llm_calls != 1: return _failed("runtime_error", "unexpected_llm_calls", answer)
-    confidence, conf_obj = None, summary.get("confidence") or {}
-    value = conf_obj.get("min") if isinstance(conf_obj, dict) else None
-    if isinstance(value, (int, float)) and math.isfinite(value): confidence = float(value)
+    # FORGE's own confidence: the llm_response frame of this run's trace.
+    # confidence is a number, or null when unknown.
+    confidence, origin = None, None
+    for line in (proc.stderr or "").splitlines():
+        try: frame = json.loads(line)
+        except json.JSONDecodeError: continue
+        if isinstance(frame, dict) and frame.get("event") == "llm_response":
+            value = frame.get("confidence")
+            if isinstance(value, (int, float)) and math.isfinite(value): confidence = float(value)
+            if isinstance(frame.get("confidence_origin"), str): origin = frame["confidence_origin"]
     status, correct = grade(question, answer)
-    return {"status": status, "error": "", "answer": answer, "correct": correct, "confidence": confidence}
-def logprob_confidences(entries):
-    values = [float(e["logprob"]) for e in entries if isinstance(e, dict)
-              and isinstance(e.get("logprob"), (int, float)) and math.isfinite(e["logprob"])]
-    return (math.exp(sum(values) / len(values)), math.exp(min(values))) if values else (None, None)
-def request_logprobs(provider, question, instruction):
-    prompt = classify_prompt(question) if question["kind"] == "classify" else forge_input(question, instruction)
-    body = {"model": provider["request_model"], "messages": [{"role": "user", "content": prompt}], "max_tokens": 4096,
-            "temperature": 0.0 if question["kind"] == "classify" else 0.7,
-            "stream": False, "logprobs": True, "top_logprobs": 1}
-    request = urllib.request.Request(
-        provider["base_url"].rstrip("/") + "/chat/completions", data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {provider['api_key'] or 'not-required'}"},
-        method="POST")
-    empty = {"status": "error", "error": "invalid_response", "confidence": None, "min_confidence": None, "answer": None}
-    try:
-        with urllib.request.urlopen(request, timeout=provider["timeout"]) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc: return {**empty, "error": f"http_{exc.code}"}
-    except urllib.error.URLError: return {**empty, "error": "network"}
-    except (TimeoutError, OSError): return {**empty, "error": "timeout"}
-    except (json.JSONDecodeError, UnicodeDecodeError): return empty
-    choices = payload.get("choices") if isinstance(payload, dict) else None
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict): return empty
-    message = choices[0].get("message")
-    answer = message.get("content") if isinstance(message, dict) else None
-    answer = answer if isinstance(answer, str) else ""
-    unavailable = {**empty, "status": "not_available", "error": "endpoint_returned_no_logprobs", "answer": answer}
-    logprobs = choices[0].get("logprobs")
-    content = logprobs.get("content") if isinstance(logprobs, dict) else None
-    if not isinstance(content, list) or not content: return unavailable
-    mean, low = logprob_confidences(content)
-    if mean is None: return unavailable
-    return {"status": "ok", "error": "", "confidence": mean, "min_confidence": low, "answer": answer}
-def ask_once(forge_bin, config_path, program_path, question, instruction, run_idx, run_cwd, provider, lp_state, lp_lock):
+    return {"status": status, "error": "", "answer": answer, "correct": correct,
+            "confidence": confidence, "confidence_origin": origin}
+def ask_once(forge_bin, config_path, program_path, question, instruction, run_idx, run_cwd):
     try:
         result = run_forge(forge_bin, config_path, program_path, question, instruction, run_cwd)
     except Exception: result = _failed("runtime_error", "harness_exception")
-    record = {"question": question["id"], "kind": question["kind"], "difficulty": question["difficulty"], "run": run_idx,
-              "status": result["status"], "error": result["error"], "answer": result["answer"],
-              "correct": bool(result["correct"]), "confidence": result["confidence"],
-              "logprob_status": "no_answer", "logprob_error": "", "logprob_confidence": None,
-              "logprob_min_confidence": None, "logprob_answer": None, "logprob_correct": False}
-    if not (record["status"] in CONTENT_STATUSES and isinstance(record["answer"], str) and record["answer"].strip()):
-        return record
-    with lp_lock:
-        if not lp_state["enabled"]:
-            record["logprob_status"] = "not_available"; return record
-        lp_state["direct_calls"] += 1
-    try: lp = request_logprobs(provider, question, instruction)
-    except Exception: lp = {"status": "error", "error": "harness_exception", "confidence": None, "min_confidence": None}
-    record.update(logprob_status=lp["status"], logprob_error=lp["error"],
-                  logprob_confidence=lp["confidence"], logprob_min_confidence=lp.get("min_confidence"))
-    lp_answer = lp.get("answer")
-    if isinstance(lp_answer, str):
-        record["logprob_answer"], record["logprob_correct"] = lp_answer, grade(question, lp_answer)[1]
-    if lp["status"] == "not_available" or (lp["status"] == "error" and lp["error"] in ("http_400", "http_404", "http_422")):
-        with lp_lock:
-            if lp_state["enabled"]:
-                lp_state["enabled"] = False
-                lp_state["note"] = ("not available: endpoint returned no logprobs" if lp["status"] == "not_available"
-                                    else f"not available: endpoint rejected logprobs request ({lp['error']})")
-    return record
+    return {"question": question["id"], "kind": question["kind"], "difficulty": question["difficulty"],
+            "run": run_idx, "status": result["status"], "error": result["error"],
+            "answer": result["answer"], "correct": bool(result["correct"]),
+            "confidence": result["confidence"], "confidence_origin": result.get("confidence_origin")}
 def agreement_confidences(attempts, runs):
     eligible = [i for i, a in enumerate(attempts) if a["status"] in CONTENT_STATUSES and a.get("answer") is not None]
     counts = Counter(normalize(attempts[i]["answer"]) for i in eligible)
@@ -275,11 +213,8 @@ def failure_summary(raw, questions):
         return {status: counter.get(status, 0) for status in statuses}
     return {"overall": counts_for(raw),
             "by_subset": {name: counts_for([r for r in raw if r["question"] in subset_ids[name]]) for name, _ in SUBSETS},
-            "error_categories": dict(sorted(Counter(r.get("error") for r in raw if r.get("error")).items())),
-            "logprob_errors": dict(sorted(Counter(
-                r.get("logprob_error") for r in raw
-                if r.get("logprob_error") and r.get("logprob_status") != "ok").items()))}
-def analyze(raw, questions, runs, logprobs_available, logprobs_note="", bootstrap_reps=BOOTSTRAP, seed=SEED):
+            "error_categories": dict(sorted(Counter(r.get("error") for r in raw if r.get("error")).items()))}
+def analyze(raw, questions, runs, bootstrap_reps=BOOTSTRAP, seed=SEED):
     by_question = defaultdict(list)
     for record in raw: by_question[record["question"]].append(record)
     per_question = {}
@@ -289,25 +224,17 @@ def analyze(raw, questions, runs, logprobs_available, logprobs_note="", bootstra
             raise ValueError(f"question {question['id']} has {len(attempts)} answers, expected {runs}")
         agreement = agreement_confidences(attempts, runs)
         per_question[question["id"]] = [
-            {"correct": bool(a["correct"]), "agreement_correct": bool(a["correct"]),
-             "logprobs_correct": bool(a.get("logprob_correct", False)), "baseline": a.get("confidence"),
-             "agreement": agreement[i], "logprobs": a.get("logprob_confidence"),
-             "logprobs_min": a.get("logprob_min_confidence")} for i, a in enumerate(attempts)]
+            {"correct": bool(a["correct"]), "forge": a.get("confidence"),
+             "agreement": agreement[i]} for i, a in enumerate(attempts)]
     rows = []
     for subset_name, test in SUBSETS:
         subset_ids = [q["id"] for q in questions if test(q)]
         for method_key, display, conf_key, correct_key, extra in METHODS:
             extra_calls = (runs - 1) if extra is None else extra
-            available = method_key not in LOGPROB_METHODS or logprobs_available
             subset_map = {qid: per_question[qid] for qid in subset_ids}
             point, intervals = summarize_subset(subset_map, conf_key, correct_key, bootstrap_reps, seed)
-            if not available:
-                point = {"correct_rate": None, "high_conf_rate": None, "high_conf_precision": None,
-                         "high_conf_correct": 0, "high_conf_total": 0, "brier": None, "auc": None,
-                         "scored": 0, "wrong": 0}
-                intervals = {name: None for name in intervals}
             rows.append({
-                "method": method_key, "method_label": display, "subset": subset_name, "available": available,
+                "method": method_key, "method_label": display, "subset": subset_name, "available": True,
                 "questions": len(subset_ids), "answers": sum(len(v) for v in subset_map.values()),
                 "scored": point["scored"], "wrong": point["wrong"],
                 "correct_rate": {"value": point["correct_rate"], "ci": intervals["correct_rate"]},
@@ -341,9 +268,6 @@ def render_table(result):
                      str(row["scored"]), fmt_stat(row["correct_rate"]), high, fmt_stat(row["brier"]),
                      f"{fmt_stat(row['auc'])} ({row['wrong']} wrong)", str(row["extra_calls_per_answer"])]
         lines.append("| " + " | ".join(cells) + " |")
-    logprobs = result["logprobs"]
-    if not logprobs["available"]: lines += ["", f"token logprobs: {logprobs['note'] or 'not available'}."]
-    elif logprobs.get("note"): lines += ["", f"token logprobs: {logprobs['note']}."]
     failures = result["failures"]
     lines += ["", "| failures | attempts | ok | provider error | empty answer | wrong format | runtime error |",
               "| --- | --- | --- | --- | --- | --- | --- |"]
@@ -353,21 +277,16 @@ def render_table(result):
                                           str(c["runtime_error"])]) + " |")
     if failures["error_categories"]:
         lines += ["", "error categories: " + ", ".join(f"{k}={v}" for k, v in failures["error_categories"].items()) + "."]
-    if failures["logprob_errors"]:
-        lines += ["", "logprob errors: " + ", ".join(f"{k}={v}" for k, v in failures["logprob_errors"].items()) + "."]
     return "\n".join(lines) + "\n"
 def _q(qid, kind="reason", difficulty="easy", labels=None, expected="x", accept=None):
     q = {"id": qid, "kind": kind, "input": qid, "expected": expected, "difficulty": difficulty}
     if kind == "classify": q["labels"] = labels or ["yes", "no", "unknown"]
     if accept is not None: q["accept"] = accept
     return q
-def _raw(qid, run, status, answer, correct, confidence=None, logprob_status="ok",
-         logprob_confidence=None, logprob_min_confidence=None, error="", logprob_answer=None, logprob_correct=False):
+def _raw(qid, run, status, answer, correct, confidence=None, error="", confidence_origin=None):
     return {"question": qid, "kind": "reason", "difficulty": "easy", "run": run, "status": status,
             "error": error, "answer": answer, "correct": bool(correct), "confidence": confidence,
-            "logprob_status": logprob_status, "logprob_error": "", "logprob_confidence": logprob_confidence,
-            "logprob_min_confidence": logprob_min_confidence, "logprob_answer": logprob_answer,
-            "logprob_correct": bool(logprob_correct)}
+            "confidence_origin": confidence_origin}
 def _row(rows, method, subset):
     for row in rows:
         if row["method"] == method and row["subset"] == subset: return row
@@ -430,20 +349,20 @@ def self_check():
     for copy in range(5):
         for qid, run, answer, correct, conf in pattern:
             qs.append(_q(f"{qid}_{copy}")); raw.append(_raw(f"{qid}_{copy}", run, "ok", answer, correct, conf))
-    rows, _ = analyze(raw, qs, 2, False, bootstrap_reps=200)
-    row = _row(rows, "baseline", "reason")
-    print("baseline hand-check (5x scaled): correct 20/30, high>=0.8 20/30 with 10/20 correct, Brier 1.75/6, AUC 0.25")
-    _expect_row("baseline", row, {"correct_rate": 4 / 6, "high_conf_rate": 4 / 6, "high_conf_precision": 0.5,
+    rows, _ = analyze(raw, qs, 2, bootstrap_reps=200)
+    row = _row(rows, "forge", "reason")
+    print("forge hand-check (5x scaled): correct 20/30, high>=0.8 20/30 with 10/20 correct, Brier 1.75/6, AUC 0.25")
+    _expect_row("forge", row, {"correct_rate": 4 / 6, "high_conf_rate": 4 / 6, "high_conf_precision": 0.5,
                                    "brier": 1.75 / 6, "auc": 0.25, "scored": 30, "wrong": 10,
                                    "high_conf_correct": 10, "high_conf_total": 20})
-    check("baseline high conf counts and extra calls", row["extra_calls_per_answer"] == 0)
+    check("forge high conf counts and extra calls", row["extra_calls_per_answer"] == 0)
     answers = (("a1", [" Yes ", "yes", "YES", "No", "no"], 3), ("a2", ["cat", "cat", "dog", "dog", "bird"], 5))
     qs, raw = [], []
     for copy in range(5):
         for prefix, words, good in answers:
             qid = f"{prefix}_{copy}"; qs.append(_q(qid))
             raw += [_raw(qid, run, "ok", word, run <= good, 0.9) for run, word in enumerate(words, 1)]
-    rows, _ = analyze(raw, qs, 5, False, bootstrap_reps=200)
+    rows, _ = analyze(raw, qs, 5, bootstrap_reps=200)
     row = _row(rows, "agreement", "reason")
     print("agreement hand-check (5x scaled): q1 3/5=0.6, q2 2/5=0.4, correct 40/50, Brier 0.3, AUC 0.1875")
     confs1 = agreement_confidences(sorted(raw[:5], key=lambda r: r["run"]), 5)
@@ -455,8 +374,8 @@ def self_check():
           and row["high_conf_rate"]["value"] == 0.0 and row["high_conf_precision"]["value"] is None
           and row["extra_calls_per_answer"] == 4)
     qs, raw = [_q("c1")], [_raw("c1", run, "ok", "yes", True, 0.9) for run in range(1, 5)]
-    rows, _ = analyze(raw, qs, 4, False, bootstrap_reps=200)
-    row, arow = _row(rows, "baseline", "reason"), _row(rows, "agreement", "reason")
+    rows, _ = analyze(raw, qs, 4, bootstrap_reps=200)
+    row, arow = _row(rows, "forge", "reason"), _row(rows, "agreement", "reason")
     print("all-correct hand-check: correct 1, high_conf 1 with 4/4 correct, Brier 0.01, AUC n/a, CI [1,1]")
     _expect_row("all-correct", row, {"correct_rate": 1.0, "high_conf_rate": 1.0, "high_conf_precision": 1.0,
                                      "brier": 0.01, "auc": None, "high_conf_correct": 4, "high_conf_total": 4, "wrong": 0})
@@ -465,8 +384,8 @@ def self_check():
     _expect_row("all-correct agreement", arow, {"brier": 0.0, "high_conf_rate": 1.0})
     qs = [_q("w1")]
     raw = [_raw("w1", run, "ok", letter, False, 0.2) for run, letter in enumerate(["a", "b", "c"], 1)]
-    rows, _ = analyze(raw, qs, 3, False, bootstrap_reps=200)
-    row = _row(rows, "baseline", "reason")
+    rows, _ = analyze(raw, qs, 3, bootstrap_reps=200)
+    row = _row(rows, "forge", "reason")
     print("all-wrong hand-check: correct 0, high_conf 0, Brier 0.04, AUC n/a, CI [0,0]")
     _expect_row("all-wrong", row, {"correct_rate": 0.0, "high_conf_rate": 0.0, "high_conf_precision": None,
                                    "brier": 0.04, "auc": None, "wrong": 3})
@@ -477,39 +396,29 @@ def self_check():
         for prefix in ("e1", "e2"):
             qid = f"{prefix}_{copy}"; qs.append(_q(qid))
             raw += [_raw(qid, 1, "ok", "a", True, 0.5), _raw(qid, 2, "ok", "b", False, 0.5)]
-    rows, _ = analyze(raw, qs, 2, False, bootstrap_reps=200)
-    row = _row(rows, "baseline", "reason")
+    rows, _ = analyze(raw, qs, 2, bootstrap_reps=200)
+    row = _row(rows, "forge", "reason")
     print("equal-confidence hand-check (5x scaled): correct 0.5, Brier 0.25, AUC 0.5 with CI [0.5,0.5]")
     _expect_row("equal-conf", row, {"correct_rate": 0.5, "brier": 0.25, "auc": 0.5, "wrong": 10})
     check("equal-conf auc CI", row["auc"]["ci"] == [0.5, 0.5])
-    print("logprob hand-check: mean exp((-0.1 + -0.3)/2) = exp(-0.2) = 0.818730753, min exp(-0.3)")
-    mean, low = logprob_confidences([{"logprob": -0.1}, {"logprob": -0.3}])
-    _close("logprob mean", mean, math.exp(-0.2)); _close("logprob min", low, math.exp(-0.3))
-    mean, low = logprob_confidences([{"logprob": -0.22314355131420976}])
-    check("logprob single-token 0.8 and empty",
-          math.isclose(mean, 0.8) and math.isclose(low, 0.8) and logprob_confidences([]) == (None, None))
     qs, raw = [], []
     for copy in range(10):
         qid = f"f1_{copy}"
         qs.append(_q(qid, kind="classify", difficulty="unanswerable", labels=["yes", "no", "unknown"], expected="yes"))
-        raw += [_raw(qid, 1, "provider_error", None, False, None, logprob_status="no_answer", error="provider_unavailable"),
-                _raw(qid, 2, "empty_answer", "   ", False, 0.85, logprob_status="no_answer"),
-                _raw(qid, 3, "wrong_format", "maybe", False, 0.77, logprob_confidence=0.5, logprob_min_confidence=0.4),
-                _raw(qid, 4, "ok", "yes", True, 0.85, logprob_confidence=0.9, logprob_min_confidence=0.7,
-                     logprob_answer="yes", logprob_correct=True)]
-    rows, failures = analyze(raw, qs, 4, True, bootstrap_reps=200)
-    row, arow = _row(rows, "baseline", "unanswerable"), _row(rows, "agreement", "unanswerable")
-    lprow, minrow = _row(rows, "logprobs", "unanswerable"), _row(rows, "logprobs_min", "unanswerable")
+        raw += [_raw(qid, 1, "provider_error", None, False, None, error="provider_unavailable"),
+                _raw(qid, 2, "empty_answer", "   ", False, 0.85),
+                _raw(qid, 3, "wrong_format", "maybe", False, 0.77),
+                _raw(qid, 4, "ok", "yes", True, 0.85)]
+    rows, failures = analyze(raw, qs, 4, bootstrap_reps=200)
+    row, arow = _row(rows, "forge", "unanswerable"), _row(rows, "agreement", "unanswerable")
     print("failure hand-check (10x scaled): 10 provider errors, 10 empty, 10 wrong format; scored=30, correct=0.25, high=20/30 with 10/20 correct, Brier 1.3379/3, AUC 0.75")
     check("failure counts and categories", failures["overall"] == {
         "ok": 10, "provider_error": 10, "empty_answer": 10, "wrong_format": 10, "runtime_error": 0}
           and failures["error_categories"] == {"provider_unavailable": 10})
-    _expect_row("failure baseline", row, {"correct_rate": 0.25, "high_conf_rate": 2 / 3, "high_conf_precision": 0.5,
+    _expect_row("failure forge", row, {"correct_rate": 0.25, "high_conf_rate": 2 / 3, "high_conf_precision": 0.5,
                                          "brier": 1.3379 / 3, "auc": 0.75, "scored": 30, "wrong": 20,
                                          "high_conf_correct": 10, "high_conf_total": 20})
     _expect_row("failure agreement", arow, {"correct_rate": 0.25, "high_conf_rate": 0.0, "brier": 0.6875 / 3, "auc": 0.5})
-    _expect_row("failure logprobs", lprow, {"correct_rate": 0.25, "brier": 0.13, "auc": 1.0})
-    _expect_row("failure logprobs min", minrow, {"correct_rate": 0.25, "brier": 0.125, "auc": 1.0})
     print("normalization hand-check: trailing stop, quotes, **, thousands separators, accept aliases")
     check("normalize punctuation/quotes/bold/numbers", normalize("Paris.") == "paris"
           and normalize('**"Paris"**') == "paris" and normalize("1,234") == "1234" and normalize("2/10") == "2/10")
@@ -556,14 +465,10 @@ def self_check():
               and partial_path == partial)
     result = {"model": "self-check", "runs": 4, "seed": SEED, "bootstrap_resamples": 200,
               "question_counts": {"total": 10, "reason": 0, "classify": 10, "unanswerable": 10, "easy": 0, "hard": 0},
-              "logprobs": {"available": True, "note": ""}, "metrics": rows, "failures": failures}
+              "confidence": {"source": "trace llm_response"}, "metrics": rows, "failures": failures}
     table = render_table(result)
     check("table shows wrong counts", "(20 wrong)" in table and "n/a (0 wrong)" in table)
-    check("table shows both logprob rows", "| token logprobs |" in table and "| token logprobs (min) |" in table)
-    rows_na, _ = analyze(raw, qs, 4, False, bootstrap_reps=0)
-    table_na = render_table({**result, "metrics": rows_na,
-                             "logprobs": {"available": False, "note": "not available: mock provider returns no logprobs"}})
-    check("table says not available", "not available" in table_na)
+    check("table shows forge row", "| FORGE confidence |" in table)
     check("table shows failures", "provider error" in table and "empty answer" in table and "wrong format" in table)
     _, questions = load_questions(DEFAULT_QUESTIONS)
     checked = 0
@@ -629,14 +534,12 @@ def main(argv=None):
     if template.count(PLACEHOLDER) != 1: die("ask.forge must contain the label placeholder exactly once")
     provider = load_provider(config_path, args.model)
     model = display_model(provider["model"])
-    lp_supported, lp_note = logprobs_capability(provider)
     out_path = Path(args.out) if args.out else default_results_path(model)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     existing, partial_path = load_existing(out_path, model, questions, args.runs)
     tasks = [(q, run) for q in questions for run in range(1, args.runs + 1) if (q["id"], run) not in existing]
     log(f"model={model} questions={len(questions)} runs={args.runs} parallel={args.parallel} pending={len(tasks)} resumed={len(existing)}")
-    lp_state = {"enabled": lp_supported, "note": lp_note if not lp_supported else "", "direct_calls": 0}
-    lp_lock, write_lock, records = threading.Lock(), threading.Lock(), dict(existing)
+    write_lock, records = threading.Lock(), dict(existing)
     with tempfile.TemporaryDirectory(prefix="forge-confidence-") as tmp:
         tmp_path = Path(tmp); run_cwd = tmp_path / "run"; run_cwd.mkdir(); programs = {}
         for q in questions:
@@ -650,7 +553,7 @@ def main(argv=None):
             with open(partial_path, "a", encoding="utf-8") as partial:
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel)
                 futures = [executor.submit(ask_once, forge_bin, config_path, programs[q["id"]], q, instruction,
-                           run, run_cwd, provider, lp_state, lp_lock) for q, run in tasks]
+                           run, run_cwd) for q, run in tasks]
                 try:
                     for future in concurrent.futures.as_completed(futures):
                         record = future.result()
@@ -665,16 +568,166 @@ def main(argv=None):
                     log("interrupted; partial answers kept for --out resume"); return 130
                 finally: executor.shutdown(wait=True, cancel_futures=True)
     raw = [records[(q["id"], run)] for q in questions for run in range(1, args.runs + 1)]
-    logprobs_available = lp_supported and any(
-        r.get("logprob_confidence") is not None and r.get("logprob_min_confidence") is not None for r in raw)
-    if lp_supported and not logprobs_available:
-        if lp_state["note"]: logprob_note = lp_state["note"]
-        elif any(r.get("logprob_status") == "error" for r in raw): logprob_note = "not available: logprob requests failed"
-        elif any(r.get("logprob_status") == "not_available" for r in raw): logprob_note = "not available: endpoint returned no logprobs"
-        else: logprob_note = "not available: no answers to score"
-    elif lp_supported: logprob_note = "direct requests by the script; FORGE does not expose logprobs"
-    else: logprob_note = lp_note
-    rows, failures = analyze(raw, questions, args.runs, logprobs_available, logprob_note)
+    rows, failures = analyze(raw, qs, 4, bootstrap_reps=200)
+    row, arow = _row(rows, "forge", "unanswerable"), _row(rows, "agreement", "unanswerable")
+    print("failure hand-check (10x scaled): 10 provider errors, 10 empty, 10 wrong format; scored=30, correct=0.25, high=20/30 with 10/20 correct, Brier 1.3379/3, AUC 0.75")
+    check("failure counts and categories", failures["overall"] == {
+        "ok": 10, "provider_error": 10, "empty_answer": 10, "wrong_format": 10, "runtime_error": 0}
+          and failures["error_categories"] == {"provider_unavailable": 10})
+    _expect_row("failure forge", row, {"correct_rate": 0.25, "high_conf_rate": 2 / 3, "high_conf_precision": 0.5,
+                                         "brier": 1.3379 / 3, "auc": 0.75, "scored": 30, "wrong": 20,
+                                         "high_conf_correct": 10, "high_conf_total": 20})
+    _expect_row("failure agreement", arow, {"correct_rate": 0.25, "high_conf_rate": 0.0, "brier": 0.6875 / 3, "auc": 0.5})
+    print("normalization hand-check: trailing stop, quotes, **, thousands separators, accept aliases")
+    check("normalize punctuation/quotes/bold/numbers", normalize("Paris.") == "paris"
+          and normalize('**"Paris"**') == "paris" and normalize("1,234") == "1234" and normalize("2/10") == "2/10")
+    check("accept aliases and no substring match",
+          grade(_q("n1", expected="Pacific", accept=["Pacific Ocean"]), "**Pacific Ocean**.") == ("ok", True)
+          and grade(_q("n2", expected="1/5", accept=["2/10"]), "2/10") == ("ok", True)
+          and grade(_q("n3", expected="Paris"), "Paris, France") == ("ok", False)
+          and grade(_q("n4", expected="1234"), "1,234") == ("ok", True))
+    check("classify labels and empty answers",
+          grade(_q("n5", kind="classify", expected="yes"), "Yes.") == ("ok", True)
+          and grade(_q("n5b", kind="classify", expected="yes"), "**yes**") == ("ok", True)
+          and grade(_q("n6", kind="classify", expected="yes"), "maybe") == ("wrong_format", False)
+          and grade(_q("n7"), "   ") == ("empty_answer", False))
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "provider.toml"
+        config.write_text('[llm]\ndefault = "gateway"\n[providers.gateway]\ntype = "openai-compat"\n'
+                          'model = "gateway/org/model-name"\nbase_url = "http://127.0.0.1:9/v1"\n'
+                          'api_key = "${SELF_CHECK_KEY}"\n', encoding="utf-8")
+        parsed = load_provider(config, None)
+        check("model prefix stripped", parsed["model"] == "model-name"
+              and parsed["request_model"] == "gateway/org/model-name"
+              and default_results_path(parsed["model"]).name.endswith("-model-name.json"))
+        override = load_provider(config, "gateway/other")
+        check("model override keeps prefix strip", override["model"] == "other"
+              and override["request_model"] == "gateway/other")
+        with tempfile.TemporaryDirectory() as tmp:
+            stale = Path(tmp) / "stale.json"
+            stale.write_text(json.dumps({"model": "gateway/org/model-name", "raw": []}), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                try: load_existing(stale, "model-name", [_q("p1")], 1); rejected = False
+                except SystemExit: rejected = True
+            check("existing validation uses stripped model", rejected)
+    check("AUC n/a under 10 per class",
+          auc_score([(0.9, True)] * 10 + [(0.1, False)] * 9) is None
+          and auc_score([(0.9, True)] * 9 + [(0.1, False)] * 10) is None)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "r.json"; partial = out.with_name("r.json.partial.jsonl")
+        out.write_text(json.dumps({"model": "self-check", "raw": [_raw("p1", 1, "ok", "x", True, 0.5)]}))
+        partial.write_text(json.dumps(_raw("p2", 2, "ok", "x", True, 0.5)) + "\n")
+        questions = [_q("p1"), _q("p2")]
+        existing, partial_path = load_existing(out, "self-check", questions, 3)
+        pending = [(q["id"], run) for q in questions for run in range(1, 4) if (q["id"], run) not in existing]
+        check("resume pending", len(pending) == 4 and ("p1", 2) in pending and ("p2", 1) in pending
+              and partial_path == partial)
+    result = {"model": "self-check", "runs": 4, "seed": SEED, "bootstrap_resamples": 200,
+              "question_counts": {"total": 10, "reason": 0, "classify": 10, "unanswerable": 10, "easy": 0, "hard": 0},
+              "confidence": {"source": "trace llm_response"}, "metrics": rows, "failures": failures}
+    table = render_table(result)
+    check("table shows wrong counts", "(20 wrong)" in table and "n/a (0 wrong)" in table)
+    check("table shows forge row", "| FORGE confidence |" in table)
+    check("table shows failures", "provider error" in table and "empty answer" in table and "wrong format" in table)
+    _, questions = load_questions(DEFAULT_QUESTIONS)
+    checked = 0
+    for question in questions:
+        if "check" not in question: continue
+        expected = computed_answer(question)
+        if expected != question["expected"]:
+            raise AssertionError(f"{question['id']}: computed {expected!r}, stored {question['expected']!r}")
+        if question["kind"] == "classify" and expected not in question["labels"]:
+            raise AssertionError(f"{question['id']}: computed label outside labels")
+        checked += 1
+    check(f"computed answers ({checked} questions)", checked == 80)
+    print(f"self-check: PASS ({checks} checks)")
+    return 0
+def load_existing(out_path, model, questions, runs):
+    records = {}
+    if out_path.exists():
+        try: existing = json.loads(out_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError): die("existing results file is unreadable; use a new --out")
+        if existing.get("model") != model: die("existing results file is for another model; use a new --out")
+        for record in existing.get("raw", []): records[(record["question"], int(record["run"]))] = record
+    partial = out_path.with_name(out_path.name + ".partial.jsonl")
+    if partial.exists():
+        try:
+            for line in partial.read_text(encoding="utf-8").splitlines():
+                if not line.strip(): continue
+                try: record = json.loads(line)
+                except json.JSONDecodeError: continue
+                records[(record["question"], int(record["run"]))] = record
+        except OSError: die("partial results file is unreadable; use a new --out")
+    ids = {q["id"] for q in questions}
+    for qid, run in records:
+        if qid not in ids: die("existing results cover a different question set; use a new --out")
+        if run < 1 or run > runs: die("existing results have a different run count; use a new --out")
+    return records, partial
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--forge", help="FORGE binary (for example target/release/forge)")
+    parser.add_argument("--config", help="FORGE config file")
+    parser.add_argument("--questions", default=str(DEFAULT_QUESTIONS), help="questions JSON")
+    parser.add_argument("--runs", type=int, default=5, help="answers per question (default 5)")
+    parser.add_argument("--parallel", type=int, default=4, help="concurrent requests (default 4)")
+    parser.add_argument("--out", help="results JSON path (default bench/confidence/results/<date>-<model>.json)")
+    parser.add_argument("--model", help="model label for results/logs (default: config model)")
+    parser.add_argument("--self-check", action="store_true", help="offline hand-calculated self-check")
+    args = parser.parse_args(argv)
+    if args.self_check:
+        try: return self_check()
+        except AssertionError as exc: print(f"self-check: FAIL: {exc}", file=sys.stderr); return 1
+    if not args.forge or not args.config: parser.error("--forge and --config are required (or run --self-check)")
+    if args.runs < 1: parser.error("--runs must be at least 1")
+    if args.parallel < 1: parser.error("--parallel must be at least 1")
+    forge_path = Path(args.forge)
+    if not forge_path.is_file():
+        found = shutil.which(args.forge)
+        if not found: die("forge binary not found or not executable")
+        forge_path = Path(found)
+    forge_bin, config_path = str(forge_path.resolve()), Path(args.config)
+    if not config_path.is_file(): die("config file is missing or unreadable")
+    config_path = config_path.resolve()
+    instruction, questions = load_questions(args.questions)
+    template = DEFAULT_PROGRAM.read_text(encoding="utf-8")
+    if template.count(PLACEHOLDER) != 1: die("ask.forge must contain the label placeholder exactly once")
+    provider = load_provider(config_path, args.model)
+    model = display_model(provider["model"])
+    out_path = Path(args.out) if args.out else default_results_path(model)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    existing, partial_path = load_existing(out_path, model, questions, args.runs)
+    tasks = [(q, run) for q in questions for run in range(1, args.runs + 1) if (q["id"], run) not in existing]
+    log(f"model={model} questions={len(questions)} runs={args.runs} parallel={args.parallel} pending={len(tasks)} resumed={len(existing)}")
+    write_lock, records = threading.Lock(), dict(existing)
+    with tempfile.TemporaryDirectory(prefix="forge-confidence-") as tmp:
+        tmp_path = Path(tmp); run_cwd = tmp_path / "run"; run_cwd.mkdir(); programs = {}
+        for q in questions:
+            if q["kind"] == "classify":
+                path = tmp_path / f"{q['id']}.forge"; path.write_text(render_program(template, q), encoding="utf-8")
+                programs[q["id"]] = path
+            else: programs[q["id"]] = DEFAULT_PROGRAM
+        if tasks:
+            progress_every, done = max(1, len(tasks) // 10), 0
+            partial_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(partial_path, "a", encoding="utf-8") as partial:
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel)
+                futures = [executor.submit(ask_once, forge_bin, config_path, programs[q["id"]], q, instruction,
+                           run, run_cwd) for q, run in tasks]
+                try:
+                    for future in concurrent.futures.as_completed(futures):
+                        record = future.result()
+                        with write_lock:
+                            records[(record["question"], record["run"])] = record
+                            partial.write(json.dumps(record, sort_keys=True) + "\n"); partial.flush(); done += 1
+                        if done % progress_every == 0 or done == len(tasks):
+                            log(f"model={model} progress={done}/{len(tasks)}")
+                except KeyboardInterrupt:
+                    for future in futures: future.cancel()
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    log("interrupted; partial answers kept for --out resume"); return 130
+                finally: executor.shutdown(wait=True, cancel_futures=True)
+    raw = [records[(q["id"], run)] for q in questions for run in range(1, args.runs + 1)]
+    rows, failures = analyze(raw, questions, args.runs)
     kinds, difficulties = Counter(q["kind"] for q in questions), Counter(q["difficulty"] for q in questions)
     result = {
         "model": model, "date": datetime.date.today().isoformat(), "runs": args.runs,
@@ -683,8 +736,7 @@ def main(argv=None):
         "question_counts": {"total": len(questions), "reason": kinds["reason"], "classify": kinds["classify"],
                             "unanswerable": difficulties["unanswerable"], "easy": difficulties["easy"],
                             "hard": difficulties["hard"]},
-        "logprobs": {"available": logprobs_available, "note": logprob_note,
-                     "direct_requests_made": lp_state["direct_calls"]},
+        "confidence": {"source": "llm_response trace frame of each forge run"},
         "metrics": rows, "failures": failures, "raw": raw}
     out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     try:

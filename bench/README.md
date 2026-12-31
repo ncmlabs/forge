@@ -216,10 +216,12 @@ where more than one answer is correct; unanswerable questions expect `unknown`
 `classify`, `CONF_INPUT` is the prompt/input, and the script substitutes the
 question's label list into `classify ... into [...]` (FORGE labels are literals).
 The program prints the answer. FORGE has no expression that reads a confidence
-number, so the script takes the exact runtime value from `forge run --json`
-(`data.summary.confidence.min`; with the one oracle call per run, `llm_calls == 1`
-and this is the call's own `llm_response` confidence) rather than recomputing the
-formula.
+number, so the script reads it from the `llm_response` frame of the run's
+trace: it runs `forge run --json` with `FORGE_TRACE=1` and takes `confidence`
+from the single `llm_response` frame on stderr (a number, or `null` when the
+provider returned no token probabilities and the confidence is unknown),
+along with `confidence_origin`. One request per answer: no second call to the
+provider, and no recomputing of the formula.
 
 ```sh
 python3 bench/confidence/run.py --forge target/release/forge --config <config.toml> \
@@ -238,24 +240,22 @@ a classify answer outside its label list is `wrong_format`:
 
 | Method | Confidence | Extra model calls per answer |
 | ------ | ---------- | ---------------------------- |
-| `today (baseline)` | FORGE's reported confidence for that answer | 0 |
+| `FORGE confidence` | `confidence` from the `llm_response` trace frame of the run that produced the answer | 0 |
 | `agreement` | share of the N attempts whose normalized text equals the most frequent normalized answer | N - 1 |
-| `token logprobs` | `exp(mean(answer token logprob))` from one direct request to the same OpenAI-compatible endpoint, prompt, temperature and `max_tokens` as the runtime | 1 |
-| `token logprobs (min)` | `exp(minimum single-token logprob)` from the same direct request | 1 (same request) |
 
-Both logprob rows come from the same direct request per answer; that request's
-answer is stored as `logprob_answer` and graded separately for both rows (the
-logprobs rows score `logprob_correct`, not the FORGE answer's correctness). If
-the endpoint returns no logprob data the logprobs rows print `not available` and
-the direct requests stop after the probe. Rows are split into `reason`,
-`classify` and `unanswerable`. Each row reports questions, answers and scored
-answers, the share of correct answers, the share with confidence >= 0.8 and
-`correct/total` among those, Brier score, tie-aware ROC AUC with the number of
-wrong scored answers beside it, and a 95% interval from 1000 cluster bootstrap
-resamples of questions with seed 814. AUC is `n/a` unless there are at least 10
-correct and 10 wrong scored answers. Provider errors have no confidence: they
-count as incorrect in the correct share and in the failures table, and are left
-out of the confidence metrics.
+Rows are split into `reason`, `classify` and `unanswerable`. Each row reports
+questions, answers and scored answers, the share of correct answers, the share
+with confidence >= 0.8 and `correct/total` among those, Brier score, tie-aware
+ROC AUC with the number of wrong scored answers beside it, and a 95% interval
+from 1000 cluster bootstrap resamples of questions with seed 814. AUC is `n/a`
+unless there are at least 10 correct and 10 wrong scored answers. Provider
+errors and unknown confidences have no number: they count as incorrect in the
+correct share and in the failures table, and are left out of the confidence
+metrics.
+
+Acceptance for #814: the FORGE confidence row scores AUC > 0.8 for `reason`
+and for `classify`. Earlier results under the direct-request method are kept
+in `results/` with a note marking the method; they do not count toward this.
 
 Failures are never dropped: provider errors, empty answers, wrong formats and
 runtime errors are counted per subset and by sanitized error category, and every
@@ -263,23 +263,23 @@ attempt is in the JSON `raw` list. The script continues after a failed call and
 resumes by reusing completed answers from the output or its `.partial.jsonl`
 (the output must match model and questions).
 
-The config needs `[llm] default` naming a provider. Baseline and agreement work
-with any provider, including `bench/mock.config.toml` offline. Token logprobs
-need an OpenAI-compatible provider (`openai`, `openai-compat`, `ollama`, `vllm`,
-`lmstudio`) with `model` and `base_url` (plus `api_key` when required; `${VAR}`
-expansion is honored). Model labels strip any provider/gateway prefix: a config
-`model = "<prefix>/<name>"` appears as `<name>` in the results JSON, table, logs,
-default filename and resume checks, while the direct logprobs request sends the
-full configured model string. Results and logs never name providers or gateways,
-and keys, hostnames, URLs and machine paths are never written to them.
+The config needs `[llm] default` naming a provider. Both methods work with any
+provider, including `bench/mock.config.toml` offline. A provider that returns
+no token probabilities (for example Anthropic) yields unknown confidence for
+every answer, so its FORGE confidence rows score no answers; set
+`assumed_confidence` in the provider config to score those instead. Model
+labels strip any provider/gateway prefix: a config `model = "<prefix>/<name>"`
+appears as `<name>` in the results JSON, table, logs, default filename and
+resume checks. Results and logs never name providers or gateways, and keys,
+hostnames, URLs and machine paths are never written to them.
 
 `--self-check` verifies the measures against fixed raw answers with
-hand-calculated values: mixed baseline (scaled to 10 wrong: Brier 1.75/6, AUC
-0.25), agreement with case/space trimming (0.6 and 0.4, Brier 0.3, AUC 0.1875),
-all-correct, all-wrong, equal confidence everywhere (AUC 0.5, 10 wrong), logprob
-mean `exp(mean)` and min `exp(min)`, failure counts, normalization and `accept`
-aliases without substring matching, model prefix stripping, the AUC threshold,
-default filename, resume and existing-result validation checks, the rendered
-table (wrong counts, both logprob rows, `not available`, failures), and
-recomputation of all 80 `check` answers. A complete mock run exercises the
-120-question pipeline offline (600 answers, token logprobs not available).
+hand-calculated values: mixed FORGE confidence (scaled to 10 wrong: Brier
+1.75/6, AUC 0.25), agreement with case/space trimming (0.6 and 0.4, Brier 0.3,
+AUC 0.1875), all-correct, all-wrong, equal confidence everywhere (AUC 0.5,
+10 wrong), failure counts, normalization and `accept` aliases without
+substring matching, model prefix stripping, the AUC threshold, default
+filename, resume and existing-result validation checks, the rendered table
+(wrong counts, FORGE and agreement rows, failures), and recomputation of all
+80 `check` answers. A complete mock run exercises the 120-question pipeline
+offline (600 answers, confidence from the trace frames).
