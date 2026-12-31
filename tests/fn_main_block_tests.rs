@@ -203,27 +203,60 @@ fn old_indentation_still_parses_with_the_same_shape() {
     assert!(matches!(&body[0].node, Stmt::Spawn(s) if s.options.len() == 1));
 }
 
+/// Lines as (indent, is_else) -> clauses per block and whether it has `else`.
+fn when_blocks(lines: &[(usize, bool)]) -> Option<Vec<(usize, bool)>> {
+    let mut src = String::from("fn main\n");
+    for (indent, is_else) in lines {
+        let head = if *is_else { "else" } else { "when r.sure" };
+        src += &format!("{}{head} -> say \"x\"\n", " ".repeat(*indent));
+    }
+    let program = parse(&src).ok()?;
+    let TopLevel::FnMain(main) = &program.items[0].node else {
+        panic!("expected fn main");
+    };
+    let block = |s: &forge::ast::Spanned<Stmt>| match &s.node {
+        Stmt::When(w) => (w.clauses.len(), w.else_body.is_some()),
+        other => panic!("expected When, got {other:?}"),
+    };
+    Some(main.body.iter().map(block).collect())
+}
+
 #[test]
-fn old_when_block_ends_before_the_next_when_line() {
-    let body = main_body(
-        "fn main\n  when r.sure -> say \"one\"\n    when r.unsure -> say \"two\"\n  when r.sure -> say \"three\"\n",
-    );
-    let clauses: Vec<usize> = body
-        .iter()
-        .map(|s| match &s.node {
-            Stmt::When(w) => w.clauses.len(),
-            other => panic!("expected When, got {:?}", other),
-        })
-        .collect();
-    assert_eq!(clauses, vec![2, 1]);
+fn a_line_at_the_old_indentation_starts_an_old_when_block() {
+    let (w, e) = (false, true);
+    for (lines, blocks) in [
+        // Same level: one block.
+        (vec![(2, w), (2, w), (2, w)], vec![(3, false)]),
+        (vec![(2, w), (2, w), (2, e)], vec![(2, true)]),
+        // Old form: the blocks are the ones they always were.
+        (vec![(2, w), (4, w), (4, e)], vec![(2, true)]),
+        (vec![(2, w), (4, w), (2, w)], vec![(2, false), (1, false)]),
+        (vec![(2, w), (2, w), (4, e)], vec![(1, false), (1, true)]),
+        (
+            vec![(2, w), (2, w), (4, w), (4, e)],
+            vec![(1, false), (2, true)],
+        ),
+        (
+            vec![(2, w), (4, e), (2, w), (4, e)],
+            vec![(1, true), (1, true)],
+        ),
+    ] {
+        assert_eq!(when_blocks(&lines), Some(blocks), "{lines:?}");
+    }
+    // One block does not mix the two forms.
+    assert_eq!(when_blocks(&[(2, w), (4, w), (2, e)]), None);
 }
 
 #[test]
 fn error_names_no_indent_level() {
-    let err = parse("fn main\n  else\n    say 1\n").expect_err("else without if");
-    let message = err.to_diagnostic("main.forge").message;
-    assert!(message.contains("expected statement"), "{message}");
-    assert!(!message.contains("i1"), "{message}");
+    for src in [
+        "fn main\n  else\n    say 1\n",
+        "fn main\n  if true\n    if true\n      if true\n        else\n",
+    ] {
+        let err = parse(src).expect_err("else without if");
+        let message = err.to_diagnostic("main.forge").message;
+        assert!(message.ends_with("expected statement"), "{message}");
+    }
 }
 
 #[test]

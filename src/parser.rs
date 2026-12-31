@@ -3092,7 +3092,10 @@ pub fn parse_at(source: &str, base: usize) -> Result<Program, ParseError> {
 /// only tells variants of one rule apart (`statement_i3` -> `statement`).
 fn rule_name(rule: &Rule) -> String {
     let name = format!("{rule:?}").to_lowercase();
-    let name = name.trim_end_matches("_i1").trim_end_matches("_i3");
+    let name = match name.rsplit_once("_i") {
+        Some((base, "1" | "3" | "4")) => base,
+        _ => &name,
+    };
     name.replace('_', " ")
 }
 
