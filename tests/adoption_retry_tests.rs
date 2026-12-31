@@ -1,6 +1,7 @@
 // Regression tests for #579: `max_retries ... then escalate` ends the
 // supervision group with one terminal escalation instead of probing forever.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +9,8 @@ use forge::ast::{FailureType, Program, SystemDecl, TopLevel, WardResponse, Warde
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent::AgentSignal;
+use forge::runtime::confidence::{ConfidentValue, Value};
+use forge::runtime::event_bus::EventPayload;
 use forge::runtime::executor::RuntimeError;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::warded::{SharedWardenSnapshots, WardedRuntime};
@@ -45,6 +48,20 @@ fn mock_providers() -> Arc<ProviderRegistry> {
         ProviderRegistry::from_config(ForgeConfig::default_mock_config())
             .expect("mock provider registry"),
     )
+}
+
+fn payload(event_name: &str) -> EventPayload {
+    let mut fields = HashMap::new();
+    fields.insert(
+        "n".to_string(),
+        ConfidentValue::deterministic(Value::Number(1.0)),
+    );
+    EventPayload {
+        event_name: event_name.to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields,
+    }
 }
 
 fn retry_source(max_retries: u32) -> String {
@@ -484,6 +501,111 @@ system breaker
     let result = tokio::time::timeout(Duration::from_secs(6), system)
         .await
         .expect("terminal stop was not bounded while the registry lock was held")
+        .unwrap();
+    assert!(
+        matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),
+        "expected RetryLimitExceeded, got {result:?}"
+    );
+    drop(guard);
+}
+
+// Guards: a finished unsupervised agent is unregistered without waiting for the
+// registry lock, so the monitor still returns a warden's terminal error while
+// someone holds the registry read guard.
+// Fails on the base commit: the monitor awaits `write().await.unregister`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupervised_unregister_does_not_wait_for_the_registry_lock() {
+    let src = r#"event Trigger
+  n: Number
+
+event Finish
+  n: Number
+
+agent worker
+  subscribe Trigger
+  on Trigger(n: Number)
+    requires n < 0 on fail: crash
+    say "worker=alive"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: replace, downstream
+  on contradiction: escalate, self
+  on budget: downgrade, self
+  on timeout: restart, self
+  max_retries 1 per 10s then escalate
+
+agent orphan
+  subscribe Finish
+  on Finish(n: Number)
+    requires n < 0 on fail: crash
+    say "orphan=alive"
+
+system breaker
+  use
+    work: worker
+    o: orphan
+"#;
+    let tracer = Tracer::with_capture();
+    let runtime = build_system(src, Some(tracer.clone()));
+    let senders = runtime.collect_signal_senders();
+    let worker_tx = senders
+        .read()
+        .await
+        .get("worker")
+        .cloned()
+        .expect("worker signal sender");
+    let registry = runtime.instance_registry().clone();
+    let bus = runtime.event_bus().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let log = tracer.captured_log();
+            let worker_started = log
+                .iter()
+                .any(|(name, value)| name == "AgentStarted" && value["agent"] == "worker");
+            let orphan_started = log
+                .iter()
+                .any(|(name, value)| name == "AgentStarted" && value["agent"] == "orphan");
+            if worker_started && orphan_started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("agents did not start");
+
+    let guard = registry.read().await;
+    assert_eq!(bus.read().await.publish(&payload("Finish")), 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ended = tracer.captured_log().iter().any(|(name, value)| {
+                name == "AgentShutdown" && value["agent"] == "orphan" && value["reason"] == "error"
+            });
+            if ended {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("orphan agent did not end");
+
+    worker_tx
+        .send(AgentSignal::Crash {
+            agent_name: "worker".to_string(),
+        })
+        .await
+        .unwrap();
+    // STOP_JOIN_LIMIT (2s) + SHUTDOWN_JOIN_LIMIT (3s) + 1s, as in
+    // `terminal_stop_is_bounded_when_the_registry_lock_is_held`.
+    let result = tokio::time::timeout(Duration::from_secs(6), system)
+        .await
+        .expect("unsupervised unregister waited for the registry lock")
         .unwrap();
     assert!(
         matches!(result, Err(RuntimeError::RetryLimitExceeded { .. })),

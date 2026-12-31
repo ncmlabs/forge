@@ -1085,6 +1085,52 @@ async fn the_wake_service_stops_with_the_seal() {
     drop(held);
 }
 
+/// Guards: a skipped registry check does not reset the cleanup deadline
+/// (#655): the system still ends once its one deadline has passed while
+/// another task holds the registry read guard 100 ms in every second.
+/// Fails without the correction: a skipped check cleared the deadline, so a
+/// held lock every second restarted the wait of #655 forever.
+#[tokio::test(start_paused = true)]
+async fn skipped_registry_check_does_not_reset_the_cleanup_deadline() {
+    let runtime = build_runtime(NORMAL_CLEANUP_SYSTEM, mock_providers(), None, None, None);
+    let owner = runtime.run_owner().clone();
+    let registry = runtime.instance_registry().clone();
+    // The only work left once the agent retired, and it never ends.
+    let held = owner
+        .spawn_cleanup(std::future::pending::<()>())
+        .expect("cleanup admitted");
+    let lock_holder = tokio::spawn(async move {
+        loop {
+            let guard = registry.read().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+    });
+
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(4), runtime.start())
+        .await
+        .expect("a skipped registry check reset the cleanup deadline");
+    let elapsed = started.elapsed();
+    lock_holder.abort();
+    assert!(result.is_ok(), "normal system failed: {result:?}");
+    assert!(
+        elapsed >= SHUTDOWN_JOIN_LIMIT,
+        "the system gave up on the cleanup task before its deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= SHUTDOWN_JOIN_LIMIT + Duration::from_millis(500),
+        "the system waited past the cleanup deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        owner.cleanup_running(),
+        1,
+        "the held cleanup task is what the system stopped waiting for"
+    );
+    drop(held);
+}
+
 // ── Correction tests ─────────────────────────────────────────────────────────
 
 fn two_warden_source(alpha_first: bool, retry_terminal: bool) -> String {
