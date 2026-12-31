@@ -560,6 +560,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Opening or saving a knowledge store, storage or a session no longer fails on
+  Windows with "Access is denied" when another thread or process creates the
+  same directory at that moment (#837).
 - Type constructor calls evaluate their arguments once (#832): calls in
   constructor arguments ran and were charged twice; they now run left to right
   once each, two arguments keep their left-to-right order, and nested

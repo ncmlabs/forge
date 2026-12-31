@@ -1058,7 +1058,8 @@ fn run_under_address_limit(
     command
         .args(args)
         .env("FORGE_MOCK", "1")
-        .env_remove("RUST_MIN_STACK");
+        .env_remove("RUST_MIN_STACK")
+        .env_remove("TOKIO_WORKER_THREADS");
     for (key, value) in env {
         command.env(key, value);
     }

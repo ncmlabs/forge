@@ -896,7 +896,10 @@ async fn restarted_subscriber_receives_events_without_stale_subscription() {
 // ── Stopped instance receives nothing; crash cleanup (#576) ─────────────────
 
 /// Provider that blocks its first call in a synchronous receive, so `abort()`
-/// cannot cancel the agent task while it is inside the handler.
+/// cannot cancel the agent task while it is inside the handler. The receive
+/// runs under `block_in_place`: a plain blocking call would hold the worker's
+/// LIFO slot and local queue, stranding the warden task there until the block
+/// ended.
 struct BlockingProvider {
     inner: MockProvider,
     blocked: AtomicBool,
@@ -922,7 +925,7 @@ impl LLMProvider for BlockingProvider {
             if let Some(tx) = self.entered.lock().unwrap().take() {
                 let _ = tx.send(());
             }
-            let _ = self.release.lock().unwrap().recv();
+            let _ = tokio::task::block_in_place(|| self.release.lock().unwrap().recv());
         }
         self.inner.complete(request).await
     }

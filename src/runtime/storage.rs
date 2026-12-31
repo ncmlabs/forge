@@ -194,7 +194,7 @@ impl ForgeStorage {
         filename: &str,
     ) -> Result<Self, StorageError> {
         let root = Self::resolve_root(config, knowledge_store_path);
-        std::fs::create_dir_all(&root).map_err(StorageError::Io)?;
+        crate::runtime::persistence::ensure_directory(&root).map_err(StorageError::Io)?;
         Self::open(&root.join(filename))
     }
 
