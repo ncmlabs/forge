@@ -534,6 +534,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A running system no longer misses the terminal error of a warden while the
+  agent registry is locked by someone else (#841).
+- A warden with idle agents no longer keeps a processor core busy (#841): it
+  waits until an agent ends or a signal arrives.
 - Opening or saving a knowledge store, storage or a session no longer fails on
   Windows with "Access is denied" when another thread or process creates the
   same directory at that moment (#837).

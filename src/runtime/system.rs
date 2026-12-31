@@ -962,7 +962,7 @@ impl SystemRuntime {
             // before it exits — a bound agent retiring says nothing about the
             // agents it spawned from its handlers.
             let (detached_error, system_done) = match self.instance_registry.try_write() {
-                Ok(mut registry) => {
+                Ok(mut registry) => 'check: {
                     let finished_detached = registry.take_detached_finished();
                     drop(registry);
                     state.detached_finished.extend(finished_detached);
@@ -977,7 +977,11 @@ impl SystemRuntime {
                             .await
                             .record_detached_result(result);
                     }
-                    let mut registry = self.instance_registry.write().await;
+                    // Never wait for the lock here: whoever holds it would hide a
+                    // terminal warden error from this loop.
+                    let Ok(mut registry) = self.instance_registry.try_write() else {
+                        break 'check (None, false);
+                    };
                     let error = registry.take_detached_terminal_error();
                     let detached_done =
                         registry.detached_running() == 0 && !registry.has_finished_detached();
