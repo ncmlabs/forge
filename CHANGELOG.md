@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Block statements in `fn main` at normal indentation (#863): `when … else`,
+  `if … else if … else`, `for` and `match` continue two spaces deeper than
+  their first line, like every other body, and nest as deep as in a task.
+  The old indentation (bodies at 6 spaces, `else` at 4) still parses and
+  gives the same result. Consecutive `when` lines in `fn main` are now one
+  block, and the first match runs, as in a task.
 - Trace event `StateTransition` (#838): each `transition to` of an agent writes
   its old and new state and whether it was `changed` or `refused`, with the
   reason. It contains no memory content.

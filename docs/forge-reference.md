@@ -471,6 +471,23 @@ fn main
   say verdict
 ```
 
+Block statements (`when … else`, `if … else if … else`, `for`, `match`)
+continue two spaces deeper than their first line, like every other body —
+bodies at 4 spaces, `else` at 2 — and nest as deep as in a task:
+
+```forge
+fn main
+  for n in [1, 2, 3]
+    if n == 2
+      say "two"
+    else
+      say "other"
+```
+
+The old indentation (bodies at 6 spaces, `else` at 4) still parses and
+gives the same result. Consecutive `when` lines at the same level are one
+block, and the first match runs, as in a task.
+
 Note: `fn main` has no `needs`, `gives`, or `do` clauses.
 
 ---

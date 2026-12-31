@@ -10,7 +10,7 @@ Authoring loop: `forge check app.forge` (parse + resolve + check — fix every e
 
 ## 2. Syntax rules that trip agents
 
-- **Exact 2-space indentation.** Levels are 2 / 4 / 6 / 8 spaces (i1–i4) and nesting stops at i4; 3 spaces or a tab is a parse error, and a block nested inside `fn main` (whose own body is i1) still puts its body at i3, `else` at i2 — keep `fn main` thin and put branching in a `task` or `pure`.
+- **Exact 2-space indentation.** Levels are 2 / 4 / 6 / 8 spaces (i1–i4) and nesting stops at i4; 3 spaces or a tab is a parse error. A block continues two spaces deeper than its first line everywhere, including in `fn main`: a `for` / `if` / `match` at i1 puts its body at i2 and `else` at i1, and consecutive `when` lines at one level are one block (first match runs). The old `fn main` indentation (bodies at i3, `else` at i2) still parses.
 - **No braces, no semicolons, no parentheses around conditions.** Newlines separate statements.
 - **No blank lines inside a body.** A blank line ends the block, and the indented line after it fails to parse.
 - **`needs` / `gives` / `do`.** `needs name: Type` (the type is required), `gives Type`, body inside `do` at i1 → i2. `fn main` has none of them: its body sits at i1.
