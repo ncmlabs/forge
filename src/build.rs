@@ -598,7 +598,7 @@ fn main() -> anyhow::Result<()> {{
             std::process::exit(1);
         }}
     }}
-    }})
+    }})?
 }}
 "#,
         sources = sources_array,
@@ -1005,7 +1005,7 @@ fn main() -> anyhow::Result<()> {{
 {match_arms}
     }}
     Ok(())
-    }})
+    }})?
 }}
 "#,
         sources = sources_array,
@@ -1312,7 +1312,7 @@ fn main() -> anyhow::Result<()> {{
         }}
         Err(e) => Err(e),
     }}
-    }})
+    }})?
 }}
 "#,
         sources = sources_array,
