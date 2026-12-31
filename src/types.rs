@@ -90,6 +90,8 @@ pub enum ConfidenceSource {
     ExecResult(f32),
     /// From an external skill invocation (host-provided capability)
     SkillInvocation(f32),
+    /// Confidence not known — a state of its own, not a number (#814).
+    Unknown,
 }
 
 // ── Conversions ──────────────────────────────────────────────

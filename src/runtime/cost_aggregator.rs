@@ -16,29 +16,36 @@ pub struct OpStats {
     pub tokens_out: u64,
     pub cost_usd: f64,
     pub confidence_sum: f64,
+    /// Calls with a known confidence; unknown (`null`) calls are not averaged.
+    pub confidence_count: u64,
 }
 
 impl OpStats {
-    fn record(&mut self, tokens_in: u64, tokens_out: u64, cost_usd: f64, confidence: f64) {
+    fn record(&mut self, tokens_in: u64, tokens_out: u64, cost_usd: f64, confidence: Option<f64>) {
         self.calls += 1;
         self.tokens_in += tokens_in;
         self.tokens_out += tokens_out;
         self.cost_usd += cost_usd;
-        self.confidence_sum += confidence;
+        if let Some(confidence) = confidence {
+            self.confidence_sum += confidence;
+            self.confidence_count += 1;
+        }
     }
 
     fn to_json(&self) -> serde_json::Value {
-        let avg_confidence = if self.calls > 0 {
-            self.confidence_sum / self.calls as f64
+        let avg_confidence = if self.confidence_count > 0 {
+            serde_json::json!(
+                (self.confidence_sum / self.confidence_count as f64 * 1000.0).round() / 1000.0
+            )
         } else {
-            0.0
+            serde_json::Value::Null
         };
         serde_json::json!({
             "calls": self.calls,
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
             "cost_usd": self.cost_usd,
-            "avg_confidence": (avg_confidence * 1000.0).round() / 1000.0,
+            "avg_confidence": avg_confidence,
         })
     }
 }
@@ -104,16 +111,18 @@ impl CostAggregator {
         let tokens_in = event["tokens_in"].as_u64().unwrap_or(0);
         let tokens_out = event["tokens_out"].as_u64().unwrap_or(0);
         let cost_usd = event["cost_usd"].as_f64().unwrap_or(0.0);
-        let confidence = event["confidence"].as_f64().unwrap_or(0.0);
+        let confidence = event["confidence"].as_f64();
 
         self.total_calls += 1;
         self.total_tokens_in += tokens_in;
         self.total_tokens_out += tokens_out;
         self.total_cost_usd += cost_usd;
 
-        // Confidence histogram
-        let bucket = ((confidence * 10.0) as usize).min(9);
-        self.confidence_buckets[bucket] += 1;
+        // Confidence histogram: unknown values have no bucket.
+        if let Some(confidence) = confidence {
+            let bucket = ((confidence * 10.0) as usize).min(9);
+            self.confidence_buckets[bucket] += 1;
+        }
 
         // By operation
         if let Some(op) = event["operation"].as_str() {
@@ -362,6 +371,31 @@ mod tests {
             .expect("by_schedule must contain attribution");
         assert_eq!(stats.calls, 1);
         assert_eq!(stats.tokens_in, 100);
+    }
+
+    #[test]
+    fn unknown_confidence_is_null_average_and_no_histogram() {
+        let mut agg = CostAggregator::new();
+        let event = serde_json::json!({
+            "event": "llm_response", "tokens_in": 10, "tokens_out": 5,
+            "cost_usd": 0.001, "confidence": serde_json::Value::Null,
+            "operation": "reason", "provider": "mock", "model": "mock",
+        });
+        agg.record_llm_event(&event);
+        assert_eq!(
+            agg.by_operation["reason"].to_json()["avg_confidence"],
+            serde_json::Value::Null
+        );
+        assert!(agg.confidence_buckets.iter().all(|&b| b == 0));
+        assert_eq!(agg.total_calls, 1);
+        // A known value after an unknown one averages over known values only.
+        let mut event2 = event.clone();
+        event2["confidence"] = serde_json::json!(0.8);
+        agg.record_llm_event(&event2);
+        assert_eq!(
+            agg.by_operation["reason"].to_json()["avg_confidence"],
+            serde_json::json!(0.8)
+        );
     }
 
     #[test]

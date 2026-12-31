@@ -36,7 +36,7 @@ fn knowledge_persists_across_restarts() {
 
         let result = store.recall("FORGE language", 1000);
         assert!(
-            result.confidence > 0.0,
+            matches!(result.confidence, Some(c) if c > 0.0),
             "recall should find persisted entries"
         );
 
@@ -135,7 +135,7 @@ fn learn_from_document_creates_entries() {
     // Recall should find document content
     let result = store.recall("recall keyword knowledge", 1000);
     assert!(
-        result.confidence > 0.0,
+        matches!(result.confidence, Some(c) if c > 0.0),
         "should find relevant content from ingested document"
     );
 }
@@ -168,7 +168,7 @@ fn empty_store_recall_returns_zero_confidence() {
     let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     let result = store.recall("anything", 1000);
 
-    assert_eq!(result.confidence, 0.0);
+    assert_eq!(result.confidence, Some(0.0));
     let text = format!("{}", result.value);
     assert!(text.is_empty(), "empty store should return empty text");
 }
@@ -184,7 +184,7 @@ fn interaction_learning_tracks_source() {
         .unwrap();
 
     let result = store.recall("search GPUs vastai", 1000);
-    assert!(result.confidence > 0.0);
+    assert!(matches!(result.confidence, Some(c) if c > 0.0));
 
     let text = format!("{}", result.value);
     assert!(text.contains("vastai"), "should recall interaction content");
@@ -399,23 +399,23 @@ fn two_project_ids_isolated() {
     // should let the foreign entry through.
     let mut store_a = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None).unwrap();
     assert!(
-        store_a.recall("ALPHATOKEN", 1000).confidence > 0.0,
+        matches!(store_a.recall("ALPHATOKEN", 1000).confidence, Some(c) if c > 0.0),
         "repo-a should recall its own ALPHATOKEN entry"
     );
     assert_eq!(
         store_a.recall("BETATOKEN", 1000).confidence,
-        0.0,
+        Some(0.0),
         "repo-a must not see repo-b's BETATOKEN entry"
     );
 
     let mut store_b = KnowledgeStore::new_scoped(&root, Some("repo-b"), Some(100), None).unwrap();
     assert!(
-        store_b.recall("BETATOKEN", 1000).confidence > 0.0,
+        matches!(store_b.recall("BETATOKEN", 1000).confidence, Some(c) if c > 0.0),
         "repo-b should recall its own BETATOKEN entry"
     );
     assert_eq!(
         store_b.recall("ALPHATOKEN", 1000).confidence,
-        0.0,
+        Some(0.0),
         "repo-b must not see repo-a's ALPHATOKEN entry"
     );
 }
@@ -505,13 +505,14 @@ fn recall_filters_entries_with_mismatched_project_id() {
     // filter has to drop it before scoring or recall would leak the content.
     let result = store.recall("FOREIGNBKEY snuck", 1000);
     assert_eq!(
-        result.confidence, 0.0,
+        result.confidence,
+        Some(0.0),
         "scoped recall must drop entries whose project_id differs from the store's scope"
     );
 
     // But native content is still recallable.
     assert!(
-        store.recall("NATIVEAKEY", 1000).confidence > 0.0,
+        matches!(store.recall("NATIVEAKEY", 1000).confidence, Some(c) if c > 0.0),
         "scoped recall must still surface entries that match the store's scope"
     );
 }

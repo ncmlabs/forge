@@ -57,7 +57,7 @@ fn export_import_round_trip() {
     // Verify that the prepared entries had their confidence capped at 0.7
     // (recall confidence is a TF-IDF relevance score, not the entry confidence)
     let result = store.recall("uncertain types FORGE", 1000);
-    assert!(result.confidence > 0.0);
+    assert!(matches!(result.confidence, Some(c) if c > 0.0));
 }
 
 #[test]

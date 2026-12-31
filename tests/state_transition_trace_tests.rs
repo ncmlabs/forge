@@ -291,6 +291,44 @@ agent worker
 }
 
 #[tokio::test]
+async fn unknown_condition_refusal_says_unknown_and_keeps_reason() {
+    let src = r#"states Life
+  idle -> busy when memory.ready
+  busy -> idle
+
+agent worker
+  lifecycle: Life
+  memory
+    ready: Bool
+  on start
+    transition to busy
+"#;
+    let tracer = Tracer::with_capture();
+    let agent = build_agent(src, "worker", "Life", Some(tracer.clone()));
+    agent
+        .context()
+        .lock()
+        .unwrap()
+        .memory
+        .set("ready", ConfidentValue::unknown(Value::Bool(true)));
+    let err = agent.dispatch("start", HashMap::new()).await.unwrap_err();
+    let message = flow_error(err);
+    assert!(message.contains("confidence unknown"), "{message}");
+    assert!(!message.contains("(confidence 0"), "{message}");
+
+    let events = transition_events(&tracer);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_transition_event(
+        &events[0],
+        "worker",
+        "idle",
+        "busy",
+        "refused",
+        Some("condition_unsure"),
+    );
+}
+
+#[tokio::test]
 async fn condition_error_refusal_carries_no_condition_or_error_text() {
     const SECRET: &str = "SECRET_VALUE_838";
     let src = format!(
