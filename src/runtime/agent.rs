@@ -12,7 +12,9 @@ use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor};
+use crate::runtime::executor::{
+    min_confidence, Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor,
+};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -1748,10 +1750,7 @@ impl AgentProcess {
                 .entry(format!("arg{}", i))
                 .or_insert_with(|| val.clone());
         }
-        params.insert(
-            "event".to_string(),
-            ConfidentValue::deterministic(Value::Record(payload.fields.clone())),
-        );
+        params.insert("event".to_string(), event_record(&payload.fields));
 
         match self.dispatch(&event_name, params).await {
             Ok(_) => {
@@ -1865,10 +1864,7 @@ impl AgentProcess {
                     env.bind(name, val.clone());
                 }
                 // Bind "event" as a record for dot-access (event.room_id)
-                env.bind(
-                    "event",
-                    ConfidentValue::deterministic(Value::Record(payload.fields.clone())),
-                );
+                env.bind("event", event_record(&payload.fields));
                 // Bind agent memory so filters like
                 // `subscribe LearnedInsight where category == memory.topic`
                 // can resolve `memory.*` the same way handler bodies do.
@@ -1989,6 +1985,16 @@ fn truthy(cv: &ConfidentValue) -> bool {
         Value::Unit => false,
         Value::List(v) | Value::Array(v) => !v.is_empty(),
         Value::Record(m) => !m.is_empty(),
+    }
+}
+
+/// The whole-event record keeps the lowest confidence of its fields (#851).
+fn event_record(fields: &HashMap<String, ConfidentValue>) -> ConfidentValue {
+    let confidence = min_confidence(fields.values());
+    if matches!(confidence, Some(c) if c >= 1.0) {
+        ConfidentValue::deterministic(Value::Record(fields.clone()))
+    } else {
+        ConfidentValue::derived(Value::Record(fields.clone()), confidence)
     }
 }
 

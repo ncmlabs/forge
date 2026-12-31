@@ -557,6 +557,12 @@ Variables defined in a stage are automatically exposed to dependent stages as re
 
 A stage can depend on multiple other stages and access any of their exposed variables.
 
+A stage bound as a whole is a record whose confidence is the lowest confidence
+of the fields handed to the stage; when `needs` selects only some fields, only
+those count. Reading one field (`<stage_name>.<variable_name>`) keeps that
+field's own confidence, so a sure field read from a stage with an unsure
+sibling stays sure.
+
 ## Return Value
 
 The flow returns the value from the last `give` statement encountered during execution. Only one `give` statement should exist per flow (typically in the final stage).
@@ -633,6 +639,11 @@ else -> <statement>
 - Clauses are **mutually exclusive**; the first matching clause executes
 - The `else` clause is optional and executes if no `when` clause matches
 - Each branch contains a single statement (use indentation for compound statements)
+- Derived values keep the lowest confidence of the values they used, including
+  templates, combined values, indexing, indexed memory updates,
+  `winning_lines`, `join`, flow stage records, the whole `event` record, and
+  the "tests passed" claim built from `tests_run` and `tests_passed`. Inputs
+  that are all sure produce a sure value as before.
 
 ### Custom Thresholds
 
@@ -1001,6 +1012,11 @@ Field access, array indexing, and method calls.
 - **Field access:** Access properties of objects
 - **Array indexing:** Access elements by zero-based index
 - **Method calls:** Invoke methods on values
+
+**Confidence:** Indexing returns the selected element or field with its own
+confidence, capped by the confidence of the index or key; the list's or
+record's own confidence does not lower it. A missing record key gives empty
+`Text`, capped by the key's confidence.
 
 **Examples:**
 ```
@@ -2054,6 +2070,21 @@ Reading: `memory.score`, `memory.topic`
 Writing: `memory.score = memory.score + 1`
 
 Array indexing: `memory.board[cell] = player`
+
+List confidence and indexing: a list value keeps the lowest confidence of its
+items. An indexed write `memory.field[index] = value` also counts the index:
+the written item is capped by the index's confidence, and the field's
+confidence is recomputed as the lowest confidence of its items afterwards, so
+overwriting the only doubtful item with a sure value makes the field sure
+again. Reading an item (`memory.field[index]`) keeps the item's own confidence
+capped by the index's confidence; reading the field (`memory.field`) returns
+the list's stored confidence.
+
+Persistent memory stores confidence as it is and does not migrate on load: a
+list saved before this rule keeps its stored outer confidence (usually `1.0`)
+and each item's own confidence, so indexing it still uses the item's own
+confidence and the next indexed update recomputes the outer confidence from
+the items.
 
 ### Lifecycle and State Tracking
 

@@ -3100,11 +3100,14 @@ impl TaskExecutor {
                                                 len: items.len(),
                                             });
                                         }
-                                        items[i] = val;
-                                        ctx.memory.set(
-                                            &field.node,
-                                            ConfidentValue::deterministic(Value::Array(items)),
-                                        );
+                                        items[i] = val.capped(idx_val.confidence);
+                                        let confidence = min_confidence(&items);
+                                        let updated = if matches!(confidence, Some(c) if c >= 1.0) {
+                                            ConfidentValue::deterministic(Value::Array(items))
+                                        } else {
+                                            ConfidentValue::derived(Value::Array(items), confidence)
+                                        };
+                                        ctx.memory.set(&field.node, updated);
                                     }
                                     _ => {
                                         return Err(RuntimeError::TypeError {
@@ -3966,16 +3969,23 @@ impl TaskExecutor {
                     match (&obj.value, &idx.value) {
                         (Value::Array(items) | Value::List(items), Value::Number(n)) => {
                             let i = *n as usize;
-                            items.get(i).cloned().ok_or(RuntimeError::IndexOutOfBounds {
-                                index: i,
-                                len: items.len(),
-                            })
+                            items
+                                .get(i)
+                                .cloned()
+                                .map(|item| item.capped(idx.confidence))
+                                .ok_or(RuntimeError::IndexOutOfBounds {
+                                    index: i,
+                                    len: items.len(),
+                                })
                         }
-                        (Value::Record(fields), Value::Text(key)) => {
-                            Ok(fields.get(key).cloned().unwrap_or_else(|| {
+                        (Value::Record(fields), Value::Text(key)) => Ok(fields
+                            .get(key)
+                            .cloned()
+                            .map(|value| value.capped(idx.confidence))
+                            .unwrap_or_else(|| {
                                 ConfidentValue::deterministic(Value::Text(String::new()))
-                            }))
-                        }
+                                    .capped(idx.confidence)
+                            })),
                         _ => Err(RuntimeError::TypeError {
                             expected: "Array[Number] or Record[Text]".to_string(),
                             got: format!("{}[{}]", obj.value, idx.value),
@@ -4749,7 +4759,10 @@ impl TaskExecutor {
                                 .join(&delimiter);
                             (
                                 ConfidentValue::deterministic(Value::Text(joined)),
-                                combine_confidence(obj.confidence, delim_val.confidence),
+                                combine_confidence(
+                                    combine_confidence(obj.confidence, delim_val.confidence),
+                                    min_confidence(items.iter()),
+                                ),
                             )
                         }
                         other => {
@@ -4888,10 +4901,20 @@ impl TaskExecutor {
                                         )
                                     })
                                     .collect();
-                                ConfidentValue::deterministic(Value::Array(line))
+                                let confidence = min_confidence(&line);
+                                if matches!(confidence, Some(c) if c >= 1.0) {
+                                    ConfidentValue::deterministic(Value::Array(line))
+                                } else {
+                                    ConfidentValue::derived(Value::Array(line), confidence)
+                                }
                             })
                             .collect();
-                        Ok(ConfidentValue::deterministic(Value::Array(lines)))
+                        let confidence = min_confidence(&lines);
+                        Ok(if matches!(confidence, Some(c) if c >= 1.0) {
+                            ConfidentValue::deterministic(Value::Array(lines))
+                        } else {
+                            ConfidentValue::derived(Value::Array(lines), confidence)
+                        })
                     } else {
                         Err(RuntimeError::NotCallable { name: name.clone() })
                     }
@@ -5876,9 +5899,14 @@ impl TaskExecutor {
                     .collect(),
             };
 
+            let confidence = min_confidence(record.values());
             env.bind(
                 dep_stage,
-                ConfidentValue::deterministic(Value::Record(record)),
+                if matches!(confidence, Some(c) if c >= 1.0) {
+                    ConfidentValue::deterministic(Value::Record(record))
+                } else {
+                    ConfidentValue::derived(Value::Record(record), confidence)
+                },
             );
         }
 
@@ -6026,7 +6054,9 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 
 /// Lowest confidence among `values`; `Some(1.0)` when there are none (#827).
 /// Unknown wins over any number except `Some(0.0)`, via `combine_confidence`.
-fn min_confidence<'a>(values: impl IntoIterator<Item = &'a ConfidentValue>) -> Option<f32> {
+pub(crate) fn min_confidence<'a>(
+    values: impl IntoIterator<Item = &'a ConfidentValue>,
+) -> Option<f32> {
     values
         .into_iter()
         .map(|value| value.confidence)

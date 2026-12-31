@@ -295,4 +295,29 @@ mod tests {
         // count should keep its default (0.0)
         assert!(matches!(mem.get("count").unwrap().value, Value::Number(n) if n == 0.0));
     }
+
+    #[test]
+    fn stored_list_loads_without_migration_and_keeps_item_confidence() {
+        let fields = vec![spanned(FieldDef {
+            name: "cells".to_string(),
+            type_name: spanned(TypeName::Array(Box::new(TypeName::Text), None)),
+        })];
+        // A list stored before #851: outer confidence 1.0, one item at 0.7.
+        let json = r#"{"cells":{"value":{"Array":[{"value":{"Text":"a"},"confidence":1.0,"source":"Deterministic"},{"value":{"Text":"b"},"confidence":0.7,"source":{"LLMDirect":0.7}}]},"confidence":1.0,"source":"Deterministic"}}"#;
+        let mut mem = AgentMemory::new(&fields);
+        mem.restore_from_json(json).unwrap();
+        let cells = mem.get("cells").unwrap();
+        assert_eq!(cells.confidence, Some(1.0));
+        assert_eq!(cells.source, crate::types::ConfidenceSource::Deterministic);
+        let Value::Array(items) = &cells.value else {
+            panic!("expected Array, got {:?}", cells.value);
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].confidence, Some(1.0));
+        assert_eq!(items[1].confidence, Some(0.7));
+        assert_eq!(
+            items[1].source,
+            crate::types::ConfidenceSource::LLMDirect(0.7)
+        );
+    }
 }
