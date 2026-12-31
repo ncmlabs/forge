@@ -610,8 +610,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `learn` keeps the confidence of what it stores (#849): `learn x` stores the confidence of `x` (a number or unknown); `learn from interaction(question, answer)` stores the confidence of `answer` (a third `Number` argument is stored as stated, limited to 0..1; any other value is a runtime type error); `learn from document` stays `1.0`.
-  `knowledge.supersede` stores the confidence of `content`, and learning, importing or superseding a text that a current entry already has keeps the more certain confidence (a number replaces unknown or lower; otherwise nothing changes).
-  `recall`, `knowledge.query`, `knowledge.list` and `knowledge.open` are never more certain than the entries returned: the result takes the lower of the match and the returned stored confidences, unknown wins over numbers unless a value is `0.0` (which wins), and an unknown result has source `Unknown`.
+  `knowledge.supersede` stores the confidence of `content`, and learning, importing or superseding with a text that another current entry already has keeps the more certain confidence (a number replaces unknown or lower; otherwise nothing changes).
+  A text that only another project's entry has is stored for the own project; before, `learn` dropped it.
+  `recall`, `knowledge.query` and `knowledge.list` are never more certain than the entries returned (`knowledge.open` gives the stored confidence): the result takes the lower of the match and the returned stored confidences, unknown wins over numbers unless a value is `0.0` (which wins), and an unknown result has source `Unknown`.
   A `knowledge.list` reference field shows stored confidence as a deterministic `Number` or unknown (`()`/JSON `null`).
   Spawn and import confidence caps leave unknown entries unknown (a `0.0` cap makes every entry `0.0`), and exporting above a confidence skips unknown entries.
   Known-confidence store and package JSON is unchanged and existing stores load unchanged; unknown confidence serializes as `null`, which older readers reject instead of reading as certain, and package `avg_confidence` counts unknown as `0.0`.

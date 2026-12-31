@@ -568,12 +568,11 @@ impl KnowledgeStore {
         // `merge_imported` preserves the original entry's project_id instead.
         entry.project_id = self.project_id.clone();
 
-        // Content deduplication: exact match. The more certain confidence counts.
-        if let Some(idx) = self
-            .entries
-            .iter()
-            .position(|e| e.is_current() && e.content == entry.content)
-        {
+        // Content deduplication: exact match in this scope. The more certain
+        // confidence counts.
+        if let Some(idx) = self.entries.iter().position(|e| {
+            e.is_current() && e.content == entry.content && e.project_id == entry.project_id
+        }) {
             let previous = self.entries[idx].clone();
             if !upgrade_confidence(&mut self.entries[idx], entry.confidence) {
                 return Ok(());
@@ -2468,6 +2467,34 @@ mod tests {
             .export_entries()
             .iter()
             .any(|e| e.content == "gamma fact"));
+    }
+
+    #[test]
+    fn learning_a_text_of_another_project_stores_an_own_entry() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None).unwrap();
+        let mut foreign = entry("shared marker fact");
+        foreign.project_id = Some("repo-b".to_string());
+        foreign.confidence = Some(0.4);
+        store.merge_imported(vec![foreign]).unwrap();
+
+        store
+            .learn_direct("shared marker fact", None, Some(0.9))
+            .unwrap();
+
+        let stored: Vec<_> = store
+            .export_entries()
+            .into_iter()
+            .map(|e| (e.project_id.unwrap(), e.confidence))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                ("repo-b".to_string(), Some(0.4)),
+                ("repo-a".to_string(), Some(0.9))
+            ]
+        );
     }
 
     #[test]

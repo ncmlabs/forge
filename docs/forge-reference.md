@@ -3772,9 +3772,7 @@ must not contain `\`, `:`, `{`, `}`, `"`, whitespace or control characters.
 rejected before anything is read or written. `--confidence-cap` caps each
 imported confidence: a known confidence is lowered to the cap, unknown stays
 unknown, a stored `0.0` stays `0.0`, and a `0.0` cap makes every entry `0.0`;
-`spawn ... with confidence_cap` uses the same cap. Packed unknown confidence
-serializes as `null` under the unchanged package `format_version` `"1.0"`, and
-package `avg_confidence` counts unknown as `0.0`.
+`spawn ... with confidence_cap` uses the same cap.
 
 ```forge
 task answer_from_memory
@@ -3839,8 +3837,6 @@ child = spawn specialist as "specialist_{topic}"
 The category in `with knowledge where category == <expr>` is any Text expression — a literal, an interpolation or a variable — evaluated when the agent is spawned; a non-Text value is a runtime type error.
 
 Entries transferred with `with knowledge where` take the child store's scope: they are tagged with the child's `project_id` (or left unscoped when the child has none).
-
-`with confidence_cap` applies the same confidence cap as import.
 
 A spawned agent uses the store it declares, never its parent's; a child that
 declares the same resolved file shares the parent's live instance. `with
