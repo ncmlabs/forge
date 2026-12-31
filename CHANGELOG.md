@@ -8,14 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- State transition tracing (#838): every `transition to` inside an agent with a
-  lifecycle emits one identity-stamped `StateTransition` trace frame after the
-  state changes (`outcome: "changed"`) or is refused (`outcome: "refused"`,
-  `reason` one of `no_such_transition`, `condition_false`, `condition_unsure`,
-  `condition_error`, `state_changed`). The frame carries `agent`, `from` and
-  `to`, never memory values, condition text or error text, and adds no model
-  calls, cost or run-summary row; `forge trace`, SSE observers and the cost
-  aggregator pass it through without counting it.
+- Trace event `StateTransition` (#838): each `transition to` of an agent writes
+  its old and new state and whether it was `changed` or `refused`, with the
+  reason. It contains no memory content.
 - Checker (`E171`): `forge check` now rejects a `give` whose type is
   certain and cannot be the declared type — literals, templates,
   comparisons, arithmetic, array literals, record constructors, `needs`
