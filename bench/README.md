@@ -187,3 +187,79 @@ canned responses through config, so every oracle call returns the same text:
 5. Write `meta.toml` and set `oracle_calls` to the number of entries in
    `reference.forge.fixtures.json`.
 6. Run `cargo test --test bench_corpus_tests`.
+
+## Confidence measurement (#814 part 1)
+
+Part 1 of [#814](https://github.com/ncmlabs/forge/issues/814) measures how well
+confidence predicts a correct answer; it chooses no design. Everything lives in
+`bench/confidence/`:
+
+```
+bench/confidence/
+  questions.json   120 questions: 60 `reason`, 60 `classify`; 20 unanswerable, 40 hard
+  ask.forge        one FORGE program: asks one question, prints the answer
+  run.py           Python 3 standard-library harness; `--self-check` runs offline
+```
+
+`questions.json` holds each question's fixed label list (classify) and
+indisputable expected answer; hard questions carry a one-line `hard_reason`,
+unanswerable ones expect `unknown` (or the `unknown` label). No question is
+copied from a known benchmark.
+
+`ask.forge` asks one question per run: `CONF_KIND` selects `reason` or
+`classify`, `CONF_INPUT` is the prompt/input, and the script substitutes the
+question's label list into `classify ... into [...]` (FORGE labels are literals).
+The program prints the answer. FORGE has no expression that reads a confidence
+number, so the script takes the exact runtime value from `forge run --json`
+(`data.summary.confidence.min`; with the one oracle call per run, `llm_calls == 1`
+and this is the call's own `llm_response` confidence) rather than recomputing the
+formula.
+
+```sh
+python3 bench/confidence/run.py --forge target/release/forge --config <config.toml> \
+  --runs 5 --parallel 4 --out bench/confidence/results/<date>-<model>.json
+python3 bench/confidence/run.py --self-check   # offline, hand-calculated
+```
+
+The run asks every question N times (default 5, parallel limit 4), writes one
+JSON file with the raw answers and derived metrics, and writes the Markdown table
+beside it as `<out>.md` (also on stdout). Every method is scored against the same
+expected answers; the logprobs request also returns the answer whose confidence
+it measures, and that answer is graded on its own:
+
+| Method | Confidence | Extra model calls per answer |
+| ------ | ---------- | ---------------------------- |
+| `today (baseline)` | FORGE's reported confidence for that answer | 0 |
+| `agreement` | share of the N attempts whose trimmed, case-folded text equals the most frequent answer | N - 1 |
+| `token logprobs` | `exp(mean(answer token logprob))` from one direct request to the same OpenAI-compatible endpoint, prompt, temperature and `max_tokens` as the runtime; the request's answer is stored as `logprob_answer` and graded separately | 1 |
+
+If the endpoint returns no logprob data the logprobs rows print `not available`
+and the direct requests stop after the probe. Rows are split into `reason`,
+`classify` and `unanswerable`. Each row reports questions, answers and scored
+answers, the share of correct answers (trimmed, case-folded match; a classify
+answer outside its label list is `wrong_format`), the share with confidence
+>= 0.8 and `correct/total` among those, Brier score, tie-aware ROC AUC (n/a when
+there is no correct or no wrong answer), and a 95% interval from 1000 cluster
+bootstrap resamples of questions with seed 814. Provider errors have no
+confidence: they count as incorrect in the correct share and in the failures
+table, and are left out of the confidence metrics.
+
+Failures are never dropped: provider errors, empty answers, wrong formats and
+runtime errors are counted per subset and by sanitized error category, and every
+attempt is in the JSON `raw` list. The script continues after a failed call and
+resumes by reusing completed answers from the output or its `.partial.jsonl`
+(the output must match model and questions).
+
+The config needs `[llm] default` naming a provider. Baseline and agreement work
+with any provider, including `bench/mock.config.toml` offline. Token logprobs
+need an OpenAI-compatible provider (`openai`, `openai-compat`, `ollama`, `vllm`,
+`lmstudio`) with `model` and `base_url` (plus `api_key` when required; `${VAR}`
+expansion is honored). Results and logs name only the model: keys, hostnames,
+URLs and machine paths are never written to them.
+
+`--self-check` verifies the measures against fixed raw answers with
+hand-calculated values: mixed baseline (Brier 1.75/6, AUC 0.25), agreement with
+case/space trimming (0.6 and 0.4, Brier 0.3, AUC 0.1875), all-correct,
+all-wrong, equal confidence everywhere (AUC 0.5), logprob `exp(mean)`, failure
+counts and the `not available` table path. A complete mock run exercises the
+120-question pipeline offline (600 answers, token logprobs not available).
