@@ -97,8 +97,34 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfidentValue {
     pub value: Value,
-    pub confidence: f32,
+    /// `None` is unknown: no number was measured or set for this value.
+    pub confidence: Option<f32>,
     pub source: ConfidenceSource,
+}
+
+/// Combine two confidences: `Some(0.0)` wins, then `None`, then the smaller
+/// number. Every derived value is built through this so unknown never
+/// becomes a number (#814).
+pub fn combine_confidence(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    if a == Some(0.0) || b == Some(0.0) {
+        return Some(0.0);
+    }
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => None,
+    }
+}
+
+/// Order confidences for picking a best value: a known confidence always
+/// goes before unknown; known values compare by number.
+pub fn compare_confidence(a: Option<f32>, b: Option<f32>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 // ── Predicates ──────────────────────────────────────────────
@@ -107,15 +133,20 @@ impl ConfidentValue {
     /// Lower this value, and every value nested in lists, arrays and records,
     /// to at most `max` (#827). Values already at or below `max` keep their
     /// confidence and source. A `max` of `1.0` or more returns the value
-    /// unchanged without walking it.
-    pub fn capped(mut self, max: f32) -> Self {
-        if max >= 1.0 {
+    /// unchanged without walking it; an unknown `max` makes every value
+    /// unknown, and unknown values stay unknown (#814).
+    pub fn capped(mut self, max: Option<f32>) -> Self {
+        if matches!(max, Some(m) if m >= 1.0) {
             return self;
         }
-        fn lower(value: &mut ConfidentValue, max: f32) {
-            if value.confidence > max {
-                value.confidence = max;
-                value.source = ConfidenceSource::Derived(max);
+        fn lower(value: &mut ConfidentValue, max: Option<f32>) {
+            let next = combine_confidence(value.confidence, max);
+            if next != value.confidence {
+                value.source = match next {
+                    Some(c) => ConfidenceSource::Derived(c),
+                    None => ConfidenceSource::Unknown,
+                };
+                value.confidence = next;
             }
             match &mut value.value {
                 Value::List(items) | Value::Array(items) => {
@@ -137,22 +168,22 @@ impl ConfidentValue {
 
     /// High confidence: >= 0.8
     pub fn sure(&self) -> bool {
-        self.confidence >= 0.8
+        matches!(self.confidence, Some(c) if c >= 0.8)
     }
 
     /// Confidence >= custom threshold
     pub fn sure_above(&self, threshold: f32) -> bool {
-        self.confidence >= threshold
+        matches!(self.confidence, Some(c) if c >= threshold)
     }
 
     /// Medium confidence: 0.5 <= c < 0.8
     pub fn unsure(&self) -> bool {
-        self.confidence >= 0.5 && self.confidence < 0.8
+        matches!(self.confidence, Some(c) if (0.5..0.8).contains(&c))
     }
 
     /// Low confidence: < 0.5
     pub fn unreliable(&self) -> bool {
-        self.confidence < 0.5
+        matches!(self.confidence, Some(c) if c < 0.5)
     }
 
     /// Contradictory signals: ConsensusAgreement source with agreement < 0.6
@@ -173,7 +204,7 @@ impl ConfidentValue {
     pub fn deterministic(value: Value) -> Self {
         Self {
             value,
-            confidence: 1.0,
+            confidence: Some(1.0),
             source: ConfidenceSource::Deterministic,
         }
     }
@@ -183,7 +214,7 @@ impl ConfidentValue {
         let confidence = clamp_confidence(confidence);
         Self {
             value,
-            confidence,
+            confidence: Some(confidence),
             source: ConfidenceSource::LLMDirect(confidence),
         }
     }
@@ -193,18 +224,31 @@ impl ConfidentValue {
         let agreement = clamp_confidence(agreement);
         Self {
             value,
-            confidence: agreement,
+            confidence: Some(agreement),
             source: ConfidenceSource::ConsensusAgreement(agreement),
         }
     }
 
     /// Derive confidence from an upstream value (propagation).
-    pub fn derived(value: Value, upstream_confidence: f32) -> Self {
-        let confidence = clamp_confidence(upstream_confidence);
+    /// `None` upstream stays unknown.
+    pub fn derived(value: Value, upstream_confidence: Option<f32>) -> Self {
+        let confidence = upstream_confidence.map(clamp_confidence);
         Self {
             value,
             confidence,
-            source: ConfidenceSource::Derived(confidence),
+            source: match confidence {
+                Some(c) => ConfidenceSource::Derived(c),
+                None => ConfidenceSource::Unknown,
+            },
+        }
+    }
+
+    /// Create a value whose confidence is unknown (#814).
+    pub fn unknown(value: Value) -> Self {
+        Self {
+            value,
+            confidence: None,
+            source: ConfidenceSource::Unknown,
         }
     }
 
@@ -214,7 +258,7 @@ impl ConfidentValue {
         let confidence = clamp_confidence(confidence).min(0.95);
         Self {
             value,
-            confidence,
+            confidence: Some(confidence),
             source: ConfidenceSource::ExecResult(confidence),
         }
     }
@@ -224,7 +268,7 @@ impl ConfidentValue {
         let fields = Self::default_agent_result_fields();
         Self {
             value: Value::Record(fields),
-            confidence: 0.0,
+            confidence: Some(0.0),
             source: ConfidenceSource::Derived(0.0),
         }
     }
@@ -281,15 +325,16 @@ impl ConfidentValue {
         let conf = result_fields
             .get("confidence")
             .and_then(|cv| match &cv.value {
-                Value::Number(n) => Some(*n as f32),
+                Value::Number(n) => Some(clamp_confidence(*n as f32)),
                 _ => None,
-            })
-            .unwrap_or(0.0);
-        let conf = clamp_confidence(conf);
+            });
         Self {
             value: Value::Record(result_fields),
             confidence: conf,
-            source: ConfidenceSource::Derived(conf),
+            source: match conf {
+                Some(c) => ConfidenceSource::Derived(c),
+                None => ConfidenceSource::Unknown,
+            },
         }
     }
 
@@ -299,7 +344,7 @@ impl ConfidentValue {
         let confidence = clamp_confidence(confidence).min(0.99);
         Self {
             value,
-            confidence,
+            confidence: Some(confidence),
             source: ConfidenceSource::SkillInvocation(confidence),
         }
     }
@@ -311,7 +356,7 @@ impl ConfidentValue {
     pub fn from_skill_error(message: impl Into<String>) -> Self {
         Self {
             value: Value::Text(message.into()),
-            confidence: 0.0,
+            confidence: Some(0.0),
             source: ConfidenceSource::SkillInvocation(0.0),
         }
     }
@@ -323,7 +368,7 @@ impl ConfidentValue {
     pub fn from_io_error(message: impl Into<String>) -> Self {
         Self {
             value: Value::Text(message.into()),
-            confidence: 0.0,
+            confidence: Some(0.0),
             source: ConfidenceSource::ExecResult(0.0),
         }
     }
@@ -335,7 +380,7 @@ impl ConfidentValue {
     pub fn from_parse_error(message: impl Into<String>) -> Self {
         Self {
             value: Value::Text(message.into()),
-            confidence: 0.0,
+            confidence: Some(0.0),
             source: ConfidenceSource::Derived(0.0),
         }
     }
@@ -454,7 +499,7 @@ mod tests {
     #[test]
     fn deterministic_has_confidence_1() {
         let cv = ConfidentValue::deterministic(Value::Number(42.0));
-        assert_eq!(cv.confidence, 1.0);
+        assert_eq!(cv.confidence, Some(1.0));
         assert_eq!(cv.source, ConfidenceSource::Deterministic);
     }
 
@@ -463,16 +508,16 @@ mod tests {
     #[test]
     fn confidence_clamped_to_0_1() {
         let cv = ConfidentValue::from_llm(text_val("x"), 1.5);
-        assert_eq!(cv.confidence, 1.0);
+        assert_eq!(cv.confidence, Some(1.0));
 
         let cv = ConfidentValue::from_llm(text_val("x"), -0.3);
-        assert_eq!(cv.confidence, 0.0);
+        assert_eq!(cv.confidence, Some(0.0));
 
         let cv = ConfidentValue::from_consensus(text_val("x"), 2.0);
-        assert_eq!(cv.confidence, 1.0);
+        assert_eq!(cv.confidence, Some(1.0));
 
-        let cv = ConfidentValue::derived(text_val("x"), -1.0);
-        assert_eq!(cv.confidence, 0.0);
+        let cv = ConfidentValue::derived(text_val("x"), Some(-1.0));
+        assert_eq!(cv.confidence, Some(0.0));
     }
 
     // -- nested values --
@@ -538,35 +583,35 @@ mod tests {
     #[test]
     fn from_exec_caps_at_0_95() {
         let cv = ConfidentValue::from_exec(text_val("output"), 1.0);
-        assert_eq!(cv.confidence, 0.95);
+        assert_eq!(cv.confidence, Some(0.95));
         assert!(matches!(cv.source, ConfidenceSource::ExecResult(0.95)));
     }
 
     #[test]
     fn from_exec_success_confidence() {
         let cv = ConfidentValue::from_exec(text_val("ok"), 0.9);
-        assert_eq!(cv.confidence, 0.9);
+        assert_eq!(cv.confidence, Some(0.9));
         assert!(cv.sure());
     }
 
     #[test]
     fn from_exec_failure_confidence() {
         let cv = ConfidentValue::from_exec(text_val("error"), 0.3);
-        assert_eq!(cv.confidence, 0.3);
+        assert_eq!(cv.confidence, Some(0.3));
         assert!(cv.unreliable());
     }
 
     #[test]
     fn from_skill_caps_at_0_99() {
         let cv = ConfidentValue::from_skill(text_val("result"), 1.0);
-        assert_eq!(cv.confidence, 0.99);
+        assert_eq!(cv.confidence, Some(0.99));
         assert!(matches!(cv.source, ConfidenceSource::SkillInvocation(0.99)));
     }
 
     #[test]
     fn from_skill_preserves_confidence() {
         let cv = ConfidentValue::from_skill(text_val("result"), 0.85);
-        assert_eq!(cv.confidence, 0.85);
+        assert_eq!(cv.confidence, Some(0.85));
         assert!(cv.sure());
     }
 
@@ -594,7 +639,7 @@ mod tests {
     #[test]
     fn default_agent_result_confidence_zero() {
         let cv = ConfidentValue::default_agent_result();
-        assert_eq!(cv.confidence, 0.0);
+        assert_eq!(cv.confidence, Some(0.0));
     }
 
     #[test]
@@ -622,7 +667,7 @@ mod tests {
             ConfidentValue::deterministic(Value::Number(0.85)),
         );
         let cv = ConfidentValue::from_agent_result(fields);
-        assert_eq!(cv.confidence, 0.85);
+        assert_eq!(cv.confidence, Some(0.85));
         assert!(cv.sure());
     }
 
@@ -642,5 +687,88 @@ mod tests {
         } else {
             panic!("expected Record");
         }
+    }
+
+    // -- unknown confidence (#814) --
+
+    #[test]
+    fn combine_confidence_all_pairs() {
+        let values: [Option<f32>; 5] = [Some(0.0), Some(0.3), Some(0.7), Some(1.0), None];
+        for a in values {
+            for b in values {
+                let expected = if a == Some(0.0) || b == Some(0.0) {
+                    Some(0.0)
+                } else {
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        _ => None,
+                    }
+                };
+                assert_eq!(combine_confidence(a, b), expected, "{a:?} + {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_matches_no_predicate() {
+        let cv = ConfidentValue::unknown(text_val("x"));
+        assert_eq!(cv.confidence, None);
+        assert_eq!(cv.source, ConfidenceSource::Unknown);
+        assert!(!cv.sure());
+        assert!(!cv.sure_above(0.0));
+        assert!(!cv.unsure());
+        assert!(!cv.unreliable());
+        assert!(!cv.conflicted());
+    }
+
+    #[test]
+    fn derived_and_capped_propagate_unknown() {
+        assert_eq!(
+            ConfidentValue::derived(text_val("x"), None).confidence,
+            None
+        );
+        assert_eq!(
+            ConfidentValue::deterministic(text_val("x"))
+                .capped(None)
+                .confidence,
+            None
+        );
+        assert_eq!(
+            ConfidentValue::unknown(text_val("x"))
+                .capped(Some(0.5))
+                .confidence,
+            None
+        );
+        // The >= 1.0 shortcut leaves an unknown value unknown, not 1.0.
+        assert_eq!(
+            ConfidentValue::unknown(text_val("x"))
+                .capped(Some(1.0))
+                .confidence,
+            None
+        );
+        // Nested values are capped too, and 0.0 stays 0.0.
+        let nested = ConfidentValue::deterministic(Value::Array(vec![
+            ConfidentValue::unknown(text_val("a")),
+            ConfidentValue::from_llm(text_val("b"), 0.0),
+            ConfidentValue::from_llm(text_val("c"), 0.9),
+        ]))
+        .capped(Some(0.5));
+        if let Value::Array(items) = &nested.value {
+            assert_eq!(items[0].confidence, None);
+            assert_eq!(items[1].confidence, Some(0.0));
+            assert_eq!(items[2].confidence, Some(0.5));
+        } else {
+            panic!("expected Array");
+        }
+    }
+
+    #[test]
+    fn from_agent_result_non_number_confidence_is_unknown() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "confidence".to_string(),
+            ConfidentValue::deterministic(Value::Text("high".into())),
+        );
+        assert_eq!(ConfidentValue::from_agent_result(fields).confidence, None);
     }
 }

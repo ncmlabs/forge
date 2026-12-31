@@ -189,7 +189,7 @@ agent worker
         .await
         .expect("dispatch")
         .expect("handler result");
-    assert_eq!(result.confidence, 0.7);
+    assert_eq!(result.confidence, Some(0.7));
     let Value::Record(wrapper) = &result.value else {
         panic!("expected wrapper record, got {:?}", result.value);
     };

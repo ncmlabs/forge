@@ -120,7 +120,8 @@ impl ClaimKind {
 pub struct Claim {
     pub kind: ClaimKind,
     pub description: String,
-    pub confidence: f32,
+    /// `None` is unknown — never invented as 0.0 (#814).
+    pub confidence: Option<f32>,
     pub source: ConfidenceSource,
 }
 
@@ -134,7 +135,7 @@ impl Claim {
         Self {
             kind,
             description: description.into(),
-            confidence: confidence.clamp(0.0, 1.0),
+            confidence: Some(confidence.clamp(0.0, 1.0)),
             source,
         }
     }
@@ -165,7 +166,10 @@ impl Claim {
         );
         fields.insert(
             "confidence".to_string(),
-            ConfidentValue::deterministic(Value::Number(self.confidence as f64)),
+            match self.confidence {
+                Some(c) => ConfidentValue::deterministic(Value::Number(c as f64)),
+                None => ConfidentValue::unknown(Value::Unit),
+            },
         );
         Value::Record(fields)
     }
@@ -186,18 +190,18 @@ impl Claim {
                 _ => None,
             })
             .unwrap_or_default();
-        let confidence = fields
-            .get("confidence")
-            .and_then(|cv| match &cv.value {
-                Value::Number(n) => Some(*n as f32),
-                _ => None,
-            })
-            .unwrap_or(0.0);
+        let confidence = fields.get("confidence").and_then(|cv| match &cv.value {
+            Value::Number(n) => Some(n.clamp(0.0, 1.0) as f32),
+            _ => None,
+        });
         Some(Self {
             kind,
             description,
             confidence,
-            source: ConfidenceSource::Derived(confidence),
+            source: match confidence {
+                Some(c) => ConfidenceSource::Derived(c),
+                None => ConfidenceSource::Unknown,
+            },
         })
     }
 }
@@ -284,7 +288,8 @@ pub struct Evidence {
     pub kind: EvidenceKind,
     pub description: String,
     pub polarity: EvidencePolarity,
-    pub confidence: f32,
+    /// `None` is unknown — never invented as 0.0 (#814).
+    pub confidence: Option<f32>,
 }
 
 impl Evidence {
@@ -298,7 +303,7 @@ impl Evidence {
             kind,
             description: description.into(),
             polarity,
-            confidence: confidence.clamp(0.0, 1.0),
+            confidence: Some(confidence.clamp(0.0, 1.0)),
         }
     }
 
@@ -318,7 +323,10 @@ impl Evidence {
         );
         fields.insert(
             "confidence".to_string(),
-            ConfidentValue::deterministic(Value::Number(self.confidence as f64)),
+            match self.confidence {
+                Some(c) => ConfidentValue::deterministic(Value::Number(c as f64)),
+                None => ConfidentValue::unknown(Value::Unit),
+            },
         );
         Value::Record(fields)
     }
@@ -343,13 +351,10 @@ impl Evidence {
                 _ => None,
             })
             .unwrap_or_default();
-        let confidence = fields
-            .get("confidence")
-            .and_then(|cv| match &cv.value {
-                Value::Number(n) => Some(*n as f32),
-                _ => None,
-            })
-            .unwrap_or(0.0);
+        let confidence = fields.get("confidence").and_then(|cv| match &cv.value {
+            Value::Number(n) => Some(n.clamp(0.0, 1.0) as f32),
+            _ => None,
+        });
         Some(Self {
             kind,
             description,
@@ -781,14 +786,14 @@ mod tests {
             1.5,
             ConfidenceSource::Deterministic,
         );
-        assert_eq!(c.confidence, 1.0);
+        assert_eq!(c.confidence, Some(1.0));
         let c = Claim::new(
             ClaimKind::Other,
             "test",
             -0.5,
             ConfidenceSource::Deterministic,
         );
-        assert_eq!(c.confidence, 0.0);
+        assert_eq!(c.confidence, Some(0.0));
     }
 
     #[test]
@@ -796,8 +801,17 @@ mod tests {
         let cv = ConfidentValue::from_llm(Value::Text("plan".into()), 0.85);
         let claim = Claim::from_confident_value(ClaimKind::TaskInterpretation, "has a plan", &cv);
         assert_eq!(claim.kind, ClaimKind::TaskInterpretation);
-        assert_eq!(claim.confidence, 0.85);
+        assert_eq!(claim.confidence, Some(0.85));
         assert!(matches!(claim.source, ConfidenceSource::LLMDirect(_)));
+    }
+
+    #[test]
+    fn claim_from_unknown_confidence_stays_unknown() {
+        let cv = ConfidentValue::unknown(Value::Text("plan".into()));
+        let claim = Claim::from_confident_value(ClaimKind::TaskInterpretation, "has a plan", &cv);
+        assert_eq!(claim.confidence, None);
+        let restored = Claim::from_value(&claim.to_value()).expect("should parse");
+        assert_eq!(restored.confidence, None);
     }
 
     #[test]
@@ -812,7 +826,7 @@ mod tests {
         let restored = Claim::from_value(&v).expect("should parse");
         assert_eq!(restored.kind, original.kind);
         assert_eq!(restored.description, original.description);
-        assert!((restored.confidence - original.confidence).abs() < 0.01);
+        assert!((restored.confidence.unwrap() - original.confidence.unwrap()).abs() < 0.01);
     }
 
     // -- EvidenceKind --
@@ -858,7 +872,7 @@ mod tests {
             EvidencePolarity::Supports,
             1.5,
         );
-        assert_eq!(e.confidence, 1.0);
+        assert_eq!(e.confidence, Some(1.0));
     }
 
     #[test]

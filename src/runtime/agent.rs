@@ -204,7 +204,8 @@ impl AgentSignal {
 #[derive(Debug, Clone)]
 pub struct TurnRecord {
     pub response_text: String,
-    pub confidence: f32,
+    /// `None` is unknown and does not count for the confidence checks.
+    pub confidence: Option<f32>,
     pub memory_hash: u64,
 }
 
@@ -244,9 +245,12 @@ impl StuckDetector {
             .windows(2)
             .all(|pair| jaccard_similarity(&pair[0].response_text, &pair[1].response_text) > 0.8);
 
-        // Check 2: average confidence below 0.5
-        let avg_conf = recent.iter().map(|t| t.confidence).sum::<f32>() / recent.len() as f32;
-        let low_confidence = avg_conf < 0.5;
+        // Check 2: average confidence below 0.5 — only over a full window
+        // of known values; unknown turns do not count (#814).
+        let avg_conf =
+            recent.iter().filter_map(|t| t.confidence).sum::<f32>() / recent.len() as f32;
+        let low_confidence =
+            !recent.is_empty() && recent.iter().all(|t| t.confidence.is_some()) && avg_conf < 0.5;
 
         // Check 3: memory unchanged across all recent turns
         let memory_unchanged = recent
@@ -263,7 +267,12 @@ impl StuckDetector {
             return false;
         }
         let recent = &self.history[self.history.len() - self.threshold..];
-        recent.iter().all(|t| t.confidence < 0.3)
+        // A full window of known values only; the empty window is not a
+        // hallucination (vacuous `all` on an empty window must not fire).
+        !recent.is_empty()
+            && recent
+                .iter()
+                .all(|t| matches!(t.confidence, Some(c) if c < 0.3))
     }
 
     pub fn clear(&mut self) {
@@ -1212,7 +1221,7 @@ impl AgentProcess {
 
         // Emit HandlerCompleted for success path (issue #255)
         if let Some(t) = self.executor.tracer() {
-            let confidence = result.as_ref().map(|v| v.confidence);
+            let confidence = result.as_ref().and_then(|v| v.confidence);
             t.handler_completed(
                 &self.decl.name.node,
                 event,
@@ -2384,12 +2393,12 @@ agent exiter
         let mut sd = StuckDetector::new(3);
         sd.record_turn(TurnRecord {
             response_text: "hi".into(),
-            confidence: 0.9,
+            confidence: Some(0.9),
             memory_hash: 1,
         });
         sd.record_turn(TurnRecord {
             response_text: "hi".into(),
-            confidence: 0.9,
+            confidence: Some(0.9),
             memory_hash: 1,
         });
         assert!(!sd.is_stuck());
@@ -2401,7 +2410,7 @@ agent exiter
         for _ in 0..3 {
             sd.record_turn(TurnRecord {
                 response_text: "I cannot help with that request".into(),
-                confidence: 0.9,
+                confidence: Some(0.9),
                 memory_hash: 42,
             });
         }
@@ -2414,7 +2423,7 @@ agent exiter
         for _ in 0..3 {
             sd.record_turn(TurnRecord {
                 response_text: format!("response {}", rand_text()),
-                confidence: 0.3,
+                confidence: Some(0.3),
                 memory_hash: 42,
             });
         }
@@ -2422,21 +2431,52 @@ agent exiter
     }
 
     #[test]
+    fn unknown_confidence_is_neither_stuck_nor_hallucinating() {
+        let mut sd = StuckDetector::new(3);
+        for i in 0..3 {
+            sd.record_turn(TurnRecord {
+                response_text: format!("different response {i}"),
+                confidence: None,
+                memory_hash: i,
+            });
+        }
+        assert!(!sd.is_stuck());
+        assert!(!sd.is_hallucinating());
+        // One unknown in the window defeats the full-window checks.
+        let mut sd = StuckDetector::new(3);
+        for (i, confidence) in [Some(0.1), Some(0.1), None].into_iter().enumerate() {
+            sd.record_turn(TurnRecord {
+                response_text: format!("different response {i}"),
+                confidence,
+                memory_hash: i as u64,
+            });
+        }
+        assert!(!sd.is_stuck());
+        assert!(!sd.is_hallucinating());
+    }
+
+    #[test]
+    fn empty_window_is_not_hallucinating() {
+        assert!(!StuckDetector::new(0).is_hallucinating());
+        assert!(!StuckDetector::new(3).is_hallucinating());
+    }
+
+    #[test]
     fn not_stuck_different_responses() {
         let mut sd = StuckDetector::new(3);
         sd.record_turn(TurnRecord {
             response_text: "hello there friend".into(),
-            confidence: 0.9,
+            confidence: Some(0.9),
             memory_hash: 1,
         });
         sd.record_turn(TurnRecord {
             response_text: "goodbye world now".into(),
-            confidence: 0.9,
+            confidence: Some(0.9),
             memory_hash: 2,
         });
         sd.record_turn(TurnRecord {
             response_text: "something completely different here".into(),
-            confidence: 0.9,
+            confidence: Some(0.9),
             memory_hash: 3,
         });
         assert!(!sd.is_stuck());

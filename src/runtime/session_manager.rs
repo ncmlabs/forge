@@ -2540,6 +2540,42 @@ mod tests {
         ConfidentValue::from_skill(Value::Text(s.to_string()), 0.8)
     }
 
+    #[test]
+    fn base_version_session_json_loads_and_unknown_survives_save_and_load() {
+        // JSON in the shape written by the base version (confidence as a
+        // number, source as `{"LLMDirect": …}`), not the new `Option` shape.
+        let base_json = r#"{
+            "id": "base-session",
+            "config": {
+                "name": "review", "agent": "fake", "prompt": null, "tools": [],
+                "timeout_secs": null, "budget_usd": null, "gives": null,
+                "cancel_timeout_secs": 5, "working_dir": null
+            },
+            "status": "Done",
+            "external_session_id": null, "process_id": null,
+            "started_at": "2026-12-31T00:00:00Z", "updated_at": "2026-12-31T00:00:00Z",
+            "cost_usd": 0.0, "budget_exceeded": false, "latest_progress": null,
+            "progress_events": [], "output": {
+                "value": {"Text": "done"}, "confidence": 0.85,
+                "source": {"LLMDirect": 0.85}
+            },
+            "error": null, "contradiction_summary": null
+        }"#;
+        let state: SessionState = serde_json::from_str(base_json).expect("base JSON loads");
+        assert_eq!(state.output.as_ref().unwrap().confidence, Some(0.85));
+
+        let mut state = state;
+        state.output = Some(ConfidentValue::unknown(Value::Text("done".into())));
+        let saved = serde_json::to_string_pretty(&state).unwrap();
+        assert!(saved.contains("\"confidence\": null"), "{saved}");
+        let reloaded: SessionState = serde_json::from_str(&saved).expect("unknown reloads");
+        assert_eq!(reloaded.output.as_ref().unwrap().confidence, None);
+        assert_eq!(
+            reloaded.output.as_ref().unwrap().source,
+            crate::types::ConfidenceSource::Unknown
+        );
+    }
+
     fn temp_manager() -> (TempDir, SessionManager) {
         let dir = tempfile::tempdir().unwrap();
         let manager = SessionManager::new(default_session_dir(dir.path()));
