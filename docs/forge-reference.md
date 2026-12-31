@@ -3619,11 +3619,18 @@ exportable agent tutor
     retention: 365d
 ```
 
-`recall "query"` searches the agent knowledge store and returns an uncertain value with the default 2,000-estimated-token bound. Its confidence is the lower of the match confidence and the lowest stored confidence among the entries actually returned; an entry skipped for the token bound neither lowers nor taints the result, any returned entry with unknown confidence makes the result unknown, and a stored `0.0` keeps the result at `0.0` even beside unknown entries. No returned entry gives empty text with confidence `0`.
+`recall "query"` searches the agent knowledge store and returns an uncertain
+value with the default 2,000-estimated-token bound. Its confidence follows the
+stored-confidence rule: the lowest of the match confidence and the stored
+confidences of the entries actually returned, except that unknown beats every
+number unless one value is `0.0`, which wins. An entry skipped for the token
+bound neither lowers nor taints the result. A result with unknown confidence has
+source `Unknown`; a known result has source `KnowledgeRecall`. No returned entry
+gives empty text with confidence `0`.
 
 Recall returns entries whole or skips them, never clipped: an entry that does not fit the remaining recall token target (2,000 estimated tokens, `ceil(UTF-8 bytes / 4)`) is skipped, and the separator joining returned entries counts toward the target. If nothing fits, the result is empty.
 
-`knowledge.query(query: "...", max_tokens: 512)` is the caller-bounded form and returns the same uncertain result from the same retrieval path and stored-confidence rule as `recall`. Both named arguments are required: `query` must be `Text`, and `max_tokens` must be a non-negative whole `Number`. Validation errors name the argument; literal argument errors surface at `forge check` when visible there and at runtime otherwise. Tokens are an estimate of `ceil(UTF-8 bytes / 4)`; entries are returned whole or skipped, the separator counts toward the bound, and `max_tokens: 0` returns empty text with confidence 0. `knowledge.query` is an oracle everywhere `recall` is: rejected in `pure`, requires the same `when`/`match` confidence dispatch, and reports the same `KnowledgeRecall` source and information-flow behavior.
+`knowledge.query(query: "...", max_tokens: 512)` is the caller-bounded form and returns the same uncertain result from the same retrieval path and stored-confidence rule as `recall`. Both named arguments are required: `query` must be `Text`, and `max_tokens` must be a non-negative whole `Number`. Validation errors name the argument; literal argument errors surface at `forge check` when visible there and at runtime otherwise. Tokens are an estimate of `ceil(UTF-8 bytes / 4)`; entries are returned whole or skipped, the separator counts toward the bound, and `max_tokens: 0` returns empty text with confidence 0. `knowledge.query` is an oracle everywhere `recall` is: rejected in `pure`, requires the same `when`/`match` confidence dispatch, and reports the same confidence source and information-flow behavior as `recall`.
 
 ```forge
 task bounded_memory
@@ -3644,15 +3651,13 @@ entry and the question of an interaction are never in a reference. `knowledge.li
 uses the same scope filter and match confidence as `knowledge.query`, returns an
 empty list with confidence 0 when `limit: 0` or nothing matches, changes no
 access counter, and writes nothing to the store. The list's confidence follows
-the readback rule: lower of the match and the lowest stored confidence among the
-returned records, unknown if any returned record has unknown confidence, with
-stored `0.0` winning over unknown. Each reference record carries that same
-result confidence and `KnowledgeRecall` source, while its `confidence` field is
-the entry's stored confidence: a deterministic `Number` after normalization to
-a finite value in 0..1 (non-finite values become 0), or, when stored confidence
-is unknown, `()` as text, JSON `null` in machine output, and an unknown
-confidence field (so `.sure` is false). Stored confidence is normalized the same
-way when learned directly or from an interaction, when superseded, and when
+the stored-confidence rule applied to the match and the returned records. Each
+reference record carries that same result confidence and source, while its
+`confidence` field is the entry's stored confidence: a deterministic `Number`
+limited to a finite value in 0..1 (non-finite values become 0), or, when stored
+confidence is unknown, `()` as text, JSON `null` in machine output, and an
+unknown confidence field (so `.sure` is false). Stored confidence is limited the
+same way when learned directly or from an interaction, when superseded, and when
 `knowledge.list` or `knowledge.open` reads an older store.
 
 `knowledge.open(id: "...", max_tokens: 512)` returns the whole text of one
@@ -3669,7 +3674,7 @@ Both calls require their named arguments exactly once: `knowledge.list` takes
 Literal argument errors surface at `forge check` when visible there and at
 runtime otherwise, naming the argument. Both calls are oracles everywhere
 `knowledge.query` is: rejected in `pure`, requiring confidence dispatch, and
-reporting the `KnowledgeRecall` source and information-flow behavior.
+reporting the same confidence source and information-flow behavior as `recall`.
 
 ```forge
 task show_references
@@ -3691,10 +3696,9 @@ task show_references
 be `Text`; validation follows the other knowledge calls. It is a write like
 `learn`, not an oracle: rejected in `pure` (`E034`), flagged in `requires`
 (`W073`), and its arguments are not information-flow sinks. The new entry has
-source `direct`, the confidence of the `content` value (a literal stores `1.0`;
-an unsure or unknown value stores its lower or unknown confidence, normalized to
-a finite value in 0..1), the category of the old entry, and the scope of the
-store; the old entry gets `superseded_by` set to its successor in one write. If
+source `direct`, the confidence of the `content` value limited to 0..1 (or
+unknown), the category of the old entry, and the scope of the store; the old
+entry gets `superseded_by` set to its successor in one write. If
 another current entry in scope already has exactly `content`, no new entry is
 stored: the old entry points to it, the existing entry's confidence follows the
 duplicate-text rule below, and its id is returned. If `content` equals the entry
@@ -3711,8 +3715,8 @@ last known id instead of hanging.
 Superseded entries are skipped by `recall`, `knowledge.query`,
 `knowledge.list`, and `knowledge.open` (the last fails naming the current id);
 they do not count for ranking (document count and term frequency), `entry_count`,
-`export_entries`/`export_filtered` (and therefore category export, transfer,
-`forge export`, and the server mastery view), or duplicate checks. Duplicate
+export (including category export, transfer, `forge export`, and the server
+mastery view), or duplicate checks. Duplicate
 imports and learned texts are checked against current entries only. Learning,
 importing, or superseding text that a current entry already has keeps the more
 certain confidence: a number replaces an unknown or lower stored confidence,
@@ -3748,10 +3752,12 @@ holds the default 10,000-entry cap. For `--project-id`, `/` is the only
 separator: each component must be non-empty and neither `.` nor `..`, and the id
 must not contain `\`, `:`, `{`, `}`, `"`, whitespace or control characters.
 `repo-a`, `owner/name` and `my-repo_1.x/name` are valid; any other id is
-rejected before anything is read or written. `--confidence-cap` lowers each
-known imported confidence and leaves unknown entries unknown; packed unknown
-confidence serializes as `null` under the unchanged package `format_version`
-`"1.0"`, and package `avg_confidence` counts unknown as `0.0`.
+rejected before anything is read or written. `--confidence-cap` caps each
+imported confidence: a known confidence is lowered to the cap, unknown stays
+unknown, a stored `0.0` stays `0.0`, and a `0.0` cap makes every entry `0.0`;
+`spawn ... with confidence_cap` uses the same cap. Packed unknown confidence
+serializes as `null` under the unchanged package `format_version` `"1.0"`, and
+package `avg_confidence` counts unknown as `0.0`.
 
 ```forge
 task answer_from_memory
@@ -3764,37 +3770,15 @@ task answer_from_memory
     else -> give "no matching memory"
 ```
 
-`learn` stores the text of its value together with that value's confidence
-(#849):
+`learn` stores the confidence of its value:
 
-- `learn x` stores the confidence of `x`, a `Number` normalized to a finite
-  value in 0..1 or unknown if `x`'s confidence is unknown. A literal or a
-  template of sure literals stores `1.0`; a template containing an unsure or
-  unknown value stores the lower or unknown confidence.
-- `learn from interaction(question, answer)` stores the confidence of `answer`
-  instead of a fixed `0.5`. An optional third argument is the program's own
-  confidence statement: it must evaluate to `Number`, is stored (normalized)
-  instead of the answer's confidence, and any other value is a runtime type
-  error (`expected Number, got ...`).
-- `learn from document(path)` stays certain at `1.0`: the program names the
-  file.
+- `learn x` stores the confidence of `x`: a number limited to 0..1 or unknown.
+- `learn from interaction(question, answer)` stores the confidence of `answer`; a third argument must be a `Number` (otherwise a runtime type error) and is stored as stated, limited to 0..1.
+- `learn from document(path)` stores `1.0`.
 
-`learn` writes knowledge, and a write failure fails the handler with an error naming the store path and OS error. A damaged store file fails at startup with the file path and cause instead of loading as empty.
+A failed write fails the handler naming the store path and OS error; a damaged store file fails at startup.
 
-Stored confidence in `knowledge.json` is optional. An entry with a known
-confidence serializes as a JSON number exactly like stores written before
-#849, so existing stores load unchanged and known-only new stores remain
-readable by older versions. An unknown confidence serializes as
-`"confidence": null` (also inside an `Interaction` source); older versions fail
-to deserialize and load such a store with a parse error instead of reading it
-as certain. Exported packages keep `format_version` `"1.0"`, serialize unknown
-confidence as `null`, and are likewise rejected by old package readers;
-`expertise.avg_confidence` counts unknown as `0.0`. Transfers (`spawn ... with
-knowledge where`) and package import (`forge import --confidence-cap`) cap known
-confidence and leave unknown unknown, while a stored `0.0` stays `0.0` (a `0.0`
-cap makes any entry `0.0`).
-`export_above_confidence` excludes unknown entries even at minimum `0.0`;
-`export_entries` still includes them.
+Stored confidence is optional in `knowledge.json` and packages. Known confidence stays a JSON number as before, so old stores load unchanged; unknown confidence is `null`, which older readers reject instead of treating it as certain. Packages keep `format_version` `"1.0"`, and `avg_confidence` counts unknown as `0.0`. Filtering an export by confidence skips unknown entries.
 
 Agents in one process that declare the same store file share one live store,
 whatever the path spelling (`./store`, an absolute path, `a/../store`, or a
@@ -3839,9 +3823,7 @@ The category in `with knowledge where category == <expr>` is any Text expression
 
 Entries transferred with `with knowledge where` take the child store's scope: they are tagged with the child's `project_id` (or left unscoped when the child has none).
 
-`with confidence_cap` lowers each transferred entry's known confidence and
-leaves an unknown entry unknown; a stored `0.0` stays `0.0` (a `0.0` cap makes
-any entry `0.0`).
+`with confidence_cap` applies the same confidence cap as import.
 
 A spawned agent uses the store it declares, never its parent's; a child that
 declares the same resolved file shares the parent's live instance. `with
