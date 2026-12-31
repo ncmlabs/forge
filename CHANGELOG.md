@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Blank lines and comment lines between any two lines of a program (#868):
+  they mean nothing, a body still ends where the indentation ends, and a
+  comment line's indentation does not matter. Block statements in
+  `endpoint` bodies now parse at normal indentation, as in `fn main`.
 - Block statements in `fn main` at normal indentation (#863): `when … else`,
   `if … else if … else`, `for` and `match` are indented as in a task. The
   indentation needed before (bodies at 6 spaces, `else` at 4) still works.
@@ -345,6 +349,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   task: only the first match runs, also when the lines ask about different
   values (#863). Before, each line was a block of its own. To test two values
   independently, put another statement between the lines.
+- **Breaking:** `when` lines on the same level in an `endpoint` are one block,
+  as in a task and in `fn main` (#868): only the first match runs. Before,
+  each line was a block of its own. The old indentation of endpoint blocks
+  still parses.
 - Model answers now carry a measured confidence from token probabilities or are
   unknown (#814): unknown matches no `sure`/`unsure`/`unreliable` predicate, so
   `else` runs, and the trace says why and where the value came from. Programs on
