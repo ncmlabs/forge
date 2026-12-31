@@ -416,8 +416,8 @@ fn join_states(states: &[State]) -> State {
         .iter()
         .flat_map(|state| state.groups.keys().flatten().cloned())
         .collect();
-    let mut by_signature: BTreeMap<Vec<Option<&BTreeSet<String>>>, (BTreeSet<String>, Flags)> =
-        BTreeMap::new();
+    type GroupJoin<'a> = BTreeMap<Vec<Option<&'a BTreeSet<String>>>, (BTreeSet<String>, Flags)>;
+    let mut by_signature: GroupJoin<'_> = BTreeMap::new();
     for name in names {
         let signature = states.iter().map(|state| state.group_of(&name)).collect();
         let flags = states
@@ -436,10 +436,7 @@ fn join_states(states: &[State]) -> State {
         command_bound.retain(|name| state.command_bound.contains(name));
     }
     State {
-        groups: by_signature
-            .into_values()
-            .map(|(group, flags)| (group, flags))
-            .collect(),
+        groups: by_signature.into_values().collect(),
         command_bound,
         pools: states[0].pools.clone(),
     }
