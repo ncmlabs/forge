@@ -2966,7 +2966,7 @@ impl TaskExecutor {
                     self.emit_named_args(&name.node, args, env).await?;
                 }
                 Stmt::TransitionTo(state) => {
-                    return Box::pin(self.exec_transition_to(state)).await;
+                    Box::pin(self.exec_transition_to(state)).await?;
                 }
                 Stmt::StartTimer { name, context } => {
                     let ctx_val = match context {
