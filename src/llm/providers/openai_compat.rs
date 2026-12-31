@@ -382,6 +382,12 @@ fn confidence_from_logprobs(
         }
         tokens.push((token_bytes(entry), token, logprob));
     }
+    // A token contributing no bytes (`bytes: []` or empty text) must not
+    // count in the mean and must not be the start of the answer.
+    tokens.retain(|(bytes, _, _)| !bytes.is_empty());
+    if tokens.is_empty() {
+        return AnswerConfidence::unknown("token probabilities are empty");
+    }
     if content.is_empty() {
         return AnswerConfidence::unknown("answer text is empty");
     }

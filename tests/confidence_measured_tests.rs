@@ -461,6 +461,56 @@ async fn openai_token_bytes_join_split_characters_and_fall_back_to_text() {
 }
 
 #[tokio::test]
+async fn openai_tokens_contributing_no_bytes_are_left_out_before_aligning() {
+    // Empty-text and `bytes: []` tokens must not count in the mean and must
+    // not be the start of the answer.
+    for entries in [
+        json!([
+            {"token": "", "logprob": -5.0},
+            {"token": "Paris", "logprob": -0.1}
+        ]),
+        json!([
+            {"token": "x", "logprob": -5.0, "bytes": []},
+            {"token": "Paris", "logprob": -0.1}
+        ]),
+        json!([
+            {"token": "Paris", "logprob": -0.1},
+            {"token": "", "logprob": -5.0}
+        ]),
+    ] {
+        let body = body_with_entries("Paris", entries);
+        let server =
+            start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+        let registry = registry_at(&server.base_url, "");
+        let response = complete(&registry, CompletionRequest::simple("q"))
+            .await
+            .unwrap();
+        assert!(
+            close(response.confidence.value, (-0.1_f64).exp() as f32),
+            "{:?}",
+            response.confidence
+        );
+        assert_eq!(response.confidence.origin, ConfidenceOrigin::Measured);
+    }
+
+    // No token contributing bytes is left: unknown.
+    let body = body_with_entries(
+        "Paris",
+        json!([
+            {"token": "", "logprob": -0.1},
+            {"token": "x", "logprob": -0.1, "bytes": []}
+        ]),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .unwrap();
+    assert_eq!(response.confidence.value, None);
+    assert_eq!(response.confidence.origin.name(), "unknown");
+}
+
+#[tokio::test]
 async fn error_body_is_whole_and_truncated_to_2000_chars() {
     let body = r#"{"error":{"message":"bad request"},"detail":"whole-body-marker"}"#.to_string();
     let server = start_server(move |_| (400, "application/json".to_string(), body.clone())).await;
