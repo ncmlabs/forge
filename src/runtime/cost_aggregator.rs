@@ -1,13 +1,13 @@
 // Cost aggregator for token economy visibility (issue #142, Principle III).
-// Subscribes to the trace event broadcast channel and maintains running totals
-// for tokens, cost, confidence, broken down by operation/provider/model/agent.
+// The tracer records counted trace events directly so totals never depend on
+// the live broadcast channel, and maintains running totals for tokens, cost,
+// confidence, broken down by operation/provider/model/agent.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::{broadcast, RwLock};
 
-pub type SharedCostAggregator = Arc<RwLock<CostAggregator>>;
+pub type SharedCostAggregator = Arc<Mutex<CostAggregator>>;
 
 #[derive(Debug, Default, Clone)]
 pub struct OpStats {
@@ -309,40 +309,6 @@ impl CostAggregator {
             "uptime_secs": (uptime_secs * 10.0).round() / 10.0,
         })
     }
-}
-
-/// Spawn a background task that listens to trace events and aggregates LLM costs.
-pub fn spawn_cost_listener(
-    events_rx: broadcast::Receiver<String>,
-    aggregator: SharedCostAggregator,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut rx = events_rx;
-        loop {
-            match rx.recv().await {
-                Ok(json_str) => {
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                        match event["event"].as_str() {
-                            Some("llm_response") => {
-                                aggregator.write().await.record_llm_event(&event);
-                            }
-                            Some("schedule_skipped_budget") => {
-                                aggregator.write().await.record_budget_skip(&event);
-                            }
-                            Some("schedule_skipped_concurrent") => {
-                                aggregator.write().await.record_concurrent_skip(&event);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    eprintln!("[cost_aggregator] lagged, skipped {} events", n);
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    })
 }
 
 #[cfg(test)]

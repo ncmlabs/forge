@@ -8,6 +8,8 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::runtime::cost_aggregator::{CostAggregator, SharedCostAggregator};
+
 type TraceLog = Vec<(String, serde_json::Value)>;
 
 /// Per-instance run statistics for one trace bucket.
@@ -222,6 +224,9 @@ pub struct Tracer {
     start: Instant,
     captured: Option<Arc<Mutex<TraceLog>>>,
     live_tx: Option<broadcast::Sender<String>>,
+    /// Server cost totals (#847), recorded directly by [`Tracer::emit`] and
+    /// shared with every clone and scoped child, like the live stream.
+    cost_aggregator: Option<SharedCostAggregator>,
     /// Run-summary counters, shared with every clone (#479).
     stats: Arc<RunStats>,
     /// Write events to stderr. `false` only for [`Tracer::counting`].
@@ -257,6 +262,7 @@ impl Tracer {
             start: Instant::now(),
             captured: None,
             live_tx: None,
+            cost_aggregator: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
             identity: None,
@@ -269,6 +275,7 @@ impl Tracer {
             start: Instant::now(),
             captured: Some(Arc::new(Mutex::new(Vec::new()))),
             live_tx: None,
+            cost_aggregator: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
             identity: None,
@@ -281,6 +288,7 @@ impl Tracer {
             start: Instant::now(),
             captured: None,
             live_tx: Some(tx),
+            cost_aggregator: Some(Arc::new(Mutex::new(CostAggregator::new()))),
             stats: Arc::new(RunStats::default()),
             stderr: true,
             identity: None,
@@ -295,6 +303,7 @@ impl Tracer {
             start: Instant::now(),
             captured: None,
             live_tx: None,
+            cost_aggregator: None,
             stats: Arc::new(RunStats::default()),
             stderr: false,
             identity: None,
@@ -302,7 +311,8 @@ impl Tracer {
     }
 
     /// Clone this tracer with an agent identity attached to the listed event
-    /// kinds. Capture, live stream and statistics are shared with the parent.
+    /// kinds. Capture, live stream, cost totals and statistics are shared with
+    /// the parent.
     pub fn scoped(&self, identity: AgentIdentity) -> Tracer {
         let mut tracer = self.clone();
         tracer.identity = Some(Arc::new(identity));
@@ -320,6 +330,11 @@ impl Tracer {
     /// The run-summary counters this tracer feeds, shared with its clones.
     pub fn stats(&self) -> Arc<RunStats> {
         self.stats.clone()
+    }
+
+    /// The server cost totals this tracer records into, shared with its clones.
+    pub fn cost_aggregator(&self) -> Option<SharedCostAggregator> {
+        self.cost_aggregator.clone()
     }
 
     /// Return captured event type names in order.
@@ -383,6 +398,20 @@ impl Tracer {
             }
         }
         self.stats.record(event, &obj, identity);
+        if matches!(
+            event,
+            "llm_response" | "schedule_skipped_budget" | "schedule_skipped_concurrent"
+        ) {
+            if let Some(ref cost_aggregator) = self.cost_aggregator {
+                let mut aggregator = cost_aggregator.lock().unwrap_or_else(|e| e.into_inner());
+                match event {
+                    "llm_response" => aggregator.record_llm_event(&obj),
+                    "schedule_skipped_budget" => aggregator.record_budget_skip(&obj),
+                    "schedule_skipped_concurrent" => aggregator.record_concurrent_skip(&obj),
+                    _ => {}
+                }
+            }
+        }
         if let serde_json::Value::Object(ref mut root) = obj {
             root.insert("ts_ms".to_string(), serde_json::json!(self.ts_ms()));
             root.insert("event".to_string(), serde_json::json!(event));
