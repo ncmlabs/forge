@@ -534,6 +534,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Idle wardens no longer keep a processor core busy (#841): the supervision
+  loop waits on managed agent handles, the signal receiver and the overflow
+  watch instead of yielding in a loop, polls every handle once per wake, and
+  sleeps when nothing happens. A clean end still waits while signals are
+  queued and runs once the channel is empty; an error end still wins over
+  queued signals and over a clean end from the same scan; a completed handle
+  is never polled again, and a restart loop no longer hides another agent's
+  result. With two idle supervised agents, debug build, 8 seconds: CPU time
+  11.901 s before, 0.111 s after.
 - Type constructor calls evaluate their arguments once (#832): calls in
   constructor arguments ran and were charged twice; they now run left to right
   once each, two arguments keep their left-to-right order, and nested

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -64,8 +65,41 @@ pub struct AgentBlueprint {
 /// A running agent managed by a warden.
 pub struct ManagedAgent {
     pub blueprint: AgentBlueprint,
-    pub handle: JoinHandle<Result<(), RuntimeError>>,
+    handle: ManagedHandle,
     pub instance_id: Uuid,
+}
+
+/// A managed agent either still owns its join handle or has already reported
+/// its result. A finished handle's output is read once; it is never polled or
+/// awaited again.
+enum ManagedHandle {
+    Running(JoinHandle<Result<(), RuntimeError>>),
+    Finished {
+        result: Result<Result<(), RuntimeError>, tokio::task::JoinError>,
+        scan: u64,
+    },
+}
+
+impl ManagedHandle {
+    fn abort(&self) {
+        if let ManagedHandle::Running(handle) = self {
+            handle.abort();
+        }
+    }
+}
+
+impl ManagedAgent {
+    fn new(
+        blueprint: AgentBlueprint,
+        handle: JoinHandle<Result<(), RuntimeError>>,
+        instance_id: Uuid,
+    ) -> Self {
+        Self {
+            blueprint,
+            handle: ManagedHandle::Running(handle),
+            instance_id,
+        }
+    }
 }
 
 /// One admitted replacement to announce once the action's spawns are done (#703).
@@ -736,11 +770,7 @@ impl WardedRuntime {
             self.lineage.insert(name.to_string(), identity.clone());
             self.agents.insert(
                 name.to_string(),
-                ManagedAgent {
-                    blueprint: blueprint.clone(),
-                    handle,
-                    instance_id,
-                },
+                ManagedAgent::new(blueprint.clone(), handle, instance_id),
             );
             return Ok(identity);
         }
@@ -769,11 +799,7 @@ impl WardedRuntime {
         self.lineage.insert(name.to_string(), identity.clone());
         self.agents.insert(
             name.to_string(),
-            ManagedAgent {
-                blueprint: blueprint.clone(),
-                handle,
-                instance_id,
-            },
+            ManagedAgent::new(blueprint.clone(), handle, instance_id),
         );
 
         Ok(identity)
@@ -801,15 +827,26 @@ impl WardedRuntime {
         let mut fatal = None;
         let mut all_stopped = true;
         for (_, handle) in stopped {
-            match tokio::time::timeout_at(deadline, handle).await {
-                Ok(Ok(Err(err))) => {
-                    if is_fatal_state_error(&err) && fatal.is_none() {
-                        fatal = Some(err);
+            match handle {
+                ManagedHandle::Running(handle) => {
+                    match tokio::time::timeout_at(deadline, handle).await {
+                        Ok(Ok(Err(err))) => {
+                            if is_fatal_state_error(&err) && fatal.is_none() {
+                                fatal = Some(err);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            all_stopped = false;
+                        }
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    all_stopped = false;
+                ManagedHandle::Finished { result, .. } => {
+                    if let Ok(Err(err)) = result {
+                        if is_fatal_state_error(&err) && fatal.is_none() {
+                            fatal = Some(err);
+                        }
+                    }
                 }
             }
         }
@@ -827,10 +864,7 @@ impl WardedRuntime {
     /// from the owner, and abort their tasks. Without a system owner every
     /// task is aborted before the cleanup locks are taken (#692). Returns the
     /// aborted handles so the caller chooses whether to wait for them.
-    async fn remove_agents(
-        &mut self,
-        names: &[String],
-    ) -> Vec<(String, JoinHandle<Result<(), RuntimeError>>)> {
+    async fn remove_agents(&mut self, names: &[String]) -> Vec<(String, ManagedHandle)> {
         let removed: Vec<(String, ManagedAgent)> = names
             .iter()
             .filter_map(|name| self.agents.remove(name).map(|agent| (name.clone(), agent)))
@@ -924,6 +958,7 @@ impl WardedRuntime {
             Some(rx) => rx,
             None => self.event_bus.read().await.overflow_watch(),
         };
+        let mut scan = 0u64;
         loop {
             let overflow = overflow_rx.borrow().clone();
             if let Some(err) = overflow {
@@ -943,57 +978,117 @@ impl WardedRuntime {
                         return self.stop_for_overflow(err).await;
                     }
                 }
-                // Poll for completed agent tasks
-                result = poll_agents(&mut self.agents, &self.signal_tx) => {
-                    let (name, instance_id, result) = result;
-                    let overflow = overflow_rx.borrow().clone();
-                    if let Some(err) = overflow {
-                        return self.stop_for_overflow(err).await;
-                    }
-                    match result {
-                        Ok(Ok(())) => {
-                            // Normal exit — agent finished cleanly
-                            self.forget_finished_instance(&instance_id).await;
+                // Poll agent completions and queued signals in one wake. An
+                // error end is reported before queued signals; a clean end
+                // waits until the signal channel is empty.
+                outcome = poll_agents(&mut self.agents, &mut self.signal_rx, &mut scan) => {
+                    match outcome {
+                        PollOutcome::Agent(name, instance_id, result) => {
+                            let overflow = overflow_rx.borrow().clone();
+                            if let Some(err) = overflow {
+                                return self.stop_for_overflow(err).await;
+                            }
+                            match result {
+                                Ok(Ok(())) => {
+                                    // Normal exit — agent finished cleanly
+                                    self.forget_finished_instance(&instance_id).await;
+                                }
+                                Ok(Err(runtime_err)) => {
+                                    self.forget_finished_instance(&instance_id).await;
+                                    if matches!(&runtime_err, RuntimeError::InboxOverflow { .. }) {
+                                        let names: Vec<String> = self.agents.keys().cloned().collect();
+                                        self.stop_agents_terminal(&names, "inbox-overflow").await;
+                                        self.update_shared_snapshot().await;
+                                        return Err(runtime_err);
+                                    }
+                                    // An exit stops the group and ends supervision
+                                    // without a warden signal, restart or escalation
+                                    // (#747).
+                                    if matches!(&runtime_err, RuntimeError::Exit(_)) {
+                                        let names: Vec<String> = self.agents.keys().cloned().collect();
+                                        self.stop_agents_terminal(&names, "exit").await;
+                                        self.update_shared_snapshot().await;
+                                        return Err(runtime_err);
+                                    }
+                                    if Self::is_stop_refusal(&runtime_err) {
+                                        return Ok(());
+                                    }
+                                    if is_fatal_state_error(&runtime_err) {
+                                        return self.terminal_storage_error(runtime_err).await;
+                                    }
+                                    // Budget exhaustion is classified once as Budget,
+                                    // never also as Crash; it terminates the group and
+                                    // returns the typed budget error (#602).
+                                    if matches!(&runtime_err, RuntimeError::BudgetExceeded { .. }) {
+                                        let fs = FailureSignal {
+                                            agent_name: name,
+                                            failure_type: FailureType::Budget,
+                                            detail: runtime_err.to_string(),
+                                        };
+                                        let _ = self.handle_signal(fs).await;
+                                        return Err(runtime_err);
+                                    }
+                                    // A refused spawn under a stopped owner is the stop,
+                                    // not a crash: no failure signal, no `ward_action`
+                                    // trace and no restart, and supervision ends here
+                                    // (#650, #655).
+                                    if self
+                                        .run_owner
+                                        .as_ref()
+                                        .is_some_and(|owner| owner.is_stopped())
+                                    {
+                                        return Ok(());
+                                    }
+                                    // A handler that exceeded its timeout is a Timeout
+                                    // failure whether the supervisor reads it here or
+                                    // from the queued signal (#679): the completion
+                                    // path and the signal path trace the same action,
+                                    // so either delivery order produces exactly one.
+                                    let (failure_type, detail) = match &runtime_err {
+                                        RuntimeError::HandlerTimeout { .. } => (
+                                            FailureType::Timeout,
+                                            "handler execution timed out".to_string(),
+                                        ),
+                                        RuntimeError::StuckRecoveryFailed { .. } => (
+                                            FailureType::Stuck,
+                                            runtime_err.to_string(),
+                                        ),
+                                        _ => (FailureType::Crash, format!("{:?}", runtime_err)),
+                                    };
+                                    let fs = FailureSignal {
+                                        agent_name: name,
+                                        failure_type,
+                                        detail,
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                                Err(join_err) => {
+                                    self.forget_finished_instance(&instance_id).await;
+                                    // A cancelled join while the owner is stopped is the
+                                    // stop, not a crash: no failure signal, no
+                                    // `ward_action` trace and no restart, and supervision
+                                    // ends here (#640 decision 16, #655).
+                                    if join_err.is_cancelled()
+                                        && self
+                                            .run_owner
+                                            .as_ref()
+                                            .is_some_and(|owner| owner.is_stopped())
+                                    {
+                                        return Ok(());
+                                    }
+                                    let fs = FailureSignal {
+                                        agent_name: name,
+                                        failure_type: FailureType::Crash,
+                                        detail: format!("panic: {}", join_err),
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                            }
                         }
-                        Ok(Err(runtime_err)) => {
-                            self.forget_finished_instance(&instance_id).await;
-                            if matches!(&runtime_err, RuntimeError::InboxOverflow { .. }) {
-                                let names: Vec<String> = self.agents.keys().cloned().collect();
-                                self.stop_agents_terminal(&names, "inbox-overflow").await;
-                                self.update_shared_snapshot().await;
-                                return Err(runtime_err);
-                            }
-                            // An exit stops the group and ends supervision
-                            // without a warden signal, restart or escalation
-                            // (#747).
-                            if matches!(&runtime_err, RuntimeError::Exit(_)) {
-                                let names: Vec<String> = self.agents.keys().cloned().collect();
-                                self.stop_agents_terminal(&names, "exit").await;
-                                self.update_shared_snapshot().await;
-                                return Err(runtime_err);
-                            }
-                            if Self::is_stop_refusal(&runtime_err) {
-                                return Ok(());
-                            }
-                            if is_fatal_state_error(&runtime_err) {
-                                return self.terminal_storage_error(runtime_err).await;
-                            }
-                            // Budget exhaustion is classified once as Budget,
-                            // never also as Crash; it terminates the group and
-                            // returns the typed budget error (#602).
-                            if matches!(&runtime_err, RuntimeError::BudgetExceeded { .. }) {
-                                let fs = FailureSignal {
-                                    agent_name: name,
-                                    failure_type: FailureType::Budget,
-                                    detail: runtime_err.to_string(),
-                                };
-                                let _ = self.handle_signal(fs).await;
-                                return Err(runtime_err);
-                            }
-                            // A refused spawn under a stopped owner is the stop,
-                            // not a crash: no failure signal, no `ward_action`
-                            // trace and no restart, and supervision ends here
-                            // (#650, #655).
+                        PollOutcome::Signal(signal) => {
+                            // A stop sealed elsewhere is not a supervision failure, and
+                            // a signal that was queued before it is stale: stop acting
+                            // and return cleanly without handling it (#655).
                             if self
                                 .run_owner
                                 .as_ref()
@@ -1001,135 +1096,79 @@ impl WardedRuntime {
                             {
                                 return Ok(());
                             }
-                            // A handler that exceeded its timeout is a Timeout
-                            // failure whether the supervisor reads it here or
-                            // from the queued signal (#679): the completion
-                            // path and the signal path trace the same action,
-                            // so either delivery order produces exactly one.
-                            let (failure_type, detail) = match &runtime_err {
-                                RuntimeError::HandlerTimeout { .. } => (
-                                    FailureType::Timeout,
-                                    "handler execution timed out".to_string(),
-                                ),
-                                RuntimeError::StuckRecoveryFailed { .. } => (
-                                    FailureType::Stuck,
-                                    runtime_err.to_string(),
-                                ),
-                                _ => (FailureType::Crash, format!("{:?}", runtime_err)),
-                            };
-                            let fs = FailureSignal {
-                                agent_name: name,
-                                failure_type,
-                                detail,
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        Err(join_err) => {
-                            self.forget_finished_instance(&instance_id).await;
-                            // A cancelled join while the owner is stopped is the
-                            // stop, not a crash: no failure signal, no
-                            // `ward_action` trace and no restart, and supervision
-                            // ends here (#640 decision 16, #655).
-                            if join_err.is_cancelled()
-                                && self
-                                    .run_owner
-                                    .as_ref()
-                                    .is_some_and(|owner| owner.is_stopped())
-                            {
-                                return Ok(());
+                            let Some(signal) = signal else { break };
+                            let overflow = overflow_rx.borrow().clone();
+                            if let Some(err) = overflow {
+                                return self.stop_for_overflow(err).await;
                             }
-                            let fs = FailureSignal {
-                                agent_name: name,
-                                failure_type: FailureType::Crash,
-                                detail: format!("panic: {}", join_err),
+                            // Origin gate (#679): a signal an instance sent about
+                            // itself acts only while that instance is still the one
+                            // under its name. A nested wrapper is dropped rather than
+                            // unwrapped again; unwrapped injections pass through.
+                            let Some(signal) = self.origin_checked(signal) else {
+                                continue;
                             };
-                            self.handle_signal(fs).await?;
-                        }
-                    }
-                }
-                // Check for agent signals (stuck, timeout, hallucination, budget)
-                signal = self.signal_rx.recv() => {
-                    // A stop sealed elsewhere is not a supervision failure, and
-                    // a signal that was queued before it is stale: stop acting
-                    // and return cleanly without handling it (#655).
-                    if self
-                        .run_owner
-                        .as_ref()
-                        .is_some_and(|owner| owner.is_stopped())
-                    {
-                        return Ok(());
-                    }
-                    let Some(signal) = signal else { break };
-                    let overflow = overflow_rx.borrow().clone();
-                    if let Some(err) = overflow {
-                        return self.stop_for_overflow(err).await;
-                    }
-                    // Origin gate (#679): a signal an instance sent about
-                    // itself acts only while that instance is still the one
-                    // under its name. A nested wrapper is dropped rather than
-                    // unwrapped again; unwrapped injections pass through.
-                    let Some(signal) = self.origin_checked(signal) else {
-                        continue;
-                    };
-                    match signal {
-                        AgentSignal::Stuck { agent_name } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Stuck,
-                                detail: "stuck detector triggered".to_string(),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Timeout { agent_name } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Timeout,
-                                detail: "handler execution timed out".to_string(),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Hallucination { agent_name, detail } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Hallucination,
-                                detail,
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Contradiction { agent_name, detail, severity } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Contradiction,
-                                detail: format!("[{}] {}", severity, detail),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::BudgetExceeded { agent_name, detail } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Budget,
-                                detail,
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Crash { agent_name } => {
-                            let fs = FailureSignal {
-                                agent_name,
-                                failure_type: FailureType::Crash,
-                                detail: "injected crash signal".to_string(),
-                            };
-                            self.handle_signal(fs).await?;
-                        }
-                        AgentSignal::Shutdown => {
-                            let names: Vec<String> = self.agents.keys().cloned().collect();
-                            if let Some(err) = self.stop_agents(&names).await {
-                                return self.terminal_storage_error(err).await;
+                            match signal {
+                                AgentSignal::Stuck { agent_name } => {
+                                    let fs = FailureSignal {
+                                        agent_name,
+                                        failure_type: FailureType::Stuck,
+                                        detail: "stuck detector triggered".to_string(),
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                                AgentSignal::Timeout { agent_name } => {
+                                    let fs = FailureSignal {
+                                        agent_name,
+                                        failure_type: FailureType::Timeout,
+                                        detail: "handler execution timed out".to_string(),
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                                AgentSignal::Hallucination { agent_name, detail } => {
+                                    let fs = FailureSignal {
+                                        agent_name,
+                                        failure_type: FailureType::Hallucination,
+                                        detail,
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                                AgentSignal::Contradiction { agent_name, detail, severity } => {
+                                    let fs = FailureSignal {
+                                        agent_name,
+                                        failure_type: FailureType::Contradiction,
+                                        detail: format!("[{}] {}", severity, detail),
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                                AgentSignal::BudgetExceeded { agent_name, detail } => {
+                                    let fs = FailureSignal {
+                                        agent_name,
+                                        failure_type: FailureType::Budget,
+                                        detail,
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                                AgentSignal::Crash { agent_name } => {
+                                    let fs = FailureSignal {
+                                        agent_name,
+                                        failure_type: FailureType::Crash,
+                                        detail: "injected crash signal".to_string(),
+                                    };
+                                    self.handle_signal(fs).await?;
+                                }
+                                AgentSignal::Shutdown => {
+                                    let names: Vec<String> = self.agents.keys().cloned().collect();
+                                    if let Some(err) = self.stop_agents(&names).await {
+                                        return self.terminal_storage_error(err).await;
+                                    }
+                                    self.update_shared_snapshot().await;
+                                    break;
+                                }
+                                // Nested wrappers never unwrap again (#679).
+                                AgentSignal::From { .. } => {}
                             }
-                            self.update_shared_snapshot().await;
-                            break;
                         }
-                        // Nested wrappers never unwrap again (#679).
-                        AgentSignal::From { .. } => {}
                     }
                 }
             }
@@ -1439,55 +1478,101 @@ impl WardedRuntime {
     }
 }
 
-/// Poll all managed agents, returning the first one that completes.
-/// This is a helper for use in `tokio::select!`.
+/// One thing the supervision loop can act on: a finished agent or a queued
+/// signal.
+#[derive(Debug)]
+enum PollOutcome {
+    Agent(
+        String,
+        Uuid,
+        Result<Result<(), RuntimeError>, tokio::task::JoinError>,
+    ),
+    Signal(Option<AgentSignal>),
+}
+
+/// Poll every managed handle once per wake and the signal receiver once. A
+/// wake that completes nothing returns `Pending` with every handle's waker
+/// registered, so an idle warden sleeps instead of spinning.
+///
+/// Priority is: an error end, then a queued signal, then a clean end. A clean
+/// end waits while the signal channel holds messages, so a successful
+/// recovery's `Stuck` is still handled; an error end is reported at once,
+/// before queued signals, which then become stale. Among ready completions the
+/// one observed first wins, with an error winning a tie from the same scan, so
+/// a restart loop cannot hide another agent's result. A completed handle's
+/// result is stored and the handle is never polled or awaited again; the
+/// waiting clean entry stays in the map so `origin_checked` still sees the
+/// instance.
 async fn poll_agents(
     agents: &mut HashMap<String, ManagedAgent>,
-    signal_tx: &mpsc::Sender<AgentSignal>,
-) -> (
-    String,
-    Uuid,
-    Result<Result<(), RuntimeError>, tokio::task::JoinError>,
-) {
-    // A clean exit waits while the signal channel holds messages, so a
-    // successful recovery's `Stuck` is still handled; an error exit is reported
-    // at once, before queued signals, which then become stale. Every round
-    // scans all finished agents so an error is not hidden behind a waiting
-    // clean exit in map order. Reading a result does not consume the handle;
-    // a waiting clean exit gets a fresh handle with the same result, and stays
-    // in the map so `origin_checked` still sees the instance.
-    loop {
-        let finished: Vec<String> = agents
-            .iter()
-            .filter(|(_, agent)| agent.handle.is_finished())
-            .map(|(name, _)| name.clone())
-            .collect();
-        let mut clean_waiting: Option<String> = None;
-        for name in finished {
-            let result = {
-                let agent = agents.get_mut(&name).unwrap();
-                poll_fn(|cx| Pin::new(&mut agent.handle).poll(cx)).await
+    signal_rx: &mut mpsc::Receiver<AgentSignal>,
+    scan: &mut u64,
+) -> PollOutcome {
+    poll_fn(|cx| {
+        // An empty map never returns and never wakes: nothing to supervise.
+        if agents.is_empty() {
+            return Poll::Pending;
+        }
+        *scan = scan.wrapping_add(1);
+        let current = *scan;
+        for agent in agents.values_mut() {
+            let ManagedHandle::Running(handle) = &mut agent.handle else {
+                continue;
             };
-            if matches!(&result, Ok(Ok(()))) {
-                agents.get_mut(&name).unwrap().handle =
-                    tokio::spawn(async { Ok::<(), RuntimeError>(()) });
-                if clean_waiting.is_none() {
-                    clean_waiting = Some(name);
-                }
+            if let Poll::Ready(result) = Pin::new(handle).poll(cx) {
+                agent.handle = ManagedHandle::Finished {
+                    result,
+                    scan: current,
+                };
+            }
+        }
+        let mut best_error: Option<(String, u64)> = None;
+        let mut best_clean: Option<(String, u64)> = None;
+        for (name, agent) in agents.iter() {
+            let ManagedHandle::Finished { result, scan } = &agent.handle else {
+                continue;
+            };
+            let slot = if matches!(result, Ok(Ok(()))) {
+                &mut best_clean
             } else {
-                let agent = agents.remove(&name).unwrap();
-                return (name, agent.instance_id, result);
+                &mut best_error
+            };
+            if slot.as_ref().is_none_or(|(_, prior)| *scan < *prior) {
+                *slot = Some((name.clone(), *scan));
             }
         }
-        if let Some(name) = clean_waiting {
-            if signal_tx.capacity() == signal_tx.max_capacity() {
-                let agent = agents.remove(&name).unwrap();
-                return (name, agent.instance_id, Ok(Ok(())));
+        let channel_empty = signal_rx.is_empty();
+        let chosen_clean = if channel_empty {
+            match (&best_error, &best_clean) {
+                (Some((_, error_scan)), Some((_, clean_scan))) if clean_scan < error_scan => {
+                    best_clean.clone()
+                }
+                (Some(_), _) => None,
+                (None, clean) => clean.clone(),
             }
+        } else {
+            None
+        };
+        if let Some((name, _)) = chosen_clean {
+            let agent = agents.remove(&name).expect("chosen clean agent");
+            let ManagedHandle::Finished { result, .. } = agent.handle else {
+                unreachable!("a chosen clean agent is finished");
+            };
+            return Poll::Ready(PollOutcome::Agent(name, agent.instance_id, result));
         }
-        // None finished yet, yield and try again
-        tokio::task::yield_now().await;
-    }
+        if let Some((name, _)) = best_error {
+            let agent = agents.remove(&name).expect("chosen error agent");
+            let ManagedHandle::Finished { result, .. } = agent.handle else {
+                unreachable!("a chosen error agent is finished");
+            };
+            return Poll::Ready(PollOutcome::Agent(name, agent.instance_id, result));
+        }
+        match signal_rx.poll_recv(cx) {
+            Poll::Ready(signal) => Poll::Ready(PollOutcome::Signal(signal)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// How long `stop_agent` waits for an aborted run loop to end. `abort()` only
@@ -1520,6 +1605,371 @@ fn duration_label(d: &crate::ast::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Waker, Arc<CountingWaker>) {
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        (Waker::from(counter.clone()), counter)
+    }
+
+    fn poll_once<F: Future>(future: Pin<&mut F>, waker: &Waker) -> std::task::Poll<F::Output> {
+        let mut cx = Context::from_waker(waker);
+        future.poll(&mut cx)
+    }
+
+    async fn finished<T: Send + 'static>(value: T) -> JoinHandle<T> {
+        let handle = tokio::spawn(async move { value });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        handle
+    }
+
+    /// #841: an idle supervised system must not be always runnable. The old
+    /// yield loop woke itself on the first poll; a sleeping warden registers
+    /// its wakers and does not.
+    #[tokio::test]
+    async fn idle_warden_sleeps_without_self_waking() {
+        let program = test_program(
+            r#"event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on Ping(n: Number)
+    say "ping"
+
+warden boss
+  manages [worker]
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let overflow_rx = runtime.event_bus().read().await.overflow_watch();
+        runtime.set_overflow_rx(overflow_rx);
+        runtime.spawn_all().await.expect("warden spawns its agent");
+        let (waker, counter) = counting_waker();
+        let polled = {
+            let mut run = Box::pin(runtime.run());
+            poll_once(run.as_mut(), &waker)
+        };
+        assert!(polled.is_pending(), "idle warden returned");
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "idle warden woke itself instead of sleeping"
+        );
+    }
+
+    /// #841 point 1: a clean end waits while the signal channel holds
+    /// messages, is woken for each queued signal, and returns clean once the
+    /// channel is empty.
+    #[tokio::test]
+    async fn clean_end_waits_for_queued_signals() {
+        let program = test_program(ONE_MANAGED_AGENT);
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        insert_custom_agent(&mut runtime, "worker", finished(Ok(())).await);
+        let stale_origin = Uuid::new_v4();
+        let signals = runtime.signal_sender();
+        for signal in [
+            AgentSignal::Stuck {
+                agent_name: "worker".to_string(),
+            },
+            AgentSignal::Crash {
+                agent_name: "worker".to_string(),
+            },
+        ] {
+            signals
+                .send(AgentSignal::From {
+                    origin: stale_origin,
+                    signal: Box::new(signal),
+                })
+                .await
+                .unwrap();
+        }
+
+        let result = tokio::time::timeout(Duration::from_secs(5), runtime.run())
+            .await
+            .expect("warden did not return after draining signals");
+        assert!(result.is_ok(), "warden returned error: {result:?}");
+        assert_eq!(
+            tracer
+                .captured_log()
+                .iter()
+                .filter(|(name, v)| name == "stale_signal_dropped" && v["agent"] == "worker")
+                .count(),
+            2,
+            "the clean end did not wait for both queued signals"
+        );
+        assert!(runtime.agents.is_empty(), "the clean agent was not removed");
+    }
+
+    /// #841 point 1: a sender that reserves a slot and drops it without
+    /// sending must not stall a clean end. The wait checks whether the
+    /// receiver is empty, not channel capacity.
+    #[tokio::test]
+    async fn clean_end_ignores_a_reserved_signal_slot() {
+        let program = test_program(ONE_MANAGED_AGENT);
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        insert_custom_agent(&mut runtime, "worker", finished(Ok(())).await);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let permit = tx.reserve().await.expect("reserve a signal slot");
+        let (waker, counter) = counting_waker();
+        let mut scan = 0;
+        let polled = {
+            let mut fut = Box::pin(poll_agents(&mut runtime.agents, &mut rx, &mut scan));
+            poll_once(fut.as_mut(), &waker)
+        };
+        match polled {
+            std::task::Poll::Ready(PollOutcome::Agent(name, _, result)) => {
+                assert_eq!(name, "worker");
+                assert!(matches!(result, Ok(Ok(()))), "result was {result:?}");
+            }
+            other => panic!("clean end was blocked by the reserved slot: {other:?}"),
+        }
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        drop(permit);
+    }
+
+    /// #841 point 2: an empty map never returns and never wakes, even with a
+    /// queued signal.
+    #[tokio::test]
+    async fn empty_map_never_returns_or_wakes() {
+        let mut agents: HashMap<String, ManagedAgent> = HashMap::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.send(AgentSignal::Shutdown).await.unwrap();
+        let (waker, counter) = counting_waker();
+        let mut scan = 0;
+        let polled = {
+            let mut fut = Box::pin(poll_agents(&mut agents, &mut rx, &mut scan));
+            poll_once(fut.as_mut(), &waker)
+        };
+        assert!(polled.is_pending(), "empty map must never return");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "empty map woke itself");
+        assert_eq!(rx.len(), 1, "empty map consumed a queued signal");
+    }
+
+    /// #841 point 2: agents added, replaced or removed between calls are seen
+    /// by the next scan.
+    #[tokio::test]
+    async fn poll_agents_sees_map_changes_between_calls() {
+        let program = test_program(ONE_MANAGED_AGENT);
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (waker, counter) = counting_waker();
+        let mut scan = 0;
+
+        let pending = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+        let pending_abort = pending.abort_handle();
+        insert_custom_agent(&mut runtime, "worker", pending);
+        let polled = {
+            let mut fut = Box::pin(poll_agents(&mut runtime.agents, &mut rx, &mut scan));
+            poll_once(fut.as_mut(), &waker)
+        };
+        assert!(polled.is_pending(), "a pending agent completed");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        runtime.agents.clear();
+        let polled = {
+            let mut fut = Box::pin(poll_agents(&mut runtime.agents, &mut rx, &mut scan));
+            poll_once(fut.as_mut(), &waker)
+        };
+        assert!(polled.is_pending(), "empty map returned after removal");
+
+        insert_custom_agent(&mut runtime, "worker", finished(Ok(())).await);
+        let polled = {
+            let mut fut = Box::pin(poll_agents(&mut runtime.agents, &mut rx, &mut scan));
+            poll_once(fut.as_mut(), &waker)
+        };
+        assert!(
+            matches!(
+                &polled,
+                std::task::Poll::Ready(PollOutcome::Agent(_, _, Ok(Ok(()))))
+            ),
+            "an added clean agent was not reported: {polled:?}"
+        );
+
+        insert_custom_agent(
+            &mut runtime,
+            "worker",
+            tokio::spawn(std::future::pending::<Result<(), RuntimeError>>()),
+        );
+        let replacement = finished(Ok(())).await;
+        runtime.agents.get_mut("worker").unwrap().handle = ManagedHandle::Running(replacement);
+        let polled = {
+            let mut fut = Box::pin(poll_agents(&mut runtime.agents, &mut rx, &mut scan));
+            poll_once(fut.as_mut(), &waker)
+        };
+        assert!(
+            matches!(
+                &polled,
+                std::task::Poll::Ready(PollOutcome::Agent(_, _, Ok(Ok(()))))
+            ),
+            "a replaced handle was not observed: {polled:?}"
+        );
+        pending_abort.abort();
+        drop(tx);
+    }
+
+    /// #841 point 3: an error end wins over a clean end from the same scan and
+    /// over queued signals; a clean end waits for a queued signal and returns
+    /// once the queue is empty.
+    #[tokio::test]
+    async fn error_end_beats_clean_and_clean_waits_for_signal() {
+        let program = test_program(
+            r#"agent clean
+  on start
+    say "clean"
+
+agent failed
+  on start
+    say "failed"
+
+warden boss
+  manages [clean, failed]
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut scan = 0;
+
+        insert_custom_agent(&mut runtime, "clean", finished(Ok(())).await);
+        insert_custom_agent(
+            &mut runtime,
+            "failed",
+            finished(Err(RuntimeError::LLMError("boom".to_string()))).await,
+        );
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        match outcome {
+            PollOutcome::Agent(name, _, Ok(Err(RuntimeError::LLMError(_)))) => {
+                assert_eq!(name, "failed");
+            }
+            other => panic!("error end did not win over clean end: {other:?}"),
+        }
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        assert!(
+            matches!(
+                &outcome,
+                PollOutcome::Agent(name, _, Ok(Ok(()))) if name.as_str() == "clean"
+            ),
+            "the clean end was not returned after the error"
+        );
+
+        insert_custom_agent(&mut runtime, "clean", finished(Ok(())).await);
+        tx.send(AgentSignal::Shutdown).await.unwrap();
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        assert!(
+            matches!(&outcome, PollOutcome::Signal(Some(AgentSignal::Shutdown))),
+            "a clean end beat a queued signal"
+        );
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        assert!(
+            matches!(
+                &outcome,
+                PollOutcome::Agent(name, _, Ok(Ok(()))) if name.as_str() == "clean"
+            ),
+            "the clean end did not return once the queue drained"
+        );
+
+        insert_custom_agent(
+            &mut runtime,
+            "failed",
+            finished(Err(RuntimeError::LLMError("boom".to_string()))).await,
+        );
+        tx.send(AgentSignal::Shutdown).await.unwrap();
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        assert!(
+            matches!(
+                &outcome,
+                PollOutcome::Agent(name, _, Ok(Err(_))) if name.as_str() == "failed"
+            ),
+            "a queued signal beat an error end"
+        );
+        assert_eq!(rx.len(), 1, "the error end consumed the queued signal");
+    }
+
+    /// #841 point 4: an agent that ends again and again in a restart loop must
+    /// not hide another agent's completion.
+    #[tokio::test]
+    async fn restart_loop_does_not_hide_another_agent() {
+        let program = test_program(
+            r#"agent noisy
+  on start
+    say "noisy"
+
+agent quiet
+  on start
+    say "quiet"
+
+warden boss
+  manages [noisy, quiet]
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut scan = 0;
+        insert_custom_agent(
+            &mut runtime,
+            "noisy",
+            finished(Err(RuntimeError::LLMError("boom".to_string()))).await,
+        );
+        insert_custom_agent(&mut runtime, "quiet", finished(Ok(())).await);
+
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        assert!(
+            matches!(
+                &outcome,
+                PollOutcome::Agent(name, _, Ok(Err(_))) if name.as_str() == "noisy"
+            ),
+            "the same-scan error did not win: {outcome:?}"
+        );
+
+        insert_custom_agent(
+            &mut runtime,
+            "noisy",
+            finished(Err(RuntimeError::LLMError("again".to_string()))).await,
+        );
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        assert!(
+            matches!(
+                &outcome,
+                PollOutcome::Agent(name, _, Ok(Ok(()))) if name.as_str() == "quiet"
+            ),
+            "the restart loop hid the other agent: {outcome:?}"
+        );
+        let outcome = poll_agents(&mut runtime.agents, &mut rx, &mut scan).await;
+        assert!(
+            matches!(
+                &outcome,
+                PollOutcome::Agent(name, _, Ok(Err(_))) if name.as_str() == "noisy"
+            ),
+            "the deferred error was lost: {outcome:?}"
+        );
+        drop(tx);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn join_stopped_times_out_on_an_uncancellable_task() {
@@ -1603,7 +2053,7 @@ agent worker
         let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let mut managed = runtime.agents.remove("worker").expect("managed agent");
-        managed.handle = tokio::spawn(async move {
+        managed.handle = ManagedHandle::Running(tokio::spawn(async move {
             struct Report(tokio::sync::mpsc::UnboundedSender<()>);
             impl Drop for Report {
                 fn drop(&mut self) {
@@ -1614,7 +2064,7 @@ agent worker
             let _ = polled_tx.send(());
             std::future::pending::<()>().await;
             Ok(())
-        });
+        }));
         runtime.agents.insert("worker".to_string(), managed);
         runtime.set_run_owner(RunOwner::new());
         // Aborting a task that has not been polled cancels it before the guard
@@ -1772,11 +2222,7 @@ agent worker
             .insert(name.to_string(), AgentIdentity::new(name));
         runtime.agents.insert(
             name.to_string(),
-            ManagedAgent {
-                blueprint,
-                handle,
-                instance_id: Uuid::new_v4(),
-            },
+            ManagedAgent::new(blueprint, handle, Uuid::new_v4()),
         );
     }
 
@@ -2621,7 +3067,10 @@ warden boss
         ));
         runtime.spawn_all().await.expect("warden spawns its agent");
         let mut managed = runtime.agents.remove("worker").expect("managed agent");
-        let err = tokio::time::timeout(Duration::from_secs(10), &mut managed.handle)
+        let ManagedHandle::Running(handle) = &mut managed.handle else {
+            panic!("agent handle must still be running");
+        };
+        let err = tokio::time::timeout(Duration::from_secs(10), handle)
             .await
             .expect("agent must finish")
             .expect("agent task must join")
