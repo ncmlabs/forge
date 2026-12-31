@@ -17,9 +17,15 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 #[cfg(unix)]
+struct LiveGroup {
+    pid: u32,
+    stop_requested: bool,
+}
+
+#[cfg(unix)]
 struct Registry {
     next: u64,
-    live: BTreeMap<u64, u32>,
+    live: BTreeMap<u64, LiveGroup>,
     closed: bool,
 }
 
@@ -76,13 +82,14 @@ impl ProcessGroup {
     pub fn interrupt(&self) -> Result<(), String> {
         #[cfg(unix)]
         {
-            let live = registry();
-            if !live.live.contains_key(&self.token) {
+            let mut live = registry();
+            let Some(entry) = live.live.get_mut(&self.token) else {
                 return Ok(());
-            }
+            };
+            entry.stop_requested = true;
             // SAFETY: the entry is live, so the leader has not been reaped and
             // its pid (the group id) cannot have been reused.
-            let result = unsafe { libc::kill(-self.pid, libc::SIGINT) };
+            let result = unsafe { libc::kill(-(entry.pid as libc::pid_t), libc::SIGINT) };
             if result == 0 {
                 Ok(())
             } else {
@@ -99,12 +106,13 @@ impl ProcessGroup {
     pub fn kill(&mut self) {
         #[cfg(unix)]
         {
-            let live = registry();
-            if live.live.contains_key(&self.token) {
+            let mut live = registry();
+            if let Some(entry) = live.live.get_mut(&self.token) {
+                entry.stop_requested = true;
                 // SAFETY: the entry is live, so the leader has not been
                 // reaped and its pid (the group id) cannot have been reused.
                 unsafe {
-                    libc::kill(-self.pid, libc::SIGKILL);
+                    libc::kill(-(entry.pid as libc::pid_t), libc::SIGKILL);
                 }
             }
         }
@@ -126,6 +134,17 @@ impl ProcessGroup {
                 if leader_has_exited(self.pid)? {
                     {
                         let mut live = registry();
+                        if live
+                            .live
+                            .get(&self.token)
+                            .is_some_and(|entry| entry.stop_requested)
+                        {
+                            // SAFETY: the entry is live and the leader has not
+                            // been reaped yet, so the group id is still ours.
+                            unsafe {
+                                libc::kill(-self.pid, libc::SIGKILL);
+                            }
+                        }
                         live.live.remove(&self.token);
                     }
                     return self.child.wait().await;
@@ -221,7 +240,13 @@ pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
             .ok_or_else(|| io::Error::other("spawned child has no pid"))?;
         let token = live.next;
         live.next = live.next.wrapping_add(1);
-        live.live.insert(token, pid);
+        live.live.insert(
+            token,
+            LiveGroup {
+                pid,
+                stop_requested: false,
+            },
+        );
         Ok(ProcessGroup {
             child,
             pid: pid as i32,
@@ -242,10 +267,10 @@ pub fn kill_all_groups() {
     {
         let mut live = registry();
         live.closed = true;
-        for &pid in live.live.values() {
+        for entry in live.live.values() {
             // SAFETY: every entry is a live leader, not reaped.
             unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                libc::kill(-(entry.pid as libc::pid_t), libc::SIGKILL);
             }
         }
     }

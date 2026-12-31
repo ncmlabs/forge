@@ -1091,7 +1091,7 @@ impl SessionManager {
     }
 
     async fn cancel_impl(&self, session_id: SessionId) {
-        let (controller, cancel_timeout, waiter, timed_out) = {
+        let (controller, cancel_timeout, waiter) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(&session_id) else {
                 return;
@@ -1106,36 +1106,8 @@ impl SessionManager {
                 live.controller.clone(),
                 Duration::from_secs(entry.state.config.cancel_timeout_secs),
                 entry.notify.clone().notified_owned(),
-                entry.stop == Some(StopReason::Timeout),
             )
         };
-
-        // A timeout is forced: SIGKILL the group at once rather than letting
-        // a leader that dies on SIGINT leave its group behind. A budget stop
-        // and a cancel keep the graceful SIGINT window.
-        if timed_out {
-            {
-                let mut inner = self.inner.lock().unwrap();
-                let Some(entry) = inner.sessions.get_mut(&session_id) else {
-                    return;
-                };
-                if entry.state.status.is_terminal() || entry.live.is_none() {
-                    return;
-                }
-                entry.stop_escalated = true;
-            }
-            if let Err(err) = controller.force_kill().await {
-                self.record_kill_failure(&session_id, format!("force kill failed: {}", err), true);
-                return;
-            }
-            // Keep the controller contract that a timeout records one cancel
-            // request: a real ProcessController has already published the
-            // outcome, so this sends no signal to the killed group.
-            let _ = controller.request_cancel().await;
-            self.finish_without_output(&session_id, Ending::Cancelled(None))
-                .await;
-            return;
-        }
 
         let request_error = match controller.request_cancel().await {
             Ok(()) => None,
