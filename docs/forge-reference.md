@@ -1410,16 +1410,22 @@ still be read, but terminal-generated signals go to FORGE, not to the command.
 Children start with the default action for SIGINT and SIGTERM and an empty
 signal mask, also when FORGE itself inherited them ignored. A stop, timeout,
 cancel escalation or forced session end sends SIGKILL to the whole group. A
-cancel or budget session stop asks the adapter to cancel with SIGINT to its
-process group and escalates to a group SIGKILL after the cancel grace period;
-a session timeout sends SIGKILL to the group at once.
-A command that ended by itself, with any exit code, is let go, so a detached
-child (`server >/dev/null 2>&1 &`) survives; `command ... background true` is
-the owned form. Background commands keep the program's stdin; foreground
-commands get null stdin. On Windows only the direct child is killed.
+cancel, budget or timeout session stop asks the adapter to cancel with SIGINT
+to its process group, waits `cancel_timeout_secs` (default 5) and then
+escalates to a group SIGKILL; when a stop was requested, the group is killed
+before the leader is reaped, so a child that ignored SIGINT does not survive a
+leader that exited on it. A command or session that ended by itself, with any
+exit code, is let go, so a detached child (`server >/dev/null 2>&1 &`) survives;
+`command ... background true` is the owned form. Background commands keep the
+program's stdin; foreground commands get null stdin. A second signal closes new
+starts, waits at most 1 second for starts already in flight, and SIGKILLs every
+live group. On Windows only the direct child is killed.
 
-**Limit:** when FORGE itself is killed with SIGKILL, nothing runs and its
-children survive.
+**Limits:** a start still in progress after that 1-second wait (for example an
+`exec` on a stalled network folder) is not waited for and may survive the
+second signal. On Windows a second Ctrl-C exits FORGE at once without ending
+programs it already started. When FORGE itself is killed with SIGKILL, nothing
+runs and its children survive.
 
 Under `forge serve`, an agent woken after its system has already finished runs
 unobserved: its budget error is recorded and later paid calls are refused, but
@@ -3551,6 +3557,7 @@ A stop is accepted once per session and the first reason wins:
 
 - A cancel asks the adapter to stop (on Unix, SIGINT to the session's process group), waits `cancel_timeout_secs` (default 5) for a graceful end, then forces the kill (SIGKILL to the process group on Unix); a valid result that is delivered and verified during the grace period still ends the session `done` with its output and `on complete`; a failure or closed event stream after a cancel ends it `cancelled` with the error. After escalation every completion ends `cancelled`.
 - A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. A timeout kills the session's process group with SIGKILL at once. A session whose final cost reaches the run budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the budget error; after an accepted `cancel` the cancel rule above applies instead, and the cost still counts. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
+- A timeout (`timeout`) or budget stop ends the session `cancelled` with its reason (`session timed out after Ns` or the budget error), with no output and no `on complete`, even when the agent reports success. The process stop follows the cancel rule above: SIGINT to the session's process group, up to `cancel_timeout_secs` grace, then group SIGKILL. A session whose final cost reaches the run budget, or exceeds its own budget, ends `failed` (not `cancelled`) with the budget error; after an accepted `cancel` the cancel rule above applies instead, and the cost still counts. The session's own timeout or own budget fails its `session` expression with that error, which `try ... or` catches; the run budget also fails the expression with the budget error, which `try ... or` does not catch.
 - A cancel, timeout or budget accepted while the session is starting or resuming is carried to the handle once it arrives; the timeout and run budget are watched from the start of the attempt. The prompt is written in the background while the timeout already runs, so a large prompt to an agent that never reads stdin does not block the start.
 
 A `session` expression succeeds only if the session ends `done`. Any other ending fails the expression with the session's stored error, or `session cancelled` when it has none; `try ... or` catches that error, and there is no default result and no `on complete`. Progress events that arrived before a failed or cancelled ending are still delivered to `on progress` until the first failing hook, which ends delivery: a catchable hook error does not replace the session's error, an uncatchable one (`BudgetExceeded`, `InboxOverflow`) does, and after the run budget is used up no further progress is delivered. A `done` session without an output keeps the default result, and a verification error or contradiction stays in `AgentResult.metadata.verification` of a `done` session. The run-budget error stays uncatchable (see the Run Budget section above).
