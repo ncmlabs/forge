@@ -1021,6 +1021,39 @@ fn main
         join_set.spawn(async { Ok(ConfidentValue::from_llm(Value::Text("known".into()), 0.9)) });
         let all = pool.resolve_all(&mut join_set).await.expect("all");
         assert_eq!(all.confidence, None);
+
+        // Unknown against a known zero in both completion orders: known wins.
+        async fn pick(
+            pool: &PoolExecutor,
+            fastest: bool,
+            first: ConfidentValue,
+            second: ConfidentValue,
+        ) -> ConfidentValue {
+            let mut join_set: JoinSet<Result<ConfidentValue, RuntimeError>> = JoinSet::new();
+            let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
+            join_set.spawn(async move {
+                let _ = first_done_tx.send(());
+                Ok(first)
+            });
+            join_set.spawn(async move {
+                let _ = first_done_rx.await;
+                Ok(second)
+            });
+            if fastest {
+                pool.resolve_fastest(&mut join_set).await.expect("fastest")
+            } else {
+                pool.resolve_first(2, &mut join_set).await.expect("first")
+            }
+        }
+        let unknown = || ConfidentValue::unknown(Value::Text("unknown".into()));
+        let known_zero = || ConfidentValue::from_llm(Value::Text("known".into()), 0.0);
+        for (first, second) in [(unknown(), known_zero()), (known_zero(), unknown())] {
+            for fastest in [true, false] {
+                let picked = pick(&pool, fastest, first.clone(), second.clone()).await;
+                assert_eq!(picked.value.to_string(), "known", "fastest {fastest}");
+                assert_eq!(picked.confidence, Some(0.0), "fastest {fastest}");
+            }
+        }
     }
 
     fn unit_pool() -> PoolExecutor {

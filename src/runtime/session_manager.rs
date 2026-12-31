@@ -2116,6 +2116,7 @@ impl SessionManager {
         result: ConfidentValue,
         session_id: &str,
     ) -> (ConfidentValue, Option<BudgetError>) {
+        let incoming_confidence = result.confidence;
         match result.value {
             Value::Record(mut fields) => {
                 // The adapter's parse_final() writes total_cost_usd into
@@ -2157,7 +2158,13 @@ impl SessionManager {
                         "cost_usd".to_string(),
                         ConfidentValue::deterministic(Value::Number(resolved_cost)),
                     );
-                    (ConfidentValue::from_agent_result(fields), budget_error)
+                    (
+                        ConfidentValue::from_agent_result_keeping_unknown(
+                            fields,
+                            incoming_confidence,
+                        ),
+                        budget_error,
+                    )
                 } else {
                     (
                         ConfidentValue {
@@ -2574,6 +2581,107 @@ mod tests {
             reloaded.output.as_ref().unwrap().source,
             crate::types::ConfidenceSource::Unknown
         );
+    }
+
+    async fn spawn_inject_cost_session(manager: &SessionManager) -> SessionId {
+        manager.register_driver(
+            "fake",
+            Arc::new(ScriptedDriver {
+                factory: Arc::new(|| runtime_keepalive(Arc::new(TestController::default()))),
+                resume_factory: None,
+            }),
+        );
+        manager
+            .spawn(SessionConfig::new("review", "fake"))
+            .await
+            .expect("spawn session")
+    }
+
+    fn inject_cost_record(with_confidence: bool) -> HashMap<String, ConfidentValue> {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "cost_usd".to_string(),
+            ConfidentValue::from_skill(Value::Number(0.25), 0.85),
+        );
+        fields.insert(
+            "plan".to_string(),
+            ConfidentValue::from_skill(Value::Text("done".into()), 0.85),
+        );
+        if with_confidence {
+            fields.insert(
+                "confidence".to_string(),
+                ConfidentValue::deterministic(Value::Number(0.9)),
+            );
+        }
+        fields
+    }
+
+    #[tokio::test]
+    async fn inject_cost_keeps_unknown_confidence() {
+        let (_dir, manager) = temp_manager();
+        let session_id = spawn_inject_cost_session(&manager).await;
+        for with_number in [false, true] {
+            let mut result =
+                ConfidentValue::unknown(Value::Record(inject_cost_record(with_number)));
+            for pass in 0..2 {
+                let (injected, budget_error) = manager.inject_cost(result, &session_id);
+                assert!(budget_error.is_none());
+                assert_eq!(
+                    injected.confidence, None,
+                    "pass {pass} number {with_number}"
+                );
+                assert_eq!(injected.source, crate::types::ConfidenceSource::Unknown);
+                let Value::Record(fields) = &injected.value else {
+                    panic!("expected Record");
+                };
+                let field = &fields["confidence"];
+                if with_number {
+                    assert!(matches!(field.value, Value::Number(n) if (n - 0.9).abs() < 1e-9));
+                    assert_eq!(field.confidence, Some(1.0));
+                } else {
+                    assert!(matches!(field.value, Value::Unit));
+                    assert_eq!(field.confidence, None);
+                }
+                result = injected;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inject_cost_known_record_matches_base() {
+        let (_dir, manager) = temp_manager();
+        let session_id = spawn_inject_cost_session(&manager).await;
+
+        let known = ConfidentValue::from_skill(Value::Record(inject_cost_record(true)), 0.8);
+        let (injected, budget_error) = manager.inject_cost(known, &session_id);
+        assert!(budget_error.is_none());
+        assert_eq!(injected.confidence, Some(0.9));
+        assert_eq!(
+            injected.source,
+            crate::types::ConfidenceSource::Derived(0.9)
+        );
+        let Value::Record(fields) = &injected.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(fields["cost_usd"].value, Value::Number(n) if n == 0.25));
+        assert_eq!(fields["cost_usd"].confidence, Some(1.0));
+        assert!(matches!(fields["confidence"].value, Value::Number(n) if n == 0.9));
+        assert_eq!(fields["confidence"].confidence, Some(1.0));
+        assert_eq!(fields["plan"].confidence, Some(0.85));
+
+        let missing = ConfidentValue::from_skill(Value::Record(inject_cost_record(false)), 0.8);
+        let (injected, budget_error) = manager.inject_cost(missing, &session_id);
+        assert!(budget_error.is_none());
+        assert_eq!(injected.confidence, Some(0.0));
+        assert_eq!(
+            injected.source,
+            crate::types::ConfidenceSource::Derived(0.0)
+        );
+        let Value::Record(fields) = &injected.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(fields["confidence"].value, Value::Number(n) if n == 0.0));
+        assert_eq!(fields["confidence"].confidence, Some(1.0));
     }
 
     fn temp_manager() -> (TempDir, SessionManager) {

@@ -342,6 +342,30 @@ impl ConfidentValue {
         }
     }
 
+    /// Rebuild an AgentResult from `fields` after a caller changed them (#814).
+    /// An unknown incoming confidence stays unknown: the wrapper stays unknown
+    /// and a missing `confidence` field becomes unknown `Unit`, while a number
+    /// already in the record stays there as data. A known incoming confidence
+    /// returns `from_agent_result(fields)` unchanged.
+    pub fn from_agent_result_keeping_unknown(
+        mut fields: HashMap<String, ConfidentValue>,
+        incoming_confidence: Option<f32>,
+    ) -> Self {
+        if incoming_confidence.is_some() {
+            return Self::from_agent_result(fields);
+        }
+        if !fields.contains_key("confidence") {
+            fields.insert(
+                "confidence".to_string(),
+                ConfidentValue::unknown(Value::Unit),
+            );
+        }
+        let mut result = Self::from_agent_result(fields);
+        result.confidence = None;
+        result.source = ConfidenceSource::Unknown;
+        result
+    }
+
     /// Create from external skill invocation — never deterministic (Principle I).
     /// Capped at 0.99 because external systems are oracles.
     pub fn from_skill(value: Value, confidence: f32) -> Self {

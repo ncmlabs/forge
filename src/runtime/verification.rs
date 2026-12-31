@@ -190,14 +190,13 @@ impl Claim {
                 _ => None,
             })
             .unwrap_or_default();
-        // Only the `Value::Unit` form written by `to_value` for an unknown
-        // confidence reads back as unknown (#814); other non-numbers keep
-        // the old 0.0.
+        // A field whose own confidence is unknown reads back as unknown,
+        // whatever its value (#814); known fields keep the base conversion.
         let confidence = match fields.get("confidence") {
             None => Some(0.0),
+            Some(cv) if cv.confidence.is_none() => None,
             Some(cv) => match &cv.value {
                 Value::Number(n) => Some(*n as f32),
-                Value::Unit if cv.confidence.is_none() => None,
                 _ => Some(0.0),
             },
         };
@@ -358,13 +357,13 @@ impl Evidence {
                 _ => None,
             })
             .unwrap_or_default();
-        // Same rule as `Claim::from_value`: only `Value::Unit` with unknown
-        // confidence is read back as unknown (#814).
+        // Same rule as `Claim::from_value`: an unknown field reads back as
+        // unknown whatever its value (#814).
         let confidence = match fields.get("confidence") {
             None => Some(0.0),
+            Some(cv) if cv.confidence.is_none() => None,
             Some(cv) => match &cv.value {
                 Value::Number(n) => Some(*n as f32),
-                Value::Unit if cv.confidence.is_none() => None,
                 _ => Some(0.0),
             },
         };
@@ -868,8 +867,33 @@ mod tests {
             Some(ConfidentValue::unknown(Value::Text("high".into()))),
         );
         let restored = Claim::from_value(&unknown_text).expect("should parse");
-        assert_eq!(restored.confidence, Some(0.0));
-        assert_eq!(restored.source, ConfidenceSource::Derived(0.0));
+        assert_eq!(restored.confidence, None);
+        assert_eq!(restored.source, ConfidenceSource::Unknown);
+    }
+
+    #[test]
+    fn claim_and_evidence_from_value_unknown_field_is_unknown_whatever_value() {
+        let claim = Claim::new(
+            ClaimKind::Other,
+            "test",
+            0.5,
+            ConfidenceSource::Deterministic,
+        );
+        let evidence = Evidence::new(EvidenceKind::Other, "test", EvidencePolarity::Neutral, 0.5);
+        for field in [
+            ConfidentValue::unknown(Value::Text("high".into())),
+            ConfidentValue::unknown(Value::Number(0.9)),
+            ConfidentValue::unknown(Value::Unit),
+        ] {
+            let claim_value = with_confidence_field(claim.to_value(), Some(field.clone()));
+            let restored = Claim::from_value(&claim_value).expect("should parse");
+            assert_eq!(restored.confidence, None);
+            assert_eq!(restored.source, ConfidenceSource::Unknown);
+
+            let evidence_value = with_confidence_field(evidence.to_value(), Some(field));
+            let restored = Evidence::from_value(&evidence_value).expect("should parse");
+            assert_eq!(restored.confidence, None);
+        }
     }
 
     #[test]

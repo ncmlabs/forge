@@ -2126,9 +2126,10 @@ impl TaskExecutor {
         result: ConfidentValue,
         total_cost_usd: f32,
     ) -> ConfidentValue {
-        let confidence_field = match result.confidence {
+        let incoming_confidence = result.confidence;
+        let confidence_field = match incoming_confidence {
             Some(c) => ConfidentValue::deterministic(Value::Number(c as f64)),
-            None => ConfidentValue::unknown(Value::Number(0.0)),
+            None => ConfidentValue::unknown(Value::Unit),
         };
         match result.value {
             Value::Record(mut fields) => {
@@ -2140,7 +2141,7 @@ impl TaskExecutor {
                     if !fields.contains_key("confidence") {
                         fields.insert("confidence".to_string(), confidence_field);
                     }
-                    ConfidentValue::from_agent_result(fields)
+                    ConfidentValue::from_agent_result_keeping_unknown(fields, incoming_confidence)
                 } else {
                     let record_text = format!("{}", Value::Record(fields));
                     let mut defaults = ConfidentValue::default_agent_result_fields();
@@ -2157,7 +2158,7 @@ impl TaskExecutor {
                         ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                     );
                     defaults.insert("confidence".to_string(), confidence_field);
-                    ConfidentValue::from_agent_result(defaults)
+                    ConfidentValue::from_agent_result_keeping_unknown(defaults, incoming_confidence)
                 }
             }
             other => {
@@ -2176,7 +2177,7 @@ impl TaskExecutor {
                     ConfidentValue::deterministic(Value::Number(total_cost_usd as f64)),
                 );
                 fields.insert("confidence".to_string(), confidence_field);
-                ConfidentValue::from_agent_result(fields)
+                ConfidentValue::from_agent_result_keeping_unknown(fields, incoming_confidence)
             }
         }
     }
@@ -7180,17 +7181,103 @@ fn main
         };
         let field = confidence_field(&result);
         assert_eq!(field.confidence, None);
-        assert!(matches!(field.value, Value::Number(n) if n == 0.0));
+        assert!(matches!(field.value, Value::Unit));
+        assert_eq!(
+            crate::cli_output::value_json(&field.value),
+            serde_json::Value::Null
+        );
 
         // A second conversion keeps both the field and the record unknown.
         let result = executor.coerce_session_result_to_agent_result(result, 0.0);
         assert_eq!(result.confidence, None);
         let field = confidence_field(&result);
         assert_eq!(field.confidence, None);
-        assert!(matches!(field.value, Value::Number(n) if n == 0.0));
+        assert!(matches!(field.value, Value::Unit));
 
         let coerced_text = executor.coerce_session_result_to_text(result);
         assert_eq!(coerced_text.confidence, None);
+    }
+
+    #[test]
+    fn coerce_session_result_to_agent_result_keeps_unknown_record() {
+        let executor = test_executor();
+        let confidence_field = |result: &ConfidentValue| match &result.value {
+            Value::Record(fields) => fields["confidence"].clone(),
+            _ => panic!("expected Record"),
+        };
+        for with_number in [false, true] {
+            let mut fields = HashMap::new();
+            fields.insert("plan".to_string(), text_confident("done", 0.7));
+            fields.insert(
+                "cost_usd".to_string(),
+                ConfidentValue::deterministic(Value::Number(0.0)),
+            );
+            if with_number {
+                fields.insert(
+                    "confidence".to_string(),
+                    ConfidentValue::deterministic(Value::Number(0.9)),
+                );
+            }
+            let mut result = ConfidentValue::unknown(Value::Record(fields));
+            for pass in 0..2 {
+                result = executor.coerce_session_result_to_agent_result(result, 0.12);
+                assert_eq!(result.confidence, None, "pass {pass} number {with_number}");
+                assert_eq!(result.source, ConfidenceSource::Unknown);
+                let field = confidence_field(&result);
+                if with_number {
+                    assert!(matches!(field.value, Value::Number(n) if (n - 0.9).abs() < 1e-9));
+                    assert_eq!(field.confidence, Some(1.0));
+                } else {
+                    assert!(matches!(field.value, Value::Unit));
+                    assert_eq!(field.confidence, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coerce_session_result_to_agent_result_known_record_matches_base() {
+        let executor = test_executor();
+        let fields = |confidence: Option<ConfidentValue>| {
+            let mut fields = HashMap::new();
+            fields.insert("plan".to_string(), text_confident("done", 0.7));
+            fields.insert(
+                "cost_usd".to_string(),
+                ConfidentValue::from_skill(Value::Number(0.1), 0.85),
+            );
+            if let Some(cv) = confidence {
+                fields.insert("confidence".to_string(), cv);
+            }
+            fields
+        };
+
+        let existing = ConfidentValue::from_llm(
+            Value::Record(fields(Some(ConfidentValue::deterministic(Value::Number(
+                0.9,
+            ))))),
+            0.6,
+        );
+        let coerced = executor.coerce_session_result_to_agent_result(existing, 0.25);
+        assert_eq!(coerced.confidence, Some(0.9));
+        assert_eq!(coerced.source, ConfidenceSource::Derived(0.9));
+        let Value::Record(record) = &coerced.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(record["cost_usd"].value, Value::Number(n) if n == 0.25));
+        assert_eq!(record["cost_usd"].confidence, Some(1.0));
+        assert!(matches!(record["confidence"].value, Value::Number(n) if n == 0.9));
+        assert_eq!(record["confidence"].confidence, Some(1.0));
+        assert_eq!(record["plan"].confidence, Some(0.7));
+
+        let missing = ConfidentValue::from_llm(Value::Record(fields(None)), 0.6);
+        let coerced = executor.coerce_session_result_to_agent_result(missing, 0.25);
+        assert_eq!(coerced.confidence, Some(0.6));
+        assert_eq!(coerced.source, ConfidenceSource::Derived(0.6));
+        let Value::Record(record) = &coerced.value else {
+            panic!("expected Record");
+        };
+        assert!(matches!(record["confidence"].value, Value::Number(n) if (n - 0.6).abs() < 1e-6));
+        assert_eq!(record["confidence"].confidence, Some(1.0));
     }
 
     #[test]

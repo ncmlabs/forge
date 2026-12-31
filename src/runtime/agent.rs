@@ -267,12 +267,11 @@ impl StuckDetector {
             return false;
         }
         let recent = &self.history[self.history.len() - self.threshold..];
-        // A full window of known values only; the empty window is not a
-        // hallucination (vacuous `all` on an empty window must not fire).
-        !recent.is_empty()
-            && recent
-                .iter()
-                .all(|t| matches!(t.confidence, Some(c) if c < 0.3))
+        // A full window of known values only; an unknown turn defeats the
+        // check. The empty window (threshold 0) is the base behaviour.
+        recent
+            .iter()
+            .all(|t| matches!(t.confidence, Some(c) if c < 0.3))
     }
 
     pub fn clear(&mut self) {
@@ -2456,8 +2455,12 @@ agent exiter
     }
 
     #[test]
-    fn empty_window_is_not_hallucinating() {
-        assert!(!StuckDetector::new(0).is_hallucinating());
+    fn zero_threshold_keeps_base_signal() {
+        // `if stuck for 0 turns` has an empty window on the base revision:
+        // the average is NaN, and `all` holds for the empty window.
+        let sd = StuckDetector::new(0);
+        assert!(sd.is_hallucinating());
+        assert!(sd.is_stuck());
         assert!(!StuckDetector::new(3).is_hallucinating());
     }
 
