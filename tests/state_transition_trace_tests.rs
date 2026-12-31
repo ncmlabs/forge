@@ -13,12 +13,10 @@ use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent::{AgentProcess, AgentSignal};
 use forge::runtime::confidence::{ConfidentValue, Value};
-use forge::runtime::cost_aggregator::{spawn_cost_listener, CostAggregator, SharedCostAggregator};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::warded::WardedRuntime;
 use forge::tracer::Tracer;
-use tokio::sync::RwLock;
 
 fn parse_program(src: &str) -> Program {
     forge::parser::parse(src).expect("test source must parse")
@@ -613,6 +611,9 @@ async fn live_trace_consumer_ignores_state_transition_and_keeps_totals() {
     let states = states_decl(&program, "Life");
     let (events_tx, mut rx) = tokio::sync::broadcast::channel::<String>(64);
     let tracer = Tracer::with_live(events_tx.clone());
+    let aggregator = tracer
+        .cost_aggregator()
+        .expect("live tracer carries the cost aggregator");
     let mut agent = AgentProcess::new(
         decl,
         Some(&states),
@@ -625,8 +626,6 @@ async fn live_trace_consumer_ignores_state_transition_and_keeps_totals() {
     )
     .with_source(LIVE_SOURCE.to_string())
     .with_stdout_echo(false);
-    let aggregator: SharedCostAggregator = Arc::new(RwLock::new(CostAggregator::new()));
-    let listener = spawn_cost_listener(events_tx.subscribe(), aggregator.clone());
 
     agent.run().await.expect("agent run");
 
@@ -649,17 +648,7 @@ async fn live_trace_consumer_ignores_state_transition_and_keeps_totals() {
     );
     assert_eq!(transitions[0]["attempt"], 1);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if aggregator.read().await.total_calls >= 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("cost listener did not receive the llm_response event");
-    let agg = aggregator.read().await;
+    let agg = aggregator.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(
         agg.total_calls, 1,
         "StateTransition must not be counted as an LLM call: {:?}",
@@ -676,7 +665,6 @@ async fn live_trace_consumer_ignores_state_transition_and_keeps_totals() {
     assert_eq!(worker.calls, 1);
     assert!(worker.cost_usd > 0.0);
     drop(agg);
-    listener.abort();
 }
 
 // ── CLI trace / --json consumers ────────────────────────────────────────────

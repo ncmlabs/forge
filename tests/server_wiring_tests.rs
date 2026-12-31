@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use forge::config::ForgeConfig;
+use forge::config::{CapabilityOverride, ForgeConfig};
 use forge::llm::registry::ProviderRegistry;
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
@@ -61,6 +61,16 @@ system wired_webhook
 
 endpoint health() -> Text
   give "ok"
+"#;
+
+const COST_SRC: &str = r#"#! boundary: server
+
+use
+  llm.reason
+
+endpoint ask(q: Text) -> Text
+  answer = reason "{q}"
+  give answer
 "#;
 
 struct SpawnedServer {
@@ -221,4 +231,98 @@ async fn shared_wiring_routes_signed_webhook_to_agent() {
     assert_eq!(response.status(), 202);
 
     wait_for_say(&tracer, "webhook:hello").await;
+}
+
+#[tokio::test]
+async fn shared_wiring_reports_every_llm_call_in_costs_endpoint() {
+    let program = forge::parser::parse(COST_SRC).expect("parse test program");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).expect("open test storage"));
+    let mut config = ForgeConfig::default_mock_config();
+    config.providers.get_mut("mock").unwrap().capabilities = Some(CapabilityOverride {
+        max_context_tokens: None,
+        quality_tier: None,
+        local: None,
+        cost_per_1k_input: Some(1.0),
+        cost_per_1k_output: Some(1.0),
+    });
+    let providers =
+        Arc::new(ProviderRegistry::from_config(config.clone()).expect("mock providers"));
+    let (events_tx, _events_rx) = broadcast::channel(256);
+    let tracer = Tracer::with_live(events_tx.clone());
+    let aggregator = tracer
+        .cost_aggregator()
+        .expect("live tracer carries the cost aggregator");
+    let event_bus =
+        EventBus::new_shared_with_capacity(Some(tracer.clone()), config.inbox_capacity());
+    let instance_registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let warden_snapshots = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+
+    let executor = TaskExecutor::new(program, providers, Some(tracer))
+        .with_config(config.clone())
+        .with_storage(storage.clone())
+        .with_stdout_echo(false);
+    let wired = wire_server(
+        executor,
+        &config,
+        event_bus,
+        events_tx,
+        instance_registry,
+        warden_snapshots,
+        Some(storage.clone()),
+        Some(storage.clone()),
+        None,
+        None,
+    )
+    .await;
+    let server = spawn_server(wired.server).await;
+
+    // Each request runs a per-request executor clone: both calls must land in
+    // the tracer's shared aggregator, counted once each.
+    for q in ["first", "second"] {
+        let response = reqwest::get(format!("{}/ask?q={q}", server.base))
+            .await
+            .expect("ask request");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.text().await.unwrap(), "mock response");
+    }
+    assert_eq!(
+        aggregator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_calls,
+        2
+    );
+
+    let costs: serde_json::Value = reqwest::get(format!("{}/__forge/inspect/costs", server.base))
+        .await
+        .expect("costs request")
+        .json()
+        .await
+        .expect("costs json");
+    assert_eq!(costs["totals"]["calls"], 2);
+    assert!(
+        costs["totals"]["tokens_in"].as_u64().unwrap_or(0) > 0,
+        "{costs}"
+    );
+    assert!(
+        costs["totals"]["tokens_out"].as_u64().unwrap_or(0) > 0,
+        "{costs}"
+    );
+    assert!(
+        costs["totals"]["cost_usd"].as_f64().unwrap_or(0.0) > 0.0,
+        "{costs}"
+    );
+    assert_eq!(costs["by_operation"]["reason"]["calls"], 2);
+    assert_eq!(costs["by_provider_model"]["mock/mock-model"]["calls"], 2);
+    assert!(costs["by_schedule"].is_array());
+    assert!(costs["by_phase"].is_object());
+    assert!(costs["by_phase_provider"].is_array());
+    assert!(costs["budget_gate_skips"].is_array());
+    assert!(costs["concurrent_skips"].is_array());
+    assert_eq!(
+        costs["confidence_histogram"].as_array().map(Vec::len),
+        Some(10)
+    );
 }

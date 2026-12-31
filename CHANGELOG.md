@@ -577,6 +577,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- The cost totals of a server (`/__forge/inspect/costs`) no longer miss model
+  calls when many trace events arrive at once (#847). They are counted when
+  they are traced, not read from the event stream, which drops events for slow
+  readers as before.
 - `forge send` and `forge agent` now use the `states` block named by the
   agent's `lifecycle:` instead of the file's first `states` block (#839). An
   agent without `lifecycle:` gets no states; generated agent programs no

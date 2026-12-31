@@ -4,6 +4,8 @@
 // the serving binary, and checks both the persisted JSON file and what the
 // program recalls.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -1048,19 +1050,7 @@ system live
         panic!("forge serve exited before listening; stderr: {err}");
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("forge serve did not accept connections");
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
 
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
