@@ -1827,7 +1827,7 @@ fn build_when_block(pair: Pair) -> anyhow::Result<Spanned<Stmt>> {
 
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::when_clause | Rule::when_clause_i3 => {
+            Rule::when_clause | Rule::when_clause_i3 | Rule::when_clause_i1 => {
                 clauses.push(build_when_clause(child)?);
             }
             Rule::else_clause => {
@@ -2012,12 +2012,18 @@ fn build_statement(pair: Pair) -> anyhow::Result<Spanned<Stmt>> {
     // a single inner child that is the actual statement variant
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
-        Rule::when_block | Rule::when_block_i3 => build_when_block(inner),
-        Rule::match_stmt | Rule::match_stmt_i3 => build_match_stmt(inner),
-        Rule::if_else_stmt | Rule::if_else_stmt_i3 => build_if_else_stmt(inner),
-        Rule::for_loop | Rule::for_loop_i3 => build_for_loop(inner),
-        Rule::spawn_stmt | Rule::spawn_stmt_i3 => build_spawn_stmt(inner),
-        Rule::retire_stmt | Rule::retire_stmt_i3 => build_retire_stmt(inner),
+        // `statement_i1` falls back to `statement`; unwrap that level too.
+        Rule::statement | Rule::statement_i1 => build_statement(inner),
+        Rule::when_block | Rule::when_block_i3 | Rule::when_block_i1 => build_when_block(inner),
+        Rule::match_stmt | Rule::match_stmt_i3 | Rule::match_stmt_i1 => build_match_stmt(inner),
+        Rule::if_else_stmt | Rule::if_else_stmt_i3 | Rule::if_else_stmt_i1 => {
+            build_if_else_stmt(inner)
+        }
+        Rule::for_loop | Rule::for_loop_i3 | Rule::for_loop_i1 => build_for_loop(inner),
+        Rule::spawn_stmt | Rule::spawn_stmt_i3 | Rule::spawn_stmt_i1 => build_spawn_stmt(inner),
+        Rule::retire_stmt | Rule::retire_stmt_i3 | Rule::retire_stmt_i1 => {
+            build_retire_stmt(inner)
+        }
         Rule::bind_stmt => build_bind_stmt(inner),
         Rule::give_stmt => build_give_stmt(inner),
         Rule::say_stmt => build_say_stmt(inner),
@@ -2921,7 +2927,7 @@ fn build_fn_main_decl(pair: Pair) -> anyhow::Result<Spanned<TopLevel>> {
     let span = to_span(&pair);
     let mut body = Vec::new();
     for child in pair.into_inner() {
-        if child.as_rule() == Rule::statement {
+        if child.as_rule() == Rule::statement_i1 || child.as_rule() == Rule::statement {
             body.push(build_statement(child)?);
         }
     }
