@@ -2215,9 +2215,8 @@ async fn timeout_round() -> TimeoutOutcome {
     let warden = tokio::spawn(async move { runtime.run().await });
 
     // The worker is inside its provider call, so its handler timeout is the
-    // only thing the clock can fire. The supervisor's poll loop never lets a
-    // paused runtime idle, so these waits yield instead of sleeping (a paused
-    // `sleep` would never resolve); they are bounded by real time.
+    // only thing the clock can fire. A paused `sleep` would move the clock, so
+    // these waits yield instead; they are bounded by real time.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline && !entered.load(Ordering::SeqCst) {
         tokio::task::yield_now().await;

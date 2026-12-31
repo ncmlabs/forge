@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -1451,43 +1452,41 @@ async fn poll_agents(
 ) {
     // A clean exit waits while the signal channel holds messages, so a
     // successful recovery's `Stuck` is still handled; an error exit is reported
-    // at once, before queued signals, which then become stale. Every round
-    // scans all finished agents so an error is not hidden behind a waiting
-    // clean exit in map order. Reading a result does not consume the handle;
-    // a waiting clean exit gets a fresh handle with the same result, and stays
-    // in the map so `origin_checked` still sees the instance.
-    loop {
-        let finished: Vec<String> = agents
-            .iter()
-            .filter(|(_, agent)| agent.handle.is_finished())
-            .map(|(name, _)| name.clone())
-            .collect();
-        let mut clean_waiting: Option<String> = None;
-        for name in finished {
-            let result = {
-                let agent = agents.get_mut(&name).unwrap();
-                poll_fn(|cx| Pin::new(&mut agent.handle).poll(cx)).await
+    // at once, before queued signals, which then become stale. Every scan polls
+    // each pending handle once with the caller's waker; a waiting clean exit
+    // gets a fresh handle with the same result and stays in the map so
+    // `origin_checked` still sees the instance.
+    poll_fn(|cx| {
+        let mut ended = None;
+        for (name, agent) in agents.iter_mut() {
+            let Poll::Ready(result) = Pin::new(&mut agent.handle).poll(cx) else {
+                continue;
             };
-            if matches!(&result, Ok(Ok(()))) {
-                agents.get_mut(&name).unwrap().handle =
-                    tokio::spawn(async { Ok::<(), RuntimeError>(()) });
-                if clean_waiting.is_none() {
-                    clean_waiting = Some(name);
+            if !matches!(&result, Ok(Ok(()))) {
+                ended = Some((name.clone(), result));
+                break;
+            }
+            // The result was read: a fresh handle keeps it for the next poll.
+            agent.handle = tokio::spawn(async { Ok::<(), RuntimeError>(()) });
+            if ended.is_none() {
+                if signal_tx.capacity() == signal_tx.max_capacity() {
+                    ended = Some((name.clone(), result));
+                } else {
+                    // The fresh handle was not polled with this waker; wake
+                    // once while a clean exit waits so a reserved slot with no
+                    // message cannot stall the warden. Idle agents never get
+                    // here.
+                    cx.waker().wake_by_ref();
                 }
-            } else {
-                let agent = agents.remove(&name).unwrap();
-                return (name, agent.instance_id, result);
             }
         }
-        if let Some(name) = clean_waiting {
-            if signal_tx.capacity() == signal_tx.max_capacity() {
-                let agent = agents.remove(&name).unwrap();
-                return (name, agent.instance_id, Ok(Ok(())));
-            }
-        }
-        // None finished yet, yield and try again
-        tokio::task::yield_now().await;
-    }
+        let Some((name, result)) = ended else {
+            return Poll::Pending;
+        };
+        let agent = agents.remove(&name).unwrap();
+        Poll::Ready((name, agent.instance_id, result))
+    })
+    .await
 }
 
 /// How long `stop_agent` waits for an aborted run loop to end. `abort()` only
@@ -1520,6 +1519,107 @@ fn duration_label(d: &crate::ast::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Waker, Arc<CountingWaker>) {
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        (Waker::from(counter.clone()), counter)
+    }
+
+    fn poll_once<F: Future>(future: Pin<&mut F>, waker: &Waker) -> std::task::Poll<F::Output> {
+        future.poll(&mut Context::from_waker(waker))
+    }
+
+    async fn finished<T: Send + 'static>(value: T) -> JoinHandle<T> {
+        let handle = tokio::spawn(async move { value });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        handle
+    }
+
+    /// #841: an idle supervised system registers wakers and sleeps instead of
+    /// waking itself in a yield loop.
+    #[tokio::test]
+    async fn idle_warden_sleeps_without_self_waking() {
+        let program = test_program(
+            r#"event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on Ping(n: Number)
+    say "ping"
+
+warden boss
+  manages [worker]
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let overflow_rx = runtime.event_bus().read().await.overflow_watch();
+        runtime.set_overflow_rx(overflow_rx);
+        runtime.spawn_all().await.expect("warden spawns its agent");
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = polls.clone();
+        let warden = tokio::spawn(async move {
+            let mut run = Box::pin(runtime.run());
+            poll_fn(|cx| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                run.as_mut().poll(cx)
+            })
+            .await
+        });
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        let polls = polls.load(Ordering::SeqCst);
+        assert!((1..10).contains(&polls), "idle warden polled {polls} times");
+        assert!(!warden.is_finished(), "idle warden returned");
+        warden.abort();
+    }
+
+    /// #841: a reserved signal slot with no message wakes the waiting clean end
+    /// and the clean end returns after the slot is released.
+    #[tokio::test]
+    async fn reserved_signal_slot_does_not_stall_clean_end() {
+        let program = test_program(ONE_MANAGED_AGENT);
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        insert_custom_agent(&mut runtime, "worker", finished(Ok(())).await);
+        let tx = runtime.signal_sender();
+        let permit = tx.reserve().await.expect("reserve a slot");
+        let (waker, counter) = counting_waker();
+        let mut run = Box::pin(runtime.run());
+        let first = poll_once(run.as_mut(), &waker);
+        assert!(first.is_pending(), "clean end returned early: {first:?}");
+        assert!(
+            counter.0.load(Ordering::SeqCst) > 0,
+            "waiting clean end did not wake itself"
+        );
+        drop(permit);
+        tokio::task::yield_now().await;
+        let second = poll_once(run.as_mut(), &waker);
+        assert!(
+            matches!(second, std::task::Poll::Ready(Ok(()))),
+            "clean end did not return after slot release: {second:?}"
+        );
+        drop(run);
+        assert!(runtime.agents.is_empty());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn join_stopped_times_out_on_an_uncancellable_task() {
