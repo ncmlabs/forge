@@ -70,14 +70,19 @@ mod signal_tests {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
     use std::os::unix::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
+    use forge::build::BuildPipeline;
     use forge::cli_signal::STOP_LIMIT;
+    use forge::manifest::ProjectManifest;
 
     const LIMIT: Duration = Duration::from_secs(20);
+    /// Process servers pick a port, then the child binds it. Serializing
+    /// process-server tests closes the gap between `free_port` and bind.
+    static SERVER_LOCK: Mutex<()> = Mutex::new(());
 
     fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
         let start = Instant::now();
@@ -131,14 +136,217 @@ mod signal_tests {
         std::fs::write(dir.join("server.forge"), source).expect("write server program");
     }
 
-    fn serve_command(dir: &Path, port: u16) -> Command {
+    const PANIC_SOURCE: &str = r#"#! boundary: server
+
+agent worker
+  timer never: 999999999999999999d
+  on start
+    say "started"
+
+system panic_sys
+  use
+    w: worker
+
+endpoint health() -> Text
+  give "ok"
+"#;
+
+    #[derive(Clone, Copy)]
+    enum GeneratedKind {
+        Health,
+        Panic,
+    }
+
+    impl GeneratedKind {
+        fn source(self) -> &'static str {
+            match self {
+                Self::Health => health_source(),
+                Self::Panic => PANIC_SOURCE,
+            }
+        }
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Health => "signalhealth",
+                Self::Panic => "signalpanic",
+            }
+        }
+
+        fn binary(self) -> PathBuf {
+            static BUILD_LOCK: Mutex<()> = Mutex::new(());
+            static HEALTH: OnceLock<PathBuf> = OnceLock::new();
+            static PANIC: OnceLock<PathBuf> = OnceLock::new();
+            let cell = match self {
+                Self::Health => &HEALTH,
+                Self::Panic => &PANIC,
+            };
+            cell.get_or_init(|| {
+                let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let dir = tempfile::tempdir().expect("tempdir for generated server");
+                std::fs::write(dir.path().join("server.forge"), self.source())
+                    .expect("write generated source");
+                std::fs::write(
+                    dir.path().join("forge.project.toml"),
+                    format!(
+                        "[project]\nname = \"{}\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"server.forge\"\n",
+                        self.name()
+                    ),
+                )
+                .expect("write generated manifest");
+                let manifest = ProjectManifest::load(&dir.path().join("forge.project.toml"))
+                    .expect("load generated manifest");
+                let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join("forge-build-test");
+                std::fs::create_dir_all(&target_dir).expect("create generated target dir");
+                std::env::set_var("CARGO_TARGET_DIR", &target_dir);
+                BuildPipeline::new(manifest, dir.path().to_path_buf())
+                    .release(false)
+                    .output_dir(Some(target_dir.join("server-signal-bins")))
+                    .build()
+                    .expect("build generated server")
+                    .binary_path
+            })
+            .clone()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ServerKind {
+        ForgeServe,
+        Generated(GeneratedKind),
+    }
+
+    impl ServerKind {
+        fn spawn(self, dir: &Path, port: u16) -> ServeProcess {
+            match self {
+                Self::ForgeServe => ServeProcess::spawn(dir, port),
+                Self::Generated(kind) => {
+                    ServeProcess::spawn_command(generated_command(&kind.binary(), dir, port))
+                }
+            }
+        }
+    }
+
+    /// Read stdout until the listening line, then close stdout's read end.
+    fn close_stdout_after_listening_line(server: &mut ServeProcess) -> String {
+        use std::io::{BufRead, BufReader};
+
+        let stdout = server.child.stdout.take().expect("server stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if line.starts_with("Listening on") {
+                    drop(lines);
+                    let _ = tx.send(line);
+                    return;
+                }
+            }
+            let _ = tx.send(String::new());
+        });
+        let line = rx
+            .recv_timeout(LIMIT)
+            .expect("server did not print Listening on");
+        assert!(
+            line.starts_with("Listening on"),
+            "server stdout ended before Listening on"
+        );
+        line
+    }
+
+    /// Drain stderr on a thread and return lines as they arrive.
+    fn take_stderr_lines(server: &mut ServeProcess) -> mpsc::Receiver<String> {
+        use std::io::{BufRead, BufReader};
+
+        let stderr = server.child.stderr.take().expect("server stderr");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    fn wait_channel_line(rx: &mpsc::Receiver<String>, needle: &str, seen: &mut String) {
+        let start = Instant::now();
+        loop {
+            let remaining = LIMIT.saturating_sub(start.elapsed());
+            match rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    seen.push_str(&line);
+                    seen.push('\n');
+                    if line.contains(needle) {
+                        return;
+                    }
+                }
+                Err(e) => panic!("stderr ended before '{needle}' ({e}); seen:\n{seen}"),
+            }
+        }
+    }
+
+    fn drain_channel_lines(rx: &mpsc::Receiver<String>, seen: &mut String) {
+        let start = Instant::now();
+        loop {
+            let remaining = LIMIT.saturating_sub(start.elapsed());
+            match rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    seen.push_str(&line);
+                    seen.push('\n');
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("stderr did not close; seen:\n{seen}")
+                }
+            }
+        }
+    }
+
+    fn base_command(dir: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("FORGE_CONFIG", dir.join("forge.config.toml"))
+            .env_remove("FORGE_APP_CONFIG")
+            .env_remove("FORGE_OUTPUT")
+            .env_remove("FORGE_PROVIDER")
+            .env_remove("FORGE_TRACE")
+            .env_remove("FORGE_STORAGE_ROOT")
+            .env_remove("FORGE_BUDGET")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY");
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        cmd
+    }
+
+    fn serve_command(dir: &Path, port: u16) -> Command {
+        let mut cmd = base_command(dir);
         cmd.arg("serve")
             .arg("server.forge")
             .arg("--host")
             .arg("127.0.0.1")
             .arg("--port")
-            .arg(port.to_string())
+            .arg(port.to_string());
+        cmd
+    }
+
+    fn generated_command(binary: &Path, dir: &Path, port: u16) -> Command {
+        let mut cmd = Command::new(binary);
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .current_dir(dir)
@@ -166,12 +374,21 @@ mod signal_tests {
 
     struct ServeProcess {
         child: Child,
+        _server_lock: MutexGuard<'static, ()>,
     }
 
     impl ServeProcess {
+        fn spawn_command(mut cmd: Command) -> Self {
+            let _server_lock = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let child = cmd.spawn().expect("spawn server");
+            Self {
+                child,
+                _server_lock,
+            }
+        }
+
         fn spawn(dir: &Path, port: u16) -> Self {
-            let child = serve_command(dir, port).spawn().expect("spawn forge serve");
-            Self { child }
+            Self::spawn_command(serve_command(dir, port))
         }
 
         fn id(&self) -> u32 {
@@ -646,6 +863,110 @@ mod signal_tests {
             "server accepted after a setup signal: {stdout}"
         );
         assert!(stderr.is_empty(), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn signal_during_setup_never_binds_for_forge_serve_and_generated_server() {
+        for kind in [
+            ServerKind::ForgeServe,
+            ServerKind::Generated(GeneratedKind::Health),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_program(dir.path(), health_source());
+            let config = dir.path().join("forge.config.toml");
+            mkfifo(&config);
+            let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy port");
+            let port = occupied.local_addr().unwrap().port();
+            let mut server = kind.spawn(dir.path(), port);
+
+            let (tx, rx) = mpsc::channel();
+            let config_path = config.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&config_path));
+            });
+            let mut writer = rx
+                .recv_timeout(LIMIT)
+                .expect("child opened config FIFO")
+                .expect("open config FIFO for writing");
+            server.signal(libc::SIGINT);
+            std::thread::sleep(Duration::from_millis(200));
+            writer
+                .write_all(
+                    b"[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n\n[storage]\nroot = \"storage\"\n",
+                )
+                .unwrap();
+            drop(writer);
+
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert_clean_stop(status, &stdout, &stderr);
+            assert!(
+                !stdout.contains("Listening on"),
+                "server bound after a setup signal: {stdout}"
+            );
+            assert!(
+                !stderr.contains("panicked"),
+                "setup signal panicked: {stderr}"
+            );
+            drop(occupied);
+        }
+    }
+
+    #[test]
+    fn closed_stdout_then_sigint_exits_0_for_forge_serve_and_generated_server() {
+        for kind in [
+            ServerKind::ForgeServe,
+            ServerKind::Generated(GeneratedKind::Health),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            write_program(dir.path(), health_source());
+            let port = free_port();
+            let mut server = kind.spawn(dir.path(), port);
+            let listening = close_stdout_after_listening_line(&mut server);
+            assert!(listening.starts_with("Listening on"));
+
+            server.signal(libc::SIGINT);
+            let (status, stdout, stderr) = server.collect_within(LIMIT);
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "closed stdout must not panic the stop; stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("panicked") && !stderr.contains("failed printing"),
+                "closed stdout panicked: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_task_panic_during_stop_exits_1_for_forge_serve_and_generated_server() {
+        for kind in [
+            ServerKind::ForgeServe,
+            ServerKind::Generated(GeneratedKind::Panic),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            write_program(dir.path(), PANIC_SOURCE);
+            let port = free_port();
+            let mut server = kind.spawn(dir.path(), port);
+            let stderr_lines = take_stderr_lines(&mut server);
+            let mut stderr = String::new();
+            wait_channel_line(&stderr_lines, "panicked", &mut stderr);
+
+            server.signal(libc::SIGINT);
+            let (status, stdout, _) = server.collect_within(LIMIT);
+            drain_channel_lines(&stderr_lines, &mut stderr);
+            assert_eq!(
+                status.code(),
+                Some(1),
+                "system panic must exit 1; stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("system task panicked"),
+                "system panic must report an error: {stderr}"
+            );
+        }
     }
 
     #[test]

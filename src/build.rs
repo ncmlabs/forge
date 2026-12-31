@@ -1270,48 +1270,20 @@ fn main() -> anyhow::Result<()> {{
         executor
     }};
 
-    let mut wired = forge::runtime::server_wiring::wire_server(
+    let setup = forge::runtime::server_wiring::ServerSetup {{
+        config,
         executor,
-        &config,
         event_bus,
         events_tx,
         instance_registry,
         warden_snapshots,
         inspect_storage,
         wake_storage,
-        Some(cli.host),
-        Some(cli.port),
-    )
-    .await;
-
-    let mut system_run = wired.system_run_future();
-    let server = wired.server;
-    let stop = wired.stop;
-    let result = server
-        .run(async {{
-            let _ = forge::cli_signal::wait_first().await;
-        }})
-        .await;
-    let clean = forge::runtime::executor::stop_program_work(
-        &stop,
-        forge::cli_signal::STOP_LIMIT,
-        &mut system_run,
-    )
-    .await;
-    drop(declared_stores);
-    match result {{
-        Ok(()) => {{
-            if clean {{
-                println!("\nServer stopped.");
-                Ok(())
-            }} else {{
-                let kind = forge::cli_signal::recorded_signal()
-                    .unwrap_or(forge::cli_signal::SignalKind::Interrupt);
-                std::process::exit(kind.code());
-            }}
-        }}
-        Err(e) => Err(e),
-    }}
+        host: Some(cli.host),
+        port: Some(cli.port),
+        declared_stores,
+    }};
+    forge::runtime::server_wiring::serve_server(setup).await
     }})?
 }}
 "#,
@@ -1375,7 +1347,8 @@ mod tests {
         for marker in [
             "resume_all",
             "if cli.reset",
-            "forge::runtime::server_wiring::wire_server(",
+            "forge::runtime::server_wiring::ServerSetup {",
+            "forge::runtime::server_wiring::serve_server(",
             "ForgeStorage::open(&storage_path)",
         ] {
             let pos = main_rs
@@ -1391,7 +1364,7 @@ mod tests {
         assert!(main_rs.contains("ForgeStorage::resolve_root"));
         assert!(main_rs.contains("knowledge_store_path.as_deref()"));
         assert!(main_rs.contains("forge::cli_signal::install()"));
-        assert!(main_rs.contains("forge::cli_signal::wait_first()"));
+        assert!(main_rs.contains("forge::runtime::server_wiring::serve_server("));
         assert!(
             main_rs.contains("Tracer::with_live(events_tx.clone())"),
             "generated server must wire a live tracer from its events channel"

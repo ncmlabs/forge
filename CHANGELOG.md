@@ -332,6 +332,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler
   parameters, locals, `lifecycle` or state names) and runs when

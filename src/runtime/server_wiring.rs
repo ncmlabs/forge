@@ -7,6 +7,8 @@
 // aggregators, introspection hooks, secret verification and starting the
 // system runtime.
 
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
@@ -18,6 +20,7 @@ use crate::runtime::event_bus::SharedEventBus;
 use crate::runtime::executor::{ProgramOwner, ProgramStop, RunFuture, TaskExecutor};
 use crate::runtime::http_server::ForgeServer;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
+use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::system::SystemRuntime;
 use crate::runtime::task_history_aggregator::TaskHistoryAggregator;
@@ -29,14 +32,37 @@ pub struct WiredServer {
     pub server: ForgeServer,
     pub stop: ProgramStop,
     pub system_run: Option<tokio::task::JoinHandle<()>>,
+    system_panicked: Arc<AtomicBool>,
 }
 
 impl WiredServer {
     /// Take the running system's future as a `ProgramStop` run future.
     pub fn system_run_future(&mut self) -> Option<RunFuture<'static>> {
         let handle = self.system_run.take()?;
-        Some(Box::pin(handle))
+        let system_panicked = self.system_panicked.clone();
+        Some(Box::pin(async move {
+            let result = handle.await;
+            if result.as_ref().is_err_and(|error| error.is_panic()) {
+                system_panicked.store(true, Ordering::SeqCst);
+            }
+            result
+        }))
     }
+}
+
+/// Everything a server has built before wiring and running (#643).
+pub struct ServerSetup {
+    pub config: ForgeConfig,
+    pub executor: TaskExecutor,
+    pub event_bus: SharedEventBus,
+    pub events_tx: broadcast::Sender<String>,
+    pub instance_registry: SharedInstanceRegistry,
+    pub warden_snapshots: SharedWardenSnapshots,
+    pub inspect_storage: Option<SharedStorage>,
+    pub wake_storage: Option<SharedStorage>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub declared_stores: Vec<SharedKnowledgeStore>,
 }
 
 fn warn_unused_wake_blocks(program: &Program, system_runtime: Option<&SystemRuntime>) {
@@ -247,5 +273,82 @@ pub async fn wire_server(
         server,
         stop,
         system_run,
+        system_panicked: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// Run a prepared server to its stop (#643): check for a recorded signal before
+/// and after the wiring, run, stop within `STOP_LIMIT`, print `Server stopped.`
+/// and pick the exit code (0 clean, signal code over limit, 1 system panic).
+pub async fn serve_server(setup: ServerSetup) -> anyhow::Result<()> {
+    let ServerSetup {
+        config,
+        executor,
+        event_bus,
+        events_tx,
+        instance_registry,
+        warden_snapshots,
+        inspect_storage,
+        wake_storage,
+        host,
+        port,
+        declared_stores,
+    } = setup;
+
+    let (stop, mut system_run, system_panicked, result) =
+        if crate::cli_signal::recorded_signal().is_some() {
+            let stop = ProgramStop {
+                sessions: true,
+                ..Default::default()
+            };
+            (stop, None, Arc::default(), Ok(()))
+        } else {
+            let mut wired = wire_server(
+                executor,
+                &config,
+                event_bus,
+                events_tx,
+                instance_registry,
+                warden_snapshots,
+                inspect_storage,
+                wake_storage,
+                host,
+                port,
+            )
+            .await;
+            let panicked = wired.system_panicked.clone();
+            let system_run = wired.system_run_future();
+            let result = if crate::cli_signal::recorded_signal().is_some() {
+                Ok(())
+            } else {
+                wired
+                    .server
+                    .run(async {
+                        let _ = crate::cli_signal::wait_first().await;
+                    })
+                    .await
+            };
+            (wired.stop, system_run, panicked, result)
+        };
+    let clean = crate::runtime::executor::stop_program_work(
+        &stop,
+        crate::cli_signal::STOP_LIMIT,
+        &mut system_run,
+    )
+    .await;
+    let panicked = system_panicked.load(Ordering::SeqCst);
+    drop(declared_stores);
+    match result {
+        Ok(()) if panicked => Err(anyhow::anyhow!("system task panicked")),
+        Ok(()) if clean => {
+            let _ = writeln!(std::io::stdout().lock(), "\nServer stopped.");
+            Ok(())
+        }
+        Ok(()) => {
+            let kind = crate::cli_signal::recorded_signal()
+                .unwrap_or(crate::cli_signal::SignalKind::Interrupt);
+            std::process::exit(kind.code());
+        }
+        Err(error) => Err(error),
     }
 }
