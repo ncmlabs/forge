@@ -568,6 +568,25 @@ async fn openai_fffd_tokens_stand_for_split_non_ascii_characters() {
         .unwrap();
     assert_eq!(response.confidence.value, None);
 
+    // Bytes that spell another character, and one replacement character for
+    // several characters, are unknown.
+    for (content, token, bytes) in [
+        ("cafè", "caf\u{FFFD}", json!([99, 97, 102, 195, 169])),
+        ("aééé", "a\u{FFFD}", json!([97, 239, 191, 189])),
+    ] {
+        let body = body_with_entries(
+            content,
+            json!([{"token": token, "logprob": -0.1, "bytes": bytes}]),
+        );
+        let server =
+            start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+        let registry = registry_at(&server.base_url, "");
+        let response = complete(&registry, CompletionRequest::simple("q"))
+            .await
+            .unwrap();
+        assert_eq!(response.confidence.value, None, "{content}");
+    }
+
     // Long answers stay linear: thousands of tokens around one split char.
     let content = format!("{}🌿{}", "a".repeat(2000), "b".repeat(2000));
     let mut entries: Vec<Value> = (0..2000)
@@ -696,18 +715,28 @@ async fn api_key_is_redacted_before_truncation_and_in_escaped_form() {
     assert!(!message.contains("SECRET"), "{message}");
     assert!(message.contains("[redacted]"), "{message}");
 
-    // Key appearing JSON-escaped in the body (`\/` and `\"`): the escaped
-    // form must be redacted too, not just the raw key.
-    let body = r#"{"error":{"message":"bad key sk\/\"x end"}}"#.to_string();
+    // Key appearing JSON-escaped in the body, with short and `\u` escapes.
+    for spelled in [r#"sk\/\"x"#, r#"sk\u002F\u0022x"#, r#"\u0073k/\"x"#] {
+        let body = format!(r#"{{"error":{{"message":"bad key {spelled} end"}}}}"#);
+        let server =
+            start_server(move |_| (400, "application/json".to_string(), body.clone())).await;
+        let registry = registry_at(&server.base_url, r#"api_key = "sk/\"x""#);
+        let error = complete(&registry, CompletionRequest::simple("q"))
+            .await
+            .expect_err("refusal stays an error");
+        let message = error.to_string();
+        assert!(message.contains("bad key [redacted] end"), "{message}");
+    }
+
+    // A key that contains the word is not a refusal of the field.
+    let body = r#"{"error":{"message":"invalid key sk-logprobs-1"}}"#.to_string();
     let server = start_server(move |_| (400, "application/json".to_string(), body.clone())).await;
-    let registry = registry_at(&server.base_url, r#"api_key = "sk/\"x""#);
+    let registry = registry_at(&server.base_url, r#"api_key = "sk-logprobs-1""#);
     let error = complete(&registry, CompletionRequest::simple("q"))
         .await
         .expect_err("refusal stays an error");
-    let message = error.to_string();
-    assert!(!message.contains(r#"sk\/\"x"#), "{message}");
-    assert!(!message.contains("sk/\"x"), "{message}");
-    assert!(message.contains("[redacted]"), "{message}");
+    assert!(matches!(error, ProviderError::Rejected { .. }), "{error:?}");
+    assert_eq!(server.bodies().len(), 1);
 }
 
 #[tokio::test]

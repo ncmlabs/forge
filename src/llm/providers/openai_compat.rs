@@ -107,38 +107,15 @@ impl OpenAICompatProvider {
         caps
     }
 
-    /// Never let the configured API key leak through a provider error.
-    /// Replaces the raw key and its JSON-escaped forms (quote, backslash and
-    /// control escapes, with `/` either raw or as `\/`).
+    /// Never let the configured API key leak through a provider error, neither
+    /// as it is nor escaped as `serde_json` writes it.
     fn redact_key(&self, text: String) -> String {
         if self.api_key.is_empty() {
             return text;
         }
-        let escaped = |escape_slash: bool| {
-            let mut out = String::with_capacity(self.api_key.len());
-            for c in self.api_key.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '/' if escape_slash => out.push_str("\\/"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    '\u{8}' => out.push_str("\\b"),
-                    '\u{c}' => out.push_str("\\f"),
-                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => out.push(c),
-                }
-            }
-            out
-        };
-        let mut text = text.replace(&self.api_key, "[redacted]");
-        for variant in [escaped(false), escaped(true)] {
-            if variant != self.api_key {
-                text = text.replace(&variant, "[redacted]");
-            }
-        }
-        text
+        let quoted = serde_json::Value::from(self.api_key.as_str()).to_string();
+        text.replace(&self.api_key, "[redacted]")
+            .replace(&quoted[1..quoted.len() - 1], "[redacted]")
     }
 
     fn send_error(&self, e: reqwest::Error) -> ProviderError {
@@ -176,18 +153,15 @@ impl OpenAICompatProvider {
         }
 
         let body = http_resp.text().await.unwrap_or_default();
-        // The whole body is the message: only the parsed code is taken out
-        // separately. The `logprobs` refusal check below uses the whole
-        // body, not the shortened text built further down.
-        let code = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/error/code")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            });
-        // Redact before shortening, or a key straddling the cut stays partly
-        // visible.
+        let json = serde_json::from_str::<serde_json::Value>(&body).ok();
+        let code = json
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(|v| v.as_str());
+        // Written anew, JSON has one spelling for each character, so no escaped
+        // form of the key gets past. Redact before shortening, or a key across
+        // the cut stays partly visible.
+        let body = json.as_ref().map_or(body, |v| v.to_string());
         let redacted = self.redact_key(body.trim().to_string());
         let text: String = redacted.chars().take(2000).collect();
         let message = if text.is_empty() {
@@ -195,7 +169,7 @@ impl OpenAICompatProvider {
         } else {
             format!("HTTP {status}: {text}")
         };
-        if code.as_deref() == Some("context_length_exceeded") {
+        if code == Some("context_length_exceeded") {
             return ProviderError::ContextTooLong {
                 tokens: 0,
                 max: self.caps.max_context_tokens,
@@ -207,7 +181,7 @@ impl OpenAICompatProvider {
         if asked_logprobs
             && status.is_client_error()
             && !matches!(status.as_u16(), 401 | 403 | 404)
-            && body.to_ascii_lowercase().contains("logprobs")
+            && redacted.to_ascii_lowercase().contains("logprobs")
         {
             return ProviderError::LogprobsRefused {
                 provider: self.name.clone(),
@@ -358,9 +332,9 @@ fn token_bytes(entry: &serde_json::Value) -> Vec<u8> {
 }
 
 /// Whether joined token text matches `content` when a run of U+FFFD stands
-/// for one or more non-ASCII characters. Everything else must match exactly
-/// and the tokens must cover the whole answer. One linear scan: a run
-/// consumes the maximal run of non-ASCII characters that follows it.
+/// for non-ASCII characters, at most one per U+FFFD. Everything else must
+/// match exactly and the tokens must cover the whole answer. One linear scan:
+/// a run consumes the maximal run of non-ASCII characters that follows it.
 fn fffd_matches(joined: &str, content: &str) -> bool {
     if !joined.contains('\u{FFFD}') {
         return false;
@@ -369,8 +343,10 @@ fn fffd_matches(joined: &str, content: &str) -> bool {
     let mut content = content.chars().peekable();
     while let Some(c) = joined.next() {
         if c == '\u{FFFD}' {
+            let mut pieces = 1;
             while joined.peek() == Some(&'\u{FFFD}') {
                 joined.next();
+                pieces += 1;
             }
             let mut consumed = 0;
             while let Some(&ch) = content.peek() {
@@ -380,7 +356,7 @@ fn fffd_matches(joined: &str, content: &str) -> bool {
                 content.next();
                 consumed += 1;
             }
-            if consumed == 0 {
+            if consumed == 0 || consumed > pieces {
                 return false;
             }
         } else if content.next() != Some(c) {
@@ -465,13 +441,7 @@ fn confidence_from_logprobs(
             );
         };
         &tokens[start_idx..]
-    } else if fffd_matches(
-        &tokens
-            .iter()
-            .map(|(_, token, _)| *token)
-            .collect::<String>(),
-        content,
-    ) {
+    } else if fffd_matches(&String::from_utf8_lossy(&joined), content) {
         // Only when the exact comparison fails and the joined tokens
         // contain U+FFFD: all tokens together cover the whole answer.
         &tokens[..]
