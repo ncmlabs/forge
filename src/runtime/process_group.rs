@@ -14,6 +14,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 #[cfg(unix)]
 use std::collections::BTreeMap;
 #[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::Mutex;
 
 #[cfg(unix)]
@@ -26,7 +28,6 @@ struct LiveGroup {
 struct Registry {
     next: u64,
     live: BTreeMap<u64, LiveGroup>,
-    closed: bool,
 }
 
 #[cfg(unix)]
@@ -35,7 +36,6 @@ impl Registry {
         Self {
             next: 0,
             live: BTreeMap::new(),
-            closed: false,
         }
     }
 }
@@ -44,8 +44,44 @@ impl Registry {
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
 #[cfg(unix)]
+static STARTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(unix)]
+struct StartGuard;
+
+#[cfg(unix)]
+impl StartGuard {
+    fn new() -> io::Result<Self> {
+        if CLOSED.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
+        STARTS.fetch_add(1, Ordering::SeqCst);
+        let guard = Self;
+        if CLOSED.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        STARTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+fn closed_error() -> io::Error {
+    io::Error::other("process group starts are closed")
 }
 
 /// One owner of a started process and its group. `wait` removes the group
@@ -204,8 +240,9 @@ impl Drop for ProcessGroup {
 }
 
 /// Start `command` in a new session and group on Unix, entered into the
-/// process-wide set under its lock. Starting is refused after the second
-/// signal has closed the set.
+/// process-wide set under its lock. Spawning happens outside the lock so the
+/// second signal never waits on a slow start; starting is refused after the
+/// second signal has closed the set.
 pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
     command.kill_on_drop(true);
     #[cfg(unix)]
@@ -230,14 +267,12 @@ pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
                 Ok(())
             });
         }
-        let mut live = registry();
-        if live.closed {
-            return Err(io::Error::other("process group starts are closed"));
-        }
+        let _starting = StartGuard::new()?;
         let child = command.spawn()?;
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned child has no pid"))?;
+        let mut live = registry();
         let token = live.next;
         live.next = live.next.wrapping_add(1);
         live.live.insert(
@@ -260,13 +295,21 @@ pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
     }
 }
 
-/// Second signal: refuse new starts and SIGKILL every live group. Runs on the
-/// signal thread; the lock is held only for this short, non-blocking loop.
+/// Second signal: refuse new starts, wait up to one second for starts already
+/// in flight, then SIGKILL every live group. Runs on the signal thread; the
+/// lock is held only for this short, non-blocking loop.
 pub fn kill_all_groups() {
     #[cfg(unix)]
     {
-        let mut live = registry();
-        live.closed = true;
+        CLOSED.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while STARTS.load(Ordering::SeqCst) != 0 {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let live = registry();
         for entry in live.live.values() {
             // SAFETY: every entry is a live leader, not reaped.
             unsafe {

@@ -201,7 +201,54 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     }
     let before = long_pids.len();
     let final_pids = wait_for_pid_count(&long_record, before + 6).await;
+
+    // A start already in flight when the second signal arrives must not hold
+    // the registry lock across spawn, and kill_all must wait at most one
+    // second for it.
+    let delayed_marker = dir.path().join("delayed-start.marker");
+    let delayed_marker_c =
+        std::ffi::CString::new(delayed_marker.to_str().unwrap().to_string()).unwrap();
+    let mut delayed = long_group_command(&long_record);
+    unsafe {
+        delayed.pre_exec(move || {
+            let fd = libc::open(
+                delayed_marker_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o600,
+            );
+            if fd >= 0 {
+                let byte = *b"x";
+                libc::write(fd, (&byte as *const u8).cast(), 1);
+                libc::close(fd);
+            }
+            libc::sleep(3);
+            Ok(())
+        });
+    }
+    let handle = tokio::runtime::Handle::current();
+    let delayed_start = tokio::task::spawn_blocking(move || {
+        let _entered = handle.enter();
+        process_group::start(&mut delayed)
+    });
+    let started_wait = Instant::now();
+    while !delayed_marker.exists() {
+        assert!(
+            started_wait.elapsed() < LIMIT,
+            "timed out waiting for delayed start pre_exec"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let kill_started = Instant::now();
     process_group::kill_all_groups();
+    let kill_elapsed = kill_started.elapsed();
+    assert!(
+        kill_elapsed >= Duration::from_millis(500),
+        "kill_all_groups did not wait for an in-flight start: {kill_elapsed:?}"
+    );
+    assert!(
+        kill_elapsed < Duration::from_secs(2),
+        "kill_all_groups waited too long for a stuck start: {kill_elapsed:?}"
+    );
     for group in final_handles {
         let status = wait_group(group).await;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
@@ -222,4 +269,12 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
         ),
         Ok(_) => panic!("start after the second signal must be refused"),
     }
+
+    let mut delayed_group = delayed_start
+        .await
+        .expect("join delayed start")
+        .expect("delayed start");
+    delayed_group.kill();
+    let status = wait_group(delayed_group).await;
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
 }
