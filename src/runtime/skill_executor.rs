@@ -327,7 +327,7 @@ impl SkillExecutor {
                 tokens_in: response.tokens_in,
                 tokens_out: response.tokens_out,
                 cost_usd: response.cost_usd,
-                confidence,
+                confidence: Some(confidence),
                 agent_name: None,
                 phase: None,
             });
@@ -376,7 +376,7 @@ impl SkillExecutor {
                     tokens_in: response.tokens_in,
                     tokens_out: response.tokens_out,
                     cost_usd: response.cost_usd,
-                    confidence,
+                    confidence: Some(confidence),
                     agent_name: None,
                     phase: None,
                 });

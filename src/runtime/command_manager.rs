@@ -675,11 +675,11 @@ mod tests {
 
     /// The record and every one of its fields carry the same confidence.
     fn assert_confidence(cv: &ConfidentValue, expected: f32, label: &str) {
-        assert_eq!(cv.confidence, expected, "{} record", label);
+        assert_eq!(cv.confidence, Some(expected), "{} record", label);
         let fields = record_fields(cv);
         assert!(!fields.is_empty(), "{} record has no fields", label);
         for (name, field) in fields {
-            assert_eq!(field.confidence, expected, "{} field {}", label, name);
+            assert_eq!(field.confidence, Some(expected), "{} field {}", label, name);
         }
     }
 

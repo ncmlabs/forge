@@ -75,7 +75,7 @@ async fn parses_numbers_with_sign_fraction_exponent_and_whitespace() {
             panic!("expected {text:?} to parse, got error: {e}");
         });
         assert_eq!(number(&value), expected, "text.to_number({text:?}) value");
-        assert_eq!(value.confidence, 1.0);
+        assert_eq!(value.confidence, Some(1.0));
     }
 }
 
@@ -298,6 +298,6 @@ agent worker
         .await
         .expect("dispatch")
         .expect("handler result");
-    assert_eq!(result.confidence, 0.7);
+    assert_eq!(result.confidence, Some(0.7));
     assert_eq!(number(&result), 42.0);
 }

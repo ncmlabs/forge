@@ -1085,7 +1085,7 @@ mod tests {
                 }
             }
             // confidence capped at 0.99
-            assert!(result.confidence <= 0.99);
+            assert!(matches!(result.confidence, Some(c) if c <= 0.99));
 
             // metadata should have tokens
             if let Some(cv) = fields.get("metadata") {

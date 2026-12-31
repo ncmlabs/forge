@@ -134,8 +134,8 @@ async fn pure_builtins_are_capped_by_their_arguments() {
         uncertain_params.insert("s".to_string(), unsure_text(case.input));
         let uncertain = dispatch_handler(&source, uncertain_params).await;
         assert!(
-            uncertain.confidence <= 0.7,
-            "{name}: 0.7 argument must cap the result at 0.7, got {}",
+            matches!(uncertain.confidence, Some(c) if c <= 0.7),
+            "{name}: 0.7 argument must cap the result at 0.7, got {:?}",
             uncertain.confidence
         );
         (case.check)(&uncertain);
@@ -144,7 +144,8 @@ async fn pure_builtins_are_capped_by_their_arguments() {
         sure_params.insert("s".to_string(), sure_text(case.input));
         let sure = dispatch_handler(&source, sure_params).await;
         assert_eq!(
-            sure.confidence, 1.0,
+            sure.confidence,
+            Some(1.0),
             "{name}: 1.0 argument must keep confidence 1.0"
         );
         (case.check)(&sure);
@@ -161,7 +162,7 @@ async fn named_builtin_arguments_are_capped() {
     params.insert("s".to_string(), sure_text("x"));
     params.insert("r".to_string(), unsure_text("y"));
     let result = dispatch_handler(source, params).await;
-    assert_eq!(result.confidence, 0.7);
+    assert_eq!(result.confidence, Some(0.7));
     assert!(matches!(&result.value, Value::Text(s) if s == "y"));
 }
 
@@ -189,7 +190,7 @@ agent worker
     unused_params.insert("a".to_string(), sure_text("A"));
     unused_params.insert("b".to_string(), unsure_text("B"));
     let unused = dispatch_event(source, "unused", unused_params).await;
-    assert_eq!(unused.confidence, 0.7);
+    assert_eq!(unused.confidence, Some(0.7));
     assert!(matches!(&unused.value, Value::Text(s) if s == "A"));
 
     let mut used_params = HashMap::new();
@@ -197,7 +198,7 @@ agent worker
     used_params.insert("b".to_string(), unsure_text("B"));
     used_params.insert("c".to_string(), sure_text("C"));
     let used = dispatch_event(source, "used", used_params).await;
-    assert_eq!(used.confidence, 0.7);
+    assert_eq!(used.confidence, Some(0.7));
     assert!(matches!(&used.value, Value::Text(s) if s == "A-B-C"));
 }
 
@@ -222,13 +223,13 @@ agent worker
     let mut unsure_params = HashMap::new();
     unsure_params.insert("x".to_string(), unsure_text("hello"));
     let unsure = dispatch_handler(source, unsure_params).await;
-    assert_eq!(unsure.confidence, 0.7);
+    assert_eq!(unsure.confidence, Some(0.7));
     assert!(matches!(&unsure.value, Value::Text(s) if s == "hello"));
 
     let mut sure_params = HashMap::new();
     sure_params.insert("x".to_string(), sure_text("hello"));
     let sure = dispatch_handler(source, sure_params).await;
-    assert_eq!(sure.confidence, 1.0);
+    assert_eq!(sure.confidence, Some(1.0));
     assert!(matches!(&sure.value, Value::Text(s) if s == "hello"));
 }
 
@@ -252,7 +253,7 @@ agent worker
     let mut params = HashMap::new();
     params.insert("s".to_string(), sure_text("not json"));
     let result = dispatch_handler(source, params).await;
-    assert_eq!(result.confidence, 0.0);
+    assert_eq!(result.confidence, Some(0.0));
     let message = format!("{}", result.value);
     assert!(message.contains("json parse error"), "got: {message}");
 }
@@ -285,16 +286,19 @@ fn main
 
 fn assert_capped(value: &ConfidentValue, expected: f32, context: &str) {
     assert!(
-        (value.confidence - expected).abs() < 1e-6,
-        "{context}: expected confidence {expected}, got {}",
+        value
+            .confidence
+            .map(|c| (c - expected).abs() < 1e-6)
+            .unwrap_or(false),
+        "{context}: expected confidence {expected}, got {:?}",
         value.confidence
     );
 }
 
 fn assert_nested_capped(value: &ConfidentValue, max: f32, context: &str) {
     assert!(
-        value.confidence <= max + 1e-6,
-        "{context}: confidence {} exceeds {max}",
+        matches!(value.confidence, Some(c) if c <= max + 1e-6),
+        "{context}: confidence {:?} exceeds {max}",
         value.confidence
     );
     match &value.value {

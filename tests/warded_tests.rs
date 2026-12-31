@@ -2388,7 +2388,7 @@ async fn detector_dispatch_scenario(
             .stuck_detector
             .record_turn(TurnRecord {
                 response_text: "the same answer".to_string(),
-                confidence,
+                confidence: Some(confidence),
                 memory_hash: 7,
             });
     }
@@ -3150,7 +3150,7 @@ fn seed_stuck_context(context: &Arc<Mutex<AgentContext>>, confidence: f32) {
     for _ in 0..6 {
         ctx.stuck_detector.record_turn(TurnRecord {
             response_text: "the same answer".to_string(),
-            confidence,
+            confidence: Some(confidence),
             memory_hash: 7,
         });
     }

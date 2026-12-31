@@ -242,7 +242,8 @@ pub struct LLMResponseInfo<'a> {
     pub tokens_in: u32,
     pub tokens_out: u32,
     pub cost_usd: f32,
-    pub confidence: f32,
+    /// `None` is unknown and traces as `null` (#814).
+    pub confidence: Option<f32>,
     pub agent_name: Option<&'a str>,
     pub request_id: &'a str,
     /// Routing phase declared at the call-site (#361). Drives the per-phase
@@ -1204,7 +1205,7 @@ mod tests {
             tokens_in: 10,
             tokens_out: 4,
             cost_usd: 0.0001,
-            confidence,
+            confidence: Some(confidence),
             agent_name: None,
             phase: None,
         }
@@ -1260,12 +1261,30 @@ mod tests {
     }
 
     #[test]
+    fn unknown_confidence_traces_null_and_leaves_the_spread() {
+        let tracer = Tracer::with_capture();
+        let stats = tracer.stats();
+        tracer.llm_response(&LLMResponseInfo {
+            confidence: None,
+            ..response(0.9)
+        });
+        tracer.llm_response(&response(0.4));
+        let log = tracer.captured_log();
+        assert_eq!(log[0].1["confidence"], serde_json::Value::Null);
+        // The call counts, the unknown confidence does not join the spread.
+        assert_eq!(stats.llm_calls(), 2);
+        let confidences = stats.confidences();
+        assert_eq!(confidences.len(), 1);
+        assert!((confidences[0] - 0.4).abs() < 1e-6, "{confidences:?}");
+    }
+
+    #[test]
     fn embedding_calls_count_but_do_not_join_the_confidence_spread() {
         let tracer = Tracer::counting();
         let stats = tracer.stats();
         tracer.llm_response(&LLMResponseInfo {
             operation: "embed",
-            confidence: 1.0,
+            confidence: Some(1.0),
             ..response(1.0)
         });
         assert_eq!(stats.llm_calls(), 1);
@@ -2116,7 +2135,7 @@ mod tests {
         for operation in ["embed", "search"] {
             scoped.llm_response(&LLMResponseInfo {
                 operation,
-                confidence: 1.0,
+                confidence: Some(1.0),
                 cost_usd: 0.25,
                 ..response(1.0)
             });
