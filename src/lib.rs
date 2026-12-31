@@ -37,9 +37,9 @@ where
         .name("forge".to_string())
         .stack_size(256 * 1024 * 1024)
         .spawn(move || -> anyhow::Result<T> {
-            let mut builder = tokio::runtime::Builder::new_multi_thread();
-            builder.enable_all().thread_stack_size(64 * 1024 * 1024);
-            let runtime = builder
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(64 * 1024 * 1024)
                 .build()
                 .map_err(|e| anyhow::anyhow!("failed to build the tokio runtime: {e}"))?;
             Ok(runtime.block_on(future))
