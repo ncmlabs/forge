@@ -572,6 +572,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event record and the "tests passed" claim all keep what their inputs left.
   All-sure inputs give the same result as before, and `when x.sure` can now
   take the other branch for a doubtful derived value.
+- The cost totals of a server (`/__forge/inspect/costs`) no longer miss model
+  calls when many trace events arrive at once (#847). They are counted when
+  they are traced, not read from the event stream, which drops events for slow
+  readers as before.
+- `forge send` and `forge agent` now use the `states` block named by the
+  agent's `lifecycle:` instead of the file's first `states` block (#839). An
+  agent without `lifecycle:` gets no states; generated agent programs no
+  longer attach the first `states` block to an agent without `lifecycle:`.
+  A state saved from the wrong block is not found in the right one; the agent
+  then starts from the initial state.
 - A running system no longer misses the terminal error of a warden while the
   agent registry is locked by someone else (#841, #844).
 - A warden with idle agents no longer keeps a processor core busy (#841): it

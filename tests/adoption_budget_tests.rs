@@ -5,6 +5,8 @@
 // terminal budget escalation with a warden, validated limits, accumulating
 // sub-microdollar charges, and wake-created agents sharing the run tracker.
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,7 +36,7 @@ use forge::runtime::vector_index::VectorIndex;
 use forge::runtime::warded::AgentBlueprint;
 use forge::tracer::Tracer;
 use forge::types::{CapabilitySignature, ForgeType};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as AsyncCommand;
 
 static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1746,26 +1748,18 @@ endpoint ping() -> Text
                 break;
             }
             if line.is_empty() {
-                panic!("forge serve exited before listening");
+                let mut stderr = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = AsyncReadExt::read_to_string(&mut err, &mut stderr).await;
+                }
+                panic!("forge serve exited before listening; stderr: {stderr}");
             }
         }
     })
     .await
     .expect("forge serve did not start listening");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("forge serve did not accept connections");
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
 
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();

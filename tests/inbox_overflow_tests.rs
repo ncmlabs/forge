@@ -1,5 +1,7 @@
 // Issue #607 — an event that does not fit an inbox is a terminal error.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -435,6 +437,7 @@ system one
         .kill_on_drop(true)
         .spawn()
         .expect("spawn forge serve");
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(10)).await;
     let stderr = child.stderr.take().expect("serve stderr");
     let mut lines = BufReader::new(stderr).lines();
     let report = tokio::time::timeout(Duration::from_secs(10), async {

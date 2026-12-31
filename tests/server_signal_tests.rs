@@ -484,8 +484,13 @@ endpoint health() -> Text
     fn wait_ready(server: &mut ServeProcess, port: u16) {
         let start = Instant::now();
         loop {
-            if let Some(status) = server.try_wait() {
-                panic!("server exited before accepting connections: {status:?}");
+            if let Some(_status) = server.try_wait() {
+                // The child has already exited, so collecting its output
+                // does not wait on a live server; report it with stderr.
+                let (status, stdout, stderr) = collect_child(&mut server.child);
+                panic!(
+                    "server exited before answering an HTTP request on port {port}: {status:?}; stdout:\n{stdout}\nstderr:\n{stderr}"
+                );
             }
             if let Ok(response) = http_get(port, "/health") {
                 if response.starts_with("HTTP/1.1 200") {
@@ -494,7 +499,7 @@ endpoint health() -> Text
             }
             assert!(
                 start.elapsed() < LIMIT,
-                "timed out waiting for server on port {port}"
+                "timed out waiting for server on port {port} to answer an HTTP request"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -986,7 +991,9 @@ endpoint health() -> Text
         assert!(lines.any(|line| line.unwrap().starts_with("Listening on")));
         drop(lines);
 
-        std::thread::sleep(Duration::from_millis(300));
+        // The Listening line alone does not prove the accept loop is
+        // answering; wait for an HTTP response before probing again.
+        wait_ready(&mut server, port);
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("server is up");
         stream
             .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
