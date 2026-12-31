@@ -129,7 +129,17 @@ impl ProcessGroup {
             if result == 0 {
                 Ok(())
             } else {
-                Err(io::Error::last_os_error().to_string())
+                let err = io::Error::last_os_error();
+                // macOS returns EPERM when the group's only remaining member
+                // is the unreaped leader zombie. The stop request is recorded,
+                // so wait will still kill any live child before reaping.
+                let leader_is_zombie = err.raw_os_error() == Some(libc::EPERM)
+                    && matches!(leader_has_exited(entry.pid as libc::pid_t), Ok(true));
+                if leader_is_zombie {
+                    Ok(())
+                } else {
+                    Err(err.to_string())
+                }
             }
         }
         #[cfg(not(unix))]

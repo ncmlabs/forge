@@ -930,3 +930,38 @@ async fn process_group_owner_takes_streams_and_wait_is_repeatable() {
     let second = group.wait().await.expect("second wait");
     assert_eq!(second.code(), Some(7));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupt_after_leader_exit_without_reap_is_ok() {
+    use forge::runtime::process_group;
+
+    let mut command = tokio::process::Command::new("sh");
+    command.arg("-c").arg("exit 0");
+    let mut group = process_group::start(&mut command).expect("start process group");
+    let pid = group.id().expect("child pid") as libc::pid_t;
+    let start = Instant::now();
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(rc, 0, "waitid failed: {}", std::io::Error::last_os_error());
+        if unsafe { info.si_pid() } != 0 {
+            break;
+        }
+        assert!(start.elapsed() < LIMIT, "leader did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        group.interrupt().is_ok(),
+        "interrupt on an unreaped exited leader must be accepted"
+    );
+    let status = group.wait().await.expect("wait after interrupt");
+    assert!(status.success());
+}
