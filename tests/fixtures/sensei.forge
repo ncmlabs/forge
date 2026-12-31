@@ -37,13 +37,13 @@ event KnowledgeGapFound
 # ── Lifecycle ─────────────────────────────────────────────────
 
 states MasteryLevel
-  novice -> apprentice when conformance_score >= 40
-  apprentice -> journeyman when conformance_score >= 70
-  journeyman -> expert when conformance_score >= 90
+  novice -> apprentice when memory.last_assessment_score >= 40
+  apprentice -> journeyman when memory.last_assessment_score >= 70
+  journeyman -> expert when memory.last_assessment_score >= 90
   expert -> expert
 
 states SpecialistPhase
-  learning -> ready when absorbed_count >= 5
+  learning -> ready when memory.absorbed_count >= 5
   ready -> ready
 
 # ── Pure Functions ────────────────────────────────────────────
@@ -290,12 +290,12 @@ exportable agent forge_sensei
     score = compute_mastery_score(passed, total)
     memory.last_assessment_score = score
     level = determine_level(score)
-    if score >= 90 and lifecycle != expert
-      transition to expert
-    if score >= 70 and lifecycle == apprentice
-      transition to journeyman
     if score >= 40 and lifecycle == novice
       transition to apprentice
+    if score >= 70 and lifecycle == apprentice
+      transition to journeyman
+    if score >= 90 and lifecycle == journeyman
+      transition to expert
     emit AssessmentCompleted(level: level, score: score, passed: passed, total: total, failures: gaps)
     give AssessmentResult(passed: score >= 40, prediction: "{passed}/{total}", expected: ">=40%", gap_topic: gaps)
 
@@ -348,8 +348,11 @@ agent specialist
     say "Specialist initialized for topic: {memory.topic}"
 
   on LearnedInsight(category: Text, content: Text, source: Text, confidence: Number)
+    requires lifecycle == learning or lifecycle == ready on fail: silent
     learn "{content}" category: category
     memory.absorbed_count = memory.absorbed_count + 1
+    if memory.absorbed_count >= 5 and lifecycle == learning
+      transition to ready
     emit LearnedInsight(category: category, content: "Specialist [{memory.topic}] absorbed: {content}", source: "specialist", confidence: confidence)
     say "Specialist [{memory.topic}] absorbed insight from {source}"
 

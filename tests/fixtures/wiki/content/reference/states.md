@@ -6,23 +6,26 @@ Lifecycle state machines with compiler-enforced transitions.
 
 ```forge
 states <Name>
-  <from> -> <to> when <guard>
+  <from> -> <to>
+  <from> -> <to> when <expr>
   ...
 ```
 
 ## Description
 
-A `states` declaration defines a finite state machine. Agents bind to a lifecycle via `lifecycle: <StatesName>`, and the compiler enforces that only declared transitions are allowed. Illegal transitions are compile-time errors, not runtime surprises.
+A `states` declaration defines a finite state machine. Agents bind to a lifecycle via `lifecycle: <StatesName>`, and the compiler enforces that only declared transitions are allowed.
+
+A transition may carry a `when` condition. The condition runs only when `transition to` is executed, on the agent's memory at that moment (`memory.<field>` only — no handler parameters, locals, `lifecycle` or state names). An error from the condition, or a value that is not sure, stops the handler; if every matching edge is false, the transition is a runtime error and the state stays unchanged.
 
 ## Example
 
 ```forge
 states PageLifecycle
-  draft -> review when content_complete
-  review -> published when approved
-  review -> draft when needs_revision
-  published -> archived when archive_requested
-  archived -> draft when restore_requested
+  draft -> review
+  review -> published
+  review -> draft
+  published -> archived
+  archived -> draft
 ```
 
 ## Transitioning

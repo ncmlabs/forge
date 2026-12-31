@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 
-use crate::ast::StatesDecl;
+use crate::ast::{Expr, Spanned, StatesDecl};
 
 // ── Types ───────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct TransitionEdge {
     pub to: String,
-    pub condition: Option<String>,
+    pub condition: Option<Spanned<Expr>>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,7 +52,7 @@ impl StateMachine {
                 .or_default()
                 .push(TransitionEdge {
                     to: t.node.to.node.clone(),
-                    condition: None, // conditions not evaluated at runtime yet
+                    condition: t.node.condition.clone(),
                 });
             // Destination-only states are terminal: keep them valid targets
             // for set_current while rejecting every transition out of them.
@@ -73,12 +73,14 @@ impl StateMachine {
         }
     }
 
-    /// Attempt a transition. Returns error if no valid edge exists from current state.
+    /// Attempt a transition along an unconditional edge. Returns error if no
+    /// valid edge exists from current state. Conditional edges are evaluated
+    /// by the executor (`Stmt::TransitionTo`), never applied blindly here.
     pub fn transition(&mut self, to: &str) -> Result<(), StateError> {
         let valid = self
             .graph
             .get(&self.current)
-            .map(|edges| edges.iter().any(|e| e.to == to))
+            .map(|edges| edges.iter().any(|e| e.to == to && e.condition.is_none()))
             .unwrap_or(false);
 
         if valid {
