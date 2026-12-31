@@ -604,12 +604,20 @@ impl KnowledgeStore {
         // `merge_imported` preserves the original entry's project_id instead.
         entry.project_id = self.project_id.clone();
 
-        // Content deduplication: exact match
-        if self
+        // Content deduplication: exact match. The more certain confidence counts.
+        if let Some(idx) = self
             .entries
             .iter()
-            .any(|e| e.is_current() && e.content == entry.content)
+            .position(|e| e.is_current() && e.content == entry.content)
         {
+            let previous = self.entries[idx].clone();
+            if !upgrade_confidence(&mut self.entries[idx], entry.confidence) {
+                return Ok(());
+            }
+            if let Err(err) = self.save() {
+                self.entries[idx] = previous;
+                return Err(err);
+            }
             return Ok(());
         }
 
@@ -954,6 +962,7 @@ impl KnowledgeStore {
                 if existing_idx == old_idx {
                     return Ok(id.to_string());
                 }
+                upgrade_confidence(&mut self.entries[existing_idx], confidence);
                 (existing_id, None)
             }
             None => {
@@ -1239,6 +1248,7 @@ impl KnowledgeStore {
         let previous_entries = self.entries.clone();
 
         let mut added = 0;
+        let mut changed = false;
         for entry in entries {
             // A transferred entry that this store already replaced is skipped
             // so the replacement stays in force and the id is not stored twice.
@@ -1247,6 +1257,11 @@ impl KnowledgeStore {
             }
             let key = (entry.content.clone(), entry.project_id.clone());
             if !existing.insert(key) {
+                if let Some(stored) = self.entries.iter_mut().find(|e| {
+                    e.is_current() && e.content == entry.content && e.project_id == entry.project_id
+                }) {
+                    changed |= upgrade_confidence(stored, entry.confidence);
+                }
                 continue;
             }
             // Evict LRU if at capacity
@@ -1255,9 +1270,10 @@ impl KnowledgeStore {
             }
             self.entries.push(entry);
             added += 1;
+            changed = true;
         }
 
-        if added > 0 {
+        if changed {
             self.rebuild_index();
             if let Err(err) = self.save() {
                 self.entries = previous_entries;
@@ -1293,6 +1309,20 @@ fn normalize_confidence(confidence: Option<f32>) -> Option<f32> {
             0.0
         }
     })
+}
+
+fn upgrade_confidence(entry: &mut KnowledgeEntry, confidence: Option<f32>) -> bool {
+    let Some(new) = normalize_confidence(confidence) else {
+        return false;
+    };
+    if normalize_confidence(entry.confidence).is_some_and(|old| old >= new) {
+        return false;
+    }
+    entry.confidence = Some(new);
+    if let KnowledgeSource::Interaction { confidence, .. } = &mut entry.source {
+        *confidence = Some(new);
+    }
+    true
 }
 
 fn knowledge_recall_value(value: Value, confidence: Option<f32>) -> ConfidentValue {
@@ -2433,6 +2463,36 @@ mod tests {
             .export_entries()
             .iter()
             .any(|e| e.content == "gamma fact"));
+    }
+
+    #[test]
+    fn failed_confidence_upgrade_restores_stored_confidence() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store
+            .learn_direct_with_confidence("fact", None, Some(0.3))
+            .unwrap();
+
+        let json_path = store_dir.join("knowledge.json");
+        let original_permissions = fs::metadata(&json_path).unwrap().permissions();
+        let mut readonly_permissions = fs::metadata(&json_path).unwrap().permissions();
+        readonly_permissions.set_readonly(true);
+        fs::set_permissions(&json_path, readonly_permissions).unwrap();
+
+        assert!(store
+            .learn_direct_with_confidence("fact", None, Some(1.0))
+            .is_err());
+        assert_eq!(store.export_entries()[0].confidence, Some(0.3));
+        assert!(store.merge_imported(vec![entry("fact")]).is_err());
+        assert_eq!(store.export_entries()[0].confidence, Some(0.3));
+
+        fs::set_permissions(&json_path, original_permissions).unwrap();
+        store
+            .learn_direct_with_confidence("fact", None, Some(1.0))
+            .unwrap();
+        assert_eq!(store.export_entries()[0].confidence, Some(1.0));
     }
 
     #[cfg(unix)]

@@ -1501,3 +1501,98 @@ fn main
     assert_conf_eq(find_entry(&entries, "high marker").confidence, Some(1.0));
     assert!(find_entry(&entries, "unknown marker").confidence.is_none());
 }
+
+#[test]
+fn same_text_learned_again_keeps_more_certain_confidence() {
+    let tmp = TempDir::new().unwrap();
+    let (_, path) = store_path(&tmp, "store");
+    let mut store = open_store(&path);
+
+    for (content, first, second) in [
+        ("repeat low high fact", Some(0.3), Some(1.0)),
+        ("repeat high low fact", Some(1.0), Some(0.3)),
+        ("repeat unknown known fact", None, Some(0.6)),
+        ("repeat known unknown fact", Some(0.6), None),
+    ] {
+        store
+            .learn_direct_with_confidence(content, None, first)
+            .unwrap();
+        store
+            .learn_direct_with_confidence(content, None, second)
+            .unwrap();
+    }
+
+    store
+        .learn_from_interaction_with_confidence("same question", "same answer", Some(0.3), None)
+        .unwrap();
+    store
+        .learn_from_interaction_with_confidence("same question", "same answer", Some(1.0), None)
+        .unwrap();
+
+    store
+        .learn_direct_with_confidence("import marker fact", None, Some(0.4))
+        .unwrap();
+    assert_eq!(
+        store
+            .merge_imported(vec![knowledge_entry("import marker fact", Some(0.9))])
+            .unwrap(),
+        0
+    );
+    store
+        .merge_imported(vec![knowledge_entry("import marker fact", Some(0.2))])
+        .unwrap();
+
+    store
+        .learn_direct_with_confidence("supersede old fact", None, Some(1.0))
+        .unwrap();
+    store
+        .learn_direct_with_confidence("supersede target fact", None, Some(0.4))
+        .unwrap();
+    let old_id = entry_id(&store, "supersede old fact");
+    let target_id = entry_id(&store, "supersede target fact");
+    assert_eq!(
+        store
+            .supersede_with_confidence(&old_id, "supersede target fact", Some(0.9))
+            .unwrap(),
+        target_id
+    );
+
+    store
+        .learn_direct_with_confidence("supersede old two fact", None, Some(1.0))
+        .unwrap();
+    store
+        .learn_direct_with_confidence("supersede target two fact", None, Some(0.9))
+        .unwrap();
+    let old_two = entry_id(&store, "supersede old two fact");
+    let target_two = entry_id(&store, "supersede target two fact");
+    assert_eq!(
+        store
+            .supersede_with_confidence(&old_two, "supersede target two fact", Some(0.2))
+            .unwrap(),
+        target_two
+    );
+
+    let reloaded = open_store(&path);
+    for store in [&store, &reloaded] {
+        let entries = store.export_entries();
+        for (marker, expected) in [
+            ("repeat low high", Some(1.0)),
+            ("repeat high low", Some(1.0)),
+            ("repeat unknown known", Some(0.6)),
+            ("repeat known unknown", Some(0.6)),
+            ("import marker", Some(0.9)),
+            ("supersede target fact", Some(0.9)),
+            ("supersede target two", Some(0.9)),
+        ] {
+            assert_conf_eq(find_entry(&entries, marker).confidence, expected);
+        }
+        let interaction = find_entry(&entries, "same answer");
+        assert_conf_eq(interaction.confidence, Some(1.0));
+        match &interaction.source {
+            KnowledgeSource::Interaction { confidence, .. } => {
+                assert_conf_eq(*confidence, Some(1.0))
+            }
+            other => panic!("expected Interaction source, got {other:?}"),
+        }
+    }
+}

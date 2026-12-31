@@ -3696,9 +3696,10 @@ an unsure or unknown value stores its lower or unknown confidence, normalized to
 a finite value in 0..1), the category of the old entry, and the scope of the
 store; the old entry gets `superseded_by` set to its successor in one write. If
 another current entry in scope already has exactly `content`, no new entry is
-stored and no confidence is rewritten: the old entry points to it and its id is
-returned. If `content` equals the entry itself, nothing changes and its own id
-is returned. Superseding a text that only a superseded entry has stores it anew.
+stored: the old entry points to it, the existing entry's confidence follows the
+duplicate-text rule below, and its id is returned. If `content` equals the entry
+itself, nothing changes and its own id is returned. Superseding a text that only
+a superseded entry has stores it anew.
 
 Unknown ids (including ids from another project scope) and entries that are
 already superseded fail with errors that `try ... or` catches; the superseded
@@ -3712,11 +3713,13 @@ Superseded entries are skipped by `recall`, `knowledge.query`,
 they do not count for ranking (document count and term frequency), `entry_count`,
 `export_entries`/`export_filtered` (and therefore category export, transfer,
 `forge export`, and the server mastery view), or duplicate checks. Duplicate
-imports and learned texts are checked against current entries only. When the
-store is at capacity, eviction takes superseded entries first (oldest access
-among them) and the new entry itself is never evicted. A failed write leaves
-the entries and link as they were; a store file written before this field
-existed loads with all entries current.
+imports and learned texts are checked against current entries only. Learning,
+importing, or superseding text that a current entry already has keeps the more
+certain confidence: a number replaces an unknown or lower stored confidence,
+otherwise nothing changes. When the store is at capacity, eviction takes
+superseded entries first (oldest access among them) and the new entry itself is
+never evicted. A failed write leaves the entries and link as they were; a store
+file written before this field existed loads with all entries current.
 
 A transfer skips an incoming entry whose id is already stored as superseded,
 so the replacement stays in force when a parent transfers the old entry again.
