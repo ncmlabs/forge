@@ -544,6 +544,7 @@ const SOURCES: &[(&str, &str)] = &[
 
 fn main() -> anyhow::Result<()> {{
     forge::run_on_big_stack(async {{
+    forge::cli_signal::install();
     let program = forge::compose::parse_and_merge_sources(SOURCES)
         .map_err(|e| anyhow::anyhow!("{{}}", e))?;
     let config = resolve_config()?;
@@ -562,16 +563,17 @@ fn main() -> anyhow::Result<()> {{
     let cmd_mgr = Arc::new(std::sync::Mutex::new(forge::runtime::command_manager::CommandManager::new()));
     let session_mgr = forge::runtime::executor::open_default_sessions_if_present(None);
     if let Some(session_mgr) = session_mgr.as_ref() {{
-        forge::runtime::executor::resume_default_sessions(
-            session_mgr,
-            forge::runtime::session_manager::SessionRunContext::new(
-                None,
-                Some(cost_tracker.clone()),
-                None,
-                Some(run_owner.clone()),
+        forge::cli_signal::guarded(
+            forge::runtime::executor::resume_default_sessions(
+                session_mgr,
+                forge::runtime::session_manager::SessionRunContext::new(
+                    None, Some(cost_tracker.clone()), None, Some(run_owner.clone()),
+                ),
             ),
+            &forge::runtime::executor::ProgramStop {{ sessions: true, ..Default::default() }},
         )
-        .await;
+        .await
+        .unwrap_or_else(|kind| forge::cli_signal::interrupted_line(env!("CARGO_PKG_NAME"), kind));
     }}
     let mut executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), None,
@@ -583,18 +585,16 @@ fn main() -> anyhow::Result<()> {{
     if let Some(session_mgr) = session_mgr {{
         executor = executor.with_session_manager(session_mgr);
     }}
-    match executor.run().await {{
-        Ok(_) => {{
-            forge::runtime::executor::stop_sessions_for_exit().await;
-            Ok(())
-        }}
+    let (executor, mut stop) = executor.prepare_run(); stop.sessions = true;
+    match forge::cli_signal::guarded(executor.run(), &stop).await.unwrap_or_else(|kind| forge::cli_signal::interrupted_line(env!("CARGO_PKG_NAME"), kind)) {{
+        Ok(_) => {{ forge::cli_signal::stop_run_for_exit(&stop).await; Ok(()) }}
         Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            forge::cli_signal::stop_run_for_exit(&stop).await;
             std::process::exit(code);
         }}
         Err(e) => {{
             eprintln!("runtime error: {{}}", e);
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            forge::cli_signal::stop_run_for_exit(&stop).await;
             std::process::exit(1);
         }}
     }}
@@ -736,9 +736,7 @@ fn generate_agent_cli_main(
     variants.push("    /// Start interactive REPL session\n    Repl,".to_string());
     match_arms.push(
         r#"        Command::Repl => {
-            let result = run_repl(&agent, &agent_decl).await;
-            forge::runtime::executor::stop_sessions_for_exit().await;
-            result?;
+            let result = run_repl(&agent, &agent_decl).await; forge::cli_signal::stop_agent_for_exit(&agent).await; result?;
         }"#
         .to_string(),
     );
@@ -777,7 +775,7 @@ async fn dispatch_selected(
     params: HashMap<String, forge::runtime::confidence::ConfidentValue>,
 ) -> anyhow::Result<()> {{
     if let Some(base_url) = server_url {{
-        dispatch_server(base_url, event, params).await
+        forge::cli_signal::guarded(dispatch_server(base_url, event, params), &forge::runtime::executor::ProgramStop::default()).await.unwrap_or_else(|kind| forge::cli_signal::interrupted_line(env!("CARGO_PKG_NAME"), kind))
     }} else {{
         dispatch(agent, event, params).await
     }}
@@ -788,7 +786,8 @@ async fn dispatch(
     event: &str,
     params: HashMap<String, forge::runtime::confidence::ConfidentValue>,
 ) -> anyhow::Result<()> {{
-    match agent.dispatch(event, params).await {{
+    let stop = forge::cli_signal::agent_stop(agent); let result = forge::cli_signal::guarded(agent.dispatch(event, params), &stop).await.unwrap_or_else(|kind| forge::cli_signal::interrupted_line(env!("CARGO_PKG_NAME"), kind));
+    match result {{
         Ok(Some(val)) => println!("{{}}", val.value),
         Ok(None) => {{}},
         // `retire` is the handler's normal end; state is already persisted (#618).
@@ -797,16 +796,16 @@ async fn dispatch(
         // error-formatting path — the handler has already emitted any
         // user-facing message via `say`.
         Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            forge::cli_signal::stop_run_for_exit(&stop).await;
             std::process::exit(code);
         }}
         Err(e) => {{
             eprintln!("error: {{}}", e);
-            forge::runtime::executor::stop_sessions_for_exit().await;
+            forge::cli_signal::stop_run_for_exit(&stop).await;
             std::process::exit(1);
         }}
     }}
-    forge::runtime::executor::stop_sessions_for_exit().await;
+    forge::cli_signal::stop_run_for_exit(&stop).await;
     Ok(())
 }}
 
@@ -875,7 +874,7 @@ async fn run_repl(
     agent: &forge::runtime::agent::AgentProcess,
     agent_decl: &forge::ast::AgentDecl,
 ) -> anyhow::Result<()> {{
-    use std::io::{{BufRead, Write}};
+    use std::io::Write;
 
     let handler_names: Vec<String> = agent_decl
         .handlers
@@ -885,15 +884,14 @@ async fn run_repl(
     println!("handlers: {{}}", handler_names.join(", "));
     println!("type 'quit' to exit\n");
 
-    let stdin = std::io::stdin();
+    let stop = forge::cli_signal::agent_stop(agent);
+    let mut line_rx = forge::cli_signal::stdin_lines();
     loop {{
         print!("> ");
         std::io::stdout().flush()?;
 
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 {{
-            break;
-        }}
+        let line = forge::cli_signal::guarded(line_rx.recv(), &stop).await.unwrap_or_else(|kind| forge::cli_signal::interrupted_line(env!("CARGO_PKG_NAME"), kind));
+        let line = match line {{ Some(line) => line, None => break }};
         let line = line.trim();
         if line.is_empty() {{
             continue;
@@ -923,13 +921,14 @@ async fn run_repl(
             }}
         }}
 
-        match agent.dispatch(event, params).await {{
+        let dispatch_result = forge::cli_signal::guarded(agent.dispatch(event, params), &stop).await.unwrap_or_else(|kind| forge::cli_signal::interrupted_line(env!("CARGO_PKG_NAME"), kind));
+        match dispatch_result {{
             Ok(Some(val)) => println!("{{}}", val.value),
             Ok(None) => {{}},
             // The agent retired: leave the REPL and end normally (#618).
             Err(forge::runtime::executor::RuntimeError::RetireSignal) => break,
             Err(forge::runtime::executor::RuntimeError::Exit(code)) => {{
-                forge::runtime::executor::stop_sessions_for_exit().await;
+                forge::cli_signal::stop_run_for_exit(&stop).await;
                 std::process::exit(code);
             }}
             Err(e) => eprintln!("error: {{}}", e),
@@ -961,6 +960,7 @@ fn parse_args(s: &str) -> Vec<String> {{
 
 fn main() -> anyhow::Result<()> {{
     forge::run_on_big_stack(async {{
+    forge::cli_signal::install();
     let cli = Cli::parse();
     {server_url_code}
     let program = forge::compose::parse_and_merge_sources(SOURCES)

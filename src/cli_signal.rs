@@ -43,6 +43,97 @@ impl SignalKind {
 /// How long the common stop gets after the first signal.
 pub const STOP_LIMIT: Duration = Duration::from_secs(3);
 
+/// Race `work` against the first signal (#643). On the signal,
+/// `stop_program_work` ends the work within `STOP_LIMIT` (dropped for
+/// `fn main`, awaited for a system). The signal is polled first every time:
+/// after compute yields (cooperative budget), the signal future must be
+/// polled with budget left, or `watch::wait_for` yields and never sees it.
+pub async fn guarded<T: Send>(
+    work: impl std::future::Future<Output = T> + Send,
+    stop: &crate::runtime::executor::ProgramStop,
+) -> Result<T, SignalKind> {
+    let mut signal = std::pin::pin!(wait_first());
+    if let Some(kind) = tokio::select! {
+        biased;
+        kind = &mut signal => Some(kind),
+        _ = std::future::ready(()) => None,
+    } {
+        let mut no_run: Option<crate::runtime::executor::RunFuture<'_>> = None;
+        let _ = crate::runtime::executor::stop_program_work(stop, STOP_LIMIT, &mut no_run).await;
+        return Err(kind);
+    }
+    let mut result = None;
+    let mut run: Option<crate::runtime::executor::RunFuture<'_>> = Some(Box::pin(async {
+        result = Some(work.await);
+        Ok(())
+    }));
+    let outcome = tokio::select! {
+        biased;
+        kind = &mut signal => {
+            let _ = crate::runtime::executor::stop_program_work(stop, STOP_LIMIT, &mut run).await;
+            Err(kind)
+        }
+        _ = run.as_mut().unwrap() => Ok(()),
+    };
+    drop(run);
+    outcome.map(|()| result.take().expect("guarded work completed"))
+}
+
+/// The common stop for a prepared run, at a normal or error end: owners,
+/// command managers and sessions, within `STOP_LIMIT`.
+pub async fn stop_run_for_exit(stop: &crate::runtime::executor::ProgramStop) {
+    let mut no_run: Option<crate::runtime::executor::RunFuture<'_>> = None;
+    let _ = crate::runtime::executor::stop_program_work(stop, STOP_LIMIT, &mut no_run).await;
+}
+
+/// Print the interrupted line and exit with the signal's code. Writing to a
+/// closed stderr is ignored, never a panic on the stop path.
+pub fn interrupted_line(name: &str, kind: SignalKind) -> ! {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "interrupted by {}: {} stopped",
+        kind.name(),
+        name
+    );
+    std::process::exit(kind.code())
+}
+
+/// Read stdin lines on its own thread so a wait for input yields to a signal;
+/// end of input closes the channel and the loop ends as before.
+pub fn stdin_lines() -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    rx
+}
+
+/// The stop target of an agent, sessions included.
+pub fn agent_stop(
+    agent: &crate::runtime::agent::AgentProcess,
+) -> crate::runtime::executor::ProgramStop {
+    let mut stop = agent.stop_handle();
+    stop.sessions = true;
+    stop
+}
+
+/// The common stop for an `AgentProcess` at a normal or error end.
+pub async fn stop_agent_for_exit(agent: &crate::runtime::agent::AgentProcess) {
+    stop_run_for_exit(&agent_stop(agent)).await;
+}
+
 type Seen = (u64, Option<SignalKind>);
 
 fn signals() -> &'static watch::Sender<Seen> {
