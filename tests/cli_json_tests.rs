@@ -1565,7 +1565,7 @@ fn recall_knowledge(
     fact: &str,
 ) -> Vec<String> {
     let handler = format!(
-        "    prior = recall \"{fact}\"\n    when prior.sure -> say \"RECALLED:{{prior}}\"\n    else -> say \"MISSING\""
+        "    prior = recall \"{fact}\"\n    when prior.sure -> say \"RECALLED:{{prior}}\"\n    when prior.unsure -> say \"RECALLED:{{prior}}\"\n    else -> say \"MISSING\""
     );
     run_knowledge_agent(dir, label, store, project_id, &handler)
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ast::{DurationUnit, Expr, KnowledgeDecl, Program, TemplatePart, TopLevel};
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{combine_confidence, ConfidentValue, Value};
 use crate::runtime::executor::RuntimeError;
 use crate::runtime::persistence::{write_file_atomic, WriteFileError};
 use crate::types::ConfidenceSource;
@@ -55,7 +55,7 @@ pub struct KnowledgeEntry {
     pub id: String,
     pub content: String,
     pub source: KnowledgeSource,
-    pub confidence: f32,
+    pub confidence: Option<f32>,
     #[serde(default)]
     pub category: Option<String>,
     /// Id of the current revision that replaced this entry, if any.
@@ -84,7 +84,7 @@ pub enum KnowledgeSource {
     Interaction {
         question: String,
         answer: String,
-        confidence: f32,
+        confidence: Option<f32>,
     },
     Document {
         path: String,
@@ -466,20 +466,7 @@ impl KnowledgeStore {
     // ── Learn ──────────────────────────────────────────────
 
     pub fn learn_direct(&mut self, content: &str) -> Result<(), RuntimeError> {
-        let entry = KnowledgeEntry {
-            id: Uuid::new_v4().to_string(),
-            content: content.to_string(),
-            source: KnowledgeSource::Direct,
-            confidence: 1.0,
-            category: None,
-            superseded_by: None,
-            project_id: None,
-            created_at: Utc::now(),
-            last_accessed: Utc::now(),
-            access_count: 0,
-            success_associations: 0,
-        };
-        self.add_entry(entry)
+        self.learn_direct_with_confidence(content, None, Some(1.0))
     }
 
     pub fn learn_direct_categorized(
@@ -487,12 +474,21 @@ impl KnowledgeStore {
         content: &str,
         category: &str,
     ) -> Result<(), RuntimeError> {
+        self.learn_direct_with_confidence(content, Some(category), Some(1.0))
+    }
+
+    pub fn learn_direct_with_confidence(
+        &mut self,
+        content: &str,
+        category: Option<&str>,
+        confidence: Option<f32>,
+    ) -> Result<(), RuntimeError> {
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
             source: KnowledgeSource::Direct,
-            confidence: 1.0,
-            category: Some(category.to_string()),
+            confidence: normalize_confidence(confidence),
+            category: category.map(str::to_string),
             superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
@@ -509,7 +505,7 @@ impl KnowledgeStore {
         answer: &str,
         confidence: f32,
     ) -> Result<(), RuntimeError> {
-        self.learn_from_interaction_impl(question, answer, confidence, None)
+        self.learn_from_interaction_with_confidence(question, answer, Some(confidence), None)
     }
 
     pub fn learn_from_interaction_categorized(
@@ -519,15 +515,20 @@ impl KnowledgeStore {
         confidence: f32,
         category: &str,
     ) -> Result<(), RuntimeError> {
-        self.learn_from_interaction_impl(question, answer, confidence, Some(category.to_string()))
+        self.learn_from_interaction_with_confidence(
+            question,
+            answer,
+            Some(confidence),
+            Some(category),
+        )
     }
 
-    fn learn_from_interaction_impl(
+    pub fn learn_from_interaction_with_confidence(
         &mut self,
         question: &str,
         answer: &str,
-        confidence: f32,
-        category: Option<String>,
+        confidence: Option<f32>,
+        category: Option<&str>,
     ) -> Result<(), RuntimeError> {
         let confidence = normalize_confidence(confidence);
         let content = format!("Q: {question}\nA: {answer}");
@@ -540,7 +541,7 @@ impl KnowledgeStore {
                 confidence,
             },
             confidence,
-            category,
+            category: category.map(str::to_string),
             superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
@@ -582,7 +583,7 @@ impl KnowledgeStore {
                 source: KnowledgeSource::Document {
                     path: path.to_string(),
                 },
-                confidence: 1.0,
+                confidence: Some(1.0),
                 category: category.clone(),
                 superseded_by: None,
                 project_id: None,
@@ -719,11 +720,7 @@ impl KnowledgeStore {
     /// result (confidence 0.0) is returned.
     pub fn recall(&mut self, query: &str, token_budget: usize) -> ConfidentValue {
         if token_budget == 0 || self.entries.is_empty() {
-            return ConfidentValue {
-                value: Value::Text(String::new()),
-                confidence: Some(0.0),
-                source: ConfidenceSource::KnowledgeRecall(0.0),
-            };
+            return knowledge_recall_value(Value::Text(String::new()), Some(0.0));
         }
 
         let (query_terms, scores) = self.ranked_matching_entries(query);
@@ -736,6 +733,7 @@ impl KnowledgeStore {
         let mut result_parts = Vec::new();
         let mut tokens_used = 0;
         let mut first_returned: Option<usize> = None;
+        let mut stored_confidence = Some(1.0);
 
         for (pos, (idx, _)) in scores.iter().enumerate() {
             let entry = &self.entries[*idx];
@@ -751,6 +749,8 @@ impl KnowledgeStore {
             }
 
             first_returned.get_or_insert(pos);
+            stored_confidence =
+                combine_confidence(stored_confidence, normalize_confidence(entry.confidence));
             result_parts.push(entry.content.clone());
             tokens_used += separator_cost + entry_tokens;
 
@@ -760,16 +760,13 @@ impl KnowledgeStore {
         }
 
         let Some(p) = first_returned else {
-            return ConfidentValue {
-                value: Value::Text(String::new()),
-                confidence: Some(0.0),
-                source: ConfidenceSource::KnowledgeRecall(0.0),
-            };
+            return knowledge_recall_value(Value::Text(String::new()), Some(0.0));
         };
 
         // Compute confidence from the first entry actually returned: a
         // better-placed entry skipped as too large must not inflate it.
-        let confidence = self.match_confidence(&query_terms, &scores, p);
+        let match_confidence = self.match_confidence(&query_terms, &scores, p);
+        let confidence = combine_confidence(Some(match_confidence), stored_confidence);
         let text = result_parts.join(SEPARATOR);
 
         if let Err(err) = self.save() {
@@ -779,11 +776,7 @@ impl KnowledgeStore {
             }
         }
 
-        ConfidentValue {
-            value: Value::Text(text),
-            confidence: Some(confidence),
-            source: ConfidenceSource::KnowledgeRecall(confidence),
-        }
+        knowledge_recall_value(Value::Text(text), confidence)
     }
 
     /// List matching references within `limit` entries, best match first.
@@ -791,11 +784,7 @@ impl KnowledgeStore {
     /// `tokens`; never the entry text or an interaction's question. Changes
     /// no access metadata and saves nothing.
     pub fn list(&self, query: &str, limit: usize) -> ConfidentValue {
-        let empty = || ConfidentValue {
-            value: Value::List(Vec::new()),
-            confidence: Some(0.0),
-            source: ConfidenceSource::KnowledgeRecall(0.0),
-        };
+        let empty = || knowledge_recall_value(Value::List(Vec::new()), Some(0.0));
         if limit == 0 || self.entries.is_empty() {
             return empty();
         }
@@ -804,7 +793,15 @@ impl KnowledgeStore {
         if scores.is_empty() {
             return empty();
         }
-        let confidence = self.match_confidence(&query_terms, &scores, 0);
+        let match_confidence = self.match_confidence(&query_terms, &scores, 0);
+        let mut stored_confidence = Some(1.0);
+        for (idx, _) in scores.iter().take(limit) {
+            stored_confidence = combine_confidence(
+                stored_confidence,
+                normalize_confidence(self.entries[*idx].confidence),
+            );
+        }
+        let confidence = combine_confidence(Some(match_confidence), stored_confidence);
         let records = scores
             .iter()
             .take(limit)
@@ -827,9 +824,12 @@ impl KnowledgeStore {
                 );
                 fields.insert(
                     "confidence".into(),
-                    ConfidentValue::deterministic(Value::Number(normalize_confidence(
-                        entry.confidence,
-                    ) as f64)),
+                    match normalize_confidence(entry.confidence) {
+                        Some(confidence) => {
+                            ConfidentValue::deterministic(Value::Number(confidence as f64))
+                        }
+                        None => ConfidentValue::unknown(Value::Unit),
+                    },
                 );
                 fields.insert(
                     "tokens".into(),
@@ -837,19 +837,11 @@ impl KnowledgeStore {
                         estimate_tokens(&entry.content) as f64
                     )),
                 );
-                ConfidentValue {
-                    value: Value::Record(fields),
-                    confidence: Some(confidence),
-                    source: ConfidenceSource::KnowledgeRecall(confidence),
-                }
+                knowledge_recall_value(Value::Record(fields), confidence)
             })
             .collect();
 
-        ConfidentValue {
-            value: Value::List(records),
-            confidence: Some(confidence),
-            source: ConfidenceSource::KnowledgeRecall(confidence),
-        }
+        knowledge_recall_value(Value::List(records), confidence)
     }
 
     /// Open one entry in this store's project scope by id. Returns its whole
@@ -890,11 +882,7 @@ impl KnowledgeStore {
             }
         }
 
-        Ok(ConfidentValue {
-            value: Value::Text(text),
-            confidence: Some(confidence),
-            source: ConfidenceSource::KnowledgeRecall(confidence),
-        })
+        Ok(knowledge_recall_value(Value::Text(text), confidence))
     }
 
     /// Follow `superseded_by` links to the last known id in the chain. Stops
@@ -923,6 +911,16 @@ impl KnowledgeStore {
     /// entry in scope with exactly `content` is reused instead of storing a
     /// duplicate; `content` equal to the entry itself changes nothing.
     pub fn supersede(&mut self, id: &str, content: &str) -> Result<String, RuntimeError> {
+        self.supersede_with_confidence(id, content, Some(1.0))
+    }
+
+    pub fn supersede_with_confidence(
+        &mut self,
+        id: &str,
+        content: &str,
+        confidence: Option<f32>,
+    ) -> Result<String, RuntimeError> {
+        let confidence = normalize_confidence(confidence);
         let Some(old_idx) = self
             .entries
             .iter()
@@ -964,7 +962,7 @@ impl KnowledgeStore {
                     id: new_id.clone(),
                     content: content.to_string(),
                     source: KnowledgeSource::Direct,
-                    confidence: 1.0,
+                    confidence,
                     category: self.entries[old_idx].category.clone(),
                     superseded_by: None,
                     project_id: self.project_id.clone(),
@@ -1220,7 +1218,9 @@ impl KnowledgeStore {
     }
 
     pub fn export_above_confidence(&self, min_confidence: f32) -> Vec<KnowledgeEntry> {
-        self.export_filtered(|e| e.confidence >= min_confidence)
+        self.export_filtered(|e| {
+            normalize_confidence(e.confidence).is_some_and(|c| c >= min_confidence)
+        })
     }
 
     pub fn merge_imported(&mut self, entries: Vec<KnowledgeEntry>) -> Result<usize, RuntimeError> {
@@ -1285,11 +1285,24 @@ fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
-fn normalize_confidence(confidence: f32) -> f32 {
-    if confidence.is_finite() {
-        confidence.clamp(0.0, 1.0)
-    } else {
-        0.0
+fn normalize_confidence(confidence: Option<f32>) -> Option<f32> {
+    confidence.map(|c| {
+        if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
+}
+
+fn knowledge_recall_value(value: Value, confidence: Option<f32>) -> ConfidentValue {
+    match confidence {
+        Some(c) => ConfidentValue {
+            value,
+            confidence: Some(c),
+            source: ConfidenceSource::KnowledgeRecall(c),
+        },
+        None => ConfidentValue::unknown(value),
     }
 }
 
@@ -1522,7 +1535,7 @@ mod tests {
                 id: Uuid::new_v4().to_string(),
                 content: "existing fact".to_string(),
                 source: KnowledgeSource::Direct,
-                confidence: 1.0,
+                confidence: Some(1.0),
                 category: None,
                 superseded_by: None,
                 project_id: None,
@@ -1535,7 +1548,7 @@ mod tests {
                 id: Uuid::new_v4().to_string(),
                 content: "new imported fact".to_string(),
                 source: KnowledgeSource::Direct,
-                confidence: 1.0,
+                confidence: Some(1.0),
                 category: None,
                 superseded_by: None,
                 project_id: None,
@@ -1868,7 +1881,11 @@ mod tests {
             .unwrap();
 
         let assert_learned = |entries: &[KnowledgeEntry]| {
-            let expected = [(1.0, 1.0), (0.0, 0.0), (0.0, 0.0)];
+            let expected = [
+                (Some(1.0), Some(1.0)),
+                (Some(0.0), Some(0.0)),
+                (Some(0.0), Some(0.0)),
+            ];
             assert_eq!(entries.len(), expected.len());
             for (entry, (confidence, source_confidence)) in entries.iter().zip(expected) {
                 assert_eq!(entry.confidence, confidence);
@@ -1915,11 +1932,11 @@ mod tests {
         let mut entries = Vec::new();
         for (marker, confidence) in [("high", 5.0), ("low", -3.0), ("nan", f32::NAN)] {
             let mut legacy = entry(&format!("legacy {marker} fact"));
-            legacy.confidence = confidence;
+            legacy.confidence = Some(confidence);
             legacy.source = KnowledgeSource::Interaction {
                 question: format!("legacy {marker} question"),
                 answer: "answer".to_string(),
-                confidence,
+                confidence: Some(confidence),
             };
             entries.push(legacy);
         }
@@ -2179,7 +2196,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
             source: KnowledgeSource::Direct,
-            confidence: 1.0,
+            confidence: Some(1.0),
             category: None,
             superseded_by: None,
             project_id: None,
@@ -3640,7 +3657,7 @@ agent keeper
         assert_eq!(new.id, new_id);
         assert_eq!(new.content, "new scope fact");
         assert!(matches!(new.source, KnowledgeSource::Direct));
-        assert_eq!(new.confidence, 1.0);
+        assert_eq!(new.confidence, Some(1.0));
         assert_eq!(new.category.as_deref(), Some("FACTS"));
         assert_eq!(new.project_id.as_deref(), Some("pkg-a"));
         assert!(new.superseded_by.is_none());

@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
 use forge::portability::{build_package, prepare_imported_entries, AgentSchema};
-use forge::runtime::confidence::Value;
+use forge::runtime::confidence::{combine_confidence, Value};
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::knowledge_store::{KnowledgeEntry, KnowledgeSource, KnowledgeStore};
 
@@ -20,7 +20,7 @@ fn make_entry(content: &str, confidence: f32, category: &str) -> KnowledgeEntry 
         id: uuid::Uuid::new_v4().to_string(),
         content: content.to_string(),
         source: KnowledgeSource::Direct,
-        confidence,
+        confidence: Some(confidence),
         category: Some(category.to_string()),
         superseded_by: None,
         project_id: None,
@@ -59,14 +59,16 @@ fn export_by_category_with_confidence_cap() {
     // Apply confidence cap (mirrors executor.rs logic)
     let cap = 0.8;
     for entry in &mut transferred {
-        entry.confidence = entry.confidence.min(cap);
+        entry.confidence = combine_confidence(entry.confidence, Some(cap));
         entry.source = KnowledgeSource::AgentTransfer {
             source_agent: "parent".to_string(),
         };
     }
 
     // All entries should be capped
-    assert!(transferred.iter().all(|e| e.confidence <= cap));
+    assert!(transferred
+        .iter()
+        .all(|e| matches!(e.confidence, Some(c) if c <= cap)));
 
     // Merge into child store
     let child_path = tmp.path().join("child").to_string_lossy().to_string();
@@ -159,7 +161,7 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
 
     // 3. Apply confidence cap (simulates confidence_cap: 0.8)
     for entry in &mut transferred {
-        entry.confidence = entry.confidence.min(0.8);
+        entry.confidence = combine_confidence(entry.confidence, Some(0.8));
         entry.source = KnowledgeSource::AgentTransfer {
             source_agent: "forge_sensei".to_string(),
         };

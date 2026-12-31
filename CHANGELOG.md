@@ -591,6 +591,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `learn` keeps the confidence of what it stores (#849): `learn x` stores the
+  confidence of `x` (a number or unknown), `learn from interaction(question,
+  answer)` stores the confidence of `answer` instead of a fixed `0.5` (an
+  explicit numeric third argument is stored as stated, and a non-Number third
+  argument is a runtime type error), and `learn from document` stays certain at
+  `1.0`. `knowledge.supersede` stores the confidence of its `content` value.
+  `recall`, `knowledge.query`, and `knowledge.list` are never more certain than
+  the entries they return: confidence is the lower of the match and the lowest
+  stored confidence among the entries actually returned, any unknown returned
+  entry makes the result unknown, and a stored `0.0` keeps the result at `0.0`.
+  `knowledge.list` reference fields expose stored confidence as a deterministic
+  `Number` or unknown (`()`/JSON `null`), and `knowledge.open` returns stored
+  confidence or unknown. Spawn/import confidence caps leave unknown entries
+  unknown, package `avg_confidence` counts unknown as `0.0`, and
+  `export_above_confidence` excludes unknown entries. Known-confidence store
+  and package JSON is unchanged and existing stores load unchanged; unknown
+  entries serialize as `confidence: null` and older versions fail to load them
+  instead of reading them as certain.
 - Built servers behave like `forge serve` (#795): `[embeddings]` opens the
   vector index at `<storage root>/vectors.json` (provider failures warn);
   `content/` is read from the first source's folder and seeded as

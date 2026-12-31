@@ -490,7 +490,7 @@ fn recall_filters_entries_with_mismatched_project_id() {
         id: uuid::Uuid::new_v4().to_string(),
         content: "FOREIGNBKEY snuck in from repo-b".to_string(),
         source: KnowledgeSource::Direct,
-        confidence: 1.0,
+        confidence: Some(1.0),
         category: None,
         superseded_by: None,
         project_id: Some("repo-b".to_string()),
