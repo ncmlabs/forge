@@ -45,10 +45,20 @@ pub(crate) fn write_file_atomic(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|source| WriteFileError::CreateDirectory {
-            directory: display_directory.to_path_buf(),
-            source,
-        })?;
+        // Windows can return Access is denied when another thread creates the
+        // same directory at the same time, even when the directory ends up
+        // present. Skip creation when the directory exists; otherwise treat an
+        // error as success if the path is a directory afterwards.
+        if !parent.is_dir() {
+            if let Err(source) = fs::create_dir_all(parent) {
+                if !parent.is_dir() {
+                    return Err(WriteFileError::CreateDirectory {
+                        directory: display_directory.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
     }
 
     // Resolve an existing symlink so rename replaces its target file and
