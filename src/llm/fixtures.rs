@@ -5,8 +5,8 @@
 //! recorded run replays offline: no network, zero tokens, zero cost.
 
 use crate::llm::{
-    BoxedProvider, CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities,
-    ProviderError, ToolCallRequest,
+    AnswerConfidence, BoxedProvider, CompletionRequest, CompletionResponse, ConfidenceOrigin,
+    LLMProvider, ProviderCapabilities, ProviderError, ToolCallRequest,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,64 @@ struct RecordedResponse {
     tool_calls: Vec<ToolCallRequest>,
     model_used: String,
     provider_name: String,
+    /// Present on new recordings; absent on old ones, which keep the estimate
+    /// (#814). `None` with an origin is unknown.
+    #[serde(default)]
+    confidence: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confidence_reason: Option<String>,
+}
+
+/// The old placeholder estimate, kept only so recordings written before #814
+/// replay with today's branches. New answers never use it.
+fn old_estimate(content: &str) -> f32 {
+    let hedging_phrases = [
+        "i'm not sure",
+        "i think",
+        "possibly",
+        "might be",
+        "i cannot",
+        "i don't know",
+        "unclear",
+        "it depends",
+    ];
+    let lower = content.to_lowercase();
+    let hedge_count = hedging_phrases
+        .iter()
+        .filter(|p| lower.contains(*p))
+        .count();
+    (0.85 - (hedge_count as f32 * 0.08)).max(0.3)
+}
+
+impl RecordedResponse {
+    fn recorded_confidence(&self) -> AnswerConfidence {
+        let Some(origin) = &self.origin else {
+            return AnswerConfidence::estimate(old_estimate(&self.content));
+        };
+        let reason = self.confidence_reason.clone().unwrap_or_default();
+        let origin = match origin.as_str() {
+            "measured" => ConfidenceOrigin::Measured,
+            "config" => ConfidenceOrigin::Config,
+            "mock" => ConfidenceOrigin::Mock,
+            "estimate" => ConfidenceOrigin::Estimate,
+            "unknown" => ConfidenceOrigin::Unknown {
+                reason: if reason.is_empty() {
+                    "recorded unknown".to_string()
+                } else {
+                    reason
+                },
+            },
+            other => ConfidenceOrigin::Unknown {
+                reason: format!("unrecognized recorded origin '{other}'"),
+            },
+        };
+        AnswerConfidence {
+            value: self.confidence,
+            origin,
+        }
+    }
 }
 
 /// Cache key: provider name, system, prompt, json mode, and tool names.
@@ -173,6 +231,9 @@ impl LLMProvider for RecordingProvider {
     fn capabilities(&self) -> &ProviderCapabilities {
         self.inner.capabilities()
     }
+    fn logprobs_enabled(&self) -> bool {
+        self.inner.logprobs_enabled()
+    }
 
     async fn complete(
         &self,
@@ -195,6 +256,9 @@ impl LLMProvider for RecordingProvider {
                 tool_calls: resp.tool_calls.clone(),
                 model_used: resp.model_used.clone(),
                 provider_name: resp.provider_name.clone(),
+                confidence: resp.confidence.value,
+                origin: Some(resp.confidence.origin.name().to_string()),
+                confidence_reason: resp.confidence.origin.reason().map(str::to_string),
             },
         });
         save(&self.path, &calls).unwrap_or_else(|e| {
@@ -274,6 +338,9 @@ impl LLMProvider for ReplayProvider {
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
     }
+    fn logprobs_enabled(&self) -> bool {
+        false
+    }
 
     async fn complete(
         &self,
@@ -290,6 +357,7 @@ impl LLMProvider for ReplayProvider {
                 self.fixtures.path.display()
             )));
         };
+        let confidence = recorded.recorded_confidence();
         Ok(CompletionResponse {
             content: recorded.content,
             tool_calls: recorded.tool_calls,
@@ -299,6 +367,7 @@ impl LLMProvider for ReplayProvider {
             model_used: recorded.model_used,
             provider_name: recorded.provider_name,
             cost_usd: 0.0,
+            confidence,
         })
     }
 }
@@ -656,16 +725,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fixture_path(&dir);
 
-        let mut recording = one(mock("I think it might be 42, but it depends"));
+        let mut recording = one(mock("answer"));
         wrap_providers(&mut recording, &FixtureMode::Record(path.clone())).unwrap();
         let live = complete(&recording, "answer?").await.unwrap();
-        assert!(live.estimate_confidence() < 0.85, "control: hedged content");
+        assert_eq!(live.confidence.value, Some(0.85));
+        assert_eq!(live.confidence.origin.name(), "mock");
 
         let mut replaying = one(mock("unused"));
         wrap_providers(&mut replaying, &FixtureMode::Replay(path)).unwrap();
         let replayed = complete(&replaying, "answer?").await.unwrap();
 
-        assert_eq!(replayed.estimate_confidence(), live.estimate_confidence());
+        assert_eq!(replayed.confidence, live.confidence);
     }
 
     #[tokio::test]

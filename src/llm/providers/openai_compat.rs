@@ -1,7 +1,8 @@
 use crate::config::ProviderConfig;
 use crate::llm::{
-    CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
-    LLMProvider, ProviderCapabilities, ProviderError, QualityTier, ToolCallRequest,
+    AnswerConfidence, CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest,
+    EmbeddingResponse, LLMProvider, ProviderCapabilities, ProviderError, QualityTier,
+    ToolCallRequest,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -16,6 +17,8 @@ pub struct OpenAICompatProvider {
     model: String,
     caps: ProviderCapabilities,
     timeout: std::time::Duration,
+    logprobs_config: Option<bool>,
+    assumed_confidence: Option<f32>,
 }
 
 impl OpenAICompatProvider {
@@ -45,6 +48,8 @@ impl OpenAICompatProvider {
             model: model.to_string(),
             caps,
             timeout: std::time::Duration::from_secs(config.timeout_secs.unwrap_or(60)),
+            logprobs_config: config.logprobs,
+            assumed_confidence: config.assumed_confidence,
         })
     }
 
@@ -144,14 +149,30 @@ impl OpenAICompatProvider {
             };
         }
 
-        let err: OAIError = http_resp.json().await.unwrap_or(OAIError {
-            error: OAIErrorBody {
-                message: format!("HTTP {}", status),
-                code: None,
-            },
-        });
+        let body = http_resp.text().await.unwrap_or_default();
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(|v| v.as_str());
+        let message = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| v.get("error").and_then(|e| e.as_str()))
+                    .or_else(|| v.get("message").and_then(|m| m.as_str()))
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if body.trim().is_empty() {
+                    format!("HTTP {}", status)
+                } else {
+                    body.trim().to_string()
+                }
+            });
 
-        if err.error.code.as_deref() == Some("context_length_exceeded") {
+        if code == Some("context_length_exceeded") {
             return ProviderError::ContextTooLong {
                 tokens: 0,
                 max: self.caps.max_context_tokens,
@@ -160,7 +181,7 @@ impl OpenAICompatProvider {
 
         ProviderError::Rejected {
             provider: self.name.clone(),
-            reason: self.redact_key(err.error.message),
+            reason: self.redact_key(message),
         }
     }
 }
@@ -194,6 +215,8 @@ struct OAIRequest<'a> {
     tools: Vec<OAITool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -212,6 +235,8 @@ struct OAIResponse {
 #[derive(Deserialize)]
 struct OAIChoice {
     message: OAIResponseMessage,
+    #[serde(default)]
+    logprobs: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -247,7 +272,141 @@ struct OAIError {
 #[derive(Deserialize)]
 struct OAIErrorBody {
     message: String,
+    #[allow(dead_code)]
     code: Option<String>,
+}
+
+fn is_special_token(token: &str) -> bool {
+    let token = token.trim();
+    token.starts_with("<|") || (token.starts_with('<') && token.ends_with('>'))
+}
+
+/// Geometric mean of the answer tokens' probabilities (#814). Missing,
+/// malformed, out-of-range or unalignable data is unknown, never an error.
+fn confidence_from_logprobs(
+    content: &str,
+    logprobs: Option<&serde_json::Value>,
+) -> AnswerConfidence {
+    let Some(logprobs) = logprobs else {
+        return AnswerConfidence::unknown("endpoint returned no token probabilities");
+    };
+    let Some(entries) = logprobs.get("content").and_then(|v| v.as_array()) else {
+        return AnswerConfidence::unknown("token probabilities are missing or malformed");
+    };
+    if entries.is_empty() {
+        return AnswerConfidence::unknown("token probabilities are empty");
+    }
+    let mut tokens: Vec<(&str, f64)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            return AnswerConfidence::unknown("token probabilities are malformed");
+        };
+        let Some(token) = obj.get("token").and_then(|v| v.as_str()) else {
+            return AnswerConfidence::unknown("token probabilities are malformed");
+        };
+        let Some(logprob) = obj.get("logprob").and_then(|v| v.as_f64()) else {
+            return AnswerConfidence::unknown("token probabilities are malformed");
+        };
+        if !logprob.is_finite() || logprob > 0.0 {
+            return AnswerConfidence::unknown(
+                "token probability is not a finite value at or below 0",
+            );
+        }
+        tokens.push((token, logprob));
+    }
+    if content.is_empty() {
+        return AnswerConfidence::unknown("answer text is empty");
+    }
+    while tokens
+        .last()
+        .is_some_and(|(token, _)| is_special_token(token) && !content.contains(*token))
+    {
+        tokens.pop();
+    }
+    if tokens.is_empty() {
+        return AnswerConfidence::unknown("token probabilities are empty");
+    }
+    let joined: String = tokens.iter().map(|(token, _)| *token).collect();
+    if !joined.ends_with(content) {
+        return AnswerConfidence::unknown("token probabilities do not match the answer text");
+    }
+    let answer_start = joined.len() - content.len();
+    let mut offset = 0usize;
+    let mut start_idx = None;
+    for (i, (token, _)) in tokens.iter().enumerate() {
+        if offset == answer_start {
+            start_idx = Some(i);
+            break;
+        }
+        offset += token.len();
+    }
+    let Some(start_idx) = start_idx else {
+        return AnswerConfidence::unknown(
+            "answer tokens cannot be told apart from reasoning tokens",
+        );
+    };
+    let answer = &tokens[start_idx..];
+    if answer.is_empty() {
+        return AnswerConfidence::unknown("token probabilities are empty");
+    }
+    let mean = answer.iter().map(|(_, logprob)| *logprob).sum::<f64>() / answer.len() as f64;
+    let value = mean.exp();
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return AnswerConfidence::unknown("token probabilities produced no valid confidence");
+    }
+    AnswerConfidence::measured(value as f32)
+}
+
+/// serde_json rejects an out-of-range number for the whole payload. Logprobs
+/// are data, not structure: replace overflowing number literals outside strings
+/// with `null` so the answer still loads and the value reads as unknown (#814).
+fn sanitize_nonfinite_numbers(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            while i < bytes.len()
+                && matches!(bytes[i], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+            {
+                i += 1;
+            }
+            let literal = &text[start..i];
+            let finite = literal.parse::<f64>().map(f64::is_finite).unwrap_or(true);
+            if finite {
+                out.extend_from_slice(literal.as_bytes());
+            } else {
+                out.extend_from_slice(b"null");
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 // ── Implementation ────────────────────────────────────────────────────────────
@@ -259,6 +418,9 @@ impl LLMProvider for OpenAICompatProvider {
     }
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
+    }
+    fn logprobs_enabled(&self) -> bool {
+        self.logprobs_config != Some(false)
     }
 
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
@@ -288,6 +450,8 @@ impl LLMProvider for OpenAICompatProvider {
             .collect();
 
         let tool_choice = if tools.is_empty() { None } else { Some("auto") };
+        let tools_present = !tools.is_empty();
+        let ask_logprobs = req.logprobs && self.logprobs_config != Some(false) && !tools_present;
 
         let body = OAIRequest {
             model: &self.model,
@@ -298,6 +462,7 @@ impl LLMProvider for OpenAICompatProvider {
             stream: false,
             tools,
             tool_choice,
+            logprobs: ask_logprobs.then_some(true),
         };
 
         let url = format!("{}/chat/completions", self.base_url);
@@ -321,14 +486,29 @@ impl LLMProvider for OpenAICompatProvider {
             return Err(self.http_error(status, http_resp).await);
         }
 
-        let resp: OAIResponse =
-            http_resp
-                .json()
-                .await
-                .map_err(|e| ProviderError::InvalidResponse {
+        let body_text = http_resp
+            .text()
+            .await
+            .map_err(|e| ProviderError::InvalidResponse {
+                provider: self.name.clone(),
+                reason: e.to_string(),
+            })?;
+        let resp: OAIResponse = match serde_json::from_str(&body_text) {
+            Ok(resp) => resp,
+            Err(first) => {
+                let sanitized = sanitize_nonfinite_numbers(&body_text);
+                if sanitized == body_text {
+                    return Err(ProviderError::InvalidResponse {
+                        provider: self.name.clone(),
+                        reason: first.to_string(),
+                    });
+                }
+                serde_json::from_str(&sanitized).map_err(|_| ProviderError::InvalidResponse {
                     provider: self.name.clone(),
-                    reason: e.to_string(),
-                })?;
+                    reason: first.to_string(),
+                })?
+            }
+        };
 
         let first_choice = resp.choices.into_iter().next();
 
@@ -336,6 +516,7 @@ impl LLMProvider for OpenAICompatProvider {
             .as_ref()
             .and_then(|c| c.message.content.clone())
             .unwrap_or_default();
+        let logprobs = first_choice.as_ref().and_then(|c| c.logprobs.clone());
 
         let tool_calls: Vec<ToolCallRequest> = first_choice
             .map(|c| {
@@ -359,6 +540,16 @@ impl LLMProvider for OpenAICompatProvider {
         let tokens_out = resp.usage.completion_tokens;
         let cost_usd = (tokens_in as f32 / 1000.0) * self.caps.cost_per_1k_input_tokens
             + (tokens_out as f32 / 1000.0) * self.caps.cost_per_1k_output_tokens;
+        let base_confidence = if tools_present || !tool_calls.is_empty() {
+            AnswerConfidence::unknown(
+                "no token probabilities were requested for a tool-calling request",
+            )
+        } else if !ask_logprobs {
+            AnswerConfidence::unknown("token probabilities are disabled for this provider")
+        } else {
+            confidence_from_logprobs(&content, logprobs.as_ref())
+        };
+        let confidence = base_confidence.with_assumed(self.assumed_confidence);
 
         Ok(CompletionResponse {
             content,
@@ -369,6 +560,7 @@ impl LLMProvider for OpenAICompatProvider {
             model_used: resp.model,
             provider_name: self.name.clone(),
             cost_usd,
+            confidence,
         })
     }
 

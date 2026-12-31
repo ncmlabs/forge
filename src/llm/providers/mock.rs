@@ -1,6 +1,7 @@
 use crate::llm::{
-    CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
-    LLMProvider, ProviderCapabilities, ProviderError, QualityTier, ToolCallRequest,
+    AnswerConfidence, CompletionRequest, CompletionResponse, EmbeddingProvider, EmbeddingRequest,
+    EmbeddingResponse, LLMProvider, ProviderCapabilities, ProviderError, QualityTier,
+    ToolCallRequest,
 };
 use async_trait::async_trait;
 use std::collections::hash_map::DefaultHasher;
@@ -17,6 +18,7 @@ pub struct MockProvider {
     sequence: Option<(Vec<String>, Arc<AtomicUsize>)>,
     tool_call_response: Option<Vec<ToolCallRequest>>,
     tool_call_sequence: Option<(Vec<Vec<ToolCallRequest>>, Arc<AtomicUsize>)>,
+    confidence: AnswerConfidence,
 }
 
 impl MockProvider {
@@ -36,6 +38,7 @@ impl MockProvider {
             sequence: None,
             tool_call_response: None,
             tool_call_sequence: None,
+            confidence: AnswerConfidence::mock(0.85),
         }
     }
 
@@ -86,6 +89,20 @@ impl MockProvider {
         self.tool_call_sequence = Some((sequence, Arc::new(AtomicUsize::new(0))));
         self
     }
+
+    /// Set the mock's answer confidence: a number (`0.7`) or `None` for
+    /// unknown (#814). Default is 0.85, marked as mock.
+    pub fn with_confidence(mut self, confidence: impl Into<Option<f32>>) -> Self {
+        self.confidence = match confidence.into() {
+            Some(value) => AnswerConfidence::mock(value),
+            None => AnswerConfidence::unknown("mock confidence set to unknown"),
+        };
+        self
+    }
+
+    pub fn with_unknown_confidence(self) -> Self {
+        self.with_confidence(None::<f32>)
+    }
 }
 
 #[async_trait]
@@ -95,6 +112,9 @@ impl LLMProvider for MockProvider {
     }
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
+    }
+    fn logprobs_enabled(&self) -> bool {
+        false
     }
 
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
@@ -134,6 +154,7 @@ impl LLMProvider for MockProvider {
             model_used: "mock-model".to_string(),
             provider_name: self.name.clone(),
             cost_usd,
+            confidence: self.confidence.clone(),
         })
     }
 

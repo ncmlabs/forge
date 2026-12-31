@@ -287,6 +287,12 @@ pub struct ProviderConfig {
     pub capabilities: Option<CapabilityOverride>,
     pub headers: Option<HashMap<String, String>>,
     pub timeout_secs: Option<u64>,
+    /// Ask an OpenAI-compatible provider for token probabilities (#814).
+    /// `None` asks by default; `false` leaves the field out.
+    pub logprobs: Option<bool>,
+    /// Number used only for answers of this provider whose confidence is
+    /// unknown (#814). Never replaces a measured value.
+    pub assumed_confidence: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -528,6 +534,8 @@ impl ForgeConfig {
                         capabilities: None,
                         headers: None,
                         timeout_secs: None,
+                        logprobs: None,
+                        assumed_confidence: None,
                     },
                 );
             }
@@ -614,6 +622,23 @@ impl ForgeConfig {
         self.check_fallback_cycles()?;
         self.validate_budget()?;
         self.validate_costs()?;
+        self.validate_confidence()?;
+        Ok(())
+    }
+
+    fn validate_confidence(&self) -> Result<(), ConfigError> {
+        let mut names: Vec<&String> = self.providers.keys().collect();
+        names.sort();
+        for name in names {
+            if let Some(value) = self.providers[name].assumed_confidence {
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return Err(ConfigError::InvalidConfidence {
+                        provider: name.clone(),
+                        value: value.to_string(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -716,6 +741,8 @@ impl ForgeConfig {
                 capabilities: None,
                 headers: None,
                 timeout_secs: None,
+                logprobs: None,
+                assumed_confidence: None,
             },
         );
         Self {
@@ -772,6 +799,11 @@ pub enum ConfigError {
     /// #602: configured per-1k-token prices must be finite and non-negative.
     #[error("invalid {field}: must be a finite number >= 0 (got '{value}')")]
     InvalidCost { field: String, value: String },
+    /// #814: `assumed_confidence` must be a finite number in 0..1.
+    #[error(
+        "invalid [providers.{provider}].assumed_confidence: must be a finite number between 0 and 1 (got '{value}')"
+    )]
+    InvalidConfidence { provider: String, value: String },
     /// #485: `[server.static]` left core with static file serving.
     #[error("`[server.static]` was removed in v0.3: serve static files from the app or a web server (see CHANGELOG, #485)")]
     StaticRemoved,
@@ -882,6 +914,8 @@ cost_per_1k_tokens = {value}
                 capabilities: None,
                 headers: None,
                 timeout_secs: None,
+                logprobs: None,
+                assumed_confidence: None,
             },
         );
         providers.insert(
@@ -895,6 +929,8 @@ cost_per_1k_tokens = {value}
                 capabilities: None,
                 headers: None,
                 timeout_secs: None,
+                logprobs: None,
+                assumed_confidence: None,
             },
         );
         let config = ForgeConfig {

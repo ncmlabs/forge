@@ -424,6 +424,7 @@ impl LLMProvider for SlowProvider {
             model_used: "slow-model".to_string(),
             provider_name: self.name.clone(),
             cost_usd: 0.0,
+            confidence: forge::llm::AnswerConfidence::measured(0.85),
         })
     }
 }
