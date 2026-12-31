@@ -2,6 +2,8 @@
 // Tests data.embed and data.search with mock embedding provider.
 // Run: cargo test embed_
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -651,19 +653,7 @@ async fn wait_for_embed_server(dir: &Path, program: &Path, port: u16) -> Child {
         }
         panic!("forge serve exited before listening; stderr: {stderr}");
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("forge serve did not accept connections");
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
     child
 }
 

@@ -186,19 +186,34 @@ impl RunningServer {
     async fn wait_ready(&mut self, port: u16, ready_stderr: Option<&str>) {
         self.wait_stdout("Listening on", Duration::from_secs(15))
             .await;
+        // Wait for an HTTP answer, not merely a connection: a connection can
+        // succeed against another test's server that inherited the
+        // `free_port` probe, or against the backlog before the accept loop
+        // runs. Any HTTP response (including the fallback 404 for this
+        // probe path) proves the server is answering.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                if let Some(status) = self.child.try_wait().expect("poll server") {
+                    let mut stderr = String::new();
+                    while let Ok(line) = self.stderr_rx.try_recv() {
+                        stderr.push_str(&line);
+                        stderr.push('\n');
+                    }
+                    panic!(
+                        "server exited before answering an HTTP request on port {port}: {status:?}; stderr:\n{stderr}"
+                    );
+                }
+                if reqwest::get(format!("http://127.0.0.1:{port}/__forge_probe"))
                     .await
                     .is_ok()
                 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("server did not accept connections");
+        .expect("timed out waiting for server to answer an HTTP request");
         if let Some(needle) = ready_stderr {
             self.wait_stderr(needle, Duration::from_secs(15)).await;
         }
