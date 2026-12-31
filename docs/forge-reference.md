@@ -1948,6 +1948,17 @@ agent support
 states GamePhase
   waiting -> playing when memory.player_count == 2
   playing -> finished
+  finished -> waiting
+
+agent game
+  lifecycle: GamePhase
+  memory
+    player_count: Number
+  on join
+    requires lifecycle == waiting
+    memory.player_count = memory.player_count + 1
+    if memory.player_count == 2
+      transition to playing
 ```
 
 **Multi-level progression with self-transition:**
@@ -1957,6 +1968,16 @@ states TutorPhase
   beginner -> intermediate when memory.score >= 3
   intermediate -> advanced when memory.score >= 7
   advanced -> advanced
+
+agent tutor
+  lifecycle: TutorPhase
+  memory
+    score: Number
+  on answer
+    requires lifecycle == beginner
+    memory.score = memory.score + 1
+    if memory.score >= 3
+      transition to intermediate
 ```
 
 ### Best Practices
