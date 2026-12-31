@@ -1537,7 +1537,7 @@ impl TaskExecutor {
     ) -> Result<ConfidentValue, RuntimeError> {
         if let Some(ks_arc) = self.resolve_knowledge_store()? {
             let mut ks = ks_arc.lock().unwrap();
-            let new_id = ks.supersede_with_confidence(id, content, confidence)?;
+            let new_id = ks.supersede(id, content, confidence)?;
             Ok(ConfidentValue::deterministic(Value::Text(new_id)))
         } else {
             Err(RuntimeError::FlowError(
@@ -3198,11 +3198,7 @@ impl TaskExecutor {
                                 let text = format!("{}", val.value);
                                 let confidence = val.confidence;
                                 let mut ks = ks_arc.lock().unwrap();
-                                ks.learn_direct_with_confidence(
-                                    &text,
-                                    category.as_deref(),
-                                    confidence,
-                                )?;
+                                ks.learn_direct(&text, category.as_deref(), confidence)?;
                             }
                             LearnSource::FromInteraction(args) => {
                                 let mut arg_vals = Vec::new();
@@ -3231,7 +3227,7 @@ impl TaskExecutor {
                                     None => arg_vals.get(1).and_then(|v| v.confidence),
                                 };
                                 let mut ks = ks_arc.lock().unwrap();
-                                ks.learn_from_interaction_with_confidence(
+                                ks.learn_from_interaction(
                                     &question,
                                     &answer,
                                     confidence,

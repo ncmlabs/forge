@@ -2127,8 +2127,12 @@ fn export_includes_entries_from_the_agents_scoped_store() {
     {
         let mut scoped =
             KnowledgeStore::new_scoped(&store_arg, Some("repo-a"), None, None).unwrap();
-        scoped.learn_direct("scoped alpha fact").unwrap();
-        scoped.learn_direct("scoped beta fact").unwrap();
+        scoped
+            .learn_direct("scoped alpha fact", None, Some(1.0))
+            .unwrap();
+        scoped
+            .learn_direct("scoped beta fact", None, Some(1.0))
+            .unwrap();
     }
 
     let program = dir.join("scoped.forge");
@@ -2179,11 +2183,14 @@ fn export_only_reads_the_declared_scope_under_a_shared_root() {
     let store_slash = store_arg.replace('\\', "/");
     {
         let mut alpha = KnowledgeStore::new_scoped(&store_arg, Some("repo-a"), None, None).unwrap();
-        alpha.learn_direct("ALPHA-SCOPE-FACT").unwrap();
+        alpha
+            .learn_direct("ALPHA-SCOPE-FACT", None, Some(1.0))
+            .unwrap();
     }
     {
         let mut beta = KnowledgeStore::new_scoped(&store_arg, Some("repo-b"), None, None).unwrap();
-        beta.learn_direct("BETA-SCOPE-FACT").unwrap();
+        beta.learn_direct("BETA-SCOPE-FACT", None, Some(1.0))
+            .unwrap();
     }
 
     let program = dir.join("scopes.forge");
@@ -2448,7 +2455,9 @@ fn export_unscoped_agent_keeps_legacy_store_behavior() {
     let store_slash = store_arg.replace('\\', "/");
     {
         let mut unscoped = KnowledgeStore::new(&store_arg, None, None).unwrap();
-        unscoped.learn_direct("legacy unscoped fact").unwrap();
+        unscoped
+            .learn_direct("legacy unscoped fact", None, Some(1.0))
+            .unwrap();
     }
 
     let program = dir.join("unscoped.forge");

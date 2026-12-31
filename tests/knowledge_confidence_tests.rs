@@ -89,9 +89,7 @@ fn open_store(path: &str) -> KnowledgeStore {
 }
 
 fn learn(store: &mut KnowledgeStore, content: &str, confidence: Option<f32>) {
-    store
-        .learn_direct_with_confidence(content, None, confidence)
-        .unwrap();
+    store.learn_direct(content, None, confidence).unwrap();
 }
 
 fn find_entry<'a>(entries: &'a [KnowledgeEntry], marker: &str) -> &'a KnowledgeEntry {
@@ -539,7 +537,7 @@ async fn program_supersede_keeps_content_confidence() {
     ];
     let cats = ["TASKS", "OTHER", "LITERAL"];
     for (content, category) in old.iter().zip(cats) {
-        seed.learn_direct_with_confidence(content, Some(category), Some(1.0))
+        seed.learn_direct(content, Some(category), Some(1.0))
             .unwrap();
     }
     let ids = [
@@ -623,7 +621,7 @@ async fn spawn_with_knowledge_cap_preserves_unknown_and_zero() {
         ("TASKS unknown marker fact", None),
     ] {
         parent
-            .learn_direct_with_confidence(content, Some("TASKS"), confidence)
+            .learn_direct(content, Some("TASKS"), confidence)
             .unwrap();
     }
     drop(parent);
@@ -674,7 +672,7 @@ fn same_text_learned_again_keeps_more_certain_confidence() {
         learn(&mut store, content, second);
     }
     for c in [Some(0.3), Some(1.0)] {
-        let r = store.learn_from_interaction_with_confidence("q", "same answer", c, None);
+        let r = store.learn_from_interaction("q", "same answer", c, None);
         assert!(r.is_ok());
     }
     learn(&mut store, "importmark fact", Some(0.4));
@@ -693,9 +691,7 @@ fn same_text_learned_again_keeps_more_certain_confidence() {
         let old_id = entry_id(&store, old);
         let target_id = entry_id(&store, target);
         assert_eq!(
-            store
-                .supersede_with_confidence(&old_id, target, replacement)
-                .unwrap(),
+            store.supersede(&old_id, target, replacement).unwrap(),
             target_id
         );
     }

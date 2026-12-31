@@ -21,7 +21,7 @@ fn store_json(dir: &Path, name: &str) -> PathBuf {
 
 fn seed_store(path: &Path, content: &str) {
     let mut store = KnowledgeStore::new_scoped(&shell_path(path), None, None, None).unwrap();
-    store.learn_direct(content).unwrap();
+    store.learn_direct(content, None, Some(1.0)).unwrap();
 }
 
 fn write_program(dir: &Path, name: &str, source: &str) -> PathBuf {

@@ -32,8 +32,10 @@ fn seed_store(path: &Path, content: &str, category: Option<&str>) {
 fn seed_store_scoped(path: &Path, project_id: Option<&str>, content: &str, category: Option<&str>) {
     let mut store = KnowledgeStore::new_scoped(&shell_path(path), project_id, None, None).unwrap();
     match category {
-        Some(category) => store.learn_direct_categorized(content, category).unwrap(),
-        None => store.learn_direct(content).unwrap(),
+        Some(category) => store
+            .learn_direct(content, Some(category), Some(1.0))
+            .unwrap(),
+        None => store.learn_direct(content, None, Some(1.0)).unwrap(),
     }
 }
 

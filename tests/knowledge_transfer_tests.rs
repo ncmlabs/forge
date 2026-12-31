@@ -40,16 +40,20 @@ fn export_by_category_with_confidence_cap() {
 
     let mut parent = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
     parent
-        .learn_direct_categorized("FORGE tasks use task keyword", "TASKS")
+        .learn_direct("FORGE tasks use task keyword", Some("TASKS"), Some(1.0))
         .unwrap();
     parent
-        .learn_direct_categorized("FORGE flows use flow keyword", "FLOWS")
+        .learn_direct("FORGE flows use flow keyword", Some("FLOWS"), Some(1.0))
         .unwrap();
     parent
-        .learn_direct_categorized("FORGE agents use agent keyword", "AGENTS")
+        .learn_direct("FORGE agents use agent keyword", Some("AGENTS"), Some(1.0))
         .unwrap();
     parent
-        .learn_direct_categorized("Another TASKS fact about gives clause", "TASKS")
+        .learn_direct(
+            "Another TASKS fact about gives clause",
+            Some("TASKS"),
+            Some(1.0),
+        )
         .unwrap();
 
     // Export only TASKS category
@@ -134,22 +138,34 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
     let parent_path = tmp.path().join("parent").to_string_lossy().to_string();
     let mut parent = KnowledgeStore::new(&parent_path, Some(1000), None).unwrap();
 
-    parent.learn_direct_categorized(
-        "FORGE basic task declaration pattern. A task is the primary compute unit. Syntax: task name needs params gives ReturnType do body",
-        "TASKS",
-    ).unwrap();
-    parent.learn_direct_categorized(
-        "FORGE task with reason primitive. Tasks can call reason for LLM inference: result = reason \"prompt\"",
-        "TASKS",
-    ).unwrap();
-    parent.learn_direct_categorized(
-        "FORGE flow declaration pattern. Flows are multi-stage pipelines: flow name needs params gives ReturnType with stage declarations",
-        "FLOWS",
-    ).unwrap();
-    parent.learn_direct_categorized(
-        "FORGE agent handler pattern. Agents respond to events via on handlers: on event_name(params) body",
-        "AGENTS",
-    ).unwrap();
+    parent
+        .learn_direct(
+            "FORGE basic task declaration pattern. A task is the primary compute unit. Syntax: task name needs params gives ReturnType do body",
+            Some("TASKS"),
+            Some(1.0),
+        )
+        .unwrap();
+    parent
+        .learn_direct(
+            "FORGE task with reason primitive. Tasks can call reason for LLM inference: result = reason \"prompt\"",
+            Some("TASKS"),
+            Some(1.0),
+        )
+        .unwrap();
+    parent
+        .learn_direct(
+            "FORGE flow declaration pattern. Flows are multi-stage pipelines: flow name needs params gives ReturnType with stage declarations",
+            Some("FLOWS"),
+            Some(1.0),
+        )
+        .unwrap();
+    parent
+        .learn_direct(
+            "FORGE agent handler pattern. Agents respond to events via on handlers: on event_name(params) body",
+            Some("AGENTS"),
+            Some(1.0),
+        )
+        .unwrap();
 
     // 2. Export TASKS only (simulates spawn with knowledge where category == "TASKS")
     let mut transferred = parent.export_by_category("TASKS");
@@ -193,10 +209,13 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
     assert!(agents.is_empty(), "AGENTS should not be in child store");
 
     // 7. Simulate child learning (feedback loop)
-    child.learn_direct_categorized(
-        "Generated task pattern: task greet needs name: Text gives Text do give \"Hello {name}\"",
-        "TASKS",
-    ).unwrap();
+    child
+        .learn_direct(
+            "Generated task pattern: task greet needs name: Text gives Text do give \"Hello {name}\"",
+            Some("TASKS"),
+            Some(1.0),
+        )
+        .unwrap();
     assert_eq!(child.entry_count(), 3);
 
     // 8. Export child's learned insight back (simulates LearnedInsight → parent absorbs)
@@ -342,7 +361,7 @@ async fn second_spawn_skips_a_transferred_entry_the_child_superseded() {
         .replace('\\', "/");
     let mut parent_store = KnowledgeStore::new(&parent_path, Some(100), None).unwrap();
     parent_store
-        .learn_direct_categorized("OLDONLY transferred fact", "TASKS")
+        .learn_direct("OLDONLY transferred fact", Some("TASKS"), Some(1.0))
         .unwrap();
     let old_id = parent_store.export_entries()[0].id.clone();
     drop(parent_store);
@@ -417,7 +436,10 @@ system transfer
         }
         other => panic!("expected FlowError, got: {other:?}"),
     }
-    match child.supersede(&old_id, "another fact").unwrap_err() {
+    match child
+        .supersede(&old_id, "another fact", Some(1.0))
+        .unwrap_err()
+    {
         forge::runtime::executor::RuntimeError::FlowError(message) => {
             assert!(message.contains(&current_id), "{message}");
         }
@@ -431,10 +453,12 @@ fn transfer_export_and_merge_skip_superseded_entries() {
     let parent_path = tmp.path().join("parent").to_string_lossy().to_string();
     let mut parent = KnowledgeStore::new(&parent_path, Some(100), None).unwrap();
     parent
-        .learn_direct_categorized("OLDONLY task fact", "TASKS")
+        .learn_direct("OLDONLY task fact", Some("TASKS"), Some(1.0))
         .unwrap();
     let old_id = parent.export_entries()[0].id.clone();
-    parent.supersede(&old_id, "NEWONLY task fact").unwrap();
+    parent
+        .supersede(&old_id, "NEWONLY task fact", Some(1.0))
+        .unwrap();
 
     let transferred = parent.export_by_category("TASKS");
     assert_eq!(transferred.len(), 1);
