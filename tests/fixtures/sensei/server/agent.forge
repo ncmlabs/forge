@@ -199,8 +199,11 @@ agent specialist
     say "Specialist initialized for topic: {memory.topic}"
 
   on LearnedInsight(category: Text, content: Text, source: Text, confidence: Number)
+    requires lifecycle == learning or lifecycle == ready on fail: silent
     learn "{content}" category: category
     memory.absorbed_count = memory.absorbed_count + 1
+    if memory.absorbed_count >= 5 and lifecycle == learning
+      transition to ready
     emit LearnedInsight(category: category, content: "Specialist [{memory.topic}] absorbed: {content}", source: "specialist", confidence: confidence)
     say "Specialist [{memory.topic}] absorbed insight from {source}"
 

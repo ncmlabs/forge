@@ -2689,6 +2689,141 @@ impl TaskExecutor {
 
     // ── Statement execution ───────────────────────────────────────────────────
 
+    /// `transition to <state>`: evaluate the conditions of the edges that
+    /// match the current state and target, on the agent's memory, then apply
+    /// the transition. Called via `Box::pin` from `exec_stmt`, as
+    /// `dispatch_builtin` is from `eval_expr`, so this helper's async state
+    /// machine lives on the heap instead of in `exec_stmt`'s.
+    #[inline(never)]
+    async fn exec_transition_to(&self, state: &Spanned<String>) -> Result<(), RuntimeError> {
+        let Some(ref ctx_arc) = self.agent_context else {
+            return Err(RuntimeError::Unsupported("transition outside agent".into()));
+        };
+        // Copy the current state, matching edges and memory under
+        // the lock, then release it: evaluating a condition may
+        // await (pure calls yield on the coop budget).
+        let (from, edges, memory) = {
+            let ctx = ctx_arc.lock().unwrap();
+            let Some(ref sm) = ctx.state_machine else {
+                return Err(RuntimeError::Unsupported(
+                    "transition without lifecycle".into(),
+                ));
+            };
+            let from = sm.current.clone();
+            let edges: Vec<crate::runtime::state_machine::TransitionEdge> = sm
+                .graph
+                .get(&from)
+                .map(|edges| {
+                    edges
+                        .iter()
+                        .filter(|edge| edge.to == state.node)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            (from, edges, ctx.memory.to_record())
+        };
+        // One `StateTransition` per `transition to` attempt, written after
+        // the state changed or the transition was refused. No agent lock is
+        // held here; the payload carries no memory, condition or error text.
+        let emit = |from: &str, outcome: &str, reason: Option<&str>| {
+            if let Some(ref tracer) = self.tracer {
+                let agent = self
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.agent.as_str())
+                    .unwrap_or("");
+                tracer.state_transition(agent, from, &state.node, outcome, reason);
+            }
+        };
+        if edges.is_empty() {
+            emit(&from, "refused", Some("no_such_transition"));
+            return Err(RuntimeError::FlowError(
+                crate::runtime::state_machine::StateError::IllegalTransition {
+                    from,
+                    to: state.node.clone(),
+                }
+                .to_string(),
+            ));
+        }
+        let location = |span: Span| {
+            let location = self.call_location(span);
+            if location.is_empty() {
+                format!(" at bytes {}..{}", span.start, span.end)
+            } else {
+                location
+            }
+        };
+        let mut condition_env = Env::new();
+        condition_env.bind("memory", ConfidentValue::deterministic(memory));
+        let mut permitted = false;
+        let mut false_conditions = Vec::new();
+        for edge in &edges {
+            let Some(condition) = &edge.condition else {
+                permitted = true;
+                break;
+            };
+            // Errors inside the condition are passed on unchanged; the trace
+            // records only that the condition errored, never its text.
+            let value = match self.eval_expr(condition, &mut condition_env).await {
+                Ok(value) => value,
+                Err(error) => {
+                    emit(&from, "refused", Some("condition_error"));
+                    return Err(error);
+                }
+            };
+            if !value.sure() {
+                emit(&from, "refused", Some("condition_unsure"));
+                return Err(RuntimeError::FlowError(format!(
+                    "condition for transition from '{}' to '{}' is not sure \
+                     (confidence {:.2}){}",
+                    from,
+                    state.node,
+                    value.confidence,
+                    location(condition.span)
+                )));
+            }
+            if truthy(&value) {
+                permitted = true;
+                break;
+            }
+            false_conditions.push(format!("condition{} is false", location(condition.span)));
+        }
+        if !permitted {
+            emit(&from, "refused", Some("condition_false"));
+            return Err(RuntimeError::FlowError(format!(
+                "no transition from '{}' to '{}': {}",
+                from,
+                state.node,
+                false_conditions.join("; ")
+            )));
+        }
+        let changed_from = {
+            let mut ctx = ctx_arc.lock().unwrap();
+            let Some(ref mut sm) = ctx.state_machine else {
+                return Err(RuntimeError::Unsupported(
+                    "transition without lifecycle".into(),
+                ));
+            };
+            if sm.current != from {
+                Some(sm.current.clone())
+            } else {
+                sm.current = state.node.clone();
+                None
+            }
+        };
+        if let Some(current) = changed_from {
+            emit(&from, "refused", Some("state_changed"));
+            return Err(RuntimeError::FlowError(format!(
+                "no transition from '{}' to '{}': state changed to '{}' while \
+                 the condition was evaluated",
+                from, state.node, current
+            )));
+        }
+        emit(&from, "changed", None);
+        Ok(())
+    }
+
     /// Execute a list of statements. `give` propagates as `GiveSignal` error
     /// so it can cross if/else/match/for boundaries. Callers at function
     /// boundaries (call_task, call_pure, call_flow, run) must catch it.
@@ -2863,19 +2998,7 @@ impl TaskExecutor {
                     self.emit_named_args(&name.node, args, env).await?;
                 }
                 Stmt::TransitionTo(state) => {
-                    if let Some(ref ctx_arc) = self.agent_context {
-                        let mut ctx = ctx_arc.lock().unwrap();
-                        if let Some(ref mut sm) = ctx.state_machine {
-                            sm.transition(&state.node)
-                                .map_err(|e| RuntimeError::FlowError(e.to_string()))?;
-                        } else {
-                            return Err(RuntimeError::Unsupported(
-                                "transition without lifecycle".into(),
-                            ));
-                        }
-                    } else {
-                        return Err(RuntimeError::Unsupported("transition outside agent".into()));
-                    }
+                    Box::pin(self.exec_transition_to(state)).await?;
                 }
                 Stmt::StartTimer { name, context } => {
                     let ctx_val = match context {

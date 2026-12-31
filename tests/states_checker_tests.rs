@@ -425,13 +425,15 @@ fn check_merged(sources: &[(&str, &str)]) -> Vec<Diagnostic> {
 fn cross_file_lifecycle_resolves_after_merge() {
     let states_src = "\
 states MasteryLevel
-  novice -> apprentice when score >= 40
-  apprentice -> expert when score >= 90
+  novice -> apprentice when memory.score >= 40
+  apprentice -> expert when memory.score >= 90
   expert -> expert
 ";
     let agent_src = "\
 agent learner
   lifecycle: MasteryLevel
+  memory
+    score: Number
   on progress(msg: Text)
     requires lifecycle == novice
     transition to apprentice
@@ -449,7 +451,7 @@ agent learner
 fn truly_unknown_lifecycle_still_errors_after_merge() {
     let states_src = "\
 states MasteryLevel
-  novice -> apprentice when score >= 40
+  novice -> apprentice when memory.score >= 40
 ";
     let agent_src = "\
 agent learner

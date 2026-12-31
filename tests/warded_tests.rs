@@ -896,7 +896,10 @@ async fn restarted_subscriber_receives_events_without_stale_subscription() {
 // ── Stopped instance receives nothing; crash cleanup (#576) ─────────────────
 
 /// Provider that blocks its first call in a synchronous receive, so `abort()`
-/// cannot cancel the agent task while it is inside the handler.
+/// cannot cancel the agent task while it is inside the handler. The receive
+/// runs under `block_in_place`: a plain blocking call would hold the worker's
+/// LIFO slot and local queue, stranding the warden task there until the block
+/// ended.
 struct BlockingProvider {
     inner: MockProvider,
     blocked: AtomicBool,
@@ -922,7 +925,7 @@ impl LLMProvider for BlockingProvider {
             if let Some(tx) = self.entered.lock().unwrap().take() {
                 let _ = tx.send(());
             }
-            let _ = self.release.lock().unwrap().recv();
+            let _ = tokio::task::block_in_place(|| self.release.lock().unwrap().recv());
         }
         self.inner.complete(request).await
     }
@@ -2212,9 +2215,8 @@ async fn timeout_round() -> TimeoutOutcome {
     let warden = tokio::spawn(async move { runtime.run().await });
 
     // The worker is inside its provider call, so its handler timeout is the
-    // only thing the clock can fire. The supervisor's poll loop never lets a
-    // paused runtime idle, so these waits yield instead of sleeping (a paused
-    // `sleep` would never resolve); they are bounded by real time.
+    // only thing the clock can fire. A paused `sleep` would move the clock, so
+    // these waits yield instead; they are bounded by real time.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline && !entered.load(Ordering::SeqCst) {
         tokio::task::yield_now().await;

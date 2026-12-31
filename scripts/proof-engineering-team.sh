@@ -638,6 +638,7 @@ with open(sys.argv[2], encoding="utf-8") as f:
             "AgentStarted",
             "HandlerStarted",
             "HandlerCompleted",
+            "StateTransition",
             "AgentShutdown",
             "agent_state_restored",
             "ward_action",

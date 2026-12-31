@@ -246,7 +246,7 @@ fn prepare_shared_store_path(resolved: PathBuf) -> PathBuf {
     let Some(parent) = resolved.parent() else {
         return resolved;
     };
-    if fs::create_dir_all(parent).is_err() {
+    if crate::runtime::persistence::ensure_directory(parent).is_err() {
         return resolved;
     }
     let Ok(canonical_parent) = fs::canonicalize(parent) else {

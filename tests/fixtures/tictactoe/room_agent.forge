@@ -9,7 +9,7 @@ event MoveMade
   cell: Number
 
 states GamePhase
-  waiting -> playing when player_count == 2
+  waiting -> playing when memory.player_count == 2
   playing -> finished
   finished -> waiting
 

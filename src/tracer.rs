@@ -97,6 +97,11 @@ impl RunStats {
     /// (its `confidence` feeds the spread), and a warden event is an actual
     /// intervention (`ward_action`).
     fn record(&self, event: &str, data: &serde_json::Value, identity: Option<&AgentIdentity>) {
+        // `StateTransition` is identity-stamped for lineage but counts toward
+        // no summary metric and must not add a row (#838).
+        if event == "StateTransition" {
+            return;
+        }
         if identity.is_none() && !matches!(event, "llm_response" | "ward_action" | "session_cost") {
             return;
         }
@@ -353,6 +358,7 @@ impl Tracer {
                     | "AgentStarted"
                     | "HandlerStarted"
                     | "HandlerCompleted"
+                    | "StateTransition"
                     | "AgentShutdown"
                     | "agent_state_restored"
                     | "ward_action"
@@ -1150,6 +1156,30 @@ impl Tracer {
         );
     }
 
+    /// One `transition to` statement, after the state changed or the
+    /// transition was refused; a refusal also carries its `reason`. The
+    /// payload never includes memory values, condition text or error text
+    /// (#838).
+    pub fn state_transition(
+        &self,
+        agent: &str,
+        from: &str,
+        to: &str,
+        outcome: &str,
+        reason: Option<&str>,
+    ) {
+        let mut data = serde_json::json!({
+            "agent": agent,
+            "from": from,
+            "to": to,
+            "outcome": outcome,
+        });
+        if let Some(reason) = reason {
+            data["reason"] = serde_json::json!(reason);
+        }
+        self.emit("StateTransition", data);
+    }
+
     pub fn agent_shutdown(&self, agent: &str, reason: &str) {
         self.emit(
             "AgentShutdown",
@@ -1355,6 +1385,40 @@ mod tests {
         assert!(frame.get("instance_id").is_none());
         assert!(frame.get("attempt").is_none());
         assert!(frame.get("previous_instance_id").is_none());
+    }
+
+    #[test]
+    fn state_transition_event_is_identity_stamped_and_leaves_run_stats_unchanged() {
+        let tracer = Tracer::with_capture();
+        let identity = AgentIdentity::new("worker");
+        let scoped = tracer.scoped(identity.clone());
+        let before = scoped.stats().snapshot();
+
+        scoped.state_transition("worker", "idle", "busy", "changed", None);
+        scoped.state_transition("worker", "busy", "done", "refused", Some("condition_false"));
+
+        assert_eq!(
+            scoped.stats().snapshot(),
+            before,
+            "StateTransition must not change the run summary"
+        );
+        let log = tracer.captured_log();
+        let changed = &log[0].1;
+        assert_eq!(changed["event"], "StateTransition");
+        assert_eq!(changed["agent"], "worker");
+        assert_eq!(changed["instance_id"], identity.instance_id.to_string());
+        assert_eq!(changed["attempt"], 1);
+        assert!(changed.get("previous_instance_id").is_none());
+        assert_eq!(changed["from"], "idle");
+        assert_eq!(changed["to"], "busy");
+        assert_eq!(changed["outcome"], "changed");
+        assert!(
+            changed.get("reason").is_none(),
+            "changed has no reason: {changed}"
+        );
+        let refused = &log[1].1;
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(refused["reason"], "condition_false");
     }
 
     #[test]

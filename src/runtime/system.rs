@@ -85,6 +85,7 @@ struct RunState {
     wake_handle: Option<crate::runtime::wake_service::WakeServiceHandle>,
     warded_handles: Vec<WardedHandle>,
     detached_finished: VecDeque<JoinHandle<Result<(), RuntimeError>>>,
+    detached_results: VecDeque<Result<Result<(), RuntimeError>, tokio::task::JoinError>>,
     abort_on_drop: AbortTasks,
 }
 
@@ -97,9 +98,29 @@ impl RunState {
             wake_handle: None,
             warded_handles: Vec::new(),
             detached_finished: VecDeque::new(),
+            detached_results: VecDeque::new(),
             abort_on_drop: AbortTasks(Vec::new()),
         }
     }
+}
+
+/// Await the finished detached handles, then record their results under the
+/// registry lock. Never waits for the lock: when it is taken, the results stay
+/// queued in `RunState` and `None` is returned for the next round (#844).
+async fn record_detached_results<'a>(
+    registry: &'a SharedInstanceRegistry,
+    state: &mut RunState,
+) -> Option<tokio::sync::RwLockWriteGuard<'a, InstanceRegistry>> {
+    while let Some(handle) = state.detached_finished.front_mut() {
+        let result = (&mut *handle).await;
+        state.detached_finished.pop_front();
+        state.detached_results.push_back(result);
+    }
+    let mut registry = registry.try_write().ok()?;
+    while let Some(result) = state.detached_results.pop_front() {
+        registry.record_detached_result(result);
+    }
+    Some(registry)
 }
 
 fn pending_shutdown(
@@ -893,10 +914,14 @@ impl SystemRuntime {
                 else {
                     continue;
                 };
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&instance_id);
+                // The lock is taken: leave the agent in the map and retry on
+                // the next round, keeping its finished handle (and any terminal
+                // error) intact for that retry.
+                let Ok(mut registry) = self.instance_registry.try_write() else {
+                    continue;
+                };
+                registry.unregister(&instance_id);
+                drop(registry);
                 self.run_owner.forget_instance(&instance_id);
                 let result = match self.unsupervised_agents.get_mut(alias) {
                     Some(agent) => (&mut agent.handle).await,
@@ -962,22 +987,20 @@ impl SystemRuntime {
             // before it exits — a bound agent retiring says nothing about the
             // agents it spawned from its handlers.
             let (detached_error, system_done) = match self.instance_registry.try_write() {
-                Ok(mut registry) => {
+                Ok(mut registry) => 'check: {
                     let finished_detached = registry.take_detached_finished();
                     drop(registry);
                     state.detached_finished.extend(finished_detached);
-                    while !state.detached_finished.is_empty() {
-                        let result = match state.detached_finished.front_mut() {
-                            Some(handle) => (&mut *handle).await,
-                            None => break,
-                        };
-                        state.detached_finished.pop_front();
-                        self.instance_registry
-                            .write()
-                            .await
-                            .record_detached_result(result);
-                    }
-                    let mut registry = self.instance_registry.write().await;
+                    // Finished handles are awaited without the lock; each result
+                    // is kept in RunState before recording so a dropped future
+                    // loses no handle or result (#643). Never wait for the lock
+                    // here: whoever holds it would hide a terminal warden error
+                    // from this loop.
+                    let Some(mut registry) =
+                        record_detached_results(&self.instance_registry, state).await
+                    else {
+                        break 'check (None, false);
+                    };
                     let error = registry.take_detached_terminal_error();
                     let detached_done =
                         registry.detached_running() == 0 && !registry.has_finished_detached();
@@ -1310,5 +1333,60 @@ mod tests {
             }
             other => panic!("expected call depth error, got: {other:?}"),
         }
+    }
+
+    /// #844: finished detached results are awaited without the registry lock
+    /// and kept until the lock is free; after release each result is recorded
+    /// once, including a terminal error.
+    #[tokio::test(start_paused = true)]
+    async fn detached_results_wait_for_the_registry_lock_without_blocking() {
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let mut state = RunState::new();
+        let ok = tokio::spawn(async { Ok(()) });
+        let terminal = tokio::spawn(async {
+            Err::<(), RuntimeError>(RuntimeError::RetryLimitExceeded {
+                warden: "boss".to_string(),
+                agent: "worker".to_string(),
+                retries: 1,
+                window: "10s".to_string(),
+            })
+        });
+        while !ok.is_finished() || !terminal.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        state.detached_finished.push_back(ok);
+        state.detached_finished.push_back(terminal);
+
+        let guard = registry.read().await;
+        let queued = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            record_detached_results(&registry, &mut state),
+        )
+        .await;
+        assert!(
+            queued.is_ok(),
+            "recording waited for the registry lock instead of keeping the results"
+        );
+        assert!(queued.unwrap().is_none());
+        assert!(state.detached_finished.is_empty());
+        assert_eq!(state.detached_results.len(), 2);
+        drop(guard);
+
+        let mut registry = record_detached_results(&registry, &mut state)
+            .await
+            .expect("the released lock records the queued results");
+        assert!(state.detached_results.is_empty());
+        let error = registry
+            .take_detached_terminal_error()
+            .expect("the terminal error must be recorded");
+        assert!(
+            matches!(error, RuntimeError::RetryLimitExceeded { ref agent, .. } if agent == "worker"),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            registry.take_detached_terminal_error().is_none(),
+            "the terminal error must be recorded once"
+        );
     }
 }

@@ -280,12 +280,18 @@ fn check_cross_boundary_refs(
             TopLevel::FnMain(d) => {
                 check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
             }
+            TopLevel::States(d) => {
+                for transition in &d.transitions {
+                    if let Some(condition) = &transition.node.condition {
+                        check_refs_in_expr(condition, boundary, registry, file, diagnostics);
+                    }
+                }
+            }
             // No walkable bodies for these declarations
             TopLevel::Use(_)
             | TopLevel::Pool(_)
             | TopLevel::Warden(_)
             | TopLevel::Event(_)
-            | TopLevel::States(_)
             | TopLevel::TypeDef(_)
             | TopLevel::Contract(_)
             | TopLevel::System(_)
