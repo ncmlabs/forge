@@ -792,9 +792,12 @@ fn forge_started_with_signals_ignored_children_get_default_action() {
             !stdout.contains("survived"),
             "sig {sig}: child inherited ignored disposition: {stdout}"
         );
+        let signal_exit = (128 + sig).to_string();
         assert!(
-            stdout.lines().any(|line| line.trim() == "-1"),
-            "sig {sig}: a signal death reports exit code -1, got: {stdout}"
+            stdout
+                .lines()
+                .any(|line| line.trim() == "-1" || line.trim() == signal_exit),
+            "sig {sig}: a signal death reports exit code -1 (or 128+signal from the shell), got: {stdout}"
         );
     }
 }
