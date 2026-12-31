@@ -31,6 +31,12 @@ pub(crate) enum WriteFileError {
     },
 }
 
+/// Create `path` and its parents. Windows can report "Access is denied" while
+/// another thread or process creates the same directory.
+pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path).or_else(|e| if path.is_dir() { Ok(()) } else { Err(e) })
+}
+
 /// Write `contents` to `json_path` through a temporary file in the same
 /// directory and rename it into place. An existing symlink is followed so the
 /// link survives and its target is updated; an existing file's read-only bit
@@ -45,20 +51,10 @@ pub(crate) fn write_file_atomic(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        // Windows can return Access is denied when another thread creates the
-        // same directory at the same time, even when the directory ends up
-        // present. Skip creation when the directory exists; otherwise treat an
-        // error as success if the path is a directory afterwards.
-        if !parent.is_dir() {
-            if let Err(source) = fs::create_dir_all(parent) {
-                if !parent.is_dir() {
-                    return Err(WriteFileError::CreateDirectory {
-                        directory: display_directory.to_path_buf(),
-                        source,
-                    });
-                }
-            }
-        }
+        ensure_directory(parent).map_err(|source| WriteFileError::CreateDirectory {
+            directory: display_directory.to_path_buf(),
+            source,
+        })?;
     }
 
     // Resolve an existing symlink so rename replaces its target file and

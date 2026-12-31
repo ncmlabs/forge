@@ -246,11 +246,7 @@ fn prepare_shared_store_path(resolved: PathBuf) -> PathBuf {
     let Some(parent) = resolved.parent() else {
         return resolved;
     };
-    // The shared-open registry lock serializes this creation for the process.
-    // Another process can still create the same directory at the same time;
-    // Windows may report Access is denied then, so accept an error when the
-    // directory exists afterwards.
-    if !parent.is_dir() && fs::create_dir_all(parent).is_err() && !parent.is_dir() {
+    if crate::runtime::persistence::ensure_directory(parent).is_err() {
         return resolved;
     }
     let Ok(canonical_parent) = fs::canonicalize(parent) else {
