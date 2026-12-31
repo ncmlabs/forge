@@ -2723,7 +2723,21 @@ impl TaskExecutor {
                 .unwrap_or_default();
             (from, edges, ctx.memory.to_record())
         };
+        // One `StateTransition` per `transition to` attempt, written after
+        // the state changed or the transition was refused. No agent lock is
+        // held here; the payload carries no memory, condition or error text.
+        let emit = |from: &str, outcome: &str, reason: Option<&str>| {
+            if let Some(ref tracer) = self.tracer {
+                let agent = self
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.agent.as_str())
+                    .unwrap_or("");
+                tracer.state_transition(agent, from, &state.node, outcome, reason);
+            }
+        };
         if edges.is_empty() {
+            emit(&from, "refused", Some("no_such_transition"));
             return Err(RuntimeError::FlowError(
                 crate::runtime::state_machine::StateError::IllegalTransition {
                     from,
@@ -2749,9 +2763,17 @@ impl TaskExecutor {
                 permitted = true;
                 break;
             };
-            // Errors inside the condition are passed on unchanged.
-            let value = self.eval_expr(condition, &mut condition_env).await?;
+            // Errors inside the condition are passed on unchanged; the trace
+            // records only that the condition errored, never its text.
+            let value = match self.eval_expr(condition, &mut condition_env).await {
+                Ok(value) => value,
+                Err(error) => {
+                    emit(&from, "refused", Some("condition_error"));
+                    return Err(error);
+                }
+            };
             if !value.sure() {
+                emit(&from, "refused", Some("condition_unsure"));
                 return Err(RuntimeError::FlowError(format!(
                     "condition for transition from '{}' to '{}' is not sure \
                      (confidence {:.2}){}",
@@ -2768,6 +2790,7 @@ impl TaskExecutor {
             false_conditions.push(format!("condition{} is false", location(condition.span)));
         }
         if !permitted {
+            emit(&from, "refused", Some("condition_false"));
             return Err(RuntimeError::FlowError(format!(
                 "no transition from '{}' to '{}': {}",
                 from,
@@ -2775,20 +2798,29 @@ impl TaskExecutor {
                 false_conditions.join("; ")
             )));
         }
-        let mut ctx = ctx_arc.lock().unwrap();
-        let Some(ref mut sm) = ctx.state_machine else {
-            return Err(RuntimeError::Unsupported(
-                "transition without lifecycle".into(),
-            ));
+        let changed_from = {
+            let mut ctx = ctx_arc.lock().unwrap();
+            let Some(ref mut sm) = ctx.state_machine else {
+                return Err(RuntimeError::Unsupported(
+                    "transition without lifecycle".into(),
+                ));
+            };
+            if sm.current != from {
+                Some(sm.current.clone())
+            } else {
+                sm.current = state.node.clone();
+                None
+            }
         };
-        if sm.current != from {
+        if let Some(current) = changed_from {
+            emit(&from, "refused", Some("state_changed"));
             return Err(RuntimeError::FlowError(format!(
                 "no transition from '{}' to '{}': state changed to '{}' while \
                  the condition was evaluated",
-                from, state.node, sm.current
+                from, state.node, current
             )));
         }
-        sm.current = state.node.clone();
+        emit(&from, "changed", None);
         Ok(())
     }
 

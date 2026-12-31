@@ -1634,7 +1634,7 @@ number), plus `previous_instance_id` for a replacement instance. Only these
 events are stamped with those fields:
 
 - `llm_request`, `llm_response`
-- `AgentStarted`, `HandlerStarted`, `HandlerCompleted`, `AgentShutdown`
+- `AgentStarted`, `HandlerStarted`, `HandlerCompleted`, `StateTransition`, `AgentShutdown`
 - `agent_state_restored`
 - `ward_action`
 - `session_cost`
@@ -1647,6 +1647,14 @@ Other events are not stamped with the identity triple; a payload may still
 carry its own `agent` field. The lifecycle and LLM events name the process that
 emitted them; `ward_action` is emitted with the identity of the instance that
 failed, so it lands in that instance's summary row and attempt.
+
+`StateTransition` is emitted once per `transition to` inside an agent with a
+lifecycle, after the state changed or the transition was refused. It carries
+`agent`, `from`, `to`, `outcome` (`changed` or `refused`) and, for a refusal,
+`reason` (`no_such_transition`, `condition_false`, `condition_unsure`,
+`condition_error` or `state_changed`). It never carries memory values,
+condition text or error text, adds no run-summary row or model/cost totals, and
+is not emitted outside an agent or without a lifecycle.
 
 Every successful LLM call emits an `llm_request` and a matching `llm_response`
 with the same `request_id` (a fresh UUID string) and `operation` (`reason`,
