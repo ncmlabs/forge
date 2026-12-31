@@ -26,6 +26,18 @@ const SLACK_MESSAGE_BLOCK_LIMIT: usize = 50;
 const SLACK_APPROVAL_TRUNCATION_NOTE: &str =
     "_Approval body truncated for Slack Block Kit limits._";
 
+/// Build a skill result whose whole value and nested fields carry the model
+/// answer's confidence; unknown stays unknown everywhere (#814 contract 6).
+fn skill_confident_value(
+    value: Value,
+    confidence: &crate::llm::AnswerConfidence,
+) -> ConfidentValue {
+    match confidence.value {
+        Some(c) => ConfidentValue::from_skill(value, c).capped(Some(c)),
+        None => ConfidentValue::unknown(value).capped(None),
+    }
+}
+
 /// Executes skills by running an agentic loop:
 /// LLM reads skill instructions + args -> requests tool calls ->
 /// tools execute -> results returned to LLM -> repeat until done.
@@ -336,7 +348,7 @@ impl SkillExecutor {
             .await
             .map_err(Self::map_provider_error)?;
 
-        let confidence = response.estimate_confidence().min(*default_confidence);
+        let confidence = response.confidence.clone().capped_to(*default_confidence);
         if let Some(tracer) = tracer {
             tracer.llm_response(&LLMResponseInfo {
                 request_id: &request_id,
@@ -346,7 +358,7 @@ impl SkillExecutor {
                 tokens_in: response.tokens_in,
                 tokens_out: response.tokens_out,
                 cost_usd: response.cost_usd,
-                confidence: Some(confidence),
+                confidence: confidence.clone(),
                 agent_name: None,
                 phase: None,
             });
@@ -354,9 +366,9 @@ impl SkillExecutor {
         let usage = self.track_usage(response.tokens_in, response.tokens_out, response.cost_usd);
         usage?;
 
-        Ok(ConfidentValue::from_skill(
+        Ok(skill_confident_value(
             crate::runtime::confidence::Value::Text(response.content),
-            confidence,
+            &confidence,
         ))
     }
 
@@ -370,6 +382,9 @@ impl SkillExecutor {
         owner: Option<&RunOwner>,
     ) -> Result<ConfidentValue, SkillError> {
         let mut prompt = initial_prompt.to_string();
+        // Probabilities are requested until the first tool call in this
+        // run; after it the field is not sent any more (#814 contract 6).
+        let mut seen_tool_call = false;
 
         for turn in 0..self.max_turns {
             let request_id = Tracer::new_request_id();
@@ -380,14 +395,16 @@ impl SkillExecutor {
             let request = CompletionRequest::simple(&prompt)
                 .with_system(system.to_string())
                 .with_tools(tools.to_vec());
+            let mut request = request;
+            request.logprobs = !seen_tool_call;
             let response = self
                 .providers
                 .resolve_and_complete_admitted(request, None, self.admission())
                 .await
                 .map_err(Self::map_provider_error)?;
 
+            let confidence = response.confidence.clone().capped_to(*default_confidence);
             if let Some(tracer) = tracer {
-                let confidence = response.estimate_confidence().min(*default_confidence);
                 tracer.llm_response(&LLMResponseInfo {
                     request_id: &request_id,
                     operation: "skill_tool",
@@ -396,7 +413,7 @@ impl SkillExecutor {
                     tokens_in: response.tokens_in,
                     tokens_out: response.tokens_out,
                     cost_usd: response.cost_usd,
-                    confidence: Some(confidence),
+                    confidence: confidence.clone(),
                     agent_name: None,
                     phase: None,
                 });
@@ -407,12 +424,12 @@ impl SkillExecutor {
 
             // If no tool calls, the LLM is done
             if response.tool_calls.is_empty() {
-                let confidence = response.estimate_confidence().min(*default_confidence);
-                return Ok(ConfidentValue::from_skill(
+                return Ok(skill_confident_value(
                     crate::runtime::confidence::Value::Text(response.content),
-                    confidence,
+                    &confidence,
                 ));
             }
+            seen_tool_call = true;
 
             // Execute tool calls and build continuation prompt
             let mut tool_results = Vec::new();
@@ -953,6 +970,31 @@ fn json_value_to_text(value: &serde_json::Value) -> String {
 mod tests {
     use super::*;
     use crate::runtime::confidence::Value;
+
+    #[test]
+    fn structured_skill_result_caps_fields_and_keeps_unknown() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "x".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        let value = Value::Record(fields);
+        let known =
+            skill_confident_value(value.clone(), &crate::llm::AnswerConfidence::measured(0.7));
+        assert_eq!(known.confidence, Some(0.7));
+        if let Value::Record(fields) = &known.value {
+            assert_eq!(fields["x"].confidence, Some(0.7));
+        } else {
+            panic!("expected record");
+        }
+        let unknown = skill_confident_value(value, &crate::llm::AnswerConfidence::unknown("test"));
+        assert_eq!(unknown.confidence, None);
+        if let Value::Record(fields) = &unknown.value {
+            assert_eq!(fields["x"].confidence, None);
+        } else {
+            panic!("expected record");
+        }
+    }
 
     /// A skill's LLM call must be billed, not just counted: the tracer event
     /// makes it an `llm_call`, and the cost tracker makes its tokens and cost

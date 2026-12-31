@@ -774,7 +774,10 @@ fn main
 
     // Give the worker two low-confidence samples and the outside call one
     // high-confidence sample. The pooled median (0.69) differs from the median
-    // of the per-agent medians ((0.69 + 0.85) / 2 = 0.77).
+    // of the per-agent medians ((0.69 + 0.85) / 2 = 0.77). Drop the stored
+    // confidence fields (#814) so this exercises the old-recording estimate
+    // from the content instead of the recorded mock confidence. A fresh
+    // recording is version 2, so downgrade it to simulate an old recording.
     let mut fixture: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&fixtures).expect("read fixture"))
             .expect("parse fixture");
@@ -788,7 +791,12 @@ fn main
             "certain"
         };
         call["response"]["content"] = serde_json::json!(content);
+        let response = call["response"].as_object_mut().expect("response object");
+        response.remove("confidence");
+        response.remove("origin");
+        response.remove("confidence_reason");
     }
+    fixture["version"] = serde_json::json!(1);
     std::fs::write(&fixtures, serde_json::to_string_pretty(&fixture).unwrap())
         .expect("write mutated fixture");
 

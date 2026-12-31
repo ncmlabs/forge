@@ -260,7 +260,8 @@ agent worker
 
 #[tokio::test]
 async fn reason_through_text_replace_takes_the_unsure_branch() {
-    // Two hedging phrases: confidence 0.85 - 2 * 0.08 = 0.69 (< 0.8 sure).
+    // Explicit mock confidence 0.69 (< 0.8 sure); the old hedge heuristic is
+    // gone from model answers (#814).
     let response = "I think it is possibly Paris";
     let source = r#"use
   llm.reason
@@ -278,7 +279,16 @@ fn main
   say ask()
 "#;
     let program = forge::parser::parse(source).expect("parse");
-    let executor = TaskExecutor::new(program, mock_registry(response), None);
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(
+            MockProvider::new("mock")
+                .with_default(response)
+                .with_confidence(0.69),
+        ),
+    );
+    let executor = TaskExecutor::new(program, Arc::new(registry), None);
     executor.run().await.expect("run");
     let outputs = executor.outputs();
     assert_eq!(outputs, vec!["UNSURE: it is possibly Paris"]);

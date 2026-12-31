@@ -283,6 +283,7 @@ mod tests {
             model_used: "mock".to_string(),
             provider_name: "mock".to_string(),
             cost_usd: cost,
+            confidence: crate::llm::AnswerConfidence::mock(0.85),
         }
     }
 

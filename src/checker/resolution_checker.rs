@@ -105,6 +105,8 @@ struct Index {
     variants: HashSet<String>,
     /// `states` declaration name -> agents whose `lifecycle` binds to it.
     bound_agents: HashMap<String, Vec<BoundAgent>>,
+    /// Report skill uses as `E172` for `forge build` (#795).
+    build_skills: bool,
 }
 
 /// An agent bound to a `states` block, with its declared memory fields.
@@ -115,7 +117,7 @@ struct BoundAgent {
 }
 
 impl Index {
-    fn build(program: &Program) -> Self {
+    fn build(program: &Program, build_skills: bool) -> Self {
         let spawn_schedules = spawn_schedule_names(program);
         let mut event_fields: HashMap<String, HashSet<String>> = HashMap::new();
         for name in &spawn_schedules {
@@ -140,6 +142,7 @@ impl Index {
             pools: HashSet::new(),
             variants: HashSet::new(),
             bound_agents: HashMap::new(),
+            build_skills,
         };
         // Collect declared type names first: a `gives` can precede its `type`.
         for item in &program.items {
@@ -377,7 +380,19 @@ impl<'a> Ctx<'a> {
 
 /// Run the resolution checker over every statement body in `program`.
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
-    let index = Index::build(program);
+    check_mode(program, file, false)
+}
+
+/// Skill uses in a program `forge build` will refuse (#795). Returns only E172.
+pub fn check_build_skills(program: &Program, file: &str) -> Vec<Diagnostic> {
+    check_mode(program, file, true)
+        .into_iter()
+        .filter(|diag| diag.code == "E172")
+        .collect()
+}
+
+fn check_mode(program: &Program, file: &str, build_skills: bool) -> Vec<Diagnostic> {
+    let index = Index::build(program, build_skills);
     let mut diagnostics = removed_types(program, file);
     for item in &program.items {
         match &item.node {
@@ -553,10 +568,18 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     index.expr_with(wire, &mut ctx);
                 }
             }
+            TopLevel::Use(d) => {
+                if index.build_skills {
+                    for cap in &d.capabilities {
+                        if cap.node == "skill" || cap.node.starts_with("skill.") {
+                            diagnostics.push(skill_build_diagnostic(&cap.node, cap.span, file));
+                        }
+                    }
+                }
+            }
             // No expression or type slots to walk; `removed_types` already
             // covered the declaration type names.
-            TopLevel::Use(_)
-            | TopLevel::Pool(_)
+            TopLevel::Pool(_)
             | TopLevel::Warden(_)
             | TopLevel::Contract(_)
             | TopLevel::Event(_)
@@ -567,11 +590,24 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     diagnostics
 }
 
+fn skill_build_diagnostic(name: &str, span: Span, file: &str) -> Diagnostic {
+    let message = format!(
+        "skill `{name}` cannot be used in a program built with `forge build`; run it with `forge run` or `forge serve`"
+    );
+    Diagnostic::error(
+        "E172",
+        file,
+        message,
+        span.start..span.end,
+        "built programs do not include skills",
+    )
+}
+
 /// Resolve names inside every transition condition (#835). Called by the
 /// states checker so both a direct `states_checker::check` and `check_all`
 /// report E046/E047 (and E160/E163) for conditions once.
 pub fn check_conditions(program: &Program, file: &str) -> Vec<Diagnostic> {
-    let index = Index::build(program);
+    let index = Index::build(program, false);
     let mut diagnostics = Vec::new();
     for item in &program.items {
         let TopLevel::States(states) = &item.node else {
@@ -1188,7 +1224,16 @@ impl Index {
                     self.expr_with(item, ctx);
                 }
             }
-            Expr::MethodCall(inner, _, args) => {
+            Expr::MethodCall(inner, method, args) => {
+                if self.build_skills {
+                    if let Expr::FieldAccess(target, namespace) = &inner.node {
+                        if matches!(&target.node, Expr::Ident(root) if root == "skill") {
+                            let name = format!("skill.{}.{}", namespace.node, method.node);
+                            ctx.diagnostics
+                                .push(skill_build_diagnostic(&name, expr.span, ctx.file));
+                        }
+                    }
+                }
                 if let Some((spec, call_args)) = expr.node.knowledge_call() {
                     check_knowledge_call_args(expr, spec, call_args, ctx.file, ctx.diagnostics);
                 }

@@ -1272,10 +1272,12 @@ exhausted budget. Generated binaries resolve the disk config first, else the
 embedded config, apply the environment overrides once to that choice, and fail
 at startup on an invalid config instead of silently falling back to mock.
 `data.embed` persists the vector index to `.forge-data/vectors.json` next to
-the served file. A failed write is a storage error naming the path and rolls
-back the in-memory change; a damaged, unreadable or dangling index file fails
-`forge serve` at startup, naming the path, before storage is opened or content
-is seeded and before the server listens.
+the served file under `forge serve`; a built server keeps it in its storage
+root as `vectors.json`. A failed write is a storage error naming the path and
+rolls back the in-memory change; a damaged, unreadable or dangling index file
+fails `forge serve` (and a built server) at startup, naming the path, before
+storage is opened or content is seeded and before the server listens, unless
+the built server's `--reset` removes it first.
 
 Enforcement is a **post-call stop**, not an exact ceiling:
 
@@ -3767,8 +3769,9 @@ Endpoint `recall` and mastery use the first declared store; with more than one
 distinct store, startup prints one stderr line naming it (its declared path, and
 `project_id` if any).
 
-A generated server binary's `--reset` deletes its runtime storage file, which
-also holds the wake secrets registered with `forge wake rotate`; run
+A generated server binary's `--reset` deletes its runtime storage file, the
+canonical wake-secret store written by `forge wake rotate`, and its vector
+index (`<storage root>/vectors.json`) before storage or the index opens; run
 `forge wake rotate` again after a reset.
 
 ```forge
@@ -3875,6 +3878,25 @@ repo_check = {}
 Then a FORGE file can use `skill.repo_check` and call declared capabilities. Skill calls are side-effecting and rejected inside `pure`.
 
 A manifest project is checked as one composed program — `entry` plus every `[build] sources` file, so a lifecycle or task declared in one source resolves from another — while the resolver (`use` and skills) and the boundary check stay per file and every diagnostic names the source file its span belongs to, at that file's line and column; `forge check --manifest`, `forge run --manifest`, `forge build` and `forge check --merge` all check that composition.
+
+### Built programs (`forge build`)
+
+`forge build` packs the program sources into one binary. A built server also
+packs every `*.md` under `content/` next to the first source (as `forge serve`
+reads it), including subdirectories, with slugs that are file names without
+`.md` in deterministic path order; they are seeded at startup as `page:<slug>`,
+so duplicate slugs resolve as under `forge serve` and special characters in
+file names are escaped. It does not pack skills: a `use` entry or call for a
+skill fails the build with `E172`, naming the skill, its location and
+`forge run` / `forge serve`, whether the skill is declared in
+`forge.project.toml` or found through `skill_dirs`; its errors are reported
+with the other diagnostics before `cargo` starts. Built servers wire
+`[embeddings]` like `forge serve` (`<storage root>/vectors.json`, provider
+failure warns) and read wake-webhook secrets where `forge wake rotate` writes
+them, also when a knowledge store is declared without `[storage] root`; other
+runtime data keeps its store and a shared file is opened once. A secret in an
+older built server's runtime data store (knowledge-store path without a root)
+is not read; run `forge wake rotate` again.
 
 Typed skill capabilities may optionally declare deterministic execution metadata in `SKILL.md`. When present, the runtime expands capability arguments into a structured `argv` command and executes it directly; when absent, the existing LLM-mediated SKILL.md agentic loop remains the fallback. Deterministic skill executors do not make LLM requests and have zero token cost, but they still return skill confidence rather than deterministic confidence because they perform external side effects.
 
@@ -4076,6 +4098,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge se
 | `E169` | emit checker (handler parameter does not match its declared event) |
 | `E170` | duplicate checker (duplicate top-level declaration) |
 | `E171` | resolution checker (`give` whose certain type cannot be the declared type) |
+| `E172` | build (skill in a built program) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 

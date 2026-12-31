@@ -106,6 +106,8 @@ async fn health_check_all_with_unreachable_provider() {
             fallback: None,
             capabilities: None,
             headers: None,
+            logprobs: None,
+            assumed_confidence: None,
         },
     );
 

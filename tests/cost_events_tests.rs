@@ -12,7 +12,7 @@ const RESPONSE: LLMResponseInfo<'static> = LLMResponseInfo {
     tokens_in: 10,
     tokens_out: 4,
     cost_usd: 0.25,
-    confidence: Some(0.8),
+    confidence: forge::llm::AnswerConfidence::measured(0.8),
     agent_name: Some("worker"),
     request_id: "req-847",
     phase: None,

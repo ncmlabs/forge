@@ -276,8 +276,12 @@ async fn scaffolded_webhook_template_serves_signed_wake_and_endpoint() {
     );
     assert_eq!(
         String::from_utf8_lossy(&run.stdout),
-        expected,
-        "fn main must remain the entry point of the template"
+        "webhook-bot: POST /webhook/inbound or POST /wake/triage_bot/inbound\nclassified sample as unclassified\n",
+        "fn main must remain the entry point of the template (fresh mock answer is off-list -> 0.0 -> else)"
+    );
+    assert!(
+        expected.contains("classified sample as mock response"),
+        "the template's old fixture keeps its old branch"
     );
 
     let rotated = forge_command(&project, &storage_root)
@@ -343,7 +347,7 @@ async fn scaffolded_webhook_template_serves_signed_wake_and_endpoint() {
     );
     server
         .wait_stdout(
-            "classified payload as mock response",
+            "classified payload as unclassified",
             Duration::from_secs(15),
         )
         .await;
@@ -360,7 +364,7 @@ async fn scaffolded_webhook_template_serves_signed_wake_and_endpoint() {
     assert_eq!(endpoint.text().await.unwrap(), "accepted");
     server
         .wait_stdout(
-            "classified payload as mock response",
+            "classified payload as unclassified",
             Duration::from_secs(15),
         )
         .await;

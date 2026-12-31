@@ -130,6 +130,7 @@ fn completion(name: &str, content: &str) -> CompletionResponse {
         model_used: "test-model".to_string(),
         provider_name: name.to_string(),
         cost_usd: 0.0,
+        confidence: forge::llm::AnswerConfidence::measured(0.85),
     }
 }
 
@@ -1514,12 +1515,36 @@ async fn summary_reconciles_run_with_failed_attempt() {
 
 #[tokio::test]
 async fn run_confidence_pools_samples_across_agents() {
-    let providers = mock_registry_with(Arc::new(
-        MockProvider::new("mock")
-            .with_response("hedge", "i think unclear")
-            .with_response("certain", "certain")
-            .with_default("fallback"),
-    ));
+    struct MeasuredMock(MockProvider);
+
+    #[async_trait]
+    impl LLMProvider for MeasuredMock {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.0.capabilities()
+        }
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            let mut resp = self.0.complete(request).await?;
+            let confidence = if resp.content.contains("i think") {
+                0.69
+            } else {
+                0.85
+            };
+            resp.confidence = forge::llm::AnswerConfidence::measured(confidence);
+            Ok(resp)
+        }
+    }
+
+    let mock = MockProvider::new("mock")
+        .with_response("hedge", "i think unclear")
+        .with_response("certain", "certain")
+        .with_default("fallback");
+    let providers = mock_registry_with(Arc::new(MeasuredMock(mock)));
     let tracer = Tracer::with_capture();
     let runtime = system_runtime(
         r#"use

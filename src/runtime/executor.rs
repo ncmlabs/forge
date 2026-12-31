@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
-use crate::llm::CompletionRequest;
+use crate::llm::{AnswerConfidence, CompletionRequest};
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
 use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
 use crate::runtime::confidence::{combine_confidence, min_confidence, ConfidentValue, Value};
@@ -714,7 +714,7 @@ impl SearchAccounting<'_> {
                 tokens_in: self.tokens_in,
                 tokens_out: 0,
                 cost_usd: self.cost_usd,
-                confidence: Some(confidence),
+                confidence: AnswerConfidence::measured(confidence),
                 agent_name: self.executor.agent_name.as_deref(),
                 phase: None,
             });
@@ -4271,7 +4271,7 @@ impl TaskExecutor {
                                             tokens_in: resp.tokens_used,
                                             tokens_out: 0,
                                             cost_usd: resp.cost_usd,
-                                            confidence: Some(1.0),
+                                            confidence: AnswerConfidence::measured(1.0),
                                             agent_name: self.agent_name.as_deref(),
                                             phase: None,
                                         });
@@ -5230,7 +5230,7 @@ impl TaskExecutor {
                         )
                         .await
                         .map_err(Self::provider_error_to_runtime)?;
-                    let confidence = response.estimate_confidence();
+                    let confidence = response.confidence.clone();
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             request_id: &request_id,
@@ -5240,7 +5240,7 @@ impl TaskExecutor {
                             tokens_in: response.tokens_in,
                             tokens_out: response.tokens_out,
                             cost_usd: response.cost_usd,
-                            confidence: Some(confidence),
+                            confidence: confidence.clone(),
                             agent_name: self.agent_name.as_deref(),
                             phase: phase.as_deref(),
                         });
@@ -5252,10 +5252,11 @@ impl TaskExecutor {
                     );
                     usage?;
 
-                    Ok(ConfidentValue::from_llm(
-                        Value::Text(response.content),
-                        confidence,
-                    ))
+                    let value = Value::Text(response.content);
+                    Ok(match confidence.value {
+                        Some(c) => ConfidentValue::from_llm(value, c),
+                        None => ConfidentValue::unknown(value),
+                    })
                 }
 
                 Expr::Classify(classify) => {
@@ -5293,7 +5294,20 @@ impl TaskExecutor {
                         )
                         .await
                         .map_err(Self::provider_error_to_runtime)?;
-                    let confidence = response.estimate_confidence();
+                    let trimmed = response.content.trim().to_string();
+                    let mut confidence = response.confidence.clone();
+                    // #814 contract 4: an off-list label is known wrong (0.0)
+                    // before the trace event. Old recordings keep their branch.
+                    if !confidence.is_old_estimate()
+                        && !labels.iter().any(|label| label == &trimmed)
+                    {
+                        // 0.0 by the label rule, with its own origin, whatever
+                        // the provider's confidence was.
+                        confidence = AnswerConfidence {
+                            value: Some(0.0),
+                            origin: crate::llm::ConfidenceOrigin::Label,
+                        };
+                    }
                     if let Some(ref tracer) = self.tracer {
                         tracer.llm_response(&LLMResponseInfo {
                             request_id: &request_id,
@@ -5303,7 +5317,7 @@ impl TaskExecutor {
                             tokens_in: response.tokens_in,
                             tokens_out: response.tokens_out,
                             cost_usd: response.cost_usd,
-                            confidence: Some(confidence),
+                            confidence: confidence.clone(),
                             agent_name: self.agent_name.as_deref(),
                             phase: phase.as_deref(),
                         });
@@ -5315,10 +5329,11 @@ impl TaskExecutor {
                     );
                     usage?;
 
-                    Ok(ConfidentValue::from_llm(
-                        Value::Text(response.content.trim().to_string()),
-                        confidence,
-                    ))
+                    let value = Value::Text(trimmed);
+                    Ok(match confidence.value {
+                        Some(c) => ConfidentValue::from_llm(value, c),
+                        None => ConfidentValue::unknown(value),
+                    })
                 }
 
                 Expr::Search(query_expr) => {

@@ -1567,13 +1567,14 @@ async fn wiki_confidence_tier_medium() {
 // ═══════════════════════════════════════════════════════════════════
 // Confidence Branching: .sure / .unsure / else in search & Q&A
 // ═══════════════════════════════════════════════════════════════════
-// The `estimate_confidence` heuristic checks for hedging phrases:
-//   0 hedges → 0.85 (sure), 1 hedge → 0.77 (unsure), 5+ hedges → 0.45 (unreliable/else)
+// These tests set the mock's explicit confidence (#814 replaced the old
+// hedging heuristic): 0.69 is unsure, below 0.5 is unreliable/else.
 
 #[tokio::test]
 async fn wiki_search_unsure_branch() {
-    // Mock returns text with 1 hedging phrase → confidence ~0.77 → .unsure branch
+    // Explicit mock confidence 0.69 → .unsure branch
     let mock = MockProvider::new("mock")
+        .with_confidence(0.69)
         .with_response(
             "Search query:",
             "I think the task primitive is the core execution unit. Possibly related to agents.",
@@ -1611,8 +1612,9 @@ async fn wiki_search_unsure_branch() {
 
 #[tokio::test]
 async fn wiki_search_else_branch() {
-    // Mock returns text with 5+ hedging phrases → confidence ~0.45 → else branch
+    // Explicit mock confidence 0.45 → else branch
     let mock = MockProvider::new("mock")
+        .with_confidence(0.45)
         .with_response(
             "Search query:",
             "I'm not sure, I think it might be unclear, possibly it depends on context, I don't know exactly",
@@ -1650,8 +1652,9 @@ async fn wiki_search_else_branch() {
 
 #[tokio::test]
 async fn wiki_qa_unsure_branch() {
-    // Q&A with 1 hedging phrase → .unsure → "I'm not fully confident" prefix
+    // Explicit mock confidence 0.69 → .unsure → "I'm not fully confident" prefix
     let mock = MockProvider::new("mock")
+        .with_confidence(0.69)
         .with_response(
             "Do not invent syntax",
             "I think FORGE has multiple primitives for agent orchestration.",
@@ -1691,8 +1694,9 @@ async fn wiki_qa_unsure_branch() {
 
 #[tokio::test]
 async fn wiki_qa_else_branch() {
-    // Q&A with many hedging phrases → else → "I don't have enough information"
+    // Explicit mock confidence 0.45 → else → "I don't have enough information"
     let mock = MockProvider::new("mock")
+        .with_confidence(0.45)
         .with_response(
             "Do not invent syntax",
             "I'm not sure about this. I think it might be something, but it's unclear. Possibly it depends, I don't know",
@@ -1769,6 +1773,8 @@ fn haiku_registry() -> Option<Arc<ProviderRegistry>> {
             }),
             headers: None,
             timeout_secs: None,
+            logprobs: None,
+            assumed_confidence: None,
         },
     );
 
