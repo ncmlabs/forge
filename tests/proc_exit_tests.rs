@@ -1,6 +1,8 @@
 // proc.exit (#747): real `forge` binary behavior on run, JSON output,
 // cleanup, and serving requests.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::Output;
@@ -753,27 +755,6 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-async fn wait_for_http(child: &mut tokio::process::Child, port: u16) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                panic!("forge serve exited before listening: {status}");
-            }
-            // Wait for an answer, not only a connection: a child that another
-            // test is spawning can still hold the probe listener of `free_port`.
-            if reqwest::get(format!("http://127.0.0.1:{port}/health"))
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("forge serve did not accept connections");
-}
-
 #[tokio::test]
 async fn serve_request_proc_exit_fails_naming_proc_exit_and_server_stays_up() {
     let dir = tempfile::tempdir().unwrap();
@@ -805,7 +786,7 @@ endpoint health() -> Text
         .kill_on_drop(true)
         .spawn()
         .expect("spawn forge serve");
-    wait_for_http(&mut child, port).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(15)).await;
 
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
@@ -895,7 +876,7 @@ endpoint health() -> Text
             }
         }
     });
-    wait_for_http(&mut child, port).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(15)).await;
 
     let mut stderr = String::new();
     tokio::time::timeout(Duration::from_secs(10), async {

@@ -1,6 +1,8 @@
 // Generated server binary test (#789): a server built with `forge build` must
 // route a correlated event and accept a signed wake webhook, then stop cleanly.
 
+mod common;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -268,8 +270,13 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
         .spawn()
         .expect("spawn built server");
     let stdout = child.stdout.take().expect("server stdout");
-    let mut stderr = child.stderr.take().expect("server stderr");
     let mut lines = BufReader::new(stdout).lines();
+
+    wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
+    // Wait for an HTTP answer while stderr is still attached, so an early
+    // exit is reported with it; only then drain stderr in the background.
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    let mut stderr = child.stderr.take().expect("server stderr");
     let mut process = ServerProcess { child: Some(child) };
     // Drain stderr while the server runs; a full pipe would block it.
     let stderr_task = tokio::spawn(async move {
@@ -277,21 +284,6 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
         let _ = stderr.read_to_string(&mut err).await;
         err
     });
-
-    wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("built server did not accept connections");
 
     let base = format!("http://127.0.0.1:{port}");
     let response = reqwest::get(format!("{base}/trigger"))

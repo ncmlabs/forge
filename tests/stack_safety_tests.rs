@@ -1,5 +1,7 @@
 // #821: deep expressions and recursion must fail cleanly, never abort the process.
 
+mod common;
+
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
 use forge::parser::{self, MAX_NESTING_DEPTH, MAX_POSTFIX_OPS};
@@ -968,7 +970,11 @@ async fn cli_serve_endpoint_runs_deep_parentheses_with_postfix() {
                 break;
             }
             if line.is_empty() {
-                panic!("forge serve exited before listening");
+                let mut stderr = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = tokio::io::AsyncReadExt::read_to_string(&mut err, &mut stderr).await;
+                }
+                panic!("forge serve exited before listening; stderr: {stderr}");
             }
         }
     })
@@ -976,16 +982,7 @@ async fn cli_serve_endpoint_runs_deep_parentheses_with_postfix() {
     .expect("forge serve did not start listening");
 
     // The banner is printed before the port is bound.
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_err()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("forge serve did not open its port");
+    common::wait_for_http_answer(&mut child, port, std::time::Duration::from_secs(20)).await;
 
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(20),
