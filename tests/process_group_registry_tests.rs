@@ -69,6 +69,13 @@ async fn assert_gone(pids: &[i32]) {
 
 struct KillRecordedPids {
     files: Vec<PathBuf>,
+    gone: Vec<i32>,
+}
+
+impl KillRecordedPids {
+    fn disarm(&mut self, pids: &[i32]) {
+        self.gone.extend_from_slice(pids);
+    }
 }
 
 impl Drop for KillRecordedPids {
@@ -79,6 +86,7 @@ impl Drop for KillRecordedPids {
         }
         pids.sort_unstable();
         pids.dedup();
+        pids.retain(|pid| !self.gone.contains(pid));
         for pid in pids {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
@@ -152,8 +160,9 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let dir = tempfile::tempdir().unwrap();
     let short_record = dir.path().join("short.pids");
     let long_record = dir.path().join("long.pids");
-    let _guard = KillRecordedPids {
+    let mut guard = KillRecordedPids {
         files: vec![short_record.clone(), long_record.clone()],
+        gone: Vec::new(),
     };
     let mut foreign = Foreign::spawn();
     let foreign_pid = foreign.pid();
@@ -273,6 +282,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
         assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
     assert_gone(&long_pids).await;
+    guard.disarm(&long_pids);
     let (successes, killed, refusals) = tokio::time::timeout(LIMIT, short_task)
         .await
         .expect("short worker finished")
@@ -282,6 +292,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let short_pids = read_pids(&short_record);
     assert!(!short_pids.is_empty(), "no short pids recorded");
     assert_gone(&short_pids).await;
+    guard.disarm(&short_pids);
     assert_eq!(process_group::live_group_count(), 0);
     assert!(
         foreign.is_alive() && pid_alive(foreign_pid),
@@ -308,6 +319,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let status = wait_group(delayed_group).await;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     assert_gone(&[delayed_pid]).await;
+    guard.disarm(&[delayed_pid]);
     assert_eq!(process_group::live_group_count(), 0);
     assert!(
         foreign.is_alive() && pid_alive(foreign_pid),

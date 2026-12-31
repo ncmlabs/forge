@@ -1297,10 +1297,13 @@ cost_usd = "total_cost_usd"
     #[cfg(unix)]
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
-            let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+            if self.0 > 0 {
+                let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
         }
     }
 
+    /// Disarmed by clearing the path.
     #[cfg(unix)]
     struct PidFileGuard(std::path::PathBuf);
 
@@ -1348,12 +1351,13 @@ cost_usd = "total_cost_usd"
 
         wait_for_path(&ready_path).await;
         let pid = read_pid(&pid_path);
-        let _guard = KillOnDrop(pid);
+        let mut guard = KillOnDrop(pid);
 
         with_timeout("force_kill", handle.controller.force_kill())
             .await
             .expect("force_kill should succeed");
         assert_pid_gone(pid);
+        guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1362,8 +1366,8 @@ cost_usd = "total_cost_usd"
         let dir = tempfile::tempdir().unwrap();
         let leader_path = dir.path().join("leader.pid");
         let child_path = dir.path().join("child.pid");
-        let _leader_guard = PidFileGuard(leader_path.clone());
-        let _child_guard = PidFileGuard(child_path.clone());
+        let mut leader_guard = PidFileGuard(leader_path.clone());
+        let mut child_guard = PidFileGuard(child_path.clone());
         let script = format!(
             "sleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
             shell_path(&child_path),
@@ -1383,6 +1387,8 @@ cost_usd = "total_cost_usd"
         assert_pid_gone(leader);
         wait_pid_gone(grandchild).await;
         assert_pid_gone(grandchild);
+        leader_guard.0 = Default::default();
+        child_guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1391,8 +1397,8 @@ cost_usd = "total_cost_usd"
         let dir = tempfile::tempdir().unwrap();
         let leader_path = dir.path().join("leader.pid");
         let child_path = dir.path().join("child.pid");
-        let _leader_guard = PidFileGuard(leader_path.clone());
-        let _child_guard = PidFileGuard(child_path.clone());
+        let mut leader_guard = PidFileGuard(leader_path.clone());
+        let mut child_guard = PidFileGuard(child_path.clone());
         let script = format!(
             "sleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
             shell_path(&child_path),
@@ -1411,6 +1417,8 @@ cost_usd = "total_cost_usd"
         wait_pid_gone(grandchild).await;
         assert_pid_gone(leader);
         assert_pid_gone(grandchild);
+        leader_guard.0 = Default::default();
+        child_guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1421,8 +1429,8 @@ cost_usd = "total_cost_usd"
         let dir = tempfile::tempdir().unwrap();
         let leader_path = dir.path().join("leader.pid");
         let child_path = dir.path().join("child.pid");
-        let _leader_guard = PidFileGuard(leader_path.clone());
-        let _child_guard = PidFileGuard(child_path.clone());
+        let mut leader_guard = PidFileGuard(leader_path.clone());
+        let mut child_guard = PidFileGuard(child_path.clone());
         let script = format!(
             "trap '' INT TERM\nsleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
             shell_path(&child_path),
@@ -1450,6 +1458,8 @@ cost_usd = "total_cost_usd"
         wait_pid_gone(grandchild).await;
         assert_pid_gone(leader);
         assert_pid_gone(grandchild);
+        leader_guard.0 = Default::default();
+        child_guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1590,7 +1600,7 @@ exec sleep 600
 
         wait_for_path(&ready_path).await;
         let pid = read_pid(&pid_path);
-        let _guard = KillOnDrop(pid);
+        let mut guard = KillOnDrop(pid);
 
         let (first, second) = with_timeout("concurrent force_kill", async {
             tokio::join!(
@@ -1602,6 +1612,7 @@ exec sleep 600
         assert!(first.is_ok(), "first force_kill failed: {first:?}");
         assert!(second.is_ok(), "second force_kill failed: {second:?}");
         assert_pid_gone(pid);
+        guard.0 = Default::default();
 
         with_timeout("repeated force_kill", handle.controller.force_kill())
             .await
@@ -1720,7 +1731,7 @@ exit 0
             .await
             .unwrap();
         let writer_pid = wait_for_pid(&writer_pid_path).await;
-        let _guard = KillOnDrop(writer_pid);
+        let mut guard = KillOnDrop(writer_pid);
 
         let result = with_timeout("flooded session", async {
             loop {
@@ -1737,6 +1748,7 @@ exit 0
         .await;
         let _ = unsafe { libc::kill(writer_pid, libc::SIGKILL) };
         wait_pid_gone(writer_pid).await;
+        guard.0 = Default::default();
 
         let Value::Record(fields) = result.value else {
             panic!("expected record result");
@@ -1766,11 +1778,12 @@ exit 0
             .await
             .unwrap();
         let writer_pid = wait_for_pid(&writer_pid_path).await;
-        let _guard = KillOnDrop(writer_pid);
+        let mut guard = KillOnDrop(writer_pid);
 
         let event = with_timeout("flooded session", next_event(&mut handle.events)).await;
         let _ = unsafe { libc::kill(writer_pid, libc::SIGKILL) };
         wait_pid_gone(writer_pid).await;
+        guard.0 = Default::default();
 
         match event {
             Some(SessionDriverEvent::Completed { .. }) => {}
@@ -1786,7 +1799,7 @@ exit 0
     async fn large_prompt_does_not_block_start_and_force_kill_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let _guard = PidFileGuard(pid_path.clone());
+        let mut guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path),);
         let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
             "test-agent",
@@ -1812,6 +1825,7 @@ exit 0
             .await
             .expect("force_kill should succeed");
         assert_pid_gone(pid);
+        guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1819,7 +1833,7 @@ exit 0
     async fn dropping_handle_while_writing_large_prompt_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let _guard = PidFileGuard(pid_path.clone());
+        let mut guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
         let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
             "test-agent",
@@ -1843,6 +1857,7 @@ exit 0
 
         drop(handle);
         wait_pid_gone(pid).await;
+        guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1854,7 +1869,7 @@ exit 0
 
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let _guard = PidFileGuard(pid_path.clone());
+        let mut guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
         let manager = SessionManager::new(default_session_dir(dir.path()));
         manager.register_driver(
@@ -1882,5 +1897,6 @@ exit 0
         assert_eq!(state.status, SessionStatus::Cancelled);
         assert_eq!(state.error.as_deref(), Some("session timed out after 1s"));
         assert_pid_gone(pid);
+        guard.0 = Default::default();
     }
 }

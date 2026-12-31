@@ -885,7 +885,9 @@ mod tests {
     #[cfg(unix)]
     impl Drop for KillPid {
         fn drop(&mut self) {
-            let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+            if self.0 > 0 {
+                let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
         }
     }
 
@@ -1859,7 +1861,7 @@ mod tests {
             .trim()
             .parse::<i32>()
             .unwrap();
-        let _leftover = KillPid(leftover_pid);
+        let mut leftover = KillPid(leftover_pid);
         let watchers = mgr.take_watchers();
         assert_eq!(watchers.len(), 1);
         drop(mgr);
@@ -1874,6 +1876,8 @@ mod tests {
             owner.running()
         );
         assert_process_gone(direct_pid);
+        wait_process_gone(leftover_pid);
+        leftover.0 = 0;
     }
 
     #[cfg(unix)]
@@ -1900,7 +1904,7 @@ mod tests {
             .trim()
             .parse::<i32>()
             .unwrap();
-        let _leftover = KillPid(leftover_pid);
+        let mut leftover = KillPid(leftover_pid);
         let watchers = mgr.take_watchers();
         assert_eq!(watchers.len(), 1);
         drop(mgr);
@@ -1917,6 +1921,8 @@ mod tests {
             "watcher did not finish the process after manager drop"
         );
         assert_process_gone(direct_pid);
+        wait_process_gone(leftover_pid);
+        leftover.0 = 0;
     }
 
     #[cfg(unix)]
@@ -1943,7 +1949,7 @@ mod tests {
             pids = started => pids.unwrap(),
             res = &mut run => panic!("run_foreground returned early: {res:?}"),
         };
-        let _leftover = KillPid(leftover_pid);
+        let mut leftover = KillPid(leftover_pid);
         drop(run);
 
         let registry: SharedInstanceRegistry = Arc::new(RwLock::new(InstanceRegistry::new()));
@@ -1956,5 +1962,7 @@ mod tests {
         assert_eq!(outstanding, 0);
         assert_eq!(owner.running(), 0);
         assert_process_gone(direct_pid);
+        wait_process_gone(leftover_pid);
+        leftover.0 = 0;
     }
 }

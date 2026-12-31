@@ -305,6 +305,7 @@ fn program_command(binary: &Path, dir: &Path, args: &[&str]) -> Command {
 
 struct GenProcess {
     child: Child,
+    reaped: bool,
 }
 
 impl GenProcess {
@@ -313,7 +314,10 @@ impl GenProcess {
             cmd.stdin(Stdio::piped());
         }
         let child = cmd.spawn().expect("spawn generated program");
-        Self { child }
+        Self {
+            child,
+            reaped: false,
+        }
     }
 
     fn id(&self) -> u32 {
@@ -336,19 +340,23 @@ impl GenProcess {
                     libc::kill(-(self.id() as i32), libc::SIGKILL);
                 }
                 let (status, stdout, stderr) = collect_child(&mut self.child);
+                self.reaped = true;
                 panic!(
                     "program did not exit within {limit:?} ({status:?}): stdout:\n{stdout}\nstderr:\n{stderr}"
                 );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        collect_child(&mut self.child)
+        let collected = collect_child(&mut self.child);
+        self.reaped = true;
+        collected
     }
 
     fn wait_exit_within(&mut self, limit: Duration) -> ExitStatus {
         let start = Instant::now();
         loop {
             if let Some(status) = self.try_wait() {
+                self.reaped = true;
                 return status;
             }
             if start.elapsed() >= limit {
@@ -356,6 +364,7 @@ impl GenProcess {
                     libc::kill(-(self.id() as i32), libc::SIGKILL);
                 }
                 let (status, stdout, stderr) = collect_child(&mut self.child);
+                self.reaped = true;
                 panic!(
                     "program did not exit within {limit:?} ({status:?}): stdout:\n{stdout}\nstderr:\n{stderr}"
                 );
@@ -367,11 +376,16 @@ impl GenProcess {
 
 impl Drop for GenProcess {
     fn drop(&mut self) {
-        unsafe {
-            libc::kill(-(self.id() as i32), libc::SIGKILL);
+        if !self.reaped {
+            let pid = self.id() as i32;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

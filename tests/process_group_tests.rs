@@ -3,7 +3,7 @@
 //! Every test starts real `forge` processes on Unix and checks the leader and
 //! its grandchildren (scripts never `exec`) are gone on stop, timeout, cancel,
 //! retire, forced session end and signals. Every wait and every cleanup is
-//! bounded; pid files registered in `PidsGuard` are SIGKILLed on drop.
+//! bounded; registered pids are SIGKILLed on drop unless confirmed gone.
 
 #![cfg(unix)]
 
@@ -70,13 +70,19 @@ fn pid_alive(pid: i32) -> bool {
 #[derive(Default)]
 struct PidsGuard {
     files: Vec<PathBuf>,
+    gone: Vec<i32>,
 }
 
 impl PidsGuard {
     fn new(files: &[&Path]) -> Self {
         Self {
             files: files.iter().map(|p| p.to_path_buf()).collect(),
+            gone: Vec::new(),
         }
+    }
+
+    fn disarm(&mut self, pids: &[i32]) {
+        self.gone.extend_from_slice(pids);
     }
 }
 
@@ -88,6 +94,7 @@ impl Drop for PidsGuard {
         }
         pids.sort_unstable();
         pids.dedup();
+        pids.retain(|pid| !self.gone.contains(pid));
         for pid in pids {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
@@ -203,14 +210,14 @@ impl ForgeChild {
 
 impl Drop for ForgeChild {
     fn drop(&mut self) {
-        unsafe {
-            libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
-            libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
-        }
         if !self.keep_alive {
+            unsafe {
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+                libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+            }
             let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.wait();
     }
 }
 
@@ -279,7 +286,7 @@ fn foreground_timeout_kills_group_with_grandchild_holding_pipes() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, false);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -301,6 +308,7 @@ fn foreground_timeout_kills_group_with_grandchild_holding_pipes() {
         started.elapsed()
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -308,7 +316,7 @@ fn exec_first_signal_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, false);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -327,6 +335,7 @@ fn exec_first_signal_kills_group() {
         "stdout: {stdout} stderr: {stderr}"
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -334,7 +343,7 @@ fn foreground_first_signal_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, false);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -360,6 +369,7 @@ fn foreground_first_signal_kills_group() {
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
     assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 // ── Background commands ─────────────────────────────────────────────────────
@@ -369,7 +379,7 @@ fn background_timeout_kills_group_with_grandchild_holding_pipes() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, false);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -389,6 +399,7 @@ fn background_timeout_kills_group_with_grandchild_holding_pipes() {
         started.elapsed()
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -396,7 +407,7 @@ fn background_cancel_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, false);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -416,6 +427,7 @@ fn background_cancel_kills_group() {
     assert!(status.success(), "stdout: {stdout} stderr: {stderr}");
     assert!(stdout.contains("after"), "stdout: {stdout}");
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -423,7 +435,7 @@ fn background_first_signal_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, false);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -441,6 +453,7 @@ fn background_first_signal_kills_group() {
         "stdout: {stdout} stderr: {stderr}"
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -448,7 +461,7 @@ fn background_timeout_kills_group_even_when_children_ignore_sigint_and_sigterm()
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, true);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -461,6 +474,7 @@ fn background_timeout_kills_group_even_when_children_ignore_sigint_and_sigterm()
     let (status, stdout, stderr) = child.collect_within(Duration::from_secs(10));
     assert!(status.success(), "stdout: {stdout} stderr: {stderr}");
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -468,7 +482,7 @@ fn agent_retire_kills_background_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, false);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     write_program(
         dir.path(),
         &format!(
@@ -485,6 +499,7 @@ fn agent_retire_kills_background_group() {
     );
     let pids = wait_for_pids(&pids);
     assert_gone(&pids);
+    guard.disarm(&pids);
     assert!(
         child.alive(),
         "the group must be gone on retire, before the program exits"
@@ -531,7 +546,7 @@ fn session_timeout_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     write_session_program(dir.path(), 1);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     let bin = dir.path().join("bin");
     let path = path_with(&bin);
     let mut child = ForgeChild::spawn(
@@ -545,6 +560,7 @@ fn session_timeout_kills_group() {
     let (status, stdout, stderr) = child.collect_within(Duration::from_secs(10));
     assert!(status.success(), "stdout: {stdout} stderr: {stderr}");
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -552,7 +568,7 @@ fn session_first_signal_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     write_session_program(dir.path(), 60);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     let bin = dir.path().join("bin");
     let path = path_with(&bin);
     let mut child = ForgeChild::spawn(
@@ -571,6 +587,7 @@ fn session_first_signal_kills_group() {
         "stdout: {stdout} stderr: {stderr}"
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -592,7 +609,7 @@ fn session_forced_end_kills_group() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     let path = path_with(&bin);
     let mut child = ForgeChild::spawn(
         &["run", "main.forge"],
@@ -606,6 +623,7 @@ fn session_forced_end_kills_group() {
     assert!(!status.success(), "forced end must fail: {stdout} {stderr}");
     assert!(stderr.contains("division by zero"), "stderr: {stderr}");
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 // ── Skills ──────────────────────────────────────────────────────────────────
@@ -645,7 +663,7 @@ fn skill_timeout_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     write_skill_case(dir.path(), &pids, 1);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     let mut child = ForgeChild::spawn(&["run", "main.forge"], dir.path(), false, &[], false);
     let pids = wait_for_pids(&pids);
     let (status, stdout, stderr) = child.collect_within(Duration::from_secs(10));
@@ -655,6 +673,7 @@ fn skill_timeout_kills_group() {
         "skill timeout must be reported: stdout: {stdout} stderr: {stderr}"
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -662,7 +681,7 @@ fn skill_first_signal_kills_group() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     write_skill_case(dir.path(), &pids, 60);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     let mut child = ForgeChild::spawn(
         &["run", "--json", "main.forge"],
         dir.path(),
@@ -679,6 +698,7 @@ fn skill_first_signal_kills_group() {
         "stdout: {stdout} stderr: {stderr}"
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 // ── Natural exit and detached children ──────────────────────────────────────
@@ -689,7 +709,7 @@ fn command_ending_itself_lets_detached_child_live_and_is_fast_without_pipes() {
         let dir = tempfile::tempdir().unwrap();
         let pids = pids_file(dir.path());
         let script = write_detached_script(dir.path(), "x.sh", &pids, exit_code);
-        let _guard = PidsGuard::new(&[&pids]);
+        let mut guard = PidsGuard::new(&[&pids]);
         write_program(
             dir.path(),
             &format!(
@@ -709,6 +729,7 @@ fn command_ending_itself_lets_detached_child_live_and_is_fast_without_pipes() {
         );
         let pids = wait_for_pids(&pids);
         assert_gone(&[pids[0]]);
+        guard.disarm(&[pids[0]]);
         assert!(
             pid_alive(pids[1]),
             "detached child of exit-{exit_code} command must survive"
@@ -722,7 +743,7 @@ fn background_command_ending_itself_lets_detached_child_live() {
         let dir = tempfile::tempdir().unwrap();
         let pids = pids_file(dir.path());
         let script = write_detached_script(dir.path(), "x.sh", &pids, exit_code);
-        let _guard = PidsGuard::new(&[&pids]);
+        let mut guard = PidsGuard::new(&[&pids]);
         write_program(
             dir.path(),
             &format!(
@@ -735,6 +756,7 @@ fn background_command_ending_itself_lets_detached_child_live() {
         assert!(status.success(), "stdout: {stdout} stderr: {stderr}");
         let pids = wait_for_pids(&pids);
         assert_gone(&[pids[0]]);
+        guard.disarm(&[pids[0]]);
         assert!(
             pid_alive(pids[1]),
             "detached child of exit-{exit_code} background command must survive"
@@ -807,7 +829,7 @@ fn second_signal_while_commands_are_started_continuously_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let pids = pids_file(dir.path());
     let script = write_group_script(dir.path(), "x.sh", &pids, true);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     let items = vec!["1"; 400].join(", ");
     write_program(
         dir.path(),
@@ -828,6 +850,7 @@ fn second_signal_while_commands_are_started_continuously_leaves_nothing() {
     );
     let pids = read_pids(&pids);
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 #[test]
@@ -836,7 +859,7 @@ fn test_expect_second_signal_reaches_child_commands() {
     let pids = pids_file(dir.path());
     let gate = dir.path().join("gate");
     let script = write_group_script(dir.path(), "x.sh", &pids, true);
-    let _guard = PidsGuard::new(&[&pids]);
+    let mut guard = PidsGuard::new(&[&pids]);
     let made = Command::new("mkfifo").arg(&gate).status().expect("mkfifo");
     assert!(made.success());
     write_program(
@@ -901,6 +924,7 @@ fn test_expect_second_signal_reaches_child_commands() {
         started.elapsed()
     );
     assert_gone(&pids);
+    guard.disarm(&pids);
 }
 
 // ── Owner type ──────────────────────────────────────────────────────────────
