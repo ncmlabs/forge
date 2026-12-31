@@ -428,28 +428,77 @@ fn send_ends_its_background_command_at_the_normal_end() {
     process_gone(bg_pid);
 }
 
-/// A background command whose grandchild holds its stdout pipe: the
-/// watcher waits for end-of-file, so the stop runs until its limit.
-/// (Killing that grandchild is slice 5's process groups.)
-fn hanging_pipe_program(pid_file: &Path) -> String {
+/// A background command whose pipe holder runs in its own session, so the
+/// stop's group SIGKILL does not reach it and its stdout pipe stays open.
+fn hanging_pipe_program(pid_file: &Path, holder_pid: &Path) -> String {
     format!(
-        "fn main\n  say \"before\"\n  handle = command \"sleep 60 & echo $$ > {}; wait\" background true timeout 60s\n  wait = command \"sleep 60\"\n  say \"after\"\n",
+        "fn main\n  say \"before\"\n  handle = command \"perl -MPOSIX=setsid -e 'POSIX::setsid() != -1 or die q(setsid failed); open(my $m, q(>), $ARGV[0]) or die; print $m $$; close $m; sleep 60' {} & echo $$ > {}; wait\" background true timeout 60s\n  wait = command \"sleep 60\"\n  say \"after\"\n",
+        holder_pid.display(),
         pid_file.display()
     )
 }
 
+struct HolderGuard {
+    pid: Option<u32>,
+}
+
+impl HolderGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid: Some(pid) }
+    }
+
+    fn finish(mut self) {
+        let pid = self.pid.take().expect("armed holder");
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        process_gone(pid);
+    }
+}
+
+impl Drop for HolderGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The stop hangs only until the output readers give up (200 ms). A second
+/// signal sent later than that finds a finished stop and the first signal's
+/// exit code: the case was not hit, so it is tried again. A second signal that
+/// is ignored never gives `expected` and fails.
+fn until_second_signal_hits(first_code: i32, expected: i32, case: impl Fn() -> Option<i32>) {
+    for _ in 0..10 {
+        let code = case();
+        if code != Some(first_code) {
+            assert_eq!(code, Some(expected));
+            return;
+        }
+    }
+    panic!("the second signal never decided the exit code");
+}
+
 #[test]
 fn second_signal_while_a_hanging_stop_runs_exits_at_once() {
+    until_second_signal_hits(130, 143, second_signal_case);
+}
+
+fn second_signal_case() -> Option<i32> {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
+    let holder_file = dir.path().join("holder.pid");
     std::fs::write(
         dir.path().join("main.forge"),
-        hanging_pipe_program(&pid_file),
+        hanging_pipe_program(&pid_file, &holder_file),
     )
     .unwrap();
     let mut child = spawn_forge(&["run", "--json", "main.forge"], dir.path(), false);
     let pid = child.id();
     let bg_pid = wait_pid_file(&pid_file);
+    let holder = HolderGuard::new(wait_pid_file(&holder_file));
     let start = Instant::now();
     signal(pid, libc::SIGINT);
     // Wait until the stop has begun (the background shell is killed by
@@ -459,32 +508,38 @@ fn second_signal_while_a_hanging_stop_runs_exits_at_once() {
     process_gone(bg_pid);
     signal(pid, libc::SIGTERM);
     let (status, stdout, _stderr) = collect(&mut child);
-    assert_eq!(status.code(), Some(143), "stdout: {stdout}");
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "second signal must not wait for the stop limit"
     );
-    assert!(stdout.is_empty(), "no document may be begun: {stdout}");
+    if status.code() == Some(143) {
+        assert!(stdout.is_empty(), "no document may be begun: {stdout}");
+    }
+    holder.finish();
+    status.code()
 }
 
 #[test]
 fn first_signal_with_hanging_stop_still_reports_interrupted() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
+    let holder_file = dir.path().join("holder.pid");
     std::fs::write(
         dir.path().join("main.forge"),
-        hanging_pipe_program(&pid_file),
+        hanging_pipe_program(&pid_file, &holder_file),
     )
     .unwrap();
     let mut child = spawn_forge(&["run", "--json", "main.forge"], dir.path(), false);
     let pid = child.id();
     let _bg_pid = wait_pid_file(&pid_file);
+    let holder = HolderGuard::new(wait_pid_file(&holder_file));
     signal(pid, libc::SIGINT);
     let (status, stdout, _stderr) = collect(&mut child);
     assert_eq!(status.code(), Some(130), "stdout: {stdout}");
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
     assert_eq!(doc["error"]["type"], "interrupted");
     assert_eq!(doc["data"]["output"], serde_json::json!(["before"]));
+    holder.finish();
 }
 
 #[test]
@@ -719,11 +774,16 @@ fn test_expect_with_one_signal() {
 
 #[test]
 fn test_expect_with_two_signals() {
+    until_second_signal_hits(130, 143, test_expect_two_signals_case);
+}
+
+fn test_expect_two_signals_case() -> Option<i32> {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
+    let holder_file = dir.path().join("holder.pid");
     std::fs::write(
         dir.path().join("main.forge"),
-        hanging_pipe_program(&pid_file),
+        hanging_pipe_program(&pid_file, &holder_file),
     )
     .unwrap();
     std::fs::write(
@@ -747,6 +807,7 @@ fn test_expect_with_two_signals() {
     );
     let pid = child.id();
     let bg_pid = wait_pid_file(&pid_file);
+    let holder = HolderGuard::new(wait_pid_file(&holder_file));
     signal(pid, libc::SIGINT);
     // Wait until the first signal has been forwarded and the child's
     // stop has begun (its background shell is killed), then send the
@@ -754,11 +815,12 @@ fn test_expect_with_two_signals() {
     process_gone(bg_pid);
     signal(pid, libc::SIGTERM);
     let (status, stdout, _stderr) = collect(&mut child);
-    assert_eq!(status.code(), Some(143), "stdout: {stdout}");
     let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
     assert_eq!(doc["error"]["type"], "interrupted", "{doc}");
     assert!(doc["cost"].is_null(), "{doc}");
     process_gone(bg_pid);
+    holder.finish();
+    status.code()
 }
 
 /// A compute-only program: writes its marker, then runs a long `for` loop.

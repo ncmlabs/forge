@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -424,10 +424,10 @@ pub struct ProcessController {
 }
 
 impl ProcessController {
-    pub fn new(child: Child) -> Self {
+    pub fn new(process: crate::runtime::process_group::ProcessGroup) -> Self {
         let (requests, requests_rx) = mpsc::unbounded_channel();
         let (outcome_tx, outcome_rx) = watch::channel(None);
-        tokio::spawn(run_process_owner(child, requests_rx, outcome_tx));
+        tokio::spawn(run_process_owner(process, requests_rx, outcome_tx));
         Self {
             requests,
             outcome: outcome_rx,
@@ -474,7 +474,7 @@ impl SessionController for ProcessController {
 /// Owns the `Child` until it exits. All signalling, killing and reaping happen
 /// here, and the exit outcome is published once through the watch channel.
 async fn run_process_owner(
-    mut child: Child,
+    mut process: crate::runtime::process_group::ProcessGroup,
     mut requests: mpsc::UnboundedReceiver<ControlRequest>,
     outcome_tx: watch::Sender<Option<ProcessOutcome>>,
 ) {
@@ -482,7 +482,7 @@ async fn run_process_owner(
 
     while outcome.is_none() {
         let event = tokio::select! {
-            status = child.wait() => OwnerEvent::Exit(status.map_err(|e| e.to_string())),
+            status = process.wait() => OwnerEvent::Exit(status.map_err(|e| e.to_string())),
             request = requests.recv() => OwnerEvent::Request(request),
         };
         match event {
@@ -491,49 +491,25 @@ async fn run_process_owner(
                 let _ = outcome_tx.send(Some(status));
             }
             OwnerEvent::Request(Some(ControlRequest::Cancel { reply })) => {
-                let _ = reply.send(send_sigint(&child));
+                let _ = reply.send(process.interrupt());
             }
-            OwnerEvent::Request(Some(ControlRequest::Kill { reply })) => match child.start_kill() {
-                Ok(()) => {
-                    let status = child.wait().await.map_err(|e| e.to_string());
-                    let reply_result = status.clone().map(|_| ());
-                    outcome = Some(status.clone());
-                    let _ = outcome_tx.send(Some(status));
-                    let _ = reply.send(reply_result);
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error.to_string()));
-                }
-            },
+            OwnerEvent::Request(Some(ControlRequest::Kill { reply })) => {
+                process.kill();
+                let status = process.wait().await.map_err(|e| e.to_string());
+                let reply_result = status.clone().map(|_| ());
+                outcome = Some(status.clone());
+                let _ = outcome_tx.send(Some(status));
+                let _ = reply.send(reply_result);
+            }
             OwnerEvent::Request(None) => {
                 // The controller is gone: end the process and reap it.
-                let _ = child.start_kill();
-                let status = child.wait().await.map_err(|e| e.to_string());
+                process.kill();
+                let status = process.wait().await.map_err(|e| e.to_string());
                 let _ = outcome_tx.send(Some(status));
                 break;
             }
         }
     }
-}
-
-#[cfg(unix)]
-fn send_sigint(child: &Child) -> Result<(), String> {
-    let Some(pid) = child.id() else {
-        return Ok(());
-    };
-    // SAFETY: sending SIGINT to a process we own; `child.id()` is checked
-    // synchronously with the signal so a reaped pid is never signalled.
-    let result = unsafe { libc::kill(pid as i32, libc::SIGINT) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().to_string())
-    }
-}
-
-#[cfg(not(unix))]
-fn send_sigint(_child: &Child) -> Result<(), String> {
-    Ok(())
 }
 
 async fn read_stream<R>(
@@ -779,15 +755,14 @@ impl ConfigDrivenDriver {
             command.current_dir(wd);
         }
 
-        let mut child = command
-            .spawn()
+        let mut process = crate::runtime::process_group::start(&mut command)
             .map_err(|e| format!("failed to spawn '{}': {}", cmd.program, e))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or("failed to capture stdout")?;
-        let stderr = child.stderr.take().ok_or("failed to capture stderr")?;
+        let stdin = process.take_stdin();
+        let stdout = process.take_stdout().ok_or("failed to capture stdout")?;
+        let stderr = process.take_stderr().ok_or("failed to capture stderr")?;
 
-        let process_id = child.id();
-        let controller = ProcessController::new(child);
+        let process_id = process.id();
+        let controller = ProcessController::new(process);
         let reader_outcome = controller.outcome.clone();
         let prompt_outcome = controller.outcome.clone();
         let controller = Arc::new(controller);
@@ -1322,10 +1297,13 @@ cost_usd = "total_cost_usd"
     #[cfg(unix)]
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
-            let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+            if self.0 > 0 {
+                let _ = unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
         }
     }
 
+    /// Disarmed by clearing the path.
     #[cfg(unix)]
     struct PidFileGuard(std::path::PathBuf);
 
@@ -1373,12 +1351,115 @@ cost_usd = "total_cost_usd"
 
         wait_for_path(&ready_path).await;
         let pid = read_pid(&pid_path);
-        let _guard = KillOnDrop(pid);
+        let mut guard = KillOnDrop(pid);
 
         with_timeout("force_kill", handle.controller.force_kill())
             .await
             .expect("force_kill should succeed");
         assert_pid_gone(pid);
+        guard.0 = Default::default();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_kill_kills_grandchild_in_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_path = dir.path().join("leader.pid");
+        let child_path = dir.path().join("child.pid");
+        let mut leader_guard = PidFileGuard(leader_path.clone());
+        let mut child_guard = PidFileGuard(child_path.clone());
+        let script = format!(
+            "sleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
+            shell_path(&child_path),
+            shell_path(&leader_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        let leader = wait_for_pid(&leader_path).await;
+        let grandchild = wait_for_pid(&child_path).await;
+        with_timeout("force_kill", handle.controller.force_kill())
+            .await
+            .expect("force_kill should succeed");
+        assert_pid_gone(leader);
+        wait_pid_gone(grandchild).await;
+        assert_pid_gone(grandchild);
+        leader_guard.0 = Default::default();
+        child_guard.0 = Default::default();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_handle_kills_grandchild_in_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_path = dir.path().join("leader.pid");
+        let child_path = dir.path().join("child.pid");
+        let mut leader_guard = PidFileGuard(leader_path.clone());
+        let mut child_guard = PidFileGuard(child_path.clone());
+        let script = format!(
+            "sleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
+            shell_path(&child_path),
+            shell_path(&leader_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        let leader = wait_for_pid(&leader_path).await;
+        let grandchild = wait_for_pid(&child_path).await;
+        drop(handle);
+        wait_pid_gone(leader).await;
+        wait_pid_gone(grandchild).await;
+        assert_pid_gone(leader);
+        assert_pid_gone(grandchild);
+        leader_guard.0 = Default::default();
+        child_guard.0 = Default::default();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_cancel_escalation_kills_grandchild_in_group() {
+        use crate::runtime::session_manager::{default_session_dir, SessionManager, SessionStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let leader_path = dir.path().join("leader.pid");
+        let child_path = dir.path().join("child.pid");
+        let mut leader_guard = PidFileGuard(leader_path.clone());
+        let mut child_guard = PidFileGuard(child_path.clone());
+        let script = format!(
+            "trap '' INT TERM\nsleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
+            shell_path(&child_path),
+            shell_path(&leader_path),
+        );
+        let manager = SessionManager::new(default_session_dir(dir.path()));
+        manager.register_driver(
+            "slow",
+            Arc::new(ConfigDrivenDriver::new(shell_adapter("slow", &script))),
+        );
+        let mut config = SessionConfig::new("s", "slow");
+        config.cancel_timeout_secs = 0;
+
+        let id = with_timeout("spawn", manager.spawn(config))
+            .await
+            .expect("session spawn");
+        let leader = wait_for_pid(&leader_path).await;
+        let grandchild = wait_for_pid(&child_path).await;
+        manager.cancel(&id).unwrap();
+        let state = with_timeout("session wait", manager.wait(&id))
+            .await
+            .expect("session wait");
+        assert_eq!(state.status, SessionStatus::Cancelled);
+        wait_pid_gone(leader).await;
+        wait_pid_gone(grandchild).await;
+        assert_pid_gone(leader);
+        assert_pid_gone(grandchild);
+        leader_guard.0 = Default::default();
+        child_guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1519,7 +1600,7 @@ exec sleep 600
 
         wait_for_path(&ready_path).await;
         let pid = read_pid(&pid_path);
-        let _guard = KillOnDrop(pid);
+        let mut guard = KillOnDrop(pid);
 
         let (first, second) = with_timeout("concurrent force_kill", async {
             tokio::join!(
@@ -1531,6 +1612,7 @@ exec sleep 600
         assert!(first.is_ok(), "first force_kill failed: {first:?}");
         assert!(second.is_ok(), "second force_kill failed: {second:?}");
         assert_pid_gone(pid);
+        guard.0 = Default::default();
 
         with_timeout("repeated force_kill", handle.controller.force_kill())
             .await
@@ -1649,7 +1731,7 @@ exit 0
             .await
             .unwrap();
         let writer_pid = wait_for_pid(&writer_pid_path).await;
-        let _guard = KillOnDrop(writer_pid);
+        let mut guard = KillOnDrop(writer_pid);
 
         let result = with_timeout("flooded session", async {
             loop {
@@ -1666,6 +1748,7 @@ exit 0
         .await;
         let _ = unsafe { libc::kill(writer_pid, libc::SIGKILL) };
         wait_pid_gone(writer_pid).await;
+        guard.0 = Default::default();
 
         let Value::Record(fields) = result.value else {
             panic!("expected record result");
@@ -1695,11 +1778,12 @@ exit 0
             .await
             .unwrap();
         let writer_pid = wait_for_pid(&writer_pid_path).await;
-        let _guard = KillOnDrop(writer_pid);
+        let mut guard = KillOnDrop(writer_pid);
 
         let event = with_timeout("flooded session", next_event(&mut handle.events)).await;
         let _ = unsafe { libc::kill(writer_pid, libc::SIGKILL) };
         wait_pid_gone(writer_pid).await;
+        guard.0 = Default::default();
 
         match event {
             Some(SessionDriverEvent::Completed { .. }) => {}
@@ -1715,7 +1799,7 @@ exit 0
     async fn large_prompt_does_not_block_start_and_force_kill_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let _guard = PidFileGuard(pid_path.clone());
+        let mut guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path),);
         let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
             "test-agent",
@@ -1741,6 +1825,7 @@ exit 0
             .await
             .expect("force_kill should succeed");
         assert_pid_gone(pid);
+        guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1748,7 +1833,7 @@ exit 0
     async fn dropping_handle_while_writing_large_prompt_ends_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let _guard = PidFileGuard(pid_path.clone());
+        let mut guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
         let driver = Arc::new(ConfigDrivenDriver::new(generic_fallback_adapter(
             "test-agent",
@@ -1772,6 +1857,7 @@ exit 0
 
         drop(handle);
         wait_pid_gone(pid).await;
+        guard.0 = Default::default();
     }
 
     #[cfg(unix)]
@@ -1783,7 +1869,7 @@ exit 0
 
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("pid");
-        let _guard = PidFileGuard(pid_path.clone());
+        let mut guard = PidFileGuard(pid_path.clone());
         let script = format!("echo $$ > {}\nexec sleep 600\n", shell_path(&pid_path));
         let manager = SessionManager::new(default_session_dir(dir.path()));
         manager.register_driver(
@@ -1811,5 +1897,6 @@ exit 0
         assert_eq!(state.status, SessionStatus::Cancelled);
         assert_eq!(state.error.as_deref(), Some("session timed out after 1s"));
         assert_pid_gone(pid);
+        guard.0 = Default::default();
     }
 }
