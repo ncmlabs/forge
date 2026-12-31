@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Block statements in `fn main` at normal indentation (#863): `when … else`,
+- Block statements in `fn main` and endpoints at normal indentation (#863): `when … else`,
   `if … else if … else`, `for` and `match` are indented as in a task. The
   indentation needed before (bodies at 6 spaces, `else` at 4) still works.
 - Build diagnostic (`E172`): `forge build` refuses any skill use (`use` entry
@@ -368,7 +368,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recordings keep the old estimate, marked `estimate`, so existing `forge
   test` branches do not change. An older FORGE cannot read agent memory that
   contains an unknown confidence.
-- **Breaking:** `when` lines on the same level in `fn main` are one block, as in a
+- **Breaking:** `when` lines on the same level in `fn main` and endpoints are one block, as in a
   task: only the first match runs, also when the lines ask about different
   values (#863). Before, each line was a block of its own. To test two values
   independently, put another statement between the lines.
