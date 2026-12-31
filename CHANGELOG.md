@@ -328,6 +328,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Conditions on state transitions are now evaluated at runtime and checked
+  (#835). A `when` condition sees only `memory.<field>` (no handler
+  parameters, locals, `lifecycle` or state names) and runs when
+  `transition to <to>` executes, on the memory at that moment: earlier
+  handler writes count, later ones do not. Only edges from the current state
+  to the target are tried, in declaration order; the first unconditional or
+  true condition permits, while a condition error or a value that is not sure
+  ends the handler wherever the condition sits in the list. If every
+  matching edge is false the handler fails at runtime with an error naming
+  both states and the position of each false condition; the state is
+  unchanged, the rest of the handler does not run and earlier memory writes
+  stay, including persistent ones. A state changed by another task while the
+  condition was evaluated also fails the transition. Conditions never call a
+  model, cost nothing and leave `lifecycle` as the handler sees it unchanged.
+  `forge check` reports `E046` for a bare name (with a `memory.<name>` hint
+  when a bound agent has that field), a capitalized name that is not a
+  declared variant, or `memory` used other than as `memory.<field>`
+  (`memory`, `memory["x"]`, `(memory).x`); `E047` when a bound agent does
+  not declare the field (each lacking agent named, also after merging
+  files); `E048` for a model call, effect, `try...or`, `skill` or a pool;
+  and boundary errors (`E058`–`E061`) for symbols the file may not use.
+  Existing programs that wrote bare memory names in transition conditions
+  now fail to check and must change from
+  `waiting -> playing when player_count == 2` to
+  `waiting -> playing when memory.player_count == 2`; fixtures and examples
+  are updated.
 - Computations keep at most the lowest confidence of their inputs: value
   methods, pure built-ins (`text.to_number`, `text.replace`, `toml.parse`,
   `json.parse`), `pure` calls, templates, comparisons, `not` and record

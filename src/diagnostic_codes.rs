@@ -426,6 +426,98 @@ agent fixed
     transition to playing"#,
     },
     CodeInfo {
+        code: "E046",
+        title: "name not allowed in a transition condition",
+        explain: r#"A transition condition sees `memory` only: no handler parameters, locals, `lifecycle` or state names. A bare name is an error, and `memory` appears only as `memory.<field>` (not `memory` alone, `memory["x"]` or `(memory).x`). A capitalized name is an error unless it is a variant declared by the program.
+
+Wrong:
+states Phase
+  idle -> busy when ready
+  busy -> idle
+
+agent worker
+  lifecycle: Phase
+  memory
+    ready: Bool
+  on go
+    requires lifecycle == idle
+    transition to busy
+
+Right:
+states Phase
+  idle -> busy when memory.ready
+  busy -> idle
+
+agent worker
+  lifecycle: Phase
+  memory
+    ready: Bool
+  on go
+    requires lifecycle == idle
+    transition to busy"#,
+    },
+    CodeInfo {
+        code: "E047",
+        title: "memory field not declared by a bound agent",
+        explain: r#"A transition condition reads `memory.<field>` that an agent bound to the `states` block does not declare. Every bound agent is checked and named.
+
+Wrong:
+states Phase
+  idle -> busy when memory.ready
+  busy -> idle
+
+agent worker
+  lifecycle: Phase
+  memory
+    score: Number
+  on go
+    requires lifecycle == idle
+    transition to busy
+
+Right:
+states Phase
+  idle -> busy when memory.ready
+  busy -> idle
+
+agent worker
+  lifecycle: Phase
+  memory
+    score: Number
+    ready: Bool
+  on go
+    requires lifecycle == idle
+    transition to busy"#,
+    },
+    CodeInfo {
+        code: "E048",
+        title: "operation not allowed in a transition condition",
+        explain: r#"A transition condition is evaluated deterministically before the state changes: it cannot call a model, perform an effect, use `try...or`, or use `skill` or a pool.
+
+Wrong:
+states Phase
+  idle -> busy when reason "go"
+  busy -> idle
+
+agent worker
+  lifecycle: Phase
+  on go
+    requires lifecycle == idle
+    transition to busy
+
+Right:
+states Phase
+  idle -> busy when memory.ready
+  busy -> idle
+
+agent worker
+  lifecycle: Phase
+  memory
+    ready: Bool
+  on go
+    requires lifecycle == idle
+    transition to busy"#,
+    },
+    CodeInfo {
         code: "W040",
         title: "lifecycle guard too complex for static analysis",
         explain: r#"The lifecycle guard is not a simple state comparison, so the checker cannot verify transitions statically.

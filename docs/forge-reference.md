@@ -1850,7 +1850,7 @@ event SessionSummary
 
 ## 8. States
 
-States declare finite state machines that govern agent lifecycles. Each `states` block defines a set of named states and the legal transitions between them, with optional guard conditions.
+States declare finite state machines that govern agent lifecycles. Each `states` block defines a set of named states and the legal transitions between them, with optional `when` conditions.
 
 ### Syntax
 
@@ -1866,9 +1866,25 @@ states <Name>
 |-----------|-------------|
 | `states <Name>` | Declares a state machine with an uppercase identifier |
 | `<from> -> <to>` | Declares a legal transition between two states |
-| `when <expr>` | Optional guard condition for the transition |
+| `when <expr>` | Optional condition evaluated by `transition to <to>`; sees only `memory.<field>` |
 
 Each transition occupies its own line at i1 indentation. A state can have multiple outgoing transitions, and multiple transitions can target the same state (including self-transitions).
+
+### Transition Conditions
+
+A `when` condition is evaluated when `transition to <to>` runs, on the agent's memory at that moment: writes earlier in the handler count, later ones do not. The condition sees `memory` only — no handler parameters, locals, `lifecycle` or state names. Literals, `pure` declarations and pure built-ins (`text.to_number`, `text.replace`, `toml.parse`, `json.parse`) work. Model calls, effects, `try...or`, `skill` and pools are check errors (`E048`).
+
+At check time a condition must use `memory.<field>` directly: `memory` alone, `memory["x"]` and `(memory).x` are errors (`E046`). A bare name is `E046`, with a `memory.<name>` hint when a bound agent declares that field. A capitalized name is allowed only when it is a variant declared in the program (by a `gives` clause or a `type` declaration); otherwise it is `E046`. Every agent bound to the `states` block must declare each `memory.<field>` the condition reads (`E047`, each lacking agent named, also after merging files); a block bound to no agent skips only that field check. A function from a boundary the file may not use is rejected like any other reference (`E058`–`E061`).
+
+Evaluation follows the edges, in declaration order:
+
+1. Only edges from the current state to the target state are considered.
+2. The first edge with no condition, or whose condition is true, permits the transition.
+3. A condition error, or a value that is not sure (confidence below `0.8`), ends the search and fails the handler, whether the value is true or false. Errors inside the condition propagate unchanged, and the truth test is the same as for `if` and `requires`.
+4. If every matching edge is false, the transition fails at runtime like an illegal transition: the error names both states and the position of each false condition. The state is unchanged, the rest of the handler does not run, and earlier memory writes stay, including persistent ones. A warden treats it like every handler error.
+5. If another task changed the state while the condition was evaluated, the transition also fails with a runtime error instead of silently succeeding.
+
+Self-transitions are ordinary edges. A transition condition never calls a model, costs nothing, and leaves `lifecycle` as the handler sees it unchanged (the handler keeps the state it started with).
 
 ### Binding to an Agent
 
@@ -1879,7 +1895,7 @@ agent my_agent
   lifecycle: MyStates
 ```
 
-The agent then uses `transition to <state>` to move between states. The compiler validates that all transitions are legal with respect to the declared state machine.
+The agent then uses `transition to <state>` to move between states. The compiler validates that all transitions are legal with respect to the declared state machine; at runtime `transition to` also checks the conditions of every matching edge.
 
 ### Compiler Enforcement
 
@@ -1893,6 +1909,10 @@ The states checker produces **errors** for:
 | Illegal transition | A `transition to X` from a guarded state has no matching edge in the block |
 | Unguarded transition | A handler contains `transition to X` without a `requires lifecycle == ...` guard |
 | Conflicting guards | A handler has more than one lifecycle guard |
+| `E046` — name not allowed in a condition | The condition reads a bare name, uses `memory` other than as `memory.<field>`, or names a capitalized variant the program does not declare |
+| `E047` — memory field not declared by a bound agent | The condition reads `memory.<field>` that an agent bound to the block does not declare (each lacking agent is named, also after merging files) |
+| `E048` — operation not allowed in a condition | The condition calls a model, performs an effect, uses `try...or`, or uses `skill` or a pool |
+| Forbidden boundary reference | The condition references a symbol from a boundary the file may not use (`E058`–`E061`) |
 
 The states checker produces **warnings** for:
 
@@ -1908,32 +1928,62 @@ The states checker produces **warnings** for:
 
 ```forge
 states SupportPhase
-  greeting -> active when message_count > 0
+  greeting -> active when memory.message_count > 0
   active -> resolved
   active -> escalated
+
+agent support
+  lifecycle: SupportPhase
+  memory
+    message_count: Number
+  on greet
+    requires lifecycle == greeting
+    memory.message_count = memory.message_count + 1
+    transition to active
 ```
 
 **Game lifecycle:**
 
 ```forge
 states GamePhase
-  waiting -> playing when player_count == 2
+  waiting -> playing when memory.player_count == 2
   playing -> finished
+  finished -> waiting
+
+agent game
+  lifecycle: GamePhase
+  memory
+    player_count: Number
+  on join
+    requires lifecycle == waiting
+    memory.player_count = memory.player_count + 1
+    if memory.player_count == 2
+      transition to playing
 ```
 
 **Multi-level progression with self-transition:**
 
 ```forge
 states TutorPhase
-  beginner -> intermediate when score >= 3
-  intermediate -> advanced when score >= 7
+  beginner -> intermediate when memory.score >= 3
+  intermediate -> advanced when memory.score >= 7
   advanced -> advanced
+
+agent tutor
+  lifecycle: TutorPhase
+  memory
+    score: Number
+  on answer
+    requires lifecycle == beginner
+    memory.score = memory.score + 1
+    if memory.score >= 3
+      transition to intermediate
 ```
 
 ### Best Practices
 
 1. **Declare all states explicitly** -- every state name must appear in at least one transition
-2. **Guard transitions that depend on conditions** -- use `when` clauses to document the invariant
+2. **Guard transitions with `memory` conditions** -- write the memory field before `transition to`; conditions see only `memory.<field>` and a false or unsure condition fails the handler
 3. **Use `requires lifecycle == <state>` in handlers** -- this enables the compiler to verify transition legality
 4. **Terminal states are intentional** -- if a state has no outgoing edges, the compiler warns; this is correct for final states like `resolved` or `finished`
 
