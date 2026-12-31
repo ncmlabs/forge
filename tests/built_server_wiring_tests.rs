@@ -1,6 +1,8 @@
 // Generated server binary test (#789): a server built with `forge build` must
 // route a correlated event and accept a signed wake webhook, then stop cleanly.
 
+mod common;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -82,37 +84,6 @@ fn hmac_hex(secret: &str, body: &[u8]) -> String {
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
     listener.local_addr().unwrap().port()
-}
-
-/// Wait until the server answers an HTTP request, not merely accepts a TCP
-/// connection: a connection can succeed against another test's server that
-/// inherited the `free_port` probe, or against the backlog before the accept
-/// loop runs. Any HTTP response (including the fallback 404 for this probe
-/// path) proves the server is answering. A child that exits early is
-/// reported with its stderr instead of being waited on.
-async fn wait_for_http_answer(child: &mut Child, port: u16, timeout: Duration) {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                let mut stderr = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = AsyncReadExt::read_to_string(&mut err, &mut stderr).await;
-                }
-                panic!(
-                    "forge serve exited before answering an HTTP request on port {port}: {status}; stderr: {stderr}"
-                );
-            }
-            if reqwest::get(format!("http://127.0.0.1:{port}/__forge_probe"))
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for forge serve to answer an HTTP request");
 }
 
 struct EnvGuard {
@@ -304,7 +275,7 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
     wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
     // Wait for an HTTP answer while stderr is still attached, so an early
     // exit is reported with it; only then drain stderr in the background.
-    wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
     let mut stderr = child.stderr.take().expect("server stderr");
     let mut process = ServerProcess { child: Some(child) };
     // Drain stderr while the server runs; a full pipe would block it.

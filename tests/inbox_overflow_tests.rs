@@ -1,5 +1,7 @@
 // Issue #607 — an event that does not fit an inbox is a terminal error.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -435,35 +437,7 @@ system one
         .kill_on_drop(true)
         .spawn()
         .expect("spawn forge serve");
-    // Wait for an HTTP answer, not merely a connection: a connection can
-    // succeed against another test's server that inherited the free-port
-    // probe, or against the backlog before the accept loop runs. Any HTTP
-    // response (including the fallback 404 for this probe path) proves the
-    // server is answering. A child that exits early is reported with its
-    // stderr instead of being waited on.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                let mut stderr = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    let _ =
-                        tokio::io::AsyncReadExt::read_to_string(&mut err, &mut stderr).await;
-                }
-                panic!(
-                    "forge serve exited before answering an HTTP request on port {port}: {status}; stderr: {stderr}"
-                );
-            }
-            if reqwest::get(format!("http://127.0.0.1:{port}/__forge_probe"))
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for forge serve to answer an HTTP request");
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(10)).await;
     let stderr = child.stderr.take().expect("serve stderr");
     let mut lines = BufReader::new(stderr).lines();
     let report = tokio::time::timeout(Duration::from_secs(10), async {

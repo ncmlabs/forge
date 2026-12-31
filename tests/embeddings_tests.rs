@@ -2,6 +2,8 @@
 // Tests data.embed and data.search with mock embedding provider.
 // Run: cargo test embed_
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -594,37 +596,6 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-/// Wait until the server answers an HTTP request, not merely accepts a TCP
-/// connection: a connection can succeed against another test's server that
-/// inherited the `free_port` probe, or against the backlog before the accept
-/// loop runs. Any HTTP response (including the fallback 404 for this probe
-/// path) proves the server is answering. A child that exits early is
-/// reported with its stderr instead of being waited on.
-async fn wait_for_http_answer(child: &mut Child, port: u16, timeout: Duration) {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                let mut stderr = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = AsyncReadExt::read_to_string(&mut err, &mut stderr).await;
-                }
-                panic!(
-                    "forge serve exited before answering an HTTP request on port {port}: {status}; stderr: {stderr}"
-                );
-            }
-            if reqwest::get(format!("http://127.0.0.1:{port}/__forge_probe"))
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for forge serve to answer an HTTP request");
-}
-
 fn embed_serve_command(dir: &Path, program: &Path, port: u16) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
     cmd.arg("serve")
@@ -682,7 +653,7 @@ async fn wait_for_embed_server(dir: &Path, program: &Path, port: u16) -> Child {
         }
         panic!("forge serve exited before listening; stderr: {stderr}");
     }
-    wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
     child
 }
 
