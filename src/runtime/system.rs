@@ -85,6 +85,7 @@ struct RunState {
     wake_handle: Option<crate::runtime::wake_service::WakeServiceHandle>,
     warded_handles: Vec<WardedHandle>,
     detached_finished: VecDeque<JoinHandle<Result<(), RuntimeError>>>,
+    detached_results: VecDeque<Result<Result<(), RuntimeError>, tokio::task::JoinError>>,
     abort_on_drop: AbortTasks,
 }
 
@@ -97,6 +98,7 @@ impl RunState {
             wake_handle: None,
             warded_handles: Vec::new(),
             detached_finished: VecDeque::new(),
+            detached_results: VecDeque::new(),
             abort_on_drop: AbortTasks(Vec::new()),
         }
     }
@@ -893,10 +895,14 @@ impl SystemRuntime {
                 else {
                     continue;
                 };
-                self.instance_registry
-                    .write()
-                    .await
-                    .unregister(&instance_id);
+                // The lock is taken: leave the agent in the map and retry on
+                // the next round, keeping its finished handle (and any terminal
+                // error) intact for that retry.
+                let Ok(mut registry) = self.instance_registry.try_write() else {
+                    continue;
+                };
+                registry.unregister(&instance_id);
+                drop(registry);
                 self.run_owner.forget_instance(&instance_id);
                 let result = match self.unsupervised_agents.get_mut(alias) {
                     Some(agent) => (&mut agent.handle).await,
@@ -966,22 +972,26 @@ impl SystemRuntime {
                     let finished_detached = registry.take_detached_finished();
                     drop(registry);
                     state.detached_finished.extend(finished_detached);
+                    // Finished handles are awaited without the lock; each result
+                    // is kept in RunState before recording so a dropped future
+                    // loses no handle or result (#643).
                     while !state.detached_finished.is_empty() {
                         let result = match state.detached_finished.front_mut() {
                             Some(handle) => (&mut *handle).await,
                             None => break,
                         };
                         state.detached_finished.pop_front();
-                        self.instance_registry
-                            .write()
-                            .await
-                            .record_detached_result(result);
+                        state.detached_results.push_back(result);
                     }
                     // Never wait for the lock here: whoever holds it would hide a
                     // terminal warden error from this loop.
                     let Ok(mut registry) = self.instance_registry.try_write() else {
+                        cleanup_deadline = None;
                         break 'check (None, false);
                     };
+                    while let Some(result) = state.detached_results.pop_front() {
+                        registry.record_detached_result(result);
+                    }
                     let error = registry.take_detached_terminal_error();
                     let detached_done =
                         registry.detached_running() == 0 && !registry.has_finished_detached();
@@ -1021,7 +1031,10 @@ impl SystemRuntime {
                     }
                     (error, done)
                 }
-                Err(_) => (None, false),
+                Err(_) => {
+                    cleanup_deadline = None;
+                    (None, false)
+                }
             };
             if let Some(e) = detached_error {
                 return Err(e);

@@ -534,6 +534,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A system monitor no longer waits for the instance registry lock when
+  unregistering an ended unsupervised agent or recording an ended detached
+  agent's result (#844); work the lock prevents is kept for the next round,
+  and a skipped completion check clears the cleanup deadline.
 - A running system no longer misses the terminal error of a warden while the
   agent registry is locked by someone else (#841).
 - A warden with idle agents no longer keeps a processor core busy (#841): it
