@@ -386,6 +386,15 @@ endpoint page(slug: Text) -> Text
   give data.get("page:{slug}")
 "#;
 
+/// A page name with a quote, and the same in a query. Windows allows no `"` in
+/// a file name.
+const QUOTED_SLUG: &str = if cfg!(windows) { "qu'ote" } else { "qu\"ote" };
+const QUOTED_QUERY: &str = if cfg!(windows) {
+    "qu%27ote"
+} else {
+    "qu%22ote"
+};
+
 fn write_full_project(dir: &Path) -> PathBuf {
     std::fs::write(dir.join("server.forge"), FULL_SOURCE).expect("write server source");
     std::fs::write(
@@ -422,7 +431,11 @@ dimensions = 4
     std::fs::write(content.join("guides/beta.md"), "Beta from guides\n").expect("write beta");
     std::fs::write(content.join("reference/beta.md"), "Beta from reference\n")
         .expect("write duplicate beta");
-    std::fs::write(content.join("guides/qu\"ote.md"), "Quoted page\n").expect("write quoted slug");
+    std::fs::write(
+        content.join(format!("guides/{QUOTED_SLUG}.md")),
+        "Quoted page\n",
+    )
+    .expect("write quoted slug");
     config
 }
 
@@ -560,7 +573,7 @@ async fn built_server_has_embeddings_content_wake_secrets_and_knowledge_store() 
         "Beta from reference\n",
         "duplicate slugs must resolve in deterministic path order"
     );
-    let quoted = reqwest::get(format!("{base}/page?slug=qu%22ote"))
+    let quoted = reqwest::get(format!("{base}/page?slug={QUOTED_QUERY}"))
         .await
         .expect("quoted slug page");
     assert_eq!(quoted.text().await.unwrap(), "Quoted page\n");
@@ -661,7 +674,7 @@ async fn forge_serve_keeps_its_content_embeddings_and_wake_behavior() {
         .await
         .expect("beta page");
     assert_eq!(beta.text().await.unwrap(), "Beta from reference\n");
-    let quoted = reqwest::get(format!("{base}/page?slug=qu%22ote"))
+    let quoted = reqwest::get(format!("{base}/page?slug={QUOTED_QUERY}"))
         .await
         .expect("quoted slug page");
     assert_eq!(quoted.text().await.unwrap(), "Quoted page\n");
