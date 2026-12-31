@@ -288,6 +288,22 @@ fn find_agent_by_name() {
     assert!(gamma.is_none());
 }
 
+#[test]
+fn find_states_by_name_and_none() {
+    for source in [
+        "states First\n  a -> a\n\nstates Second\n  x -> x\n",
+        "states Second\n  x -> x\n\nstates First\n  a -> a\n",
+    ] {
+        let program = forge::parser::parse(source).expect("parse");
+        let states = compose::find_states(&program, Some("Second")).expect("named states");
+        assert_eq!(states.name.node, "Second");
+        assert!(
+            compose::find_states(&program, None).is_none(),
+            "no lifecycle name must resolve to no states"
+        );
+    }
+}
+
 // ── embedded config validation (#485) ─────────────────────────
 
 #[test]
