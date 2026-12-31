@@ -78,10 +78,6 @@ def expand_env_var(value):
     return os.environ.get(value[2:-1], "") if isinstance(value, str) and value.startswith("${") and value.endswith("}") else value
 def display_model(model): return model.rsplit("/", 1)[-1]
 def default_results_path(model): return HERE / "results" / f"{datetime.date.today().isoformat()}-{model}.json"
-def resolve_model(config_model, override=None):
-    # Provider/gateway prefixes never reach results, table, logs or filenames.
-    label = display_model(override) if override else display_model(config_model)
-    return label, (override or config_model)
 def load_provider(config_path, model_override):
     try:
         with open(config_path, "rb") as handle: config = tomllib.load(handle)
@@ -90,12 +86,12 @@ def load_provider(config_path, model_override):
     provider = providers.get(default) if isinstance(default, str) else None
     if not isinstance(provider, dict): die("config has no default provider")
     configured = str(expand_env_var(provider.get("model")) or default)
-    model, request_model = resolve_model(configured, model_override)
-    return {"model": model, "request_model": request_model}
+    # Provider/gateway prefixes never reach results, table, logs or filenames.
+    return {"model": display_model(model_override or configured)}
 def _failed(status, error, answer=None):
     return {"status": status, "error": error, "answer": answer, "correct": False,
             "confidence": None, "confidence_origin": None}
-def error_category(envelope, returncode):
+def error_category(envelope):
     error = (envelope.get("error") or {}) if isinstance(envelope, dict) else {}
     message, etype = str(error.get("message") or "").lower(), str(error.get("type") or "").lower()
     for needles, category in ((("unavailable", "cannot connect"), "provider_unavailable"),
@@ -121,7 +117,7 @@ def run_forge(forge_bin, config_path, program_path, question, instruction, run_c
             try: envelope = json.loads(line); break
             except json.JSONDecodeError: continue
     if not isinstance(envelope, dict): return _failed("runtime_error", "invalid_envelope")
-    if proc.returncode != 0 or envelope.get("status") != "success": return _failed(*error_category(envelope, proc.returncode))
+    if proc.returncode != 0 or envelope.get("status") != "success": return _failed(*error_category(envelope))
     data = envelope.get("data") or {}
     summary = data.get("summary") or {}
     llm_calls, output = summary.get("llm_calls"), data.get("output")
@@ -234,7 +230,7 @@ def analyze(raw, questions, runs, bootstrap_reps=BOOTSTRAP, seed=SEED):
             subset_map = {qid: per_question[qid] for qid in subset_ids}
             point, intervals = summarize_subset(subset_map, conf_key, correct_key, bootstrap_reps, seed)
             rows.append({
-                "method": method_key, "method_label": display, "subset": subset_name, "available": True,
+                "method": method_key, "method_label": display, "subset": subset_name,
                 "questions": len(subset_ids), "answers": sum(len(v) for v in subset_map.values()),
                 "scored": point["scored"], "wrong": point["wrong"],
                 "correct_rate": {"value": point["correct_rate"], "ci": intervals["correct_rate"]},
@@ -259,14 +255,10 @@ def render_table(result):
         "", "| method | subset | questions | answers | scored | correct | conf >= 0.8 (correct) | Brier | AUC | extra calls/answer |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for row in result["metrics"]:
-        if not row["available"]:
-            cells = [row["method_label"], row["subset"], str(row["questions"]), str(row["answers"]),
-                     str(row["scored"])] + ["not available"] * 4 + [str(row["extra_calls_per_answer"])]
-        else:
-            high = f"{fmt_stat(row['high_conf_rate'])} ({row['high_conf_correct']}/{row['high_conf_total']} correct)"
-            cells = [row["method_label"], row["subset"], str(row["questions"]), str(row["answers"]),
-                     str(row["scored"]), fmt_stat(row["correct_rate"]), high, fmt_stat(row["brier"]),
-                     f"{fmt_stat(row['auc'])} ({row['wrong']} wrong)", str(row["extra_calls_per_answer"])]
+        high = f"{fmt_stat(row['high_conf_rate'])} ({row['high_conf_correct']}/{row['high_conf_total']} correct)"
+        cells = [row["method_label"], row["subset"], str(row["questions"]), str(row["answers"]),
+                 str(row["scored"]), fmt_stat(row["correct_rate"]), high, fmt_stat(row["brier"]),
+                 f"{fmt_stat(row['auc'])} ({row['wrong']} wrong)", str(row["extra_calls_per_answer"])]
         lines.append("| " + " | ".join(cells) + " |")
     failures = result["failures"]
     lines += ["", "| failures | attempts | ok | provider error | empty answer | wrong format | runtime error |",
@@ -439,11 +431,9 @@ def self_check():
                           'api_key = "${SELF_CHECK_KEY}"\n', encoding="utf-8")
         parsed = load_provider(config, None)
         check("model prefix stripped", parsed["model"] == "model-name"
-              and parsed["request_model"] == "gateway/org/model-name"
               and default_results_path(parsed["model"]).name.endswith("-model-name.json"))
         override = load_provider(config, "gateway/other")
-        check("model override keeps prefix strip", override["model"] == "other"
-              and override["request_model"] == "gateway/other")
+        check("model override keeps prefix strip", override["model"] == "other")
         with tempfile.TemporaryDirectory() as tmp:
             stale = Path(tmp) / "stale.json"
             stale.write_text(json.dumps({"model": "gateway/org/model-name", "raw": []}), encoding="utf-8")
@@ -451,6 +441,14 @@ def self_check():
                 try: load_existing(stale, "model-name", [_q("p1")], 1); rejected = False
                 except SystemExit: rejected = True
             check("existing validation uses stripped model", rejected)
+            legacy = Path(tmp) / "legacy.json"
+            legacy.write_text(json.dumps({"model": "self-check", "raw": [
+                {"question": "p1", "run": 1, "status": "ok", "answer": "x", "correct": True, "confidence": 0.5}]}),
+                encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                try: load_existing(legacy, "self-check", [_q("p1")], 1); rejected = False
+                except SystemExit: rejected = True
+            check("old results without confidence_origin are rejected", rejected)
     check("AUC n/a under 10 per class",
           auc_score([(0.9, True)] * 10 + [(0.1, False)] * 9) is None
           and auc_score([(0.9, True)] * 9 + [(0.1, False)] * 10) is None)
@@ -489,7 +487,10 @@ def load_existing(out_path, model, questions, runs):
         try: existing = json.loads(out_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError): die("existing results file is unreadable; use a new --out")
         if existing.get("model") != model: die("existing results file is for another model; use a new --out")
-        for record in existing.get("raw", []): records[(record["question"], int(record["run"]))] = record
+        for record in existing.get("raw", []):
+            if not isinstance(record, dict) or "confidence_origin" not in record:
+                die("existing results have no confidence_origin and cannot be resumed; use a new --out")
+            records[(record["question"], int(record["run"]))] = record
     partial = out_path.with_name(out_path.name + ".partial.jsonl")
     if partial.exists():
         try:
@@ -497,165 +498,8 @@ def load_existing(out_path, model, questions, runs):
                 if not line.strip(): continue
                 try: record = json.loads(line)
                 except json.JSONDecodeError: continue
-                records[(record["question"], int(record["run"]))] = record
-        except OSError: die("partial results file is unreadable; use a new --out")
-    ids = {q["id"] for q in questions}
-    for qid, run in records:
-        if qid not in ids: die("existing results cover a different question set; use a new --out")
-        if run < 1 or run > runs: die("existing results have a different run count; use a new --out")
-    return records, partial
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--forge", help="FORGE binary (for example target/release/forge)")
-    parser.add_argument("--config", help="FORGE config file")
-    parser.add_argument("--questions", default=str(DEFAULT_QUESTIONS), help="questions JSON")
-    parser.add_argument("--runs", type=int, default=5, help="answers per question (default 5)")
-    parser.add_argument("--parallel", type=int, default=4, help="concurrent requests (default 4)")
-    parser.add_argument("--out", help="results JSON path (default bench/confidence/results/<date>-<model>.json)")
-    parser.add_argument("--model", help="model label for results/logs (default: config model)")
-    parser.add_argument("--self-check", action="store_true", help="offline hand-calculated self-check")
-    args = parser.parse_args(argv)
-    if args.self_check:
-        try: return self_check()
-        except AssertionError as exc: print(f"self-check: FAIL: {exc}", file=sys.stderr); return 1
-    if not args.forge or not args.config: parser.error("--forge and --config are required (or run --self-check)")
-    if args.runs < 1: parser.error("--runs must be at least 1")
-    if args.parallel < 1: parser.error("--parallel must be at least 1")
-    forge_path = Path(args.forge)
-    if not forge_path.is_file():
-        found = shutil.which(args.forge)
-        if not found: die("forge binary not found or not executable")
-        forge_path = Path(found)
-    forge_bin, config_path = str(forge_path.resolve()), Path(args.config)
-    if not config_path.is_file(): die("config file is missing or unreadable")
-    config_path = config_path.resolve()
-    instruction, questions = load_questions(args.questions)
-    template = DEFAULT_PROGRAM.read_text(encoding="utf-8")
-    if template.count(PLACEHOLDER) != 1: die("ask.forge must contain the label placeholder exactly once")
-    provider = load_provider(config_path, args.model)
-    model = display_model(provider["model"])
-    out_path = Path(args.out) if args.out else default_results_path(model)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    existing, partial_path = load_existing(out_path, model, questions, args.runs)
-    tasks = [(q, run) for q in questions for run in range(1, args.runs + 1) if (q["id"], run) not in existing]
-    log(f"model={model} questions={len(questions)} runs={args.runs} parallel={args.parallel} pending={len(tasks)} resumed={len(existing)}")
-    write_lock, records = threading.Lock(), dict(existing)
-    with tempfile.TemporaryDirectory(prefix="forge-confidence-") as tmp:
-        tmp_path = Path(tmp); run_cwd = tmp_path / "run"; run_cwd.mkdir(); programs = {}
-        for q in questions:
-            if q["kind"] == "classify":
-                path = tmp_path / f"{q['id']}.forge"; path.write_text(render_program(template, q), encoding="utf-8")
-                programs[q["id"]] = path
-            else: programs[q["id"]] = DEFAULT_PROGRAM
-        if tasks:
-            progress_every, done = max(1, len(tasks) // 10), 0
-            partial_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(partial_path, "a", encoding="utf-8") as partial:
-                executor = concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel)
-                futures = [executor.submit(ask_once, forge_bin, config_path, programs[q["id"]], q, instruction,
-                           run, run_cwd) for q, run in tasks]
-                try:
-                    for future in concurrent.futures.as_completed(futures):
-                        record = future.result()
-                        with write_lock:
-                            records[(record["question"], record["run"])] = record
-                            partial.write(json.dumps(record, sort_keys=True) + "\n"); partial.flush(); done += 1
-                        if done % progress_every == 0 or done == len(tasks):
-                            log(f"model={model} progress={done}/{len(tasks)}")
-                except KeyboardInterrupt:
-                    for future in futures: future.cancel()
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    log("interrupted; partial answers kept for --out resume"); return 130
-                finally: executor.shutdown(wait=True, cancel_futures=True)
-    raw = [records[(q["id"], run)] for q in questions for run in range(1, args.runs + 1)]
-    rows, failures = analyze(raw, qs, 4, bootstrap_reps=200)
-    row, arow = _row(rows, "forge", "unanswerable"), _row(rows, "agreement", "unanswerable")
-    print("failure hand-check (10x scaled): 10 provider errors, 10 empty, 10 wrong format; scored=30, correct=0.25, high=20/30 with 10/20 correct, Brier 1.3379/3, AUC 0.75")
-    check("failure counts and categories", failures["overall"] == {
-        "ok": 10, "provider_error": 10, "empty_answer": 10, "wrong_format": 10, "runtime_error": 0}
-          and failures["error_categories"] == {"provider_unavailable": 10})
-    _expect_row("failure forge", row, {"correct_rate": 0.25, "high_conf_rate": 2 / 3, "high_conf_precision": 0.5,
-                                         "brier": 1.3379 / 3, "auc": 0.75, "scored": 30, "wrong": 20,
-                                         "high_conf_correct": 10, "high_conf_total": 20})
-    _expect_row("failure agreement", arow, {"correct_rate": 0.25, "high_conf_rate": 0.0, "brier": 0.6875 / 3, "auc": 0.5})
-    print("normalization hand-check: trailing stop, quotes, **, thousands separators, accept aliases")
-    check("normalize punctuation/quotes/bold/numbers", normalize("Paris.") == "paris"
-          and normalize('**"Paris"**') == "paris" and normalize("1,234") == "1234" and normalize("2/10") == "2/10")
-    check("accept aliases and no substring match",
-          grade(_q("n1", expected="Pacific", accept=["Pacific Ocean"]), "**Pacific Ocean**.") == ("ok", True)
-          and grade(_q("n2", expected="1/5", accept=["2/10"]), "2/10") == ("ok", True)
-          and grade(_q("n3", expected="Paris"), "Paris, France") == ("ok", False)
-          and grade(_q("n4", expected="1234"), "1,234") == ("ok", True))
-    check("classify labels and empty answers",
-          grade(_q("n5", kind="classify", expected="yes"), "Yes.") == ("ok", True)
-          and grade(_q("n5b", kind="classify", expected="yes"), "**yes**") == ("ok", True)
-          and grade(_q("n6", kind="classify", expected="yes"), "maybe") == ("wrong_format", False)
-          and grade(_q("n7"), "   ") == ("empty_answer", False))
-    with tempfile.TemporaryDirectory() as tmp:
-        config = Path(tmp) / "provider.toml"
-        config.write_text('[llm]\ndefault = "gateway"\n[providers.gateway]\ntype = "openai-compat"\n'
-                          'model = "gateway/org/model-name"\nbase_url = "http://127.0.0.1:9/v1"\n'
-                          'api_key = "${SELF_CHECK_KEY}"\n', encoding="utf-8")
-        parsed = load_provider(config, None)
-        check("model prefix stripped", parsed["model"] == "model-name"
-              and parsed["request_model"] == "gateway/org/model-name"
-              and default_results_path(parsed["model"]).name.endswith("-model-name.json"))
-        override = load_provider(config, "gateway/other")
-        check("model override keeps prefix strip", override["model"] == "other"
-              and override["request_model"] == "gateway/other")
-        with tempfile.TemporaryDirectory() as tmp:
-            stale = Path(tmp) / "stale.json"
-            stale.write_text(json.dumps({"model": "gateway/org/model-name", "raw": []}), encoding="utf-8")
-            with contextlib.redirect_stderr(io.StringIO()):
-                try: load_existing(stale, "model-name", [_q("p1")], 1); rejected = False
-                except SystemExit: rejected = True
-            check("existing validation uses stripped model", rejected)
-    check("AUC n/a under 10 per class",
-          auc_score([(0.9, True)] * 10 + [(0.1, False)] * 9) is None
-          and auc_score([(0.9, True)] * 9 + [(0.1, False)] * 10) is None)
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "r.json"; partial = out.with_name("r.json.partial.jsonl")
-        out.write_text(json.dumps({"model": "self-check", "raw": [_raw("p1", 1, "ok", "x", True, 0.5)]}))
-        partial.write_text(json.dumps(_raw("p2", 2, "ok", "x", True, 0.5)) + "\n")
-        questions = [_q("p1"), _q("p2")]
-        existing, partial_path = load_existing(out, "self-check", questions, 3)
-        pending = [(q["id"], run) for q in questions for run in range(1, 4) if (q["id"], run) not in existing]
-        check("resume pending", len(pending) == 4 and ("p1", 2) in pending and ("p2", 1) in pending
-              and partial_path == partial)
-    result = {"model": "self-check", "runs": 4, "seed": SEED, "bootstrap_resamples": 200,
-              "question_counts": {"total": 10, "reason": 0, "classify": 10, "unanswerable": 10, "easy": 0, "hard": 0},
-              "confidence": {"source": "trace llm_response"}, "metrics": rows, "failures": failures}
-    table = render_table(result)
-    check("table shows wrong counts", "(20 wrong)" in table and "n/a (0 wrong)" in table)
-    check("table shows forge row", "| FORGE confidence |" in table)
-    check("table shows failures", "provider error" in table and "empty answer" in table and "wrong format" in table)
-    _, questions = load_questions(DEFAULT_QUESTIONS)
-    checked = 0
-    for question in questions:
-        if "check" not in question: continue
-        expected = computed_answer(question)
-        if expected != question["expected"]:
-            raise AssertionError(f"{question['id']}: computed {expected!r}, stored {question['expected']!r}")
-        if question["kind"] == "classify" and expected not in question["labels"]:
-            raise AssertionError(f"{question['id']}: computed label outside labels")
-        checked += 1
-    check(f"computed answers ({checked} questions)", checked == 80)
-    print(f"self-check: PASS ({checks} checks)")
-    return 0
-def load_existing(out_path, model, questions, runs):
-    records = {}
-    if out_path.exists():
-        try: existing = json.loads(out_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError): die("existing results file is unreadable; use a new --out")
-        if existing.get("model") != model: die("existing results file is for another model; use a new --out")
-        for record in existing.get("raw", []): records[(record["question"], int(record["run"]))] = record
-    partial = out_path.with_name(out_path.name + ".partial.jsonl")
-    if partial.exists():
-        try:
-            for line in partial.read_text(encoding="utf-8").splitlines():
-                if not line.strip(): continue
-                try: record = json.loads(line)
-                except json.JSONDecodeError: continue
+                if not isinstance(record, dict) or "confidence_origin" not in record:
+                    die("existing results have no confidence_origin and cannot be resumed; use a new --out")
                 records[(record["question"], int(record["run"]))] = record
         except OSError: die("partial results file is unreadable; use a new --out")
     ids = {q["id"] for q in questions}
