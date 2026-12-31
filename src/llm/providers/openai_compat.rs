@@ -108,12 +108,37 @@ impl OpenAICompatProvider {
     }
 
     /// Never let the configured API key leak through a provider error.
+    /// Replaces the raw key and its JSON-escaped forms (quote, backslash and
+    /// control escapes, with `/` either raw or as `\/`).
     fn redact_key(&self, text: String) -> String {
         if self.api_key.is_empty() {
-            text
-        } else {
-            text.replace(&self.api_key, "[redacted]")
+            return text;
         }
+        let escaped = |escape_slash: bool| {
+            let mut out = String::with_capacity(self.api_key.len());
+            for c in self.api_key.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '/' if escape_slash => out.push_str("\\/"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out
+        };
+        let mut text = text.replace(&self.api_key, "[redacted]");
+        for variant in [escaped(false), escaped(true)] {
+            if variant != self.api_key {
+                text = text.replace(&variant, "[redacted]");
+            }
+        }
+        text
     }
 
     fn send_error(&self, e: reqwest::Error) -> ProviderError {
@@ -160,7 +185,11 @@ impl OpenAICompatProvider {
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
             });
-        let text: String = body.trim().chars().take(2000).collect();
+        // Redact before shortening, or a key straddling the cut stays partly
+        // visible. The `logprobs` decision below uses the whole body, not
+        // this shortened text.
+        let redacted = self.redact_key(body.trim().to_string());
+        let text: String = redacted.chars().take(2000).collect();
         let message = if text.is_empty() {
             format!("HTTP {status}")
         } else {

@@ -503,6 +503,35 @@ async fn error_body_is_whole_and_truncated_to_2000_chars() {
 }
 
 #[tokio::test]
+async fn api_key_is_redacted_before_truncation_and_in_escaped_form() {
+    // Key straddling the 2,000-character cut: redacting after truncating
+    // would leave the first characters of the key visible.
+    let key = "SECRET-KEY-0123456789";
+    let body = format!("{}{}TAIL", "a".repeat(1990), key);
+    let server = start_server(move |_| (400, "text/plain".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, &format!(r#"api_key = "{key}""#));
+    let error = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect_err("refusal stays an error");
+    let message = error.to_string();
+    assert!(!message.contains("SECRET"), "{message}");
+    assert!(message.contains("[redacted]"), "{message}");
+
+    // Key appearing JSON-escaped in the body (`\/` and `\"`): the escaped
+    // form must be redacted too, not just the raw key.
+    let body = r#"{"error":{"message":"bad key sk\/\"x end"}}"#.to_string();
+    let server = start_server(move |_| (400, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, r#"api_key = "sk/\"x""#);
+    let error = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect_err("refusal stays an error");
+    let message = error.to_string();
+    assert!(!message.contains(r#"sk\/\"x"#), "{message}");
+    assert!(!message.contains("sk/\"x"), "{message}");
+    assert!(message.contains("[redacted]"), "{message}");
+}
+
+#[tokio::test]
 async fn non_json_body_stays_an_error_with_logprobs_hint() {
     for body in ["NaN", "-Infinity"] {
         let body = body.to_string();
