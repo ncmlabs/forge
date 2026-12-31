@@ -20,7 +20,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     check_body(stmts, &mut State::default(), file, &mut diagnostics);
                 }
                 if let Some(if_fails) = &d.if_fails {
-                    check_body(if_fails, &mut State::default(), file, &mut diagnostics);
+                    check_unknown_chains(if_fails, file, &mut diagnostics);
                 }
             }
             TopLevel::Flow(d) => {
@@ -43,13 +43,7 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                     );
                 }
             }
-            TopLevel::Endpoint(d) => {
-                // Endpoints were not E020-checked before #814; keep it that
-                // way and surface only the W020 unknown-chain warning.
-                let mut endpoint_diags = Vec::new();
-                check_body(&d.body, &mut State::default(), file, &mut endpoint_diags);
-                diagnostics.extend(endpoint_diags.into_iter().filter(|d| d.code == "W020"));
-            }
+            TopLevel::Endpoint(d) => check_unknown_chains(&d.body, file, &mut diagnostics),
             TopLevel::FnMain(d) => {
                 check_body(&d.body, &mut State::default(), file, &mut diagnostics);
             }
@@ -60,6 +54,14 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     }
 
     diagnostics
+}
+
+/// Only `W020`, for bodies whose unhandled uncertain values (`E020`) are not
+/// checked yet (#871).
+fn check_unknown_chains(stmts: &[Spanned<Stmt>], file: &str, diagnostics: &mut Vec<Diagnostic>) {
+    let mut found = Vec::new();
+    check_body(stmts, &mut State::default(), file, &mut found);
+    diagnostics.extend(found.into_iter().filter(|d| d.code == "W020"));
 }
 
 // ── Taint tracking ──────────────────────────────────────────────
@@ -358,61 +360,7 @@ fn check_body(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
-    let mut index = 0;
-    while index < stmts.len() {
-        // `fn main` parses each `when` line as its own single-clause block
-        // (the continuation rules expect i2), so a three-part chain there
-        // arrives as three consecutive `When` statements. Warn on the run,
-        // as for one block; #863 merges them into one block.
-        if let Stmt::When(when) = &stmts[index].node {
-            if when.clauses.len() == 1 && when.else_body.is_none() {
-                let subject = &when.clauses[0].node.predicate.node.subject.node;
-                let mut run = vec![subject.clone()];
-                let mut next = index + 1;
-                while let Some(Stmt::When(next_when)) = stmts.get(next).map(|s| &s.node) {
-                    if next_when.clauses.len() != 1 || next_when.else_body.is_some() {
-                        break;
-                    }
-                    run.push(
-                        next_when.clauses[0]
-                            .node
-                            .predicate
-                            .node
-                            .subject
-                            .node
-                            .clone(),
-                    );
-                    next += 1;
-                }
-                if run.len() >= 2
-                    && run.iter().all(|name| name == &run[0])
-                    && state.is_model_bound(&run[0])
-                {
-                    let levels: BTreeSet<&str> = stmts[index..next]
-                        .iter()
-                        .filter_map(|s| match &s.node {
-                            Stmt::When(w) if w.clauses.len() == 1 => {
-                                Some(level_name(&w.clauses[0].node.predicate.node.level.node))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if levels.contains("sure")
-                        && levels.contains("unsure")
-                        && levels.contains("unreliable")
-                    {
-                        emit_unknown_chain_warning(
-                            &run[0],
-                            stmts[index].span.start..stmts[next - 1].span.end,
-                            file,
-                            diagnostics,
-                        );
-                    }
-                }
-            }
-        }
-        let stmt = &stmts[index];
-        index += 1;
+    for stmt in stmts {
         if check_stmt(stmt, state, file, diagnostics) {
             return true;
         }
@@ -2277,8 +2225,7 @@ flow f
     }
 
     #[test]
-    fn w020_fn_main_single_clause_blocks() {
-        // fn main parses each when line as its own block; the run still warns.
+    fn w020_fn_main() {
         assert_one_w020(
             r#"fn main
   answer = reason "x"
