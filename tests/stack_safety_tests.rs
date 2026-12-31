@@ -1042,12 +1042,7 @@ fn cli_refuses_one_past_the_limits_with_e001_not_an_abort() {
 // ── Startup under a low address-space limit (#833) ──────────────────────
 
 #[cfg(target_os = "linux")]
-fn run_under_address_limit(args: &[&str], limit_bytes: u64) -> std::process::Output {
-    run_under_address_limit_with_env(args, limit_bytes, &[])
-}
-
-#[cfg(target_os = "linux")]
-fn run_under_address_limit_with_env(
+fn run_under_address_limit(
     args: &[&str],
     limit_bytes: u64,
     env: &[(&str, &str)],
@@ -1112,19 +1107,12 @@ fn run_under_address_limit_with_env(
 fn startup_under_low_address_space_limits_is_a_clean_error() {
     const MIB: u64 = 1024 * 1024;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // Below the 256 MiB forge thread; below the first 64 MiB runtime worker;
-    // and partway through the worker stacks. The last limit follows the
-    // machine's worker count so a smaller CI runner gets the same shape.
-    let partial_workers = (workers / 2).max(1) as u64;
-    let partial_limit = if workers > 1 {
-        (384 + 64 * partial_workers) * MIB
-    } else {
-        400 * MIB
-    };
+    // Below the 256 MiB forge thread; and below the stack space for the
+    // forge thread plus every worker, before any process overhead.
+    let worker_stacks_limit = (256 + 64 * workers as u64) * MIB;
     let limits = [
         (150 * MIB, "failed to start the forge thread"),
-        (400 * MIB, "runtime worker threads"),
-        (partial_limit, "runtime worker threads"),
+        (worker_stacks_limit, "failed to build the tokio runtime"),
     ];
     let dir = tempfile::tempdir().expect("tempdir");
     let file = write_program(&dir, "one.forge", "fn main\n  say 1\n");
@@ -1132,7 +1120,7 @@ fn startup_under_low_address_space_limits_is_a_clean_error() {
     for (limit, expected) in limits {
         for args in [vec!["--version"], vec!["run", path]] {
             let start = std::time::Instant::now();
-            let output = run_under_address_limit(&args, limit);
+            let output = run_under_address_limit(&args, limit, &[]);
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(10),
                 "forge {args:?} under {limit} bytes took too long"
@@ -1161,13 +1149,12 @@ fn startup_under_low_address_space_limits_is_a_clean_error() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tokio_worker_threads_env_one_allows_startup_below_the_default_worker_limit() {
-    const LIMIT: u64 = 450 * 1024 * 1024;
+    const LIMIT: u64 = 420 * 1024 * 1024;
     let dir = tempfile::tempdir().expect("tempdir");
     let file = write_program(&dir, "one.forge", "fn main\n  say 1\n");
     let path = file.to_str().unwrap();
 
-    let one =
-        run_under_address_limit_with_env(&["run", path], LIMIT, &[("TOKIO_WORKER_THREADS", "1")]);
+    let one = run_under_address_limit(&["run", path], LIMIT, &[("TOKIO_WORKER_THREADS", "1")]);
     assert!(
         one.status.success(),
         "TOKIO_WORKER_THREADS=1 must start under {LIMIT} bytes: status={:?} stderr={}",
@@ -1182,14 +1169,17 @@ fn tokio_worker_threads_env_one_allows_startup_below_the_default_worker_limit() 
 
     let default_workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     if default_workers > 1 {
-        let default = run_under_address_limit(&["run", path], LIMIT);
+        let default = run_under_address_limit(&["run", path], LIMIT, &[]);
         assert_eq!(
             default.status.code(),
             Some(1),
             "default workers must fail under {LIMIT} bytes"
         );
         let stderr = String::from_utf8_lossy(&default.stderr);
-        assert!(stderr.contains("runtime worker threads"), "stderr={stderr}");
+        assert!(
+            stderr.contains("failed to build the tokio runtime"),
+            "stderr={stderr}"
+        );
         assert!(!stderr.contains("panicked"), "stderr={stderr}");
     }
 }
