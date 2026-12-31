@@ -1355,7 +1355,7 @@ async fn skill_without_tools_uses_measured_capped_and_with_tools_is_unknown_or_a
     let no_tools = skill_dir(&["Read"]);
     let body = ok_body(
         "service result",
-        Some(logprobs_content(&[("service", -0.2), (" result", -0.3)])),
+        Some(logprobs_content(&[("service", -0.05), (" result", -0.05)])),
     );
     let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
     let registry = registry_at(&server.base_url, "");
@@ -1364,12 +1364,8 @@ async fn skill_without_tools_uses_measured_capped_and_with_tools_is_unknown_or_a
         .execute("model-skill", "invoke", &HashMap::new())
         .await
         .unwrap();
-    let expected = (-0.25_f64).exp() as f32;
-    assert!(
-        close(result.confidence, expected),
-        "{:?}",
-        result.confidence
-    );
+    // exp(-0.05) is above the skill's 0.85 cap: only the cap makes this pass.
+    assert_eq!(result.confidence, Some(0.85));
     assert_eq!(server.bodies()[0]["logprobs"], json!(true));
 
     let with_tools = skill_dir(&["Bash"]);
