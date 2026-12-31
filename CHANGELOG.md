@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that has no value of its own are not reported.
 - Ctrl-C and SIGTERM stop `forge run`, `forge trace`, `forge test`, `forge send` and `forge agent` cleanly (#643, slice 2): the first signal ends the run's work (agents, commands and sessions) within 3 seconds, then prints one stderr line or, with `--json`, exactly one envelope with `status: "error"`, `error.type: "interrupted"`, the output and cost so far, and exits `130` for SIGINT or `143` for SIGTERM. A second signal while the stop runs exits at once with the second signal's code. `test --expect` forwards each signal to its child replay and gives it 1 second after the second before killing it. `forge send` and `forge agent` now also end a background command at their normal end. A program that only computes now yields once per `for` round and once per `pure`, `task` or `flow` call, so the signal is seen before the computation ends and such programs also give way to timeouts and other requests in a server.
 - Servers stop cleanly on Ctrl-C and SIGTERM (#643, slice 3): `forge serve` and generated servers stop accepting at once, end `/__forge/events` streams immediately, let in-progress requests finish for up to 1 second, then stop endpoint and webhook work, the system, commands and sessions within the 3-second stop limit, printing `Server stopped.` and exiting `0` (a stop limit exceeded or a second signal exits `130`/`143`; errors stay `1`). Requests refused after the stop answer `503`; work that outlives a webhook response is still stopped, a signal during setup ends before accepting, and storage locks are free on every way out. `Listening on` is now the last line of the start output and is printed once the port is open.
+- Generated executables and agent CLIs stop cleanly on Ctrl-C and SIGTERM (#643, slice 4): they install handlers first, end background commands, agents and sessions on every way out (normal end, `retire`, `exit(code)`, error, failed setup and signal) within the 3-second limit, print `interrupted by SIGINT: <name> stopped` and exit `130`/`143` (a second signal exits at once); a signal during setup ends before work starts, a `--server` agent command exits `130`/`143`, and the REPL reads input on its own thread so a signal ends a wait for input.
+  `forge agent` and generated agent REPLs: background commands of a handler can read standard input again; invalid input is an error again.
 - Checker (`E168`): `forge check` now rejects a plain name read before any path
   can bind it, with the closest in-scope name or runtime namespace as a
   suggestion. Assignment reads its right side first (`x = x + 1`); handlers and
@@ -339,6 +341,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `assumed_confidence` (0..1) in the provider section, or use a pool. An older
   FORGE cannot read agent memory that contains an unknown confidence. Old
   recordings keep their branches; new recordings store value and origin.
+- `forge send`, `forge agent` and generated agent commands now refuse saved
+  agent state they cannot read instead of silently starting fresh and
+  overwriting it (#854). A damaged memory value, an unknown stored lifecycle
+  state (for example after a state was renamed, or saved from the wrong
+  `states` block), or a failed read makes every dispatch fail before any
+  handler runs, with the same error every time naming the key, the reason,
+  and the storage file (`store.redb` for `forge send` and `forge run`,
+  `server.redb` for `forge serve`, which also holds other data of the
+  server). A storage file that cannot be opened at all stops a generated
+  agent command the same way. To go on, correct the program, or move the
+  named storage file away to start without saved state; it holds the state
+  of every agent using it. The stored values stay unchanged after a refusal.
+  Valid saved state behaves as before.
 - Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler
@@ -588,8 +603,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent's `lifecycle:` instead of the file's first `states` block (#839). An
   agent without `lifecycle:` gets no states; generated agent programs no
   longer attach the first `states` block to an agent without `lifecycle:`.
-  A state saved from the wrong block is not found in the right one; the agent
-  then starts from the initial state.
+  A state saved from the wrong block is not found in the right one.
 - A running system no longer misses the terminal error of a warden while the
   agent registry is locked by someone else (#841, #844).
 - A warden with idle agents no longer keeps a processor core busy (#841): it

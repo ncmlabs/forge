@@ -157,12 +157,14 @@ fn interrupted_case(
     let mut child = spawn_forge(args, cwd, false);
     let pid = child.id();
     let bg_pid = wait_pid_file(pid_file);
+    let signalled = Instant::now();
     signal(pid, sig);
     let (status, stdout, stderr) = collect(&mut child);
     assert_eq!(
         status.code(),
         Some(code),
-        "args {args:?} sig {sig} stderr: {stderr}"
+        "args {args:?} sig {sig} after {:?} stdout: {stdout} stderr: {stderr}",
+        signalled.elapsed()
     );
     process_gone(bg_pid);
     if json {
@@ -328,6 +330,83 @@ fn agent_interrupted_while_waiting_for_input_and_during_dispatch() {
         );
         process_gone(bg_pid);
     }
+}
+
+#[test]
+fn agent_handler_command_reads_stdin_before_next_event() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("agent.forge"),
+        r#"agent sayer
+  on readline
+    ready_path = env.get("FORGE_TEST_READY", "")
+    got_path = env.get("FORGE_TEST_GOT", "")
+    handle = command "printf ready > {ready_path}; IFS= read -r line; printf %s $line > {got_path}" background true timeout 10s
+    wait = command "while [ ! -s {got_path} ]; do sleep 0.01; done" timeout 10s
+  on secret
+    say "SECRET EVENT"
+  on finish
+    retire
+"#,
+    )
+    .unwrap();
+    let ready = dir.path().join("ready");
+    let got = dir.path().join("got");
+    let mut child = spawn_forge_env(
+        &["agent", "agent.forge"],
+        dir.path(),
+        true,
+        &[
+            ("FORGE_TEST_READY", ready.to_str().unwrap()),
+            ("FORGE_TEST_GOT", got.to_str().unwrap()),
+        ],
+    );
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"readline\n").unwrap();
+
+    wait_for("handler command ready", || ready.exists());
+    stdin.write_all(b"secret\n").unwrap();
+    wait_for("handler command got line", || {
+        std::fs::metadata(&got).is_ok_and(|meta| meta.len() > 0)
+    });
+    assert_eq!(
+        std::fs::read_to_string(&got).unwrap(),
+        "secret",
+        "the handler command must read the line from stdin"
+    );
+
+    stdin.write_all(b"finish\n").unwrap();
+    drop(stdin);
+    let (status, stdout, stderr) = collect(&mut child);
+    assert_eq!(status.code(), Some(0), "stdout: {stdout} stderr: {stderr}");
+    assert!(
+        !stdout.contains("SECRET EVENT"),
+        "the command line was dispatched as an event: {stdout}"
+    );
+}
+
+#[test]
+fn agent_invalid_utf8_input_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("agent.forge"),
+        "agent sayer\n  on go\n    say \"ok\"\n",
+    )
+    .unwrap();
+    let mut child = spawn_forge(&["agent", "agent.forge"], dir.path(), true);
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&[0xff, b'\n'])
+        .unwrap();
+    drop(child.stdin.take());
+    let (status, stdout, stderr) = collect(&mut child);
+    assert_eq!(status.code(), Some(1), "stdout: {stdout} stderr: {stderr}");
+    assert!(
+        stderr.contains("stream did not contain valid UTF-8"),
+        "missing read error: {stderr:?}"
+    );
 }
 
 #[test]

@@ -1569,6 +1569,23 @@ fallback. A wake refused before the agent starts is reported to its caller
 instead: a webhook returns 500, a schedule is marked failed, and a correlated
 `emit` returns the error (#615).
 
+`forge send`, `forge agent` and generated agent commands refuse saved state
+they cannot read (#854): a damaged memory value, a stored lifecycle state the
+agent's `states` block does not have, or a failed read makes every dispatch
+fail before the handler runs, with the same error every time naming the key,
+the reason, and the storage file. A storage file that cannot be opened at all
+stops the command the same way, before any handler runs. Without storage run
+`forge agent` for an agent without `memory persistent`, generated commands of
+a client-boundary agent, and generated commands sent to a server with
+`--server`. To go on,
+correct the program (for example a renamed state), or move the storage file
+named in the error out of the storage root to start without saved state.
+That file (`<root>/store.redb` for `forge send`, `forge run` and generated
+agent commands, `<root>/server.redb` for `forge serve`) holds the state of
+every agent using it; `server.redb` also holds other data of the server.
+The stored values stay unchanged after the refusal. An agent without saved
+state, or with valid saved state, behaves as before.
+
 State is keyed by declaration name. With storage enabled, starting a second
 live instance of the same declaration while the first is live is rejected
 before any write when the declaration declares memory/states or already has
@@ -3525,7 +3542,9 @@ A `session` expression succeeds only if the session ends `done`. Any other endin
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
-When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. For `run`, `trace`, `test`, `send` and `agent`, Ctrl-C and SIGTERM stop the run's work the same way and exit `130` or `143` (#643); a second signal exits at once with the second signal's code.
+When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. For `run`, `trace`, `test`, `send`, `agent`, generated executables and generated agent CLIs, Ctrl-C and SIGTERM stop the run's work the same way and exit `130` or `143` (#643); a second signal exits at once with the second signal's code.
+
+Generated executables and generated agent CLIs install their signal handlers first and use the same stop on every way out — normal end, `retire`, `exit(code)`, runtime error, failed setup and signal — within the 3-second limit; a signal during setup, including while default sessions are resumed, ends the program before its work starts. On a signal they print one line on stderr, `interrupted by SIGINT: <name> stopped` (or `SIGTERM`), and exit `130` or `143`; writing to a closed stdout or stderr does not panic on that path. A generated agent command with `--server` exits `130`/`143` on a signal with nothing to stop. The generated agent REPL reads input on its own thread so a signal ends it while waiting for input; `quit`, end of input, `retire` and `exit(code)` keep their exit codes.
 
 Servers (`forge serve` and generated server binaries) treat the first SIGINT or SIGTERM as a clean stop (`0`, last line `Server stopped.`): they stop accepting connections, end `/__forge/events` streams at once, let requests already in progress finish within 1 second, then stop endpoint and webhook work, the system, command managers and sessions together within the existing 3-second stop limit. Endpoint and webhook work refused after the stop answers `503`. A signal during setup ends before the server accepts; a bind or server error exits `1` after the same stop, and storage locks are released on every way out so the next start works. A stop that exceeds the limit or a second signal exits `130`/`143`, the second signal at once.
 
@@ -4145,7 +4164,7 @@ including `2` or `3`.
 | `3` | partial | reserved for partially completed work |
 | `10` | needs input | reserved for approval / needs-input paths |
 | `11` | async pending | reserved for async work that is still running |
-| `130` | interrupted | interrupted by SIGINT (Ctrl-C): `run`, `trace`, `test`, `send` and `agent` stop their work and report the output and cost so far; servers stop cleanly with `0` unless the stop limit is exceeded or the second signal is SIGINT |
+| `130` | interrupted | interrupted by SIGINT (Ctrl-C): `run`, `trace`, `test`, `send`, `agent`, generated executables and generated agent CLIs stop their work and report the output and cost so far, or print `interrupted by SIGINT: <name> stopped`; servers stop cleanly with `0` unless the stop limit is exceeded or the second signal is SIGINT |
 | `143` | terminated | interrupted by SIGTERM: as for `130`, with `143` when a server stop limit is exceeded or the second signal is SIGTERM |
 
 Exit codes are semantic in both modes: `--json` does not change them, and human mode now uses them too (`forge check` on a warnings-only file exits `2`, where it previously exited `1`).
