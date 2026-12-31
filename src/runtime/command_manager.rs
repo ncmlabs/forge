@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -245,19 +245,17 @@ impl CommandManager {
             return Err("run stopped".to_string());
         }
 
-        let (mut child, mut group) = crate::runtime::process_group::start(&mut command)
+        let mut process = crate::runtime::process_group::start(&mut command)
             .map_err(|e| format!("background command failed to spawn: {}", e))?;
 
         let handle_id = Uuid::new_v4().to_string();
 
         // Take piped streams from the child
-        let child_stdout = child
-            .stdout
-            .take()
+        let child_stdout = process
+            .take_stdout()
             .ok_or_else(|| "child stdout not piped".to_string())?;
-        let child_stderr = child
-            .stderr
-            .take()
+        let child_stderr = process
+            .take_stderr()
             .ok_or_else(|| "child stderr not piped".to_string())?;
 
         let state = Arc::new(Mutex::new(ProcessState {
@@ -312,7 +310,7 @@ impl CommandManager {
             };
 
             let outcome = tokio::select! {
-                exit = group.wait(&mut child) => match exit {
+                exit = process.wait() => match exit {
                     Ok(status) => ProcessStatus::Completed {
                         exit_code: status.code().unwrap_or(-1),
                         success: status.success(),
@@ -327,8 +325,8 @@ impl CommandManager {
             };
             let success = matches!(&outcome, ProcessStatus::Completed { success: true, .. });
             if matches!(&outcome, ProcessStatus::Cancelled | ProcessStatus::TimedOut) {
-                group.kill(&mut child);
-                let _ = group.wait(&mut child).await;
+                process.kill();
+                let _ = process.wait().await;
             }
             drain_readers(&mut reader_joins, &stop_tx).await;
             state_for_wait.lock().unwrap().status = outcome;
@@ -479,8 +477,7 @@ pub enum ForegroundError {
 }
 
 struct ChildGuard {
-    child: Option<Child>,
-    group: Option<crate::runtime::process_group::GroupHandle>,
+    process: Option<crate::runtime::process_group::ProcessGroup>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
     owner: Option<RunOwner>,
@@ -488,8 +485,7 @@ struct ChildGuard {
 
 impl ChildGuard {
     fn disarm(&mut self) {
-        self.child = None;
-        self.group = None;
+        self.process = None;
         self.stdout = None;
         self.stderr = None;
     }
@@ -501,20 +497,17 @@ impl Drop for ChildGuard {
         // must not keep cleanup waiting for end-of-file.
         self.stdout = None;
         self.stderr = None;
-        let Some(mut child) = self.child.take() else {
+        let Some(mut process) = self.process.take() else {
             return;
         };
-        let Some(mut group) = self.group.take() else {
-            return;
-        };
-        group.kill(&mut child);
+        process.kill();
         if let Some(owner) = self.owner.take() {
             let _ = owner.spawn_cleanup(async move {
-                let _ = group.wait(&mut child).await;
+                let _ = process.wait().await;
             });
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = group.wait(&mut child).await;
+                let _ = process.wait().await;
             });
         }
     }
@@ -534,21 +527,19 @@ pub async fn run_foreground(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let (mut child, group) =
+    let mut process =
         crate::runtime::process_group::start(&mut cmd).map_err(ForegroundError::Spawn)?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = process.take_stdout().expect("piped stdout");
+    let stderr = process.take_stderr().expect("piped stderr");
     let mut guard = ChildGuard {
-        child: Some(child),
-        group: Some(group),
+        process: Some(process),
         stdout: Some(stdout),
         stderr: Some(stderr),
         owner: owner.cloned(),
     };
 
     let wait = async {
-        let child = guard.child.as_mut().expect("child present");
-        let group = guard.group.as_mut().expect("group present");
+        let process = guard.process.as_mut().expect("process present");
         let stdout = guard.stdout.as_mut().expect("piped stdout");
         let stderr = guard.stderr.as_mut().expect("piped stderr");
         let mut stdout_buf = Vec::new();
@@ -559,7 +550,7 @@ pub async fn run_foreground(
         );
         stdout_res.map_err(ForegroundError::Wait)?;
         stderr_res.map_err(ForegroundError::Wait)?;
-        let status = group.wait(child).await.map_err(ForegroundError::Wait)?;
+        let status = process.wait().await.map_err(ForegroundError::Wait)?;
         Ok(std::process::Output {
             status,
             stdout: stdout_buf,

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child as StdChild, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use forge::runtime::process_group::{self, GroupHandle};
-use tokio::process::{Child, Command as TokioCommand};
+use forge::runtime::process_group::{self, ProcessGroup};
+use tokio::process::Command as TokioCommand;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -141,8 +141,8 @@ fn long_group_command(record: &Path) -> TokioCommand {
     cmd
 }
 
-async fn wait_group(mut child: Child, mut group: GroupHandle) -> std::process::ExitStatus {
-    group.wait(&mut child).await.expect("wait group leader")
+async fn wait_group(mut group: ProcessGroup) -> std::process::ExitStatus {
+    group.wait().await.expect("wait group leader")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -160,29 +160,29 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let mut short_handles = Vec::new();
     for _ in 0..100 {
         let mut cmd = short_command(&short_record);
-        let (child, group) = process_group::start(&mut cmd).expect("start short command");
-        short_handles.push((child, group));
+        let group = process_group::start(&mut cmd).expect("start short command");
+        short_handles.push(group);
     }
 
     // Other groups are stopped while the short commands run.
     let mut long_handles = Vec::new();
     for _ in 0..4 {
         let mut cmd = long_group_command(&long_record);
-        let (child, group) = process_group::start(&mut cmd).expect("start long command");
-        long_handles.push((child, group));
+        let group = process_group::start(&mut cmd).expect("start long command");
+        long_handles.push(group);
     }
     let long_pids = wait_for_pid_count(&long_record, 8).await;
     assert_eq!(long_pids.len(), 8, "unexpected long pids: {long_pids:?}");
-    for (mut child, group) in long_handles {
-        group.kill(&mut child);
-        let status = wait_group(child, group).await;
+    for mut group in long_handles {
+        group.kill();
+        let status = wait_group(group).await;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
     assert_gone(&long_pids).await;
     assert!(foreign.is_alive(), "foreign process was hit by a stop");
 
-    for (child, group) in short_handles {
-        let status = wait_group(child, group).await;
+    for group in short_handles {
+        let status = wait_group(group).await;
         assert!(status.success(), "short command failed: {status:?}");
     }
     let short_pids = read_pids(&short_record);
@@ -196,14 +196,14 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let mut final_handles = Vec::new();
     for _ in 0..3 {
         let mut cmd = long_group_command(&long_record);
-        let (child, group) = process_group::start(&mut cmd).expect("start final command");
-        final_handles.push((child, group));
+        let group = process_group::start(&mut cmd).expect("start final command");
+        final_handles.push(group);
     }
     let before = long_pids.len();
     let final_pids = wait_for_pid_count(&long_record, before + 6).await;
     process_group::kill_all_groups();
-    for (child, group) in final_handles {
-        let status = wait_group(child, group).await;
+    for group in final_handles {
+        let status = wait_group(group).await;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
     assert_gone(&final_pids).await;

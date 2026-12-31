@@ -3,21 +3,23 @@
 //! The only module that knows about groups: starts a command in its own
 //! session and group on Unix, keeps every live group in one process-wide set
 //! so the second signal can kill them synchronously, and refuses new starts
-//! after that. A group is never signalled after its leader has been reaped.
+//! after that. One owner holds the child and its group; a group is never
+//! signalled after its leader has been reaped.
 
 use std::io;
 use std::process::ExitStatus;
 
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(unix)]
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::sync::Mutex;
 
 #[cfg(unix)]
 struct Registry {
-    live: BTreeSet<u32>,
+    next: u64,
+    live: BTreeMap<u64, u32>,
     closed: bool,
 }
 
@@ -25,7 +27,8 @@ struct Registry {
 impl Registry {
     const fn new() -> Self {
         Self {
-            live: BTreeSet::new(),
+            next: 0,
+            live: BTreeMap::new(),
             closed: false,
         }
     }
@@ -39,23 +42,42 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Handle to a started process's group. `wait` removes the group from the set
-/// directly after the leader is reaped; `kill` sends SIGKILL to the group
-/// (Unix) or the direct child (other platforms). Dropping a live handle kills
-/// the group.
-pub struct GroupHandle {
+/// One owner of a started process and its group. `wait` removes the group
+/// from the set before the leader is reaped; `kill` sends SIGKILL to the group
+/// (Unix) or the direct child (other platforms). Dropping a live owner kills
+/// the group, and its child field drops after that.
+pub struct ProcessGroup {
+    child: Child,
     #[cfg(unix)]
     pid: i32,
+    #[cfg(unix)]
+    token: u64,
 }
 
-impl GroupHandle {
+impl ProcessGroup {
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
     /// SIGINT the group on Unix; a no-op elsewhere like the old direct-child
     /// cancel path.
     pub fn interrupt(&self) -> Result<(), String> {
         #[cfg(unix)]
         {
             let live = registry();
-            if !live.live.contains(&(self.pid as u32)) {
+            if !live.live.contains_key(&self.token) {
                 return Ok(());
             }
             // SAFETY: the entry is live, so the leader has not been reaped and
@@ -74,12 +96,11 @@ impl GroupHandle {
     }
 
     /// SIGKILL the group, or the direct child on Windows.
-    pub fn kill(&self, child: &mut Child) {
+    pub fn kill(&mut self) {
         #[cfg(unix)]
         {
-            let _ = child;
             let live = registry();
-            if live.live.contains(&(self.pid as u32)) {
+            if live.live.contains_key(&self.token) {
                 // SAFETY: the entry is live, so the leader has not been
                 // reaped and its pid (the group id) cannot have been reused.
                 unsafe {
@@ -89,26 +110,70 @@ impl GroupHandle {
         }
         #[cfg(not(unix))]
         {
-            let _ = child.start_kill();
+            let _ = self.child.start_kill();
         }
     }
 
-    /// Wait for the leader and remove its group from the set directly after
-    /// `wait()` returns.
-    pub async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
-        let status = child.wait().await;
+    /// Wait for the leader without reaping it first, remove the group from
+    /// the set under the lock, then reap the leader. Safe to drop the future
+    /// at any point and to call `wait` again.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         #[cfg(unix)]
-        registry().live.remove(&(self.pid as u32));
-        status
+        {
+            let mut signals =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+            loop {
+                if leader_has_exited(self.pid)? {
+                    {
+                        let mut live = registry();
+                        live.live.remove(&self.token);
+                    }
+                    return self.child.wait().await;
+                }
+                if signals.recv().await.is_none() {
+                    return Err(io::Error::other("child signal stream closed"));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.child.wait().await
+        }
     }
 }
 
-impl Drop for GroupHandle {
+#[cfg(unix)]
+fn leader_has_exited(pid: i32) -> io::Result<bool> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid zeroed siginfo_t; WNOWAIT observes the
+        // exit without reaping it.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => return Ok(true),
+            _ => return Err(err),
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
             let mut live = registry();
-            if live.live.remove(&(self.pid as u32)) {
+            if live.live.remove(&self.token).is_some() {
                 // SAFETY: the entry was live, so the leader has not been
                 // reaped and its pid (the group id) cannot have been reused.
                 unsafe {
@@ -122,7 +187,7 @@ impl Drop for GroupHandle {
 /// Start `command` in a new session and group on Unix, entered into the
 /// process-wide set under its lock. Starting is refused after the second
 /// signal has closed the set.
-pub fn start(command: &mut Command) -> io::Result<(Child, GroupHandle)> {
+pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
     command.kill_on_drop(true);
     #[cfg(unix)]
     {
@@ -154,13 +219,19 @@ pub fn start(command: &mut Command) -> io::Result<(Child, GroupHandle)> {
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned child has no pid"))?;
-        live.live.insert(pid);
-        Ok((child, GroupHandle { pid: pid as i32 }))
+        let token = live.next;
+        live.next = live.next.wrapping_add(1);
+        live.live.insert(token, pid);
+        Ok(ProcessGroup {
+            child,
+            pid: pid as i32,
+            token,
+        })
     }
     #[cfg(not(unix))]
     {
         let child = command.spawn()?;
-        Ok((child, GroupHandle {}))
+        Ok(ProcessGroup { child })
     }
 }
 
@@ -171,7 +242,7 @@ pub fn kill_all_groups() {
     {
         let mut live = registry();
         live.closed = true;
-        for &pid in &live.live {
+        for &pid in live.live.values() {
             // SAFETY: every entry is a live leader, not reaped.
             unsafe {
                 libc::kill(-(pid as libc::pid_t), libc::SIGKILL);

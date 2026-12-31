@@ -902,3 +902,31 @@ fn test_expect_second_signal_reaches_child_commands() {
     );
     assert_gone(&pids);
 }
+
+// ── Owner type ──────────────────────────────────────────────────────────────
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_group_owner_takes_streams_and_wait_is_repeatable() {
+    use forge::runtime::process_group;
+    use tokio::io::AsyncReadExt;
+
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg("printf 'hello\\n'; exit 7")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut group = process_group::start(&mut command).expect("start process group");
+    let mut stdout = group.take_stdout().expect("piped stdout");
+    let mut output = String::new();
+    stdout
+        .read_to_string(&mut output)
+        .await
+        .expect("read stdout");
+    assert_eq!(output, "hello\n");
+    let first = group.wait().await.expect("first wait");
+    assert_eq!(first.code(), Some(7));
+    let second = group.wait().await.expect("second wait");
+    assert_eq!(second.code(), Some(7));
+}
