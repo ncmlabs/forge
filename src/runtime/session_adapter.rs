@@ -492,7 +492,7 @@ async fn run_process_owner(
                 let _ = outcome_tx.send(Some(status));
             }
             OwnerEvent::Request(Some(ControlRequest::Cancel { reply })) => {
-                let _ = reply.send(send_sigint(&child));
+                let _ = reply.send(group.interrupt());
             }
             OwnerEvent::Request(Some(ControlRequest::Kill { reply })) => {
                 group.kill(&mut child);
@@ -511,26 +511,6 @@ async fn run_process_owner(
             }
         }
     }
-}
-
-#[cfg(unix)]
-fn send_sigint(child: &Child) -> Result<(), String> {
-    let Some(pid) = child.id() else {
-        return Ok(());
-    };
-    // SAFETY: sending SIGINT to a process we own; `child.id()` is checked
-    // synchronously with the signal so a reaped pid is never signalled.
-    let result = unsafe { libc::kill(pid as i32, libc::SIGINT) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().to_string())
-    }
-}
-
-#[cfg(not(unix))]
-fn send_sigint(_child: &Child) -> Result<(), String> {
-    Ok(())
 }
 
 async fn read_stream<R>(
@@ -1375,6 +1355,102 @@ cost_usd = "total_cost_usd"
             .await
             .expect("force_kill should succeed");
         assert_pid_gone(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_kill_kills_grandchild_in_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_path = dir.path().join("leader.pid");
+        let child_path = dir.path().join("child.pid");
+        let _leader_guard = PidFileGuard(leader_path.clone());
+        let _child_guard = PidFileGuard(child_path.clone());
+        let script = format!(
+            "sleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
+            shell_path(&child_path),
+            shell_path(&leader_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        let leader = wait_for_pid(&leader_path).await;
+        let grandchild = wait_for_pid(&child_path).await;
+        with_timeout("force_kill", handle.controller.force_kill())
+            .await
+            .expect("force_kill should succeed");
+        assert_pid_gone(leader);
+        wait_pid_gone(grandchild).await;
+        assert_pid_gone(grandchild);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_handle_kills_grandchild_in_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_path = dir.path().join("leader.pid");
+        let child_path = dir.path().join("child.pid");
+        let _leader_guard = PidFileGuard(leader_path.clone());
+        let _child_guard = PidFileGuard(child_path.clone());
+        let script = format!(
+            "sleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
+            shell_path(&child_path),
+            shell_path(&leader_path),
+        );
+        let driver = ConfigDrivenDriver::new(generic_fallback_adapter("test-agent"));
+        let handle = driver
+            .spawn_process(shell_command(script, None))
+            .await
+            .unwrap();
+
+        let leader = wait_for_pid(&leader_path).await;
+        let grandchild = wait_for_pid(&child_path).await;
+        drop(handle);
+        wait_pid_gone(leader).await;
+        wait_pid_gone(grandchild).await;
+        assert_pid_gone(leader);
+        assert_pid_gone(grandchild);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_cancel_escalation_kills_grandchild_in_group() {
+        use crate::runtime::session_manager::{default_session_dir, SessionManager, SessionStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let leader_path = dir.path().join("leader.pid");
+        let child_path = dir.path().join("child.pid");
+        let _leader_guard = PidFileGuard(leader_path.clone());
+        let _child_guard = PidFileGuard(child_path.clone());
+        let script = format!(
+            "trap '' INT TERM\nsleep 600 &\necho $! > {}\necho $$ > {}\nwait\n",
+            shell_path(&child_path),
+            shell_path(&leader_path),
+        );
+        let manager = SessionManager::new(default_session_dir(dir.path()));
+        manager.register_driver(
+            "slow",
+            Arc::new(ConfigDrivenDriver::new(shell_adapter("slow", &script))),
+        );
+        let mut config = SessionConfig::new("s", "slow");
+        config.cancel_timeout_secs = 0;
+
+        let id = with_timeout("spawn", manager.spawn(config))
+            .await
+            .expect("session spawn");
+        let leader = wait_for_pid(&leader_path).await;
+        let grandchild = wait_for_pid(&child_path).await;
+        manager.cancel(&id).unwrap();
+        let state = with_timeout("session wait", manager.wait(&id))
+            .await
+            .expect("session wait");
+        assert_eq!(state.status, SessionStatus::Cancelled);
+        wait_pid_gone(leader).await;
+        wait_pid_gone(grandchild).await;
+        assert_pid_gone(leader);
+        assert_pid_gone(grandchild);
     }
 
     #[cfg(unix)]

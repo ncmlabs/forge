@@ -49,6 +49,30 @@ pub struct GroupHandle {
 }
 
 impl GroupHandle {
+    /// SIGINT the group on Unix; a no-op elsewhere like the old direct-child
+    /// cancel path.
+    pub fn interrupt(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let live = registry();
+            if !live.live.contains(&(self.pid as u32)) {
+                return Ok(());
+            }
+            // SAFETY: the entry is live, so the leader has not been reaped and
+            // its pid (the group id) cannot have been reused.
+            let result = unsafe { libc::kill(-self.pid, libc::SIGINT) };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error().to_string())
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
+
     /// SIGKILL the group, or the direct child on Windows.
     pub fn kill(&self, child: &mut Child) {
         #[cfg(unix)]
@@ -153,5 +177,18 @@ pub fn kill_all_groups() {
                 libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
         }
+    }
+}
+
+/// Number of live groups in the process-wide set (test helper).
+#[doc(hidden)]
+pub fn live_group_count() -> usize {
+    #[cfg(unix)]
+    {
+        registry().live.len()
+    }
+    #[cfg(not(unix))]
+    {
+        0
     }
 }
