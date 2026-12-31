@@ -633,7 +633,9 @@ fn generate_agent_cli_main(
     let storage_code = if agent.client_boundary {
         "let storage = None;".to_string()
     } else {
-        r#"let storage = {
+        r#"let storage = if server_url.is_some() && !matches!(cli.command, Command::Repl) {
+        None // the server keeps the state
+    } else {
         let knowledge_store_path: Option<String> = agent_decl.knowledge.as_ref().and_then(|kd| {
             match &kd.node.store_path.node {
                 forge::ast::Expr::Template(parts) => Some(parts

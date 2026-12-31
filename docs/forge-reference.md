@@ -1574,7 +1574,10 @@ they cannot read (#854): a damaged memory value, a stored lifecycle state the
 agent's `states` block does not have, or a failed read makes every dispatch
 fail before the handler runs, with the same error every time naming the key,
 the reason, and the storage file. A storage file that cannot be opened at all
-stops the command the same way, before any handler runs. To go on,
+stops the command the same way, before any handler runs. Without storage run
+`forge agent` for an agent without `memory persistent`, generated commands of
+a client-boundary agent, and generated commands sent to a server with
+`--server`. To go on,
 correct the program (for example a renamed state), or move the storage file
 named in the error out of the storage root to start without saved state.
 That file (`<root>/store.redb` for `forge send`, `forge run` and generated

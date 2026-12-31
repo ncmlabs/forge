@@ -2160,6 +2160,24 @@ entry = "worker.forge"
         "damaged storage file must stay unchanged"
     );
 
+    // A command for a server does not need the local storage: here it gets as
+    // far as the connection, which nothing accepts.
+    let output = clean_env_command(
+        &built.binary_path,
+        &["--server", "http://127.0.0.1:1", "ping"],
+        &cwd,
+        &home,
+        &damaged_root,
+    )
+    .output()
+    .expect("run generated agent command for a server");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("127.0.0.1:1") && !stderr.contains("storage"),
+        "the server decides, not the local storage: {stderr}"
+    );
+
     // The same for a file locked by another process holding it open.
     let locked_root = dir.path().join("locked-storage");
     let locked_path = locked_root.join("store.redb");
