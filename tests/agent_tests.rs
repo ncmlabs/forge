@@ -97,13 +97,13 @@ fn memory_record_for_env() {
         ConfidentValue::deterministic(Value::Text("Alice".into())),
     );
     mem.set("score", ConfidentValue::deterministic(Value::Number(95.0)));
-    match mem.to_record() {
-        Value::Record(map) => {
-            assert!(matches!(map["name"].value, Value::Text(ref s) if s == "Alice"));
-            assert!(matches!(map["score"].value, Value::Number(n) if n == 95.0));
-        }
-        _ => panic!("expected Record"),
-    }
+    let record = mem.to_record();
+    assert_eq!(record.confidence, Some(1.0));
+    let Value::Record(map) = record.value else {
+        panic!("expected Record");
+    };
+    assert!(matches!(map["name"].value, Value::Text(ref s) if s == "Alice"));
+    assert!(matches!(map["score"].value, Value::Number(n) if n == 95.0));
 }
 
 // ── Handler dispatch tests ───────────────────────────────────────────────────

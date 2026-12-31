@@ -712,18 +712,21 @@ pub fn extract_implicit_claims(fields: &HashMap<String, ConfidentValue>) -> Vec<
         .unwrap_or(0.0);
 
     if tests_run > 0.0 {
-        let cv = fields.get("tests_run").unwrap();
+        let mut cv = fields.get("tests_run").unwrap().clone();
+        if let Some(passed_field) = fields.get("tests_passed") {
+            cv = cv.capped(passed_field.confidence);
+        }
         if (tests_passed - tests_run).abs() < f64::EPSILON {
             claims.push(Claim::from_confident_value(
                 ClaimKind::TestsPass,
                 format!("Agent claims all {tests_run} test(s) passed"),
-                cv,
+                &cv,
             ));
         } else {
             claims.push(Claim::from_confident_value(
                 ClaimKind::TestsPass,
                 format!("Agent claims {tests_passed}/{tests_run} test(s) passed"),
-                cv,
+                &cv,
             ));
         }
     }
@@ -1303,6 +1306,61 @@ mod tests {
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].kind, ClaimKind::TestsPass);
         assert!(claims[0].description.contains("7/10"));
+    }
+
+    #[test]
+    fn extract_tests_pass_claim_takes_lower_of_tests_run_and_passed() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "tests_run".to_string(),
+            ConfidentValue::deterministic(Value::Number(5.0)),
+        );
+        fields.insert(
+            "tests_passed".to_string(),
+            ConfidentValue::from_llm(Value::Number(5.0), 0.7),
+        );
+        let claims = extract_implicit_claims(&fields);
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].kind, ClaimKind::TestsPass);
+        assert_eq!(claims[0].confidence, Some(0.7));
+
+        fields.insert(
+            "tests_passed".to_string(),
+            ConfidentValue::unknown(Value::Number(5.0)),
+        );
+        let claims = extract_implicit_claims(&fields);
+        assert_eq!(claims[0].confidence, None);
+        assert_eq!(claims[0].source, ConfidenceSource::Unknown);
+
+        fields.insert(
+            "tests_run".to_string(),
+            ConfidentValue::unknown(Value::Number(5.0)),
+        );
+        fields.insert(
+            "tests_passed".to_string(),
+            ConfidentValue::from_llm(Value::Number(5.0), 0.0),
+        );
+        let claims = extract_implicit_claims(&fields);
+        assert_eq!(claims[0].confidence, Some(0.0));
+        assert_eq!(claims[0].source, ConfidenceSource::Derived(0.0));
+    }
+
+    #[test]
+    fn extract_tests_pass_claim_all_sure_is_unchanged() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "tests_run".to_string(),
+            ConfidentValue::deterministic(Value::Number(5.0)),
+        );
+        fields.insert(
+            "tests_passed".to_string(),
+            ConfidentValue::deterministic(Value::Number(5.0)),
+        );
+        let claims = extract_implicit_claims(&fields);
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].kind, ClaimKind::TestsPass);
+        assert_eq!(claims[0].confidence, Some(1.0));
+        assert_eq!(claims[0].source, ConfidenceSource::Deterministic);
     }
 
     // -- inject_pending_verification --

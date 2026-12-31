@@ -115,6 +115,17 @@ pub fn combine_confidence(a: Option<f32>, b: Option<f32>) -> Option<f32> {
     }
 }
 
+/// Lowest confidence among `values`; `Some(1.0)` when there are none (#827).
+/// Unknown wins over any number except `Some(0.0)`, via `combine_confidence`.
+pub(crate) fn min_confidence<'a>(
+    values: impl IntoIterator<Item = &'a ConfidentValue>,
+) -> Option<f32> {
+    values
+        .into_iter()
+        .map(|value| value.confidence)
+        .fold(Some(1.0), combine_confidence)
+}
+
 /// Order confidences for picking a best value: a known confidence always
 /// goes before unknown; known values compare by number.
 pub fn compare_confidence(a: Option<f32>, b: Option<f32>) -> std::cmp::Ordering {
@@ -240,6 +251,16 @@ impl ConfidentValue {
                 Some(c) => ConfidenceSource::Derived(c),
                 None => ConfidenceSource::Unknown,
             },
+        }
+    }
+
+    /// Build a derived value from the lowest confidence of what it used (#851).
+    pub fn combined(value: Value, confidence: Option<f32>) -> Self {
+        // 1.0 stays Deterministic so all-sure inputs keep their source.
+        if matches!(confidence, Some(c) if c >= 1.0) {
+            Self::deterministic(value)
+        } else {
+            Self::derived(value, confidence)
         }
     }
 

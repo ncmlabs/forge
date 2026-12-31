@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{min_confidence, ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
@@ -1088,10 +1088,7 @@ impl AgentProcess {
         // Bind memory as a record and lifecycle as current state name
         {
             let ctx = self.context.lock().unwrap();
-            env.bind(
-                "memory",
-                ConfidentValue::deterministic(ctx.memory.to_record()),
-            );
+            env.bind("memory", ctx.memory.to_record());
             if let Some(ref sm) = ctx.state_machine {
                 env.bind(
                     "lifecycle",
@@ -1275,10 +1272,7 @@ impl AgentProcess {
                 // Re-bind memory for stuck policy body
                 {
                     let ctx = self.context.lock().unwrap();
-                    env.bind(
-                        "memory",
-                        ConfidentValue::deterministic(ctx.memory.to_record()),
-                    );
+                    env.bind("memory", ctx.memory.to_record());
                 }
                 let outcome = if recovery_first {
                     let body = self.executor.exec_stmts(&policy.node.body, &mut env);
@@ -1748,10 +1742,7 @@ impl AgentProcess {
                 .entry(format!("arg{}", i))
                 .or_insert_with(|| val.clone());
         }
-        params.insert(
-            "event".to_string(),
-            ConfidentValue::deterministic(Value::Record(payload.fields.clone())),
-        );
+        params.insert("event".to_string(), event_record(&payload.fields));
 
         match self.dispatch(&event_name, params).await {
             Ok(_) => {
@@ -1865,10 +1856,7 @@ impl AgentProcess {
                     env.bind(name, val.clone());
                 }
                 // Bind "event" as a record for dot-access (event.room_id)
-                env.bind(
-                    "event",
-                    ConfidentValue::deterministic(Value::Record(payload.fields.clone())),
-                );
+                env.bind("event", event_record(&payload.fields));
                 // Bind agent memory so filters like
                 // `subscribe LearnedInsight where category == memory.topic`
                 // can resolve `memory.*` the same way handler bodies do.
@@ -1877,10 +1865,7 @@ impl AgentProcess {
                 // within the retry window tripping the circuit breaker.
                 {
                     let ctx = self.context.lock().unwrap();
-                    env.bind(
-                        "memory",
-                        ConfidentValue::deterministic(ctx.memory.to_record()),
-                    );
+                    env.bind("memory", ctx.memory.to_record());
                 }
                 let result = self.executor.eval_expr(filter_expr, &mut env).await?;
                 Ok(truthy(&result))
@@ -1990,6 +1975,12 @@ fn truthy(cv: &ConfidentValue) -> bool {
         Value::List(v) | Value::Array(v) => !v.is_empty(),
         Value::Record(m) => !m.is_empty(),
     }
+}
+
+/// The whole-event record keeps the lowest confidence of its fields (#851).
+fn event_record(fields: &HashMap<String, ConfidentValue>) -> ConfidentValue {
+    let confidence = min_confidence(fields.values());
+    ConfidentValue::combined(Value::Record(fields.clone()), confidence)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
