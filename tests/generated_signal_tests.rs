@@ -62,6 +62,34 @@ fn process_gone(pid: u32) {
     });
 }
 
+struct HolderGuard {
+    pid: Option<u32>,
+}
+
+impl HolderGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid: Some(pid) }
+    }
+
+    fn finish(mut self) {
+        let pid = self.pid.take().expect("armed holder");
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        process_gone(pid);
+    }
+}
+
+impl Drop for HolderGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 fn signal(pid: u32, sig: libc::c_int) {
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
     assert_eq!(rc, 0, "kill({pid}, {sig}) failed");
@@ -109,13 +137,21 @@ const LIFECYCLE_SOURCE: &str = r#"fn main
   say "done"
 "#;
 
-const HANGING_STOP_SOURCE: &str = r#"fn main
+const HOLDER_SESSION: &str = r#"perl -MPOSIX=setsid -e 'POSIX::setsid() != -1 or die q(setsid failed); open(my $m, q(>), $ARGV[0]) or die; print $m $$; close $m; sleep 60' "#;
+
+fn hanging_stop_source() -> String {
+    format!(
+        r#"fn main
   say "before"
   pid_path = env.get("FORGE_TEST_BG", "")
-  handle = command "sleep 60 & echo $$ > {pid_path}; wait" background true timeout 120s
+  holder_path = env.get("FORGE_TEST_HOLDER", "")
+  handle = command "{holder}{{holder_path}} & echo $$ > {{pid_path}}; wait" background true timeout 120s
   wait = command "exec sleep 60" timeout 120s
   say "after"
-"#;
+"#,
+        holder = HOLDER_SESSION
+    )
+}
 
 const AGENT_SOURCE: &str = r#"agent sayer
   on go
@@ -191,7 +227,7 @@ impl Program {
                 )
             }
             Self::Lifecycle => LIFECYCLE_SOURCE.to_string(),
-            Self::HangingStop => HANGING_STOP_SOURCE.to_string(),
+            Self::HangingStop => hanging_stop_source(),
             Self::Agent => AGENT_SOURCE.to_string(),
         }
     }
@@ -269,6 +305,7 @@ fn program_command(binary: &Path, dir: &Path, args: &[&str]) -> Command {
 
 struct GenProcess {
     child: Child,
+    reaped: bool,
 }
 
 impl GenProcess {
@@ -277,7 +314,10 @@ impl GenProcess {
             cmd.stdin(Stdio::piped());
         }
         let child = cmd.spawn().expect("spawn generated program");
-        Self { child }
+        Self {
+            child,
+            reaped: false,
+        }
     }
 
     fn id(&self) -> u32 {
@@ -300,19 +340,23 @@ impl GenProcess {
                     libc::kill(-(self.id() as i32), libc::SIGKILL);
                 }
                 let (status, stdout, stderr) = collect_child(&mut self.child);
+                self.reaped = true;
                 panic!(
                     "program did not exit within {limit:?} ({status:?}): stdout:\n{stdout}\nstderr:\n{stderr}"
                 );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        collect_child(&mut self.child)
+        let collected = collect_child(&mut self.child);
+        self.reaped = true;
+        collected
     }
 
     fn wait_exit_within(&mut self, limit: Duration) -> ExitStatus {
         let start = Instant::now();
         loop {
             if let Some(status) = self.try_wait() {
+                self.reaped = true;
                 return status;
             }
             if start.elapsed() >= limit {
@@ -320,6 +364,7 @@ impl GenProcess {
                     libc::kill(-(self.id() as i32), libc::SIGKILL);
                 }
                 let (status, stdout, stderr) = collect_child(&mut self.child);
+                self.reaped = true;
                 panic!(
                     "program did not exit within {limit:?} ({status:?}): stdout:\n{stdout}\nstderr:\n{stderr}"
                 );
@@ -331,11 +376,16 @@ impl GenProcess {
 
 impl Drop for GenProcess {
     fn drop(&mut self) {
-        unsafe {
-            libc::kill(-(self.id() as i32), libc::SIGKILL);
+        if !self.reaped {
+            let pid = self.id() as i32;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -437,34 +487,57 @@ fn computing_fn_main_stops_on_each_signal() {
     }
 }
 
+/// The stop hangs only until the output readers give up (200 ms). A second
+/// signal sent later than that finds a finished stop and the first signal's
+/// exit code: the case was not hit, so it is tried again. A second signal that
+/// is ignored never gives `expected` and fails.
+fn until_second_signal_hits(first_code: i32, expected: i32, case: impl Fn() -> Option<i32>) {
+    for _ in 0..10 {
+        let code = case();
+        if code != Some(first_code) {
+            assert_eq!(code, Some(expected));
+            return;
+        }
+    }
+    panic!("the second signal never decided the exit code");
+}
+
 #[test]
 fn second_signal_while_stop_hangs_exits_at_once() {
     cargo_target_dir();
-    for (first, second, code) in [
-        (libc::SIGINT, libc::SIGTERM, 143),
-        (libc::SIGTERM, libc::SIGINT, 130),
+    for (first, first_code, second, code) in [
+        (libc::SIGINT, 130, libc::SIGTERM, 143),
+        (libc::SIGTERM, 143, libc::SIGINT, 130),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        write_config(dir.path());
-        let bg_path = dir.path().join("bg.pid");
-        let mut cmd = program_command(&Program::HangingStop.binary(), dir.path(), &[]);
-        cmd.env("FORGE_TEST_BG", &bg_path);
-        let mut child = GenProcess::spawn(cmd, false);
-        let bg = wait_pid_file(&bg_path);
-
-        child.signal(first);
-        process_gone(bg);
-        let second_start = Instant::now();
-        child.signal(second);
-        let (status, _stdout, stderr) = child.collect_within(LIMIT);
-        assert_eq!(status.code(), Some(code), "stderr: {stderr}");
-        assert!(
-            second_start.elapsed() < STOP_LIMIT - TIMING_MARGIN,
-            "second signal took {:?}",
-            second_start.elapsed()
-        );
-        assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+        until_second_signal_hits(first_code, code, || second_signal_case(first, second));
     }
+}
+
+fn second_signal_case(first: libc::c_int, second: libc::c_int) -> Option<i32> {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    let bg_path = dir.path().join("bg.pid");
+    let holder_path = dir.path().join("holder.pid");
+    let mut cmd = program_command(&Program::HangingStop.binary(), dir.path(), &[]);
+    cmd.env("FORGE_TEST_BG", &bg_path)
+        .env("FORGE_TEST_HOLDER", &holder_path);
+    let mut child = GenProcess::spawn(cmd, false);
+    let bg = wait_pid_file(&bg_path);
+    let holder = HolderGuard::new(wait_pid_file(&holder_path));
+
+    child.signal(first);
+    process_gone(bg);
+    let second_start = Instant::now();
+    child.signal(second);
+    let (status, _stdout, stderr) = child.collect_within(LIMIT);
+    assert!(
+        second_start.elapsed() < STOP_LIMIT - TIMING_MARGIN,
+        "second signal took {:?}",
+        second_start.elapsed()
+    );
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    holder.finish();
+    status.code()
 }
 
 #[test]

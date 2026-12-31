@@ -56,6 +56,12 @@ check = "ok"
 run = "mock"
 
 [[cases]]
+name = "fn main block statements at normal indentation (#863)"
+paths = ["examples/basics/main_blocks.forge"]
+check = "ok"
+run = "mock"
+
+[[cases]]
 name = "structured config: file.read + toml.parse (#380)"
 paths = ["examples/basics/structured_config.forge"]
 check = "ok"
