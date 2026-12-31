@@ -404,7 +404,9 @@ fn check_body(
 
 /// Join continuations: a name is uncertain if uncertain on any path. Two names
 /// stay in one group only if on every path they are in the same group or both
-/// clean; flags are joined over the paths where the group exists.
+/// clean; flags are joined over the paths where the group exists. For a name
+/// tainted on any path only its tainted groups count, so a skill or pool value
+/// on one path cannot split names that one dispatch covers.
 /// `command_bound` is bound on every path.
 fn join_states(states: &[State]) -> State {
     assert!(
@@ -419,7 +421,15 @@ fn join_states(states: &[State]) -> State {
     type GroupJoin<'a> = BTreeMap<Vec<Option<&'a BTreeSet<String>>>, (BTreeSet<String>, Flags)>;
     let mut by_signature: GroupJoin<'_> = BTreeMap::new();
     for name in names {
-        let signature = states.iter().map(|state| state.group_of(&name)).collect();
+        let tainted = states.iter().any(|state| state.is_tainted(&name));
+        let signature = states
+            .iter()
+            .map(|state| {
+                state
+                    .group_of(&name)
+                    .filter(|_| !tainted || state.is_tainted(&name))
+            })
+            .collect();
         let flags = states
             .iter()
             .filter_map(|state| state.flags_of(&name))
@@ -2176,6 +2186,54 @@ task t
     }
 
     // ── W020: three-part when chain without else (#814) ─────────
+
+    #[test]
+    fn skill_value_on_one_path_does_not_split_an_alias_pair() {
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let msgs = uncertain_errors(&format!(
+                r#"
+task t
+  needs c: Bool
+  gives Text
+  do
+    a = reason "x"
+    b = a
+    if c
+      {first} = skill.web.fetch("u")
+      {second} = "literal"
+    else
+      say "keep"
+    when a.sure -> say "sure"
+    else -> say "other"
+    give b
+"#
+            ));
+            assert!(msgs.is_empty(), "{msgs:?}");
+        }
+    }
+
+    #[test]
+    fn w020_two_skill_values_joined_stay_separate() {
+        assert_one_w020(
+            r#"
+task t
+  needs c: Bool
+  gives Text
+  do
+    a = skill.web.fetch("u")
+    b = skill.web.fetch("v")
+    if c
+      say "yes"
+    else
+      say "no"
+    when a.sure -> say "sure"
+    else -> say "other"
+    when b.sure -> give b
+    when b.unsure -> give "unclear"
+    when b.unreliable -> give "unreliable"
+"#,
+        );
+    }
 
     #[test]
     fn w020_task_reason_three_part_chain_without_else() {

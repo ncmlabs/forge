@@ -667,7 +667,8 @@ else -> <statement>
   `0.0`. A pure function cannot turn unknown into a number.
   A chain covering `sure`, `unsure` and `unreliable` on one value that can
   have unknown confidence with no `else` warns as `W020`: it matches nothing
-  when the confidence is unknown.
+  when the confidence is unknown. The check follows a value and its aliases,
+  not values computed from it (`json.parse(answer)`, a `pure` call).
 
 ### Custom Thresholds
 

@@ -248,9 +248,9 @@ questions, answers and scored answers, the share of correct answers, the share
 with confidence >= 0.8 and `correct/total` among those, Brier score, tie-aware
 ROC AUC with the number of wrong scored answers beside it, and a 95% interval
 from 1000 cluster bootstrap resamples of questions with seed 814. AUC is `n/a`
-unless there are at least 10 correct and 10 wrong scored answers. Provider
-errors and other failures have no number: they count as incorrect in the
-correct share and in the failures table. An answer with unknown confidence can
+unless there are at least 10 correct and 10 wrong scored answers. Failures
+count as incorrect in the correct share and in the failures table; provider and
+runtime errors have no number, empty answers and wrong formats keep theirs. An answer with unknown confidence can
 be correct and is no failure: it stays in the correct share and is left out
 only of the confidence columns (high-confidence share, precision, Brier and
 AUC).
@@ -259,8 +259,8 @@ Acceptance for #814: the FORGE confidence row scores AUC > 0.8 for `reason`
 and for `classify`. The 2027-01-01 result in `results/` reaches it (AUC 0.900
 for `reason`, 0.936 for `classify`), but it measures one model only, and 41 of
 201 `sure` `reason` answers were wrong. A separate run of the same benchmark
-on the same day gave AUC 0.898 and 0.921, with 29 of 193 `sure` `reason`
-answers wrong: expect 15 to 20 % between runs. Earlier results under the
+on the same day (`2027-01-01-deepseek-v4.1-flash-run2.md`, table only) gave
+AUC 0.898 and 0.921, with 29 of 193 `sure` `reason` answers wrong: expect 15 to 20 % between runs. Earlier results under the
 direct-request method are kept in `results/` with `confidence.source` naming
 that earlier method; they do not count toward this.
 
@@ -273,7 +273,8 @@ resumes by reusing completed answers from the output or its `.partial.jsonl`
 The config needs `[llm] default` naming a provider. Both methods work with any
 provider, including `bench/mock.config.toml` offline. A provider that returns
 no token probabilities (for example Anthropic) yields unknown confidence for
-every answer, so its FORGE confidence rows score no answers; set
+every answer except an off-list `classify` label (0.0), so its FORGE confidence
+rows score no other answers; set
 `assumed_confidence` in the provider config to score those instead. Model
 labels strip any provider/gateway prefix: a config `model = "<prefix>/<name>"`
 appears as `<name>` in the results JSON, table, logs, default filename and
