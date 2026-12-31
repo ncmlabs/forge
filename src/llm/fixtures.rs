@@ -14,8 +14,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Fixture format version written by `save` and required by `load`.
-const VERSION: u32 = 1;
+/// Fixture format version written by `save`. `load` accepts this and the
+/// previous version, whose recordings keep the old estimate rules.
+const VERSION: u32 = 2;
 /// Registry name of the built-in mock provider (#606).
 pub const MOCK_PROVIDER: &str = "mock";
 /// Prompt characters kept for human eyes in `prompt_preview` (not part of the key).
@@ -119,11 +120,17 @@ fn old_estimate(content: &str) -> f32 {
 }
 
 impl RecordedResponse {
-    fn recorded_confidence(&self) -> AnswerConfidence {
+    fn recorded_confidence(&self, version: u32) -> AnswerConfidence {
         let Some(origin) = &self.origin else {
-            return AnswerConfidence {
-                value: Some(old_estimate(&self.content)),
-                origin: ConfidenceOrigin::Estimate,
+            // Only version 1 recordings may lack an origin: they keep the
+            // old estimate. New recordings always store an origin.
+            return if version == 1 {
+                AnswerConfidence {
+                    value: Some(old_estimate(&self.content)),
+                    origin: ConfidenceOrigin::Estimate,
+                }
+            } else {
+                AnswerConfidence::unknown("recorded confidence has no origin")
             };
         };
         let reason = self.confidence_reason.clone().unwrap_or_default();
@@ -205,9 +212,9 @@ fn load(path: &Path) -> Result<FixtureFile, ProviderError> {
         .map_err(|e| fixture_err(format!("failed to read fixtures {}: {e}", path.display())))?;
     let file: FixtureFile = serde_json::from_str(&text)
         .map_err(|e| fixture_err(format!("invalid fixtures at {}: {e}", path.display())))?;
-    if file.version != VERSION {
+    if file.version != 1 && file.version != VERSION {
         return Err(fixture_err(format!(
-            "unsupported fixture version {} at {} (expected {VERSION})",
+            "unsupported fixture version {} at {} (expected 1 or {VERSION})",
             file.version,
             path.display()
         )));
@@ -279,6 +286,7 @@ impl LLMProvider for RecordingProvider {
 
 struct ReplayState {
     path: PathBuf,
+    version: u32,
     by_key: HashMap<String, Vec<RecordedResponse>>,
     cursors: Mutex<HashMap<String, u32>>,
 }
@@ -302,6 +310,7 @@ impl ReplayState {
             .collect();
         Ok(Self {
             path: path.to_path_buf(),
+            version: file.version,
             by_key,
             cursors: Mutex::new(HashMap::new()),
         })
@@ -355,7 +364,7 @@ impl LLMProvider for ReplayProvider {
                 self.fixtures.path.display()
             )));
         };
-        let confidence = recorded.recorded_confidence();
+        let confidence = recorded.recorded_confidence(self.fixtures.version);
         Ok(CompletionResponse {
             content: recorded.content,
             tool_calls: recorded.tool_calls,
@@ -557,7 +566,7 @@ mod tests {
 
         let file: FixtureFile =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(file.version, 1);
+        assert_eq!(file.version, 2);
         assert_eq!(file.calls.len(), 2);
         assert_eq!(file.calls[0].key, file.calls[1].key);
         assert_eq!(file.calls[0].index, 0);
@@ -716,6 +725,83 @@ mod tests {
         let mut recording = one(Arc::new(PanicProvider) as BoxedProvider);
         wrap_providers(&mut recording, &FixtureMode::Record(fixture_path(&dir))).unwrap();
         let _ = complete(&recording, "hi").await;
+    }
+
+    #[tokio::test]
+    async fn fixture_version_2_written_and_versions_1_and_2_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture_path(&dir);
+        let mut recording = one(mock("answer"));
+        wrap_providers(&mut recording, &FixtureMode::Record(path.clone())).unwrap();
+        complete(&recording, "hi").await.unwrap();
+        let file: FixtureFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.version, 2, "new recordings get VERSION 2");
+        let key = file.calls[0].key.clone();
+
+        async fn write_and_replay(
+            path: &Path,
+            key: &str,
+            version: u32,
+            response: serde_json::Value,
+        ) -> AnswerConfidence {
+            let fixture = serde_json::json!({
+                "version": version,
+                "calls": [{
+                    "key": key,
+                    "index": 0,
+                    "provider": "mock",
+                    "prompt_preview": "hi",
+                    "response": response,
+                }]
+            });
+            std::fs::write(path, serde_json::to_string_pretty(&fixture).unwrap()).unwrap();
+            let mut replaying = one(mock("unused"));
+            wrap_providers(&mut replaying, &FixtureMode::Replay(path.to_path_buf())).unwrap();
+            complete(&replaying, "hi").await.unwrap().confidence
+        }
+        let base = |extra: serde_json::Value| {
+            let mut response = serde_json::json!({
+                "content": "answer",
+                "tool_calls": [],
+                "model_used": "mock-model",
+                "provider_name": "mock",
+            });
+            if let serde_json::Value::Object(map) = extra {
+                for (k, v) in map {
+                    response[k] = v;
+                }
+            }
+            response
+        };
+
+        // Version 1 without an origin keeps the old estimate.
+        let old = write_and_replay(&path, &key, 1, base(serde_json::json!({}))).await;
+        assert_eq!(old.value, Some(0.85));
+        assert_eq!(old.origin, ConfidenceOrigin::Estimate);
+
+        // Version 2 without an origin has no estimate to fall back on.
+        let new_no_origin = write_and_replay(&path, &key, 2, base(serde_json::json!({}))).await;
+        assert_eq!(new_no_origin.value, None);
+        assert_eq!(new_no_origin.origin.name(), "unknown");
+
+        // Version 2 with a recorded origin replays it as recorded.
+        let recorded = write_and_replay(
+            &path,
+            &key,
+            2,
+            base(serde_json::json!({"confidence": 0.7, "origin": "mock"})),
+        )
+        .await;
+        assert_eq!(recorded, AnswerConfidence::mock(0.7));
+
+        let fixture = serde_json::json!({"version": 3, "calls": []});
+        std::fs::write(&path, fixture.to_string()).unwrap();
+        let mut replaying = one(mock("unused"));
+        assert!(
+            wrap_providers(&mut replaying, &FixtureMode::Replay(path.clone())).is_err(),
+            "version 3 must be rejected"
+        );
     }
 
     #[tokio::test]
