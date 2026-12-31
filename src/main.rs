@@ -3644,9 +3644,9 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
     println!("  quit");
     println!();
 
-    // REPL loop. Input is read on its own thread so the wait for a line
-    // can race the first signal (#643); end of input closes the channel
-    // and the loop ends as before.
+    // REPL loop. The thread reads a line only when asked, so a command in a
+    // handler can read stdin and the wait for a line still races the first
+    // signal (#643).
     let mut line_rx = forge::cli_signal::stdin_lines();
 
     loop {
@@ -3658,8 +3658,12 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
 
         let mut recv_stop = agent.stop_handle();
         recv_stop.sessions = true;
-        let line = match guarded(line_rx.recv(), &recv_stop).await {
-            Ok(Some(line)) => line,
+        let line = match guarded(line_rx.next_line(), &recv_stop).await {
+            Ok(Some(Ok(line))) => line,
+            Ok(Some(Err(e))) => {
+                stop_agent_for_exit(&agent).await;
+                return Err(e.into());
+            }
             Ok(None) => break,
             Err(kind) => agent_interrupted(file, &agent, kind),
         };

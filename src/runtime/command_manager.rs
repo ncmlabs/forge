@@ -522,8 +522,7 @@ pub async fn run_foreground(
     if owner.is_some_and(RunOwner::is_stopped) {
         return Err(ForegroundError::Stopped);
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(ForegroundError::Spawn)?;

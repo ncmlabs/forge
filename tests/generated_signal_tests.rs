@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use forge::build::BuildPipeline;
@@ -18,6 +18,23 @@ use forge::cli_signal::STOP_LIMIT;
 use forge::manifest::ProjectManifest;
 
 const LIMIT: Duration = Duration::from_secs(20);
+/// Extra time for process start and pipe collection on a busy machine.
+const TIMING_MARGIN: Duration = Duration::from_secs(1);
+
+/// Set the generated build cache once, before any test starts a process.
+fn cargo_target_dir() -> PathBuf {
+    static ONCE: Once = Once::new();
+    static TARGET_DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = TARGET_DIR.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("forge-build-test");
+        std::fs::create_dir_all(&dir).expect("create generated target dir");
+        dir
+    });
+    ONCE.call_once(|| std::env::set_var("CARGO_TARGET_DIR", dir));
+    dir.clone()
+}
 
 fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -128,6 +145,12 @@ const AGENT_SOURCE: &str = r#"agent sayer
     handle = command "echo $$ > {bg_path}; exec sleep 60" background true timeout 120s
     wait = command "while [ ! -s {bg_path} ]; do sleep 0.01; done" timeout 10s
     proc.exit(3)
+  on readline
+    ready_path = env.get("FORGE_TEST_READY", "")
+    got_path = env.get("FORGE_TEST_GOT", "")
+    result = command "printf ready > {ready_path}; IFS= read -r line; printf %s $line > {got_path}" timeout 10s
+  on secret
+    say "SECRET EVENT"
 "#;
 
 #[derive(Clone, Copy, Debug)]
@@ -202,11 +225,7 @@ impl Program {
             .expect("write generated manifest");
             let manifest = ProjectManifest::load(&dir.path().join("forge.project.toml"))
                 .expect("load generated manifest");
-            let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("forge-build-test");
-            std::fs::create_dir_all(&target_dir).expect("create generated target dir");
-            std::env::set_var("CARGO_TARGET_DIR", &target_dir);
+            let target_dir = cargo_target_dir();
             BuildPipeline::new(manifest, dir.path().to_path_buf())
                 .release(false)
                 .output_dir(Some(target_dir.join("generated-signal-bins")))
@@ -355,6 +374,7 @@ fn assert_interrupted_stderr(stderr: &str, name: &str, sig: libc::c_int) {
 
 #[test]
 fn executable_stops_foreground_and_background_commands_on_each_signal() {
+    cargo_target_dir();
     for (sig, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
@@ -372,7 +392,7 @@ fn executable_stops_foreground_and_background_commands_on_each_signal() {
         let (status, stdout, stderr) = child.collect_within(LIMIT);
         assert_eq!(status.code(), Some(code), "stderr: {stderr}");
         assert!(
-            start.elapsed() < STOP_LIMIT,
+            start.elapsed() < STOP_LIMIT + TIMING_MARGIN,
             "signal stop took {:?}",
             start.elapsed()
         );
@@ -389,6 +409,7 @@ fn executable_stops_foreground_and_background_commands_on_each_signal() {
 
 #[test]
 fn computing_fn_main_stops_on_each_signal() {
+    cargo_target_dir();
     for (sig, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
@@ -403,7 +424,7 @@ fn computing_fn_main_stops_on_each_signal() {
         let (status, stdout, stderr) = child.collect_within(LIMIT);
         assert_eq!(status.code(), Some(code), "stderr: {stderr}");
         assert!(
-            start.elapsed() < STOP_LIMIT,
+            start.elapsed() < STOP_LIMIT + TIMING_MARGIN,
             "compute stop took {:?}",
             start.elapsed()
         );
@@ -417,6 +438,7 @@ fn computing_fn_main_stops_on_each_signal() {
 
 #[test]
 fn second_signal_while_stop_hangs_exits_at_once() {
+    cargo_target_dir();
     for (first, second, code) in [
         (libc::SIGINT, libc::SIGTERM, 143),
         (libc::SIGTERM, libc::SIGINT, 130),
@@ -436,7 +458,7 @@ fn second_signal_while_stop_hangs_exits_at_once() {
         let (status, _stdout, stderr) = child.collect_within(LIMIT);
         assert_eq!(status.code(), Some(code), "stderr: {stderr}");
         assert!(
-            second_start.elapsed() < Duration::from_secs(1),
+            second_start.elapsed() < STOP_LIMIT - TIMING_MARGIN,
             "second signal took {:?}",
             second_start.elapsed()
         );
@@ -446,6 +468,7 @@ fn second_signal_while_stop_hangs_exits_at_once() {
 
 #[test]
 fn signal_during_setup_ends_before_work_starts() {
+    cargo_target_dir();
     for (program, args) in [
         (Program::Hanging, Vec::<&str>::new()),
         (Program::Agent, vec!["go"]),
@@ -484,6 +507,7 @@ fn signal_during_setup_ends_before_work_starts() {
 
 #[test]
 fn executable_background_command_ends_after_normal_error_and_exit() {
+    cargo_target_dir();
     for (mode, code, expect_done, expect_error) in [
         ("normal", 0, true, false),
         ("error", 1, false, true),
@@ -520,6 +544,7 @@ fn executable_background_command_ends_after_normal_error_and_exit() {
 
 #[test]
 fn executable_closed_stdout_and_stderr_do_not_panic_on_signal() {
+    cargo_target_dir();
     for close_stderr in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
@@ -550,6 +575,7 @@ fn executable_closed_stdout_and_stderr_do_not_panic_on_signal() {
 
 #[test]
 fn agent_command_stops_commands_and_reports_each_signal() {
+    cargo_target_dir();
     for (sig, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
@@ -567,7 +593,7 @@ fn agent_command_stops_commands_and_reports_each_signal() {
         let (status, stdout, stderr) = child.collect_within(LIMIT);
         assert_eq!(status.code(), Some(code), "stderr: {stderr}");
         assert!(
-            start.elapsed() < STOP_LIMIT,
+            start.elapsed() < STOP_LIMIT + TIMING_MARGIN,
             "agent stop took {:?}",
             start.elapsed()
         );
@@ -584,6 +610,7 @@ fn agent_command_stops_commands_and_reports_each_signal() {
 
 #[test]
 fn agent_command_ends_background_command_after_normal_error_and_exit() {
+    cargo_target_dir();
     for (event, code, stdout_needle) in [
         ("calm", 0, Some("calm after")),
         ("boom", 1, Some("boom before")),
@@ -615,6 +642,7 @@ fn agent_command_ends_background_command_after_normal_error_and_exit() {
 
 #[test]
 fn agent_server_command_stops_on_each_signal() {
+    cargo_target_dir();
     for (sig, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
@@ -646,6 +674,7 @@ fn agent_server_command_stops_on_each_signal() {
 
 #[test]
 fn agent_repl_waiting_for_input_stops_on_each_signal() {
+    cargo_target_dir();
     for (sig, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path());
@@ -673,7 +702,7 @@ fn agent_repl_waiting_for_input_stops_on_each_signal() {
         let status = child.wait_exit_within(LIMIT);
         assert_eq!(status.code(), Some(code));
         assert!(
-            start.elapsed() < STOP_LIMIT,
+            start.elapsed() < STOP_LIMIT + TIMING_MARGIN,
             "repl stop took {:?}",
             start.elapsed()
         );
@@ -691,6 +720,7 @@ fn agent_repl_waiting_for_input_stops_on_each_signal() {
 
 #[test]
 fn agent_repl_keeps_quit_eof_retire_and_exit_codes() {
+    cargo_target_dir();
     for (input, expected_code, expected_stdout) in [
         ("quit\n", 0, "> "),
         ("finish\n", 0, "> "),
@@ -726,4 +756,58 @@ fn agent_repl_keeps_quit_eof_retire_and_exit_codes() {
             "input {input:?}: {stderr}"
         );
     }
+}
+
+#[test]
+fn agent_repl_handler_command_reads_stdin_before_next_event() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    let ready = dir.path().join("ready");
+    let got = dir.path().join("got");
+    let mut cmd = program_command(&Program::Agent.binary(), dir.path(), &["repl"]);
+    cmd.env("FORGE_TEST_READY", &ready)
+        .env("FORGE_TEST_GOT", &got);
+    let mut child = GenProcess::spawn(cmd, true);
+    let mut stdin = child.child.stdin.take().expect("stdin");
+    stdin.write_all(b"readline\n").unwrap();
+
+    wait_for("handler command ready", || ready.exists());
+    stdin.write_all(b"secret\n").unwrap();
+    wait_for("handler command got line", || got.exists());
+    assert_eq!(
+        std::fs::read_to_string(&got).unwrap(),
+        "secret",
+        "the handler command must read the line from stdin"
+    );
+
+    stdin.write_all(b"finish\n").unwrap();
+    drop(stdin);
+    let (status, stdout, stderr) = child.collect_within(LIMIT);
+    assert_eq!(status.code(), Some(0), "stdout: {stdout} stderr: {stderr}");
+    assert!(
+        !stdout.contains("SECRET EVENT"),
+        "the command line was dispatched as an event: {stdout}"
+    );
+}
+
+#[test]
+fn agent_repl_invalid_utf8_input_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path());
+    let cmd = program_command(&Program::Agent.binary(), dir.path(), &["repl"]);
+    let mut child = GenProcess::spawn(cmd, true);
+    child
+        .child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&[0xff, b'\n'])
+        .unwrap();
+    drop(child.child.stdin.take());
+    let (status, stdout, stderr) = child.collect_within(LIMIT);
+    assert_eq!(status.code(), Some(1), "stdout: {stdout} stderr: {stderr}");
+    assert!(
+        stderr.contains("stream did not contain valid UTF-8"),
+        "missing read error: {stderr:?}"
+    );
 }

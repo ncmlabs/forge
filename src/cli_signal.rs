@@ -110,25 +110,57 @@ pub fn interrupted_line(name: &str, kind: SignalKind) -> ! {
     std::process::exit(kind.code())
 }
 
-/// Read stdin lines on its own thread so a wait for input yields to a signal;
-/// end of input closes the channel and the loop ends as before.
-pub fn stdin_lines() -> tokio::sync::mpsc::UnboundedReceiver<String> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+/// Lines from stdin read on one thread, one line per request from the loop, so
+/// no read is outstanding while a handler runs and a wait still yields to a
+/// signal. End of input closes the channel; read errors are handed to the loop.
+pub struct StdinLines {
+    request: std::sync::mpsc::Sender<()>,
+    lines: tokio::sync::mpsc::UnboundedReceiver<std::io::Result<String>>,
+}
+
+impl StdinLines {
+    /// Ask the thread for the next line and wait for it. `None` at end of
+    /// input.
+    pub async fn next_line(&mut self) -> Option<std::io::Result<String>> {
+        self.request.send(()).ok()?;
+        self.lines.recv().await
+    }
+}
+
+/// Read stdin lines on its own thread, only when the loop asks for one.
+pub fn stdin_lines() -> StdinLines {
+    let (request_tx, request_rx) = std::sync::mpsc::channel::<()>();
+    let (line_tx, line_rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<String>>();
     std::thread::spawn(move || {
         use std::io::BufRead;
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(line) => {
-                    if tx.send(line).is_err() {
+        let mut stdin = stdin.lock();
+        while request_rx.recv().is_ok() {
+            let mut line = String::new();
+            match stdin.read_line(&mut line) {
+                Ok(0) => return,
+                Ok(_) => {
+                    if line.ends_with('\n') {
+                        line.pop();
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                    }
+                    if line_tx.send(Ok(line)).is_err() {
                         return;
                     }
                 }
-                Err(_) => return,
+                Err(e) => {
+                    let _ = line_tx.send(Err(e));
+                    return;
+                }
             }
         }
     });
-    rx
+    StdinLines {
+        request: request_tx,
+        lines: line_rx,
+    }
 }
 
 /// The stop target of an agent, sessions included.

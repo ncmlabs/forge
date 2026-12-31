@@ -915,10 +915,15 @@ async fn run_repl(
         print!("> ");
         std::io::stdout().flush()?;
 
-        let line =
-            forge::cli_signal::guarded_or_exit(env!("CARGO_PKG_NAME"), line_rx.recv(), &stop).await;
+        let line = forge::cli_signal::guarded_or_exit(
+            env!("CARGO_PKG_NAME"),
+            line_rx.next_line(),
+            &stop,
+        )
+        .await;
         let line = match line {{
-            Some(line) => line,
+            Some(Ok(line)) => line,
+            Some(Err(e)) => return Err(e.into()),
             None => break,
         }};
         let line = line.trim();
