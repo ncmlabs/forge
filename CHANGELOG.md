@@ -534,9 +534,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- Idle wardens no longer keep a processor core busy (#841): `poll_agents`
-  waits on agent handles and the signal receiver instead of yielding in a
-  loop, so an idle supervised system sleeps. A clean end still waits for
+- Idle wardens no longer keep a processor core busy (#841): the warden waits
+  on agent handles and the signal receiver instead of yielding in a loop, so
+  an idle supervised system sleeps. A clean end still waits for
   queued signals and an error end is still reported before them; with two
   idle supervised agents, debug build, 8 seconds: CPU time 11.901 s before,
   0.111 s after.
