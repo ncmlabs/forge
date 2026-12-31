@@ -1276,7 +1276,8 @@ the served file under `forge serve`; a built server keeps it in its storage
 root as `vectors.json`. A failed write is a storage error naming the path and
 rolls back the in-memory change; a damaged, unreadable or dangling index file
 fails `forge serve` (and a built server) at startup, naming the path, before
-storage is opened or content is seeded and before the server listens.
+storage is opened or content is seeded and before the server listens, unless
+the built server's `--reset` removes it first.
 
 Enforcement is a **post-call stop**, not an exact ceiling:
 
@@ -3747,9 +3748,10 @@ Endpoint `recall` and mastery use the first declared store; with more than one
 distinct store, startup prints one stderr line naming it (its declared path, and
 `project_id` if any).
 
-A generated server binary's `--reset` deletes its runtime storage file and the
-canonical wake-secret store written by `forge wake rotate`; run `forge wake
-rotate` again after a reset.
+A generated server binary's `--reset` deletes its runtime storage file, the
+canonical wake-secret store written by `forge wake rotate`, and its vector
+index (`<storage root>/vectors.json`) before storage or the index opens; run
+`forge wake rotate` again after a reset.
 
 ```forge
 learn "Tasks can call oracle primitives" category: "TASKS"
@@ -3859,22 +3861,21 @@ A manifest project is checked as one composed program — `entry` plus every `[b
 ### Built programs (`forge build`)
 
 `forge build` packs the program sources into one binary. A built server also
-packs every `*.md` file under the project's `content/` directory (including
-subdirectories; slugs are file names without `.md`, read in deterministic path
-order) and seeds them at startup under `page:<slug>` keys, so duplicate slugs
-resolve the same as `forge serve` and quotes or other special characters in
-file names are escaped. It does not pack skills: any skill call fails the build
-with `E172`, naming the skill, its location and `forge run` / `forge serve`,
-whether the skill is declared in `forge.project.toml` or found through
-`skill_dirs`, before `cargo` starts. Built servers wire `[embeddings]` like
-`forge serve` (the vector index is `<storage root>/vectors.json`, and a
-provider failure is a warning), and read wake-webhook secrets from the store
-`forge wake rotate` writes (`open_wake_from_config`), including when a
-knowledge store is declared and no `[storage] root` is configured; other
-runtime data keeps its previous storage path, and when both stores are the
-same file it is opened once. A secret left in an older built server's runtime
-data store (a declared knowledge-store path with no root) is not read; run
-`forge wake rotate` again to store it in the canonical wake store.
+packs every `*.md` under `content/` next to the first source (as `forge serve`
+reads it), including subdirectories, with slugs that are file names without
+`.md` in deterministic path order; they are seeded at startup as `page:<slug>`,
+so duplicate slugs resolve as under `forge serve` and special characters in
+file names are escaped. It does not pack skills: a `use` entry or call for a
+skill fails the build with `E172`, naming the skill, its location and
+`forge run` / `forge serve`, whether the skill is declared in
+`forge.project.toml` or found through `skill_dirs`; its errors are reported
+with the other diagnostics before `cargo` starts. Built servers wire
+`[embeddings]` like `forge serve` (`<storage root>/vectors.json`, provider
+failure warns) and read wake-webhook secrets where `forge wake rotate` writes
+them, also when a knowledge store is declared without `[storage] root`; other
+runtime data keeps its store and a shared file is opened once. A secret in an
+older built server's runtime data store (knowledge-store path without a root)
+is not read; run `forge wake rotate` again.
 
 Typed skill capabilities may optionally declare deterministic execution metadata in `SKILL.md`. When present, the runtime expands capability arguments into a structured `argv` command and executes it directly; when absent, the existing LLM-mediated SKILL.md agentic loop remains the fallback. Deterministic skill executors do not make LLM requests and have zero token cost, but they still return skill confidence rather than deterministic confidence because they perform external side effects.
 

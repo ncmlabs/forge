@@ -825,3 +825,241 @@ async fn manifest_skill_build_reports_e172_not_e010() {
         "manifest skill build must stop before starting cargo: {stderr}"
     );
 }
+
+fn build_server_binary(dir: &Path, manifest_path: &Path) -> PathBuf {
+    let manifest = ProjectManifest::load(manifest_path).expect("load manifest");
+    let bin_dir = dir.join("bin");
+    let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("forge-build-test");
+    std::fs::create_dir_all(&target_dir).expect("create build target directory");
+    let _lock = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _target_guard = EnvGuard::set_path("CARGO_TARGET_DIR", &target_dir);
+    BuildPipeline::new(manifest, dir.to_path_buf())
+        .release(false)
+        .output_dir(Some(bin_dir))
+        .build()
+        .expect("build server binary")
+        .binary_path
+}
+
+fn diagnostic_block<'a>(stderr: &'a str, code: &str) -> &'a str {
+    let marker = format!("[{code}]");
+    let start = stderr
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing {code} in stderr:\n{stderr}"));
+    let rest = &stderr[start + marker.len()..];
+    let end = rest.find("\n[E").map(|i| i + 1).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+#[tokio::test]
+async fn use_only_skill_build_reports_e172_not_e010() {
+    let dir = TempDir::new().expect("tempdir");
+    let skill = dir.path().join(".agents/skills/repo_check");
+    std::fs::create_dir_all(&skill).expect("create manifest skill dir");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: repo_check\ndescription: Check a repo.\ncapabilities:\n  - name: analyze\n    inputs: [Text]\n    output: Text\n---\n\nAnalyze the input.\n",
+    )
+    .expect("write manifest SKILL.md");
+    std::fs::write(
+        dir.path().join("forge.project.toml"),
+        "[project]\nname = \"use_only_skill\"\n\n[build]\nentry = \"main.forge\"\n\n[skills]\nrepo_check = {}\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        dir.path().join("main.forge"),
+        "use\n  skill.repo_check\n\nfn main\n  say \"ok\"\n",
+    )
+    .expect("write main source");
+
+    let check = forge_cmd(
+        dir.path(),
+        None,
+        &["check", "--manifest", "forge.project.toml"],
+    )
+    .output()
+    .await
+    .expect("run forge check --manifest");
+    assert!(
+        check.status.success(),
+        "forge check --manifest must accept the declared skill entry: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let target = dir.path().join("target");
+    let mut build = forge_cmd(
+        dir.path(),
+        None,
+        &["build", "--manifest", "forge.project.toml"],
+    );
+    build.env("CARGO_TARGET_DIR", &target);
+    let output = build.output().await.expect("run forge build");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "use-only skill build must fail: {stderr}"
+    );
+    let block = diagnostic_block(&stderr, "E172");
+    assert!(
+        block.contains("skill.repo_check")
+            && block.contains("main.forge:2")
+            && block.contains("forge run")
+            && block.contains("forge serve"),
+        "E172 must name the skill, its place and what to do: {stderr}"
+    );
+    assert!(
+        !stderr.contains("[E010]"),
+        "use-only skill build must not report E010: {stderr}"
+    );
+    assert!(
+        !target.exists(),
+        "use-only skill build must stop before starting cargo: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn build_shows_skill_and_ordinary_errors_from_several_sources() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("forge.project.toml"),
+        "[project]\nname = \"multi_error\"\n\n[build]\nentry = \"main.forge\"\nsources = [\"helper.forge\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(dir.path().join("main.forge"), "fn main\n  say missing()\n")
+        .expect("write main source");
+    std::fs::write(
+        dir.path().join("helper.forge"),
+        "use\n  skill.demo.run\n\ntask helper\n  gives Text\n  do\n    x = skill.demo.run(\"x\")\n    give x\n",
+    )
+    .expect("write helper source");
+
+    let target = dir.path().join("target");
+    let mut build = forge_cmd(
+        dir.path(),
+        None,
+        &["build", "--manifest", "forge.project.toml"],
+    );
+    build.env("CARGO_TARGET_DIR", &target);
+    let output = build.output().await.expect("run forge build");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "multi-source build with errors must fail: {stderr}"
+    );
+    let ordinary = diagnostic_block(&stderr, "E160");
+    assert!(
+        ordinary.contains("missing") && ordinary.contains("main.forge:2"),
+        "ordinary error must name its own file: {stderr}"
+    );
+    let skill = diagnostic_block(&stderr, "E172");
+    assert!(
+        skill.contains("skill.demo.run") && skill.contains("helper.forge:"),
+        "skill error must name its own file: {stderr}"
+    );
+    assert!(
+        !stderr.contains("[E010]"),
+        "build must not report E010 for the skill: {stderr}"
+    );
+    assert!(
+        !target.exists(),
+        "build must stop before starting cargo: {stderr}"
+    );
+}
+
+fn write_subfolder_project(dir: &Path) -> PathBuf {
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("content")).expect("create entry content dir");
+    std::fs::write(
+        app.join("server.forge"),
+        "#! boundary: server\n\nuse\n  data.get\n\nendpoint page(slug: Text) -> Text\n  give data.get(\"page:{slug}\")\n",
+    )
+    .expect("write server source");
+    std::fs::write(
+        dir.join("forge.project.toml"),
+        "[project]\nname = \"subcontent\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"app/server.forge\"\n",
+    )
+    .expect("write manifest");
+    let root_content = dir.join("content");
+    std::fs::create_dir_all(&root_content).expect("create root content dir");
+    std::fs::write(root_content.join("alpha.md"), "Root content\n").expect("write root content");
+    std::fs::write(app.join("content/alpha.md"), "Subfolder content\n")
+        .expect("write subfolder content");
+    let config = dir.join("forge.config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n\n[storage]\nroot = \"{}\"\n",
+            shell_path(&dir.join("storage"))
+        ),
+    )
+    .expect("write config");
+    config
+}
+
+#[tokio::test]
+async fn built_server_reads_content_next_to_entry_file_in_subfolder() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_path = write_subfolder_project(dir.path());
+    let binary = build_server_binary(dir.path(), &dir.path().join("forge.project.toml"));
+
+    let port = free_port();
+    let mut child = server_command(&binary, dir.path(), &config_path, port)
+        .spawn()
+        .expect("spawn built server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    let mut process = ServerProcess { child: Some(child) };
+
+    let base = format!("http://127.0.0.1:{port}");
+    let page = reqwest::get(format!("{base}/page?slug=alpha"))
+        .await
+        .expect("alpha page");
+    assert_eq!(page.text().await.unwrap(), "Subfolder content\n");
+
+    process.stop().await;
+}
+
+#[tokio::test]
+async fn built_server_reset_clears_damaged_vector_index_before_opening_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_path = write_full_project(dir.path());
+    let binary = build_server_binary(dir.path(), &dir.path().join("forge.project.toml"));
+
+    let vectors = dir.path().join("knowledge/vectors.json");
+    std::fs::create_dir_all(vectors.parent().unwrap()).expect("create knowledge dir");
+    std::fs::write(&vectors, "{ damaged").expect("write damaged vector index");
+
+    let port = free_port();
+    let mut cmd = server_command(&binary, dir.path(), &config_path, port);
+    cmd.arg("--reset");
+    let mut child = cmd.spawn().expect("spawn built server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    wait_for_line(&mut lines, "Listening on", Duration::from_secs(15)).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+    let mut stderr = child.stderr.take().expect("server stderr");
+    let mut process = ServerProcess { child: Some(child) };
+    let stderr_task = tokio::spawn(async move {
+        let mut err = String::new();
+        let _ = stderr.read_to_string(&mut err).await;
+        err
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let embed = reqwest::get(format!("{base}/embed"))
+        .await
+        .expect("embed request");
+    assert_eq!(embed.status(), 200);
+    assert!(embed.text().await.unwrap().starts_with("emb_"));
+
+    process.stop().await;
+    let err = stderr_task.await.expect("stderr reader task");
+    assert!(
+        err.contains("Reset: cleared persisted state at") && err.contains("vectors.json"),
+        "reset must name the vector index file: {err}"
+    );
+}

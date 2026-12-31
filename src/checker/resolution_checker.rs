@@ -568,10 +568,18 @@ fn check_mode(program: &Program, file: &str, build_skills: bool) -> Vec<Diagnost
                     index.expr_with(wire, &mut ctx);
                 }
             }
+            TopLevel::Use(d) => {
+                if index.build_skills {
+                    for cap in &d.capabilities {
+                        if cap.node == "skill" || cap.node.starts_with("skill.") {
+                            diagnostics.push(skill_build_diagnostic(&cap.node, cap.span, file));
+                        }
+                    }
+                }
+            }
             // No expression or type slots to walk; `removed_types` already
             // covered the declaration type names.
-            TopLevel::Use(_)
-            | TopLevel::Pool(_)
+            TopLevel::Pool(_)
             | TopLevel::Warden(_)
             | TopLevel::Contract(_)
             | TopLevel::Event(_)

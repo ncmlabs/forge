@@ -8,11 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Build diagnostic (`E172`): `forge build` refuses any program that uses a
-  skill, for executables, agents and servers, before `cargo` runs. The error
-  names the skill, its source location and `forge run` / `forge serve`; a
-  skill declared in `forge.project.toml` or found through `skill_dirs` gives
-  the same message instead of `E010`. Built programs do not contain skills.
+- Build diagnostic (`E172`): `forge build` refuses any skill use (`use` entry
+  or call) with the program's other diagnostics before `cargo` runs. The error
+  names the skill, its location and `forge run` / `forge serve`; a declared
+  skill gives `E172` instead of `E010`. Built programs do not contain skills.
 - Trace event `StateTransition` (#838): each `transition to` of an agent writes
   its old and new state and whether it was `changed` or `refused`, with the
   reason. It contains no memory content.
@@ -585,20 +584,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- Built servers behave like `forge serve` for embeddings, content and webhook
-  secrets (#795): `[embeddings]` builds the provider and opens the vector index
-  in the server's storage root (`vectors.json`), warning on a provider failure
-  like `forge serve` (which keeps `.forge-data/vectors.json` next to the served
-  file); `content/*.md` files are packed into the server and seeded at start
-  under `page:<slug>` in deterministic path order (duplicate slugs resolve as
-  in `forge serve`, and quotes or other special characters in file names are
-  escaped); wake-webhook secrets are read from where `forge wake rotate` writes
-  them (`open_wake_from_config`), also when a knowledge store is declared and
-  no `[storage] root` is configured, while other runtime data keeps its
-  previous store and a file shared by both is opened once. `--reset` clears
-  both stores. An older built server that kept wake secrets in its runtime data
-  store (knowledge-store path with no root) no longer reads that file; run
-  `forge wake rotate` to store the secret where the server reads it.
+- Built servers behave like `forge serve` (#795): `[embeddings]` opens the
+  vector index at `<storage root>/vectors.json` (provider failures warn);
+  `content/` is read from the first source's folder and seeded as
+  `page:<slug>` with the same slug order and file-name escaping; wake-webhook
+  secrets are read where `forge wake rotate` writes them, also when a
+  knowledge store is declared without `[storage] root`, while other runtime
+  data keeps its store and a shared file is opened once. `--reset` removes
+  both stores and `vectors.json` before the index opens. An older built
+  server's runtime-store secrets are no longer read; run `forge wake rotate`
+  again.
 - Derived lists, records and text keep the lowest confidence of the values
   they used (#851): indexing caps the selected element or field by the index
   or key, indexed memory updates keep the index and item confidence and

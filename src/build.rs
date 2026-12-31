@@ -89,30 +89,17 @@ impl BuildPipeline {
             });
         }
 
-        // Built programs do not carry skills (#795): refuse any skill use before
-        // validation, so a declared skill no longer reports E010 and cargo never
-        // starts.
-        let mut skill_diagnostics = Vec::new();
+        // Built programs do not carry skills (#795): report E172 with the other
+        // diagnostics, so every error in the program is shown before cargo runs.
+        let mut diagnostics = Vec::new();
         for sf in &source_files {
-            skill_diagnostics.extend(crate::checker::resolution_checker::check_build_skills(
+            diagnostics.extend(crate::checker::resolution_checker::check_build_skills(
                 &sf.program,
                 &sf.path,
             ));
         }
-        if !skill_diagnostics.is_empty() {
-            for diag in &skill_diagnostics {
-                if let Some(sf) = source_files.iter().find(|sf| sf.path == diag.file) {
-                    diag.render(&sf.source);
-                }
-            }
-            anyhow::bail!(
-                "validation failed with {} error(s)",
-                skill_diagnostics.len()
-            );
-        }
 
         // Step 3: Cross-file boundary check (on pre-merge programs)
-        let mut diagnostics = Vec::new();
         let boundary_refs: Vec<_> = source_files
             .iter()
             .map(|sf| (&sf.program, sf.path.as_str()))
@@ -144,6 +131,13 @@ impl BuildPipeline {
             diagnostics.extend(
                 errors
                     .iter()
+                    .filter(|e| {
+                        !matches!(
+                            e,
+                            crate::resolver::ResolveError::UnknownCapability { name, .. }
+                                if name == "skill" || name.starts_with("skill.")
+                        )
+                    })
                     .map(|e| e.to_diagnostic(&merged_fname, &registry)),
             );
         }
@@ -303,7 +297,12 @@ serde_json = "1"
         std::fs::write(crate_dir.join("Cargo.toml"), cargo_toml)?;
 
         let content_entries = if kind == ProgramKind::Server {
-            crate::runtime::server_wiring::content_pages(&self.base_dir.join("content"))
+            let content_dir = source_paths
+                .first()
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| Path::new("."))
+                .join("content");
+            crate::runtime::server_wiring::content_pages(&content_dir)
                 .into_iter()
                 .map(|(slug, content)| format!("    ({slug:?}, {content:?})"))
                 .collect::<Vec<_>>()
@@ -1341,22 +1340,25 @@ fn main() -> anyhow::Result<()> {{
     let same_wake_storage =
         std::fs::canonicalize(&storage_root).ok() == std::fs::canonicalize(&wake_root).ok();
 
-    // Wire embeddings like `forge serve`, with the index in the storage root.
-    let mut executor = forge::runtime::server_wiring::configure_embeddings(
-        executor,
-        &config,
-        &storage_root.join("vectors.json"),
-    )?;
+    let vectors_path = storage_root.join("vectors.json");
 
-    // --reset: clear persisted state before opening storage (including wake secrets)
+    // --reset: clear persisted state before opening storage or the vector index
+    // (including wake secrets and the index).
     if cli.reset {{
-        for path in [&storage_path, &wake_path] {{
+        for path in [&storage_path, &wake_path, &vectors_path] {{
             if path.exists() {{
                 std::fs::remove_file(path).ok();
                 eprintln!("  Reset: cleared persisted state at {{}} (including wake secrets; run forge wake rotate again)", path.display());
             }}
         }}
     }}
+
+    // Wire embeddings like `forge serve`, with the index in the storage root.
+    let mut executor = forge::runtime::server_wiring::configure_embeddings(
+        executor,
+        &config,
+        &vectors_path,
+    )?;
 
     let inspect_storage = match forge::runtime::storage::ForgeStorage::open(&storage_path) {{
         Ok(storage) => {{
