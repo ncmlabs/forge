@@ -986,7 +986,6 @@ impl SystemRuntime {
                     // Never wait for the lock here: whoever holds it would hide a
                     // terminal warden error from this loop.
                     let Ok(mut registry) = self.instance_registry.try_write() else {
-                        cleanup_deadline = None;
                         break 'check (None, false);
                     };
                     while let Some(result) = state.detached_results.pop_front() {
@@ -1031,10 +1030,7 @@ impl SystemRuntime {
                     }
                     (error, done)
                 }
-                Err(_) => {
-                    cleanup_deadline = None;
-                    (None, false)
-                }
+                Err(_) => (None, false),
             };
             if let Some(e) = detached_error {
                 return Err(e);
