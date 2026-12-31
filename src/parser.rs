@@ -2273,7 +2273,7 @@ fn build_endpoint_decl(pair: Pair) -> anyhow::Result<Spanned<TopLevel>> {
             Rule::output_type => {
                 return_type = Some(build_output_type(child)?);
             }
-            Rule::statement => {
+            Rule::statement_i1 => {
                 body.push(build_statement(child)?);
             }
             _ => {}

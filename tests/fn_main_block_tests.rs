@@ -281,9 +281,18 @@ fn trailing_comment_inside_fn_main_block() {
 }
 
 #[test]
-fn blank_line_inside_fn_main_block_fails_like_in_a_task() {
-    assert!(parse("fn main\n  if true\n\n    say \"x\"\n").is_err());
-    assert!(parse("task t\n  do\n    say \"x\"\n\n    say \"y\"\n").is_err());
+fn blank_and_comment_lines_inside_blocks_parse() {
+    // #868: blank and comment lines mean nothing between any two lines.
+    let body = main_body("fn main\n  if true\n\n    # pick one\n    say \"x\"\n");
+    assert_eq!(body.len(), 1);
+    let prog = parse("task t\n  do\n    say \"x\"\n\n    # next\n    say \"y\"\n").unwrap();
+    let TopLevel::Task(task) = &prog.items[0].node else {
+        panic!("expected Task");
+    };
+    let forge::ast::TaskBody::Do(body) = &task.body.node else {
+        panic!("expected Do body");
+    };
+    assert_eq!(body.len(), 2);
 }
 
 #[test]
