@@ -217,8 +217,19 @@ impl OpenAICompatProvider {
 
         ProviderError::Rejected {
             provider: self.name.clone(),
-            reason: message,
+            reason: self.with_logprobs_hint(message, asked_logprobs),
         }
+    }
+
+    /// Only a request that carried `logprobs` can fail because of it.
+    fn with_logprobs_hint(&self, reason: String, asked_logprobs: bool) -> String {
+        if !asked_logprobs {
+            return reason;
+        }
+        format!(
+            "{reason} (hint: set `logprobs = false` under [providers.{}] if this endpoint does not support token probabilities)",
+            self.name
+        )
     }
 }
 
@@ -561,7 +572,7 @@ impl LLMProvider for OpenAICompatProvider {
         let resp: OAIResponse =
             serde_json::from_str(&body_text).map_err(|e| ProviderError::InvalidResponse {
                 provider: self.name.clone(),
-                reason: e.to_string(),
+                reason: self.with_logprobs_hint(e.to_string(), ask_logprobs),
             })?;
 
         let first_choice = resp.choices.into_iter().next();
@@ -597,7 +608,7 @@ impl LLMProvider for OpenAICompatProvider {
         let base_confidence = if !tool_calls.is_empty() {
             AnswerConfidence::unknown("answer contains a tool call")
         } else if !ask_logprobs {
-            AnswerConfidence::unknown("token probabilities are disabled for this provider")
+            AnswerConfidence::unknown("no token probabilities were requested")
         } else {
             confidence_from_logprobs(&content, logprobs.as_deref())
         };

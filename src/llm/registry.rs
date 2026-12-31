@@ -433,8 +433,7 @@ impl ProviderRegistry {
         request: &CompletionRequest,
         admission: Option<&CostTracker>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let wants = request.logprobs;
-        let use_logprobs = wants
+        let use_logprobs = request.logprobs
             && !self
                 .logprobs_disabled
                 .lock()
@@ -444,19 +443,7 @@ impl ProviderRegistry {
         attempt.logprobs = use_logprobs;
         let result = provider.complete(attempt).await;
         match result {
-            Ok(resp) => Ok(resp),
-            Err(ProviderError::LogprobsRefused {
-                provider: provider_name,
-                reason,
-            }) => {
-                if !use_logprobs {
-                    // A provider must only return this variant when the
-                    // request really carried the field; never leak it.
-                    return Err(ProviderError::Rejected {
-                        provider: provider_name,
-                        reason,
-                    });
-                }
+            Err(ProviderError::LogprobsRefused { .. }) => {
                 self.logprobs_disabled
                     .lock()
                     .expect("logprobs state poisoned")
@@ -470,15 +457,7 @@ impl ProviderRegistry {
                 retry.logprobs = false;
                 provider.complete(retry).await
             }
-            Err(error) => {
-                // The hint is added only when the failed request really
-                // carried the field.
-                if use_logprobs {
-                    Err(add_logprobs_hint(error))
-                } else {
-                    Err(error)
-                }
-            }
+            other => other,
         }
     }
 
@@ -528,26 +507,6 @@ impl ProviderRegistry {
 
     pub fn provider_names(&self) -> Vec<&str> {
         self.providers.keys().map(|s| s.as_str()).collect()
-    }
-}
-
-fn add_logprobs_hint(error: ProviderError) -> ProviderError {
-    match error {
-        ProviderError::Rejected { provider, reason } => ProviderError::Rejected {
-            reason: format!(
-                "{} (hint: set `logprobs = false` under [providers.{}] if this endpoint does not support token probabilities)",
-                reason, provider
-            ),
-            provider,
-        },
-        ProviderError::InvalidResponse { provider, reason } => ProviderError::InvalidResponse {
-            reason: format!(
-                "{} (hint: set `logprobs = false` under [providers.{}] if this endpoint does not support token probabilities)",
-                reason, provider
-            ),
-            provider,
-        },
-        other => other,
     }
 }
 

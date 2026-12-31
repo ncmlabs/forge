@@ -937,18 +937,22 @@ async fn request_without_logprobs_never_repeats_and_gets_no_hint() {
         )
     })
     .await;
-    let registry = registry_at(&server.base_url, "");
-    let mut request = CompletionRequest::simple("q");
-    request.logprobs = false;
-    let error = complete(&registry, request)
-        .await
-        .expect_err("refusal stays an error");
-    assert!(matches!(error, ProviderError::Rejected { .. }), "{error:?}");
-    assert!(
-        !error.to_string().contains("logprobs = false"),
-        "no hint when the request did not carry the field: {error}"
-    );
-    assert_eq!(server.bodies().len(), 1);
+    // Left out by the request (after a tool call) and by the provider's config.
+    for (config, asked) in [("", false), ("logprobs = false", true)] {
+        let before = server.bodies().len();
+        let registry = registry_at(&server.base_url, config);
+        let mut request = CompletionRequest::simple("q");
+        request.logprobs = asked;
+        let error = complete(&registry, request)
+            .await
+            .expect_err("refusal stays an error");
+        assert!(matches!(error, ProviderError::Rejected { .. }), "{error:?}");
+        assert!(
+            !error.to_string().contains("logprobs = false"),
+            "no hint when the request did not carry the field: {error}"
+        );
+        assert_eq!(server.bodies().len(), before + 1);
+    }
 }
 
 struct ExhaustingRefusingProvider {
