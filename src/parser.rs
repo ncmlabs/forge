@@ -3088,6 +3088,14 @@ pub fn parse_at(source: &str, base: usize) -> Result<Program, ParseError> {
     parsed
 }
 
+/// A grammar rule as named in an error message, without the indent level that
+/// only tells variants of one rule apart (`statement_i3` -> `statement`).
+fn rule_name(rule: &Rule) -> String {
+    let name = format!("{rule:?}").to_lowercase();
+    let name = name.trim_end_matches("_i1").trim_end_matches("_i3");
+    name.replace('_', " ")
+}
+
 fn parse_source(source: &str) -> Result<Program, ParseError> {
     check_nesting_depth(source)?;
     let pairs = ForgeParser::parse(Rule::program, source).map_err(|e| {
@@ -3103,17 +3111,11 @@ fn parse_source(source: &str) -> Result<Program, ParseError> {
             } => {
                 let mut parts = Vec::new();
                 if !positives.is_empty() {
-                    let names: Vec<String> = positives
-                        .iter()
-                        .map(|r| format!("{:?}", r).to_lowercase().replace('_', " "))
-                        .collect();
+                    let names: Vec<String> = positives.iter().map(rule_name).collect();
                     parts.push(format!("expected {}", names.join(", ")));
                 }
                 if !negatives.is_empty() {
-                    let names: Vec<String> = negatives
-                        .iter()
-                        .map(|r| format!("{:?}", r).to_lowercase().replace('_', " "))
-                        .collect();
+                    let names: Vec<String> = negatives.iter().map(rule_name).collect();
                     parts.push(format!("unexpected {}", names.join(", ")));
                 }
                 if parts.is_empty() {

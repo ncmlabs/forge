@@ -153,7 +153,7 @@ fn nested_for_if_when_in_fn_main() {
 
 #[test]
 fn deepest_nesting_in_fn_main() {
-    // i1 -> i2 -> i3 -> i4, as deep as in a task.
+    // i1 -> i2 -> i3 -> i4: one block more than in a task, which starts at i2.
     let body = main_body("fn main\n  if true\n    for i in [7]\n      if true\n        say i\n");
     match &body[0].node {
         Stmt::IfElse(b) => match &b.then_body[0].node {
@@ -204,7 +204,30 @@ fn old_indentation_still_parses_with_the_same_shape() {
 }
 
 #[test]
-fn mixed_indentation_stays_one_block() {
+fn old_when_block_ends_before_the_next_when_line() {
+    let body = main_body(
+        "fn main\n  when r.sure -> say \"one\"\n    when r.unsure -> say \"two\"\n  when r.sure -> say \"three\"\n",
+    );
+    let clauses: Vec<usize> = body
+        .iter()
+        .map(|s| match &s.node {
+            Stmt::When(w) => w.clauses.len(),
+            other => panic!("expected When, got {:?}", other),
+        })
+        .collect();
+    assert_eq!(clauses, vec![2, 1]);
+}
+
+#[test]
+fn error_names_no_indent_level() {
+    let err = parse("fn main\n  else\n    say 1\n").expect_err("else without if");
+    let message = err.to_diagnostic("main.forge").message;
+    assert!(message.contains("expected statement"), "{message}");
+    assert!(!message.contains("i1"), "{message}");
+}
+
+#[test]
+fn when_else_may_keep_its_old_place_and_if_else_may_not_mix() {
     // `when` at i1 with `else` at i2.
     let body =
         main_body("fn main\n  when result.sure -> say \"sure\"\n    else -> say \"unknown\"\n");
@@ -212,15 +235,8 @@ fn mixed_indentation_stays_one_block() {
     assert!(
         matches!(&body[0].node, Stmt::When(w) if w.clauses.len() == 1 && w.else_body.is_some())
     );
-    // `if` body at i2 with `else` at i2.
-    let body = main_body("fn main\n  if true\n    say \"then\"\n    else\n    say \"else\"\n");
-    match &body[0].node {
-        Stmt::IfElse(b) => {
-            assert_eq!(b.then_body.len(), 1);
-            assert!(b.else_body.as_ref().is_some_and(|v| v.len() == 1));
-        }
-        other => panic!("expected IfElse, got {:?}", other),
-    }
+    // `if` body at i2 with `else` at i2 is neither the new nor the old form.
+    assert!(parse("fn main\n  if true\n    say \"then\"\n    else\n    say \"else\"\n").is_err());
 }
 
 // ── Comments, blank lines, error location ────────────────────

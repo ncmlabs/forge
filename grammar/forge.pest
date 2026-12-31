@@ -515,11 +515,10 @@ statement = {
 // --- Statements at i1 level (fn main body) ---
 // A block in fn main continues two spaces deeper than its first line,
 // like every other body, and its bodies use `statement` (i2 level), so
-// nesting goes i1 -> i2 -> i3 -> i4, as deep as in a task. The `statement`
+// nesting goes i1 -> i2 -> i3 -> i4. The `statement`
 // fallback keeps the old indentation (bodies at i3, else at i2) parsing
-// unchanged. The _i1 variants also accept a next `when` or an `else` at
-// i2, so a mixed form stays one block instead of leaving the continuation
-// unconsumed.
+// unchanged. `when` has one line per clause, so its old form (next clauses
+// at i2) is an alternative here: a `when` at i1 after it starts a new block.
 statement_i1 = {
     when_block_i1
   | match_stmt_i1
@@ -532,22 +531,22 @@ statement_i1 = {
 
 when_block_i1 = {
     when_clause_i1 ~
-    (nl ~ (i2 | i1) ~ when_clause_i1)* ~
+    ((nl ~ i2 ~ when_clause_i1)+ | (nl ~ i1 ~ when_clause_i1)*) ~
     (nl ~ (i2 | i1) ~ else_clause)?
 }
 when_clause_i1 = { "when" ~ _s ~ conf_predicate ~ _s_opt ~ "->" ~ _s_opt ~ statement_inline }
 
 match_stmt_i1 = {
     "match" ~ _s ~ expr ~ nl ~
-    i2 ~ match_arm ~ (nl ~ (i3 | i2) ~ match_arm)*
+    i2 ~ match_arm ~ (nl ~ i2 ~ match_arm)*
 }
 
 if_else_stmt_i1 = {
     "if" ~ _s ~ expr ~ nl ~
     i2 ~ statement ~ (nl ~ i2 ~ statement)* ~
-    (nl ~ (i2 | i1) ~ "else" ~ _s ~ "if" ~ _s ~ expr ~ nl ~
+    (nl ~ i1 ~ "else" ~ _s ~ "if" ~ _s ~ expr ~ nl ~
      i2 ~ statement ~ (nl ~ i2 ~ statement)*)* ~
-    (nl ~ (i2 | i1) ~ "else" ~ nl ~
+    (nl ~ i1 ~ "else" ~ nl ~
      i2 ~ statement ~ (nl ~ i2 ~ statement)*)?
 }
 
@@ -559,10 +558,10 @@ for_loop_i1 = {
 spawn_stmt_i1 = {
     (ident ~ _s_opt ~ "=" ~ _s_opt)? ~
     "spawn" ~ _s ~ ident ~ (_s ~ "as" ~ _s ~ string_arg)? ~
-    (nl ~ (i3 | i2) ~ spawn_option)*
+    ((nl ~ i3 ~ spawn_option)+ | (nl ~ i2 ~ spawn_option)*)
 }
 retire_stmt_i1 = {
-    "retire" ~ (_s ~ string_arg)? ~ (nl ~ (i3 | i2) ~ retire_option)*
+    "retire" ~ (_s ~ string_arg)? ~ ((nl ~ i3 ~ retire_option)+ | (nl ~ i2 ~ retire_option)*)
 }
 
 bind_stmt          = { ident ~ _s_opt ~ "=" ~ _s_opt ~ expr }
