@@ -333,6 +333,7 @@ serde_json = "1"
                         .clone()
                         .unwrap_or_else(|| "0.1.0".to_string()),
                     handlers,
+                    memory_persistent: agent.memory_persistent,
                     client_boundary: program
                         .boundary
                         .as_ref()
@@ -452,6 +453,7 @@ struct AgentInfo {
     name: String,
     version: String,
     handlers: Vec<HandlerInfo>,
+    memory_persistent: bool,
     client_boundary: bool,
 }
 
@@ -626,8 +628,12 @@ fn generate_agent_cli_main(
 
     // Client-boundary agents never use data.store/data.get (boundary checker
     // forbids them), so skip storage entirely — avoids the misleading
-    // "no [storage] root configured" warning on client binaries.
-    let storage_code = if agent.client_boundary {
+    // "no [storage] root configured" warning on client binaries. Agents
+    // without persistent memory run without storage, as `forge agent` does.
+    // Otherwise open storage the way `forge send` does: a file that cannot be
+    // opened stops the command before any handler runs, instead of silently
+    // starting from scratch.
+    let storage_code = if agent.client_boundary || !agent.memory_persistent {
         "let storage = None;".to_string()
     } else {
         r#"let storage = {
@@ -643,13 +649,14 @@ fn generate_agent_cli_main(
                 _ => None,
             }
         });
-        forge::runtime::storage::ForgeStorage::open_from_config(
-            storage_config.as_ref(),
-            knowledge_store_path.as_deref(),
-            "store.redb",
-        )
-            .ok()
-            .map(|s| std::sync::Arc::new(s))
+        Some(std::sync::Arc::new(
+            forge::runtime::storage::ForgeStorage::open_from_config(
+                storage_config.as_ref(),
+                knowledge_store_path.as_deref(),
+                "store.redb",
+            )
+            .map_err(|e| anyhow::anyhow!("failed to open storage: {}", e))?,
+        ))
     };"#
         .to_string()
     };
@@ -1422,6 +1429,7 @@ mod tests {
                 event: "start".to_string(),
                 params: vec![],
             }],
+            memory_persistent: true,
             client_boundary: false,
         };
 
@@ -1443,6 +1451,7 @@ mod tests {
             name: "a".to_string(),
             version: "0.1.0".to_string(),
             handlers: vec![],
+            memory_persistent: false,
             client_boundary: false,
         };
         for main_rs in [

@@ -337,10 +337,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overwriting it (#854). A damaged memory value, an unknown stored lifecycle
   state (for example after a state was renamed, or saved from the wrong
   `states` block), or a failed read makes every dispatch fail before any
-  handler runs or anything is written, with the same error every time naming
-  the key and the reason. To go on, correct the program, or move the storage
-  file away to start without saved state; it holds the state of every agent
-  using the same storage root. Valid saved state behaves as before.
+  handler runs, with the same error every time naming the key, the reason,
+  and the storage file (`store.redb` for `forge send` and `forge run`,
+  `server.redb` for `forge serve`, which also holds other data of the
+  server). A storage file that cannot be opened at all stops a generated
+  agent command the same way. To go on, correct the program, or move the
+  named storage file away to start without saved state; it holds the state
+  of every agent using it. The stored values stay unchanged after a refusal.
+  Valid saved state behaves as before.
 - Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler

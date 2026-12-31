@@ -9,7 +9,7 @@ use std::sync::Arc;
 use forge::ast::{Program, SystemDecl, TopLevel};
 use forge::config::ForgeConfig;
 use forge::llm::registry::ProviderRegistry;
-use forge::runtime::agent::AgentProcess;
+use forge::runtime::agent::{validate_stored_agent_state, AgentProcess};
 use forge::runtime::agent_lifecycle::{AgentLifecycle, AgentLifecycleError};
 use forge::runtime::confidence::ConfidentValue;
 use forge::runtime::event_bus::{EventBus, EventPayload};
@@ -1377,7 +1377,7 @@ agent worker
         second.to_string(),
         "two dispatches in one process must return the same error"
     );
-    assert_refusal_error(&first, "agent:worker:memory", "line 1 column");
+    assert_refusal_error(&first, "agent:worker:memory", "line 1 column", &store_path);
     assert!(
         agent.outputs().is_empty(),
         "handler must not run: {:?}",
@@ -1630,7 +1630,7 @@ fn stored_agent_state(store_path: &Path) -> (Option<String>, Option<String>) {
     )
 }
 
-fn assert_refusal_text(text: &str, key: &str, reason: &str) {
+fn assert_refusal_text(text: &str, key: &str, reason: &str, path: &Path) {
     assert!(
         text.contains(&format!("storage error for key '{key}'")),
         "error must name key '{key}': {text}"
@@ -1648,8 +1648,9 @@ fn assert_refusal_text(text: &str, key: &str, reason: &str) {
         "error must say how to start without saved state and what the file holds: {text}"
     );
     assert!(
-        text.contains("storage root") && text.contains("FORGE_STORAGE_ROOT"),
-        "error must name how to remove the stored state for forge send: {text}"
+        text.contains(&path.display().to_string()),
+        "error must name the storage file '{}': {text}",
+        path.display()
     );
     assert!(
         !text.contains("--reset"),
@@ -1657,12 +1658,12 @@ fn assert_refusal_text(text: &str, key: &str, reason: &str) {
     );
 }
 
-fn assert_refusal_error(err: &RuntimeError, key: &str, reason: &str) {
+fn assert_refusal_error(err: &RuntimeError, key: &str, reason: &str, path: &Path) {
     assert!(
         matches!(err, RuntimeError::Storage { key: k, .. } if k == key),
         "expected storage error naming '{key}', got {err:?}"
     );
-    assert_refusal_text(&err.to_string(), key, reason);
+    assert_refusal_text(&err.to_string(), key, reason, path);
 }
 
 fn clean_env_command(
@@ -1746,7 +1747,7 @@ fn assert_send_refused(
         assert_eq!(doc["command"], "send");
         assert_eq!(doc["error"]["type"], "runtime");
         let message = doc["error"]["message"].as_str().unwrap_or_default();
-        assert_refusal_text(message, key, reason);
+        assert_refusal_text(message, key, reason, &store_path);
         assert_eq!(doc["data"]["output"], serde_json::json!([]));
         assert!(
             !doc.to_string().contains("HANDLER-RAN"),
@@ -1762,7 +1763,7 @@ fn assert_send_refused(
             1,
             "one error line expected: {stderr}"
         );
-        assert_refusal_text(&stderr, key, reason);
+        assert_refusal_text(&stderr, key, reason, &store_path);
     }
     assert_eq!(
         stored_agent_state(&store_path),
@@ -1821,7 +1822,7 @@ fn assert_agent_refused(memory: Option<&str>, lifecycle: Option<&str>, key: &str
         "each of two events must be refused once: {stderr}"
     );
     assert_eq!(errors[0], errors[1], "same error every dispatch: {stderr}");
-    assert_refusal_text(errors[0], key, reason);
+    assert_refusal_text(errors[0], key, reason, &store_path);
     assert_eq!(
         stored_agent_state(&store_path),
         before,
@@ -1888,6 +1889,7 @@ async fn dispatch_refuses_unknown_lifecycle_state_with_same_error_twice() {
         &first,
         "agent:worker:lifecycle",
         "unknown lifecycle state 'not-a-declared-state'",
+        &store_path,
     );
     assert!(
         agent.outputs().is_empty(),
@@ -2118,11 +2120,110 @@ entry = "worker.forge"
             1,
             "{label}: one error line expected: {stderr}"
         );
-        assert_refusal_text(&stderr, key, reason);
+        assert_refusal_text(&stderr, key, reason, &store_path);
         assert_eq!(
             stored_agent_state(&store_path),
             before,
             "{label}: stored bytes must stay unchanged after refusal and process end"
         );
     }
+
+    // A storage file that cannot be opened at all stops the command before
+    // any handler runs, instead of starting from scratch (#854).
+    let damaged_root = dir.path().join("damaged-storage");
+    let damaged_path = damaged_root.join("store.redb");
+    std::fs::create_dir_all(&damaged_root).unwrap();
+    std::fs::write(&damaged_path, b"this is not a redb database").unwrap();
+    let damaged_bytes = std::fs::read(&damaged_path).unwrap();
+    let output = clean_env_command(&built.binary_path, &["ping"], &cwd, &home, &damaged_root)
+        .output()
+        .expect("run generated agent command with damaged storage");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "damaged storage: stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("HANDLER-RAN"),
+        "handler must not run: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to open storage") && stderr.contains("not a redb database"),
+        "damaged storage must stop with the open error: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&damaged_path).unwrap(),
+        damaged_bytes,
+        "damaged storage file must stay unchanged"
+    );
+
+    // The same for a file locked by another process holding it open.
+    let locked_root = dir.path().join("locked-storage");
+    let locked_path = locked_root.join("store.redb");
+    seed_stored_state(&locked_path, Some(VALID_MEMORY_JSON), Some("ready"));
+    let _holder = ForgeStorage::open(&locked_path).expect("hold storage open");
+    let output = clean_env_command(&built.binary_path, &["ping"], &cwd, &home, &locked_root)
+        .output()
+        .expect("run generated agent command with locked storage");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "locked storage: stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("HANDLER-RAN"),
+        "handler must not run: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to open storage"),
+        "locked storage must stop with the open error: {stderr}"
+    );
+}
+
+// `forge serve` keeps agent state in `server.redb`; the refusal names that
+// file and notes it holds other data of the server (#854).
+#[test]
+fn server_redb_refusal_names_the_file_and_other_server_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("server.redb");
+    seed_stored_state(&store_path, Some("{ not memory json"), Some("ready"));
+    let storage = Arc::new(ForgeStorage::open(&store_path).unwrap());
+    let program = parse_program(REFUSAL_PROGRAM);
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(a) => Some(a.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent decl");
+    let states = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::States(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("states decl");
+    let err = validate_stored_agent_state(&storage, &decl, Some(&states))
+        .expect_err("damaged memory in server.redb must be refused");
+    let text = err.to_string();
+    assert!(
+        text.contains(&store_path.display().to_string()),
+        "error must name the server.redb file: {text}"
+    );
+    assert!(
+        text.contains("also holds other data of the server"),
+        "error must note server.redb holds other server data: {text}"
+    );
+    assert!(
+        text.contains("move the storage file") && text.contains("every agent"),
+        "error must still say move, not delete, and what the file holds: {text}"
+    );
 }

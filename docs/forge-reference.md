@@ -1555,13 +1555,16 @@ instead: a webhook returns 500, a schedule is marked failed, and a correlated
 `forge send`, `forge agent` and generated agent commands refuse saved state
 they cannot read (#854): a damaged memory value, a stored lifecycle state the
 agent's `states` block does not have, or a failed read makes every dispatch
-fail before the handler runs and before anything is written, with the same
-error every time naming the key and the reason. To go on,
+fail before the handler runs, with the same error every time naming the key,
+the reason, and the storage file. A storage file that cannot be opened at all
+stops the command the same way, before any handler runs. To go on,
 correct the program (for example a renamed state), or move the storage file
-(`<root>/store.redb`) out of the storage root to start without saved state.
-That file holds the state of every agent using this root. The stored bytes
-stay unchanged after the refusal. An agent without saved state, or with valid
-saved state, behaves as before.
+named in the error out of the storage root to start without saved state.
+That file (`<root>/store.redb` for `forge send`, `forge run` and generated
+agent commands, `<root>/server.redb` for `forge serve`) holds the state of
+every agent using it; `server.redb` also holds other data of the server.
+The stored values stay unchanged after the refusal. An agent without saved
+state, or with valid saved state, behaves as before.
 
 State is keyed by declaration name. With storage enabled, starting a second
 live instance of the same declaration while the first is live is rejected

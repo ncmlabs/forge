@@ -3,6 +3,7 @@
 // state machines, timers, events, and requires guards.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -339,11 +340,17 @@ fn storage_error(key: &str, err: impl std::fmt::Display) -> RuntimeError {
 
 /// Storage error for saved agent state that cannot be restored (#854). It says
 /// "move", not "delete": the file holds the state of every agent.
-fn restore_error(key: &str, reason: impl std::fmt::Display) -> RuntimeError {
+fn restore_error(key: &str, path: &Path, reason: impl std::fmt::Display) -> RuntimeError {
+    let server_note = if path.file_name().is_some_and(|name| name == "server.redb") {
+        "; it also holds other data of the server"
+    } else {
+        ""
+    };
     storage_error(
         key,
         format!(
-            "{reason}; correct the program (for example a renamed state), or move the storage file out of the storage root (FORGE_STORAGE_ROOT or [storage] root) to start without saved state; that file holds the state of every agent using this root"
+            "{reason}; correct the program (for example a renamed state), or move the storage file '{}' out of the storage root to start without saved state; that file holds the state of every agent using it{server_note}",
+            path.display()
         ),
     )
 }
@@ -384,10 +391,10 @@ pub fn validate_stored_agent_state(
     match storage.get(&memory_key) {
         Ok(Some(json)) => {
             serde_json::from_str::<HashMap<String, ConfidentValue>>(&json)
-                .map_err(|e| restore_error(&memory_key, e))?;
+                .map_err(|e| restore_error(&memory_key, storage.path(), e))?;
         }
         Ok(None) => {}
-        Err(e) => return Err(restore_error(&memory_key, e)),
+        Err(e) => return Err(restore_error(&memory_key, storage.path(), e)),
     }
     if let Some(states_decl) = states {
         let lifecycle_key = format!("agent:{}:lifecycle", decl.name.node);
@@ -397,12 +404,13 @@ pub fn validate_stored_agent_state(
                 if !state_machine.graph.contains_key(&saved) {
                     return Err(restore_error(
                         &lifecycle_key,
+                        storage.path(),
                         format!("unknown lifecycle state '{}'", saved),
                     ));
                 }
             }
             Ok(None) => {}
-            Err(e) => return Err(restore_error(&lifecycle_key, e)),
+            Err(e) => return Err(restore_error(&lifecycle_key, storage.path(), e)),
         }
     }
     Ok(())
@@ -654,7 +662,7 @@ impl AgentProcess {
                         memory_restored_keys = restored_memory_keys(&json, &decl.memory);
                     }
                     Err(e) => {
-                        let err = restore_error(&key, e);
+                        let err = restore_error(&key, store.path(), e);
                         if let Some(t) = tracer.as_ref() {
                             t.storage_error(&decl.name.node, &key, &err.to_string());
                         }
@@ -663,7 +671,7 @@ impl AgentProcess {
                 },
                 Ok(None) => {}
                 Err(e) => {
-                    let err = restore_error(&key, e);
+                    let err = restore_error(&key, store.path(), e);
                     if let Some(t) = tracer.as_ref() {
                         t.storage_error(&decl.name.node, &key, &err.to_string());
                     }
@@ -683,6 +691,7 @@ impl AgentProcess {
                         } else if startup_error.is_none() {
                             let err = restore_error(
                                 &key,
+                                store.path(),
                                 format!("unknown lifecycle state '{}'", saved_state),
                             );
                             if let Some(t) = tracer.as_ref() {
@@ -694,7 +703,7 @@ impl AgentProcess {
                     Ok(None) => {}
                     Err(e) => {
                         if startup_error.is_none() {
-                            let err = restore_error(&key, e);
+                            let err = restore_error(&key, store.path(), e);
                             if let Some(t) = tracer.as_ref() {
                                 t.storage_error(&decl.name.node, &key, &err.to_string());
                             }
