@@ -1147,6 +1147,8 @@ fn main() -> anyhow::Result<()> {{
         return run_service_subcommand(&cli);
     }}
 
+    forge::cli_signal::install();
+
     // --config flag overrides all other config resolution
     if let Some(ref config_path) = cli.config {{
         std::env::set_var("FORGE_CONFIG", config_path);
@@ -1268,24 +1270,20 @@ fn main() -> anyhow::Result<()> {{
         executor
     }};
 
-    let server = forge::runtime::server_wiring::wire_server(
+    let setup = forge::runtime::server_wiring::ServerSetup {{
+        config,
         executor,
-        &config,
         event_bus,
         events_tx,
         instance_registry,
         warden_snapshots,
         inspect_storage,
         wake_storage,
-        Some(cli.host),
-        Some(cli.port),
-    )
-    .await;
-
-    let result = server.run().await;
-    forge::runtime::executor::stop_sessions_for_exit().await;
-    drop(declared_stores);
-    result
+        host: Some(cli.host),
+        port: Some(cli.port),
+        declared_stores,
+    }};
+    forge::runtime::server_wiring::serve_server(setup).await
     }})?
 }}
 "#,
@@ -1349,7 +1347,8 @@ mod tests {
         for marker in [
             "resume_all",
             "if cli.reset",
-            "forge::runtime::server_wiring::wire_server(",
+            "forge::runtime::server_wiring::ServerSetup {",
+            "forge::runtime::server_wiring::serve_server(",
             "ForgeStorage::open(&storage_path)",
         ] {
             let pos = main_rs
@@ -1364,6 +1363,8 @@ mod tests {
         assert!(main_rs.contains("executor.with_shared_knowledge_store_arc(first_store.clone())"));
         assert!(main_rs.contains("ForgeStorage::resolve_root"));
         assert!(main_rs.contains("knowledge_store_path.as_deref()"));
+        assert!(main_rs.contains("forge::cli_signal::install()"));
+        assert!(main_rs.contains("forge::runtime::server_wiring::serve_server("));
         assert!(
             main_rs.contains("Tracer::with_live(events_tx.clone())"),
             "generated server must wire a live tracer from its events channel"

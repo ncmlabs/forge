@@ -7,6 +7,8 @@
 // aggregators, introspection hooks, secret verification and starting the
 // system runtime.
 
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
@@ -15,13 +17,53 @@ use crate::ast::{Program, TopLevel};
 use crate::config::ForgeConfig;
 use crate::runtime::cost_aggregator::CostAggregator;
 use crate::runtime::event_bus::SharedEventBus;
-use crate::runtime::executor::TaskExecutor;
+use crate::runtime::executor::{ProgramOwner, ProgramStop, RunFuture, TaskExecutor};
 use crate::runtime::http_server::ForgeServer;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
+use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::system::SystemRuntime;
 use crate::runtime::task_history_aggregator::TaskHistoryAggregator;
+use crate::runtime::task_owner::RunOwner;
 use crate::runtime::warded::SharedWardenSnapshots;
+
+/// A wired server and the handles its common stop needs.
+pub struct WiredServer {
+    pub server: ForgeServer,
+    pub stop: ProgramStop,
+    pub system_run: Option<tokio::task::JoinHandle<()>>,
+    system_panicked: Arc<AtomicBool>,
+}
+
+impl WiredServer {
+    /// Take the running system's future as a `ProgramStop` run future.
+    pub fn system_run_future(&mut self) -> Option<RunFuture<'static>> {
+        let handle = self.system_run.take()?;
+        let system_panicked = self.system_panicked.clone();
+        Some(Box::pin(async move {
+            let result = handle.await;
+            if result.as_ref().is_err_and(|error| error.is_panic()) {
+                system_panicked.store(true, Ordering::SeqCst);
+            }
+            result
+        }))
+    }
+}
+
+/// Everything a server has built before wiring and running (#643).
+pub struct ServerSetup {
+    pub config: ForgeConfig,
+    pub executor: TaskExecutor,
+    pub event_bus: SharedEventBus,
+    pub events_tx: broadcast::Sender<String>,
+    pub instance_registry: SharedInstanceRegistry,
+    pub warden_snapshots: SharedWardenSnapshots,
+    pub inspect_storage: Option<SharedStorage>,
+    pub wake_storage: Option<SharedStorage>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub declared_stores: Vec<SharedKnowledgeStore>,
+}
 
 fn warn_unused_wake_blocks(program: &Program, system_runtime: Option<&SystemRuntime>) {
     for item in &program.items {
@@ -67,7 +109,7 @@ pub async fn wire_server(
     wake_storage: Option<SharedStorage>,
     host: Option<String>,
     port: Option<u16>,
-) -> ForgeServer {
+) -> WiredServer {
     // Build system runtime (if declared) and inject shared infrastructure (#140)
     let topology = executor.extract_topology();
     let mut system_runtime = match executor.build_system_runtime() {
@@ -90,6 +132,8 @@ pub async fn wire_server(
             None
         }
     };
+    let system_handle = system_runtime.as_ref().map(|sr| sr.shutdown_handle());
+    let system_owner = system_runtime.as_ref().map(|sr| sr.run_owner().clone());
 
     // Correlation + webhook routing (issues #334, #335): when agents declare
     // `correlate on Event.field` or `webhook TRIGGER`, share one lifecycle
@@ -138,6 +182,16 @@ pub async fn wire_server(
     )
     .await;
 
+    let command_manager = executor.command_manager().cloned();
+    let endpoint_owner: RunOwner = executor.run_owner().cloned().unwrap_or_default();
+    let executor = if executor.run_owner().is_none() {
+        executor.with_run_owner(endpoint_owner.clone())
+    } else {
+        executor
+    };
+    let stop_registry = instance_registry.clone();
+    let stop_bus = event_bus.clone();
+
     let mut server = ForgeServer::new(executor, config.server.as_ref())
         .with_event_bus(event_bus)
         .with_events_tx(events_tx)
@@ -183,8 +237,26 @@ pub async fn wire_server(
         server = server.with_port(port);
     }
 
+    let mut stop = ProgramStop {
+        owners: vec![ProgramOwner {
+            owner: endpoint_owner,
+            registry: stop_registry.clone(),
+            bus: Some(stop_bus.clone()),
+        }],
+        commands: command_manager.into_iter().collect(),
+        system: system_handle,
+        sessions: true,
+    };
+    if let Some(owner) = system_owner {
+        stop.owners.push(ProgramOwner {
+            owner,
+            registry: stop_registry,
+            bus: Some(stop_bus),
+        });
+    }
+
     // Spawn system runtime as background task (#140)
-    if let Some(sr) = system_runtime {
+    let system_run = system_runtime.map(|sr| {
         tokio::spawn(async move {
             if let Err(e) = sr.start().await {
                 match e {
@@ -194,8 +266,89 @@ pub async fn wire_server(
                     e => eprintln!("System runtime error: {e}"),
                 }
             }
-        });
-    }
+        })
+    });
 
-    server
+    WiredServer {
+        server,
+        stop,
+        system_run,
+        system_panicked: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// Run a prepared server to its stop (#643): check for a recorded signal before
+/// and after the wiring, run, stop within `STOP_LIMIT`, print `Server stopped.`
+/// and pick the exit code (0 clean, signal code over limit, 1 system panic).
+pub async fn serve_server(setup: ServerSetup) -> anyhow::Result<()> {
+    let ServerSetup {
+        config,
+        executor,
+        event_bus,
+        events_tx,
+        instance_registry,
+        warden_snapshots,
+        inspect_storage,
+        wake_storage,
+        host,
+        port,
+        declared_stores,
+    } = setup;
+
+    let (stop, mut system_run, system_panicked, result) =
+        if crate::cli_signal::recorded_signal().is_some() {
+            let stop = ProgramStop {
+                sessions: true,
+                ..Default::default()
+            };
+            (stop, None, Arc::default(), Ok(()))
+        } else {
+            let mut wired = wire_server(
+                executor,
+                &config,
+                event_bus,
+                events_tx,
+                instance_registry,
+                warden_snapshots,
+                inspect_storage,
+                wake_storage,
+                host,
+                port,
+            )
+            .await;
+            let panicked = wired.system_panicked.clone();
+            let system_run = wired.system_run_future();
+            let result = if crate::cli_signal::recorded_signal().is_some() {
+                Ok(())
+            } else {
+                wired
+                    .server
+                    .run(async {
+                        let _ = crate::cli_signal::wait_first().await;
+                    })
+                    .await
+            };
+            (wired.stop, system_run, panicked, result)
+        };
+    let clean = crate::runtime::executor::stop_program_work(
+        &stop,
+        crate::cli_signal::STOP_LIMIT,
+        &mut system_run,
+    )
+    .await;
+    let panicked = system_panicked.load(Ordering::SeqCst);
+    drop(declared_stores);
+    match result {
+        Ok(()) if panicked => Err(anyhow::anyhow!("system task panicked")),
+        Ok(()) if clean => {
+            let _ = writeln!(std::io::stdout().lock(), "\nServer stopped.");
+            Ok(())
+        }
+        Ok(()) => {
+            let kind = crate::cli_signal::recorded_signal()
+                .unwrap_or(crate::cli_signal::SignalKind::Interrupt);
+            std::process::exit(kind.code());
+        }
+        Err(error) => Err(error),
+    }
 }
