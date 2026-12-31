@@ -1,7 +1,7 @@
 use crate::config::ProviderConfig;
 use crate::llm::{
-    CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
-    QualityTier, ToolCallRequest,
+    AnswerConfidence, CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities,
+    ProviderError, QualityTier, ToolCallRequest,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -16,6 +16,7 @@ pub struct AnthropicProvider {
     model: String,
     caps: ProviderCapabilities,
     timeout: std::time::Duration,
+    assumed_confidence: Option<f32>,
 }
 
 impl AnthropicProvider {
@@ -34,6 +35,7 @@ impl AnthropicProvider {
             model: model.to_string(),
             caps,
             timeout: std::time::Duration::from_secs(config.timeout_secs.unwrap_or(30)),
+            assumed_confidence: config.assumed_confidence,
         })
     }
 
@@ -322,6 +324,8 @@ impl LLMProvider for AnthropicProvider {
             model_used: resp.model,
             provider_name: self.name.clone(),
             cost_usd,
+            confidence: AnswerConfidence::unknown("Anthropic returns no token probabilities")
+                .with_assumed(self.assumed_confidence),
         })
     }
 
@@ -378,6 +382,8 @@ mod tests {
             fallback: None,
             capabilities: None,
             headers: None,
+            logprobs: None,
+            assumed_confidence: None,
         }
     }
 

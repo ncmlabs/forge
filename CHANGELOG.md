@@ -338,6 +338,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Model answers now carry a measured confidence from token probabilities or are
+  unknown (#814): unknown matches no `sure`/`unsure`/`unreliable` predicate, so
+  `else` runs, and the trace says why and where the value came from. Programs on
+  Anthropic and other providers without probabilities must handle `else`, set
+  `assumed_confidence` (0..1) in the provider section, or use a pool. An older
+  FORGE cannot read agent memory that contains an unknown confidence. Old
+  recordings keep their branches; new recordings store value and origin.
 - `forge send`, `forge agent` and generated agent commands now refuse saved
   agent state they cannot read instead of silently starting fresh and
   overwriting it (#854). A damaged memory value, an unknown stored lifecycle

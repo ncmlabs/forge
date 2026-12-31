@@ -513,6 +513,7 @@ impl forge::llm::LLMProvider for FlowGateProvider {
                 model_used: "mock-model".to_string(),
                 provider_name: self.name.clone(),
                 cost_usd: 0.0,
+                confidence: forge::llm::AnswerConfidence::measured(0.85),
             }),
             "budget" => Err(forge::llm::ProviderError::Budget(
                 forge::llm::cost_tracker::BudgetError::Exceeded {
@@ -1047,6 +1048,7 @@ impl forge::llm::LLMProvider for AsyncGateProvider {
                 model_used: "mock-model".to_string(),
                 provider_name: self.name.clone(),
                 cost_usd: 0.0,
+                confidence: forge::llm::AnswerConfidence::measured(0.85),
             }),
             "budget" => Err(forge::llm::ProviderError::Budget(
                 forge::llm::cost_tracker::BudgetError::Exceeded {
@@ -1526,6 +1528,7 @@ async fn locked_bus_still_reports_overflow_while_last_agent_finishes() {
                 model_used: "gated-model".to_string(),
                 provider_name: self.name.clone(),
                 cost_usd: 0.0,
+                confidence: forge::llm::AnswerConfidence::measured(0.85),
             })
         }
     }

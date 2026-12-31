@@ -109,6 +109,7 @@ impl LLMProvider for BarrierProvider {
             model_used: "barrier-model".to_string(),
             provider_name: self.name.clone(),
             cost_usd: 0.0,
+            confidence: forge::llm::AnswerConfidence::measured(0.85),
         })
     }
 }

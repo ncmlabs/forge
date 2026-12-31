@@ -60,6 +60,7 @@ fn response(name: &str, content: &str, cost_usd: f32) -> CompletionResponse {
         model_used: "mock-model".to_string(),
         provider_name: name.to_string(),
         cost_usd,
+        confidence: forge::llm::AnswerConfidence::measured(0.85),
     }
 }
 
