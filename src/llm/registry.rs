@@ -433,7 +433,7 @@ impl ProviderRegistry {
         request: &CompletionRequest,
         admission: Option<&CostTracker>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let wants = request.logprobs && request.tools.is_empty();
+        let wants = request.logprobs;
         let use_logprobs = wants
             && !self
                 .logprobs_disabled

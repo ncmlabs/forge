@@ -516,8 +516,7 @@ impl LLMProvider for OpenAICompatProvider {
             .collect();
 
         let tool_choice = if tools.is_empty() { None } else { Some("auto") };
-        let tools_present = !tools.is_empty();
-        let ask_logprobs = req.logprobs && self.logprobs_config != Some(false) && !tools_present;
+        let ask_logprobs = req.logprobs && self.logprobs_config != Some(false);
 
         let body = OAIRequest {
             model: &self.model,
@@ -595,10 +594,8 @@ impl LLMProvider for OpenAICompatProvider {
         let tokens_out = resp.usage.completion_tokens;
         let cost_usd = (tokens_in as f32 / 1000.0) * self.caps.cost_per_1k_input_tokens
             + (tokens_out as f32 / 1000.0) * self.caps.cost_per_1k_output_tokens;
-        let base_confidence = if tools_present || !tool_calls.is_empty() {
-            AnswerConfidence::unknown(
-                "no token probabilities were requested for a tool-calling request",
-            )
+        let base_confidence = if !tool_calls.is_empty() {
+            AnswerConfidence::unknown("answer contains a tool call")
         } else if !ask_logprobs {
             AnswerConfidence::unknown("token probabilities are disabled for this provider")
         } else {

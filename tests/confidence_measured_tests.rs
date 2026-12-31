@@ -359,7 +359,7 @@ async fn openai_nonfinite_logprob_literal_is_unknown_not_an_error() {
 }
 
 #[tokio::test]
-async fn openai_tools_omit_logprobs_and_give_unknown() {
+async fn openai_tools_request_logprobs_but_tool_call_is_unknown() {
     let tool = ToolDefinition {
         name: "bash_exec".to_string(),
         description: "run".to_string(),
@@ -368,12 +368,30 @@ async fn openai_tools_omit_logprobs_and_give_unknown() {
     let body = ok_with_tool_call();
     let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
     let registry = registry_at(&server.base_url, "");
-    let request = CompletionRequest::simple("use a tool").with_tools(vec![tool]);
+    let request = CompletionRequest::simple("use a tool").with_tools(vec![tool.clone()]);
     let response = complete(&registry, request).await.unwrap();
     assert_eq!(response.tool_calls.len(), 1);
-    assert!(server.bodies()[0].get("logprobs").is_none());
+    assert_eq!(server.bodies()[0]["logprobs"], json!(true));
     assert_eq!(response.confidence.value, None);
     assert_eq!(response.confidence.origin.name(), "unknown");
+
+    // A tool-offered answer without a tool call is measured.
+    let body = ok_body(
+        "answer",
+        Some(logprobs_content(&[("answer", -0.1)])),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let request = CompletionRequest::simple("answer").with_tools(vec![tool]);
+    let response = complete(&registry, request).await.unwrap();
+    assert!(response.tool_calls.is_empty());
+    assert_eq!(server.bodies()[0]["logprobs"], json!(true));
+    assert!(
+        close(response.confidence.value, (-0.1_f64).exp() as f32),
+        "{:?}",
+        response.confidence
+    );
+    assert_eq!(response.confidence.origin, ConfidenceOrigin::Measured);
 }
 
 fn body_with_entries(content: &str, entries: Value) -> String {
@@ -1373,12 +1391,27 @@ async fn skill_without_tools_uses_measured_capped_and_with_tools_is_unknown_or_a
         .await
         .unwrap();
     assert_eq!(result.confidence, None);
-    for body in server.bodies() {
-        assert!(
-            body.get("logprobs").is_none(),
-            "tools must not ask logprobs"
-        );
+    // Until the first tool call the field is sent; after it, it is not.
+    assert_eq!(server.bodies()[0]["logprobs"], json!(true));
+    for body in &server.bodies()[1..] {
+        assert!(body.get("logprobs").is_none(), "after a tool call: {body}");
     }
+
+    // An answer with tools offered but no tool call is measured (capped).
+    let body = ok_body(
+        "done",
+        Some(logprobs_content(&[("done", -0.05)])),
+    );
+    let server = start_server(move |_| (200, "application/json".to_string(), body.clone())).await;
+    let registry = registry_at(&server.base_url, "");
+    let executor = skill_executor(registry, &with_tools);
+    let result = executor
+        .execute("model-skill", "invoke", &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(server.bodies()[0]["logprobs"], json!(true));
+    // exp(-0.05) is above the skill's 0.85 cap, so the result is the cap.
+    assert_eq!(result.confidence, Some(0.85), "measured value is capped");
 
     let turn = Arc::new(AtomicUsize::new(0));
     let turn_clone = Arc::clone(&turn);
@@ -1398,6 +1431,8 @@ async fn skill_without_tools_uses_measured_capped_and_with_tools_is_unknown_or_a
         .await
         .unwrap();
     assert_eq!(result.confidence, Some(0.6));
+    assert_eq!(server.bodies()[0]["logprobs"], json!(true));
+    assert!(server.bodies()[1].get("logprobs").is_none());
 }
 
 #[tokio::test]

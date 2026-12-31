@@ -79,8 +79,9 @@ pub struct CompletionRequest {
     pub json_mode: bool,
     pub tools: Vec<ToolDefinition>,
     /// Ask an OpenAI-compatible provider for token log probabilities. The
-    /// generic flag is narrowed by the provider's own config and by tools;
-    /// the registry clears it for a provider that refused the field (#814).
+    /// generic flag is narrowed by the provider's own config; the registry
+    /// clears it for a provider that refused the field (#814). A skill run
+    /// clears it after its first tool call.
     pub logprobs: bool,
 }
 

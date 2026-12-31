@@ -362,6 +362,9 @@ impl SkillExecutor {
         tracer: Option<&Tracer>,
     ) -> Result<ConfidentValue, SkillError> {
         let mut prompt = initial_prompt.to_string();
+        // Probabilities are requested until the first tool call in this
+        // run; after it the field is not sent any more (#814 contract 6).
+        let mut seen_tool_call = false;
 
         for turn in 0..self.max_turns {
             let request_id = Tracer::new_request_id();
@@ -372,6 +375,8 @@ impl SkillExecutor {
             let request = CompletionRequest::simple(&prompt)
                 .with_system(system.to_string())
                 .with_tools(tools.to_vec());
+            let mut request = request;
+            request.logprobs = !seen_tool_call;
             let response = self
                 .providers
                 .resolve_and_complete_admitted(request, None, self.admission())
@@ -404,6 +409,7 @@ impl SkillExecutor {
                     &confidence,
                 ));
             }
+            seen_tool_call = true;
 
             // Execute tool calls and build continuation prompt
             let mut tool_results = Vec::new();
