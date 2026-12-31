@@ -2863,19 +2863,100 @@ impl TaskExecutor {
                     self.emit_named_args(&name.node, args, env).await?;
                 }
                 Stmt::TransitionTo(state) => {
-                    if let Some(ref ctx_arc) = self.agent_context {
-                        let mut ctx = ctx_arc.lock().unwrap();
-                        if let Some(ref mut sm) = ctx.state_machine {
-                            sm.transition(&state.node)
-                                .map_err(|e| RuntimeError::FlowError(e.to_string()))?;
-                        } else {
+                    let Some(ref ctx_arc) = self.agent_context else {
+                        return Err(RuntimeError::Unsupported("transition outside agent".into()));
+                    };
+                    // Copy the current state, matching edges and memory under
+                    // the lock, then release it: evaluating a condition may
+                    // await (pure calls yield on the coop budget).
+                    let (from, edges, memory) = {
+                        let ctx = ctx_arc.lock().unwrap();
+                        let Some(ref sm) = ctx.state_machine else {
                             return Err(RuntimeError::Unsupported(
                                 "transition without lifecycle".into(),
                             ));
-                        }
-                    } else {
-                        return Err(RuntimeError::Unsupported("transition outside agent".into()));
+                        };
+                        let from = sm.current.clone();
+                        let edges: Vec<crate::runtime::state_machine::TransitionEdge> = sm
+                            .graph
+                            .get(&from)
+                            .map(|edges| {
+                                edges
+                                    .iter()
+                                    .filter(|edge| edge.to == state.node)
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (from, edges, ctx.memory.to_record())
+                    };
+                    if edges.is_empty() {
+                        return Err(RuntimeError::FlowError(
+                            crate::runtime::state_machine::StateError::IllegalTransition {
+                                from,
+                                to: state.node.clone(),
+                            }
+                            .to_string(),
+                        ));
                     }
+                    let location = |span: Span| {
+                        let location = self.call_location(span);
+                        if location.is_empty() {
+                            format!(" at bytes {}..{}", span.start, span.end)
+                        } else {
+                            location
+                        }
+                    };
+                    let mut condition_env = Env::new();
+                    condition_env.bind("memory", ConfidentValue::deterministic(memory));
+                    let mut permitted = false;
+                    let mut false_conditions = Vec::new();
+                    for edge in &edges {
+                        let Some(condition) = &edge.condition else {
+                            permitted = true;
+                            break;
+                        };
+                        // Errors inside the condition are passed on unchanged.
+                        let value = self.eval_expr(condition, &mut condition_env).await?;
+                        if !value.sure() {
+                            return Err(RuntimeError::FlowError(format!(
+                                "condition for transition from '{}' to '{}' is not sure \
+                                 (confidence {:.2}){}",
+                                from,
+                                state.node,
+                                value.confidence,
+                                location(condition.span)
+                            )));
+                        }
+                        if truthy(&value) {
+                            permitted = true;
+                            break;
+                        }
+                        false_conditions
+                            .push(format!("condition{} is false", location(condition.span)));
+                    }
+                    if !permitted {
+                        return Err(RuntimeError::FlowError(format!(
+                            "no transition from '{}' to '{}': {}",
+                            from,
+                            state.node,
+                            false_conditions.join("; ")
+                        )));
+                    }
+                    let mut ctx = ctx_arc.lock().unwrap();
+                    let Some(ref mut sm) = ctx.state_machine else {
+                        return Err(RuntimeError::Unsupported(
+                            "transition without lifecycle".into(),
+                        ));
+                    };
+                    if sm.current != from {
+                        return Err(RuntimeError::FlowError(format!(
+                            "no transition from '{}' to '{}': state changed to '{}' while \
+                             the condition was evaluated",
+                            from, state.node, sm.current
+                        )));
+                    }
+                    sm.current = state.node.clone();
                 }
                 Stmt::StartTimer { name, context } => {
                     let ctx_val = match context {
