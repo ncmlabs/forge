@@ -18,6 +18,7 @@ pub mod knowledge_store;
 pub mod memory;
 pub(crate) mod persistence;
 pub mod pool;
+pub mod process_group;
 pub mod sandbox;
 pub mod server_wiring;
 pub mod session_adapter;

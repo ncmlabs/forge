@@ -208,9 +208,11 @@ pub fn recorded_signal() -> Option<SignalKind> {
     signals().borrow().1
 }
 
-/// Called on the signal thread before a second signal exits at once.
-/// Slice 5 fills this with the synchronous kill of process groups.
-pub fn kill_process_groups_sync() {}
+/// Called on the signal thread before a second signal exits at once: kills
+/// every known process group synchronously and refuses new starts.
+pub fn kill_process_groups_sync() {
+    crate::runtime::process_group::kill_all_groups();
+}
 
 static DEFER_SECOND: AtomicBool = AtomicBool::new(false);
 

@@ -245,8 +245,7 @@ impl CommandManager {
             return Err("run stopped".to_string());
         }
 
-        let mut child = command
-            .spawn()
+        let (mut child, mut group) = crate::runtime::process_group::start(&mut command)
             .map_err(|e| format!("background command failed to spawn: {}", e))?;
 
         let handle_id = Uuid::new_v4().to_string();
@@ -313,7 +312,7 @@ impl CommandManager {
             };
 
             let outcome = tokio::select! {
-                exit = child.wait() => match exit {
+                exit = group.wait(&mut child) => match exit {
                     Ok(status) => ProcessStatus::Completed {
                         exit_code: status.code().unwrap_or(-1),
                         success: status.success(),
@@ -328,7 +327,8 @@ impl CommandManager {
             };
             let success = matches!(&outcome, ProcessStatus::Completed { success: true, .. });
             if matches!(&outcome, ProcessStatus::Cancelled | ProcessStatus::TimedOut) {
-                let _ = child.kill().await;
+                group.kill(&mut child);
+                let _ = group.wait(&mut child).await;
             }
             drain_readers(&mut reader_joins, &stop_tx).await;
             state_for_wait.lock().unwrap().status = outcome;
@@ -480,6 +480,7 @@ pub enum ForegroundError {
 
 struct ChildGuard {
     child: Option<Child>,
+    group: Option<crate::runtime::process_group::GroupHandle>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
     owner: Option<RunOwner>,
@@ -488,6 +489,7 @@ struct ChildGuard {
 impl ChildGuard {
     fn disarm(&mut self) {
         self.child = None;
+        self.group = None;
         self.stdout = None;
         self.stderr = None;
     }
@@ -502,18 +504,25 @@ impl Drop for ChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let _ = child.start_kill();
+        let Some(mut group) = self.group.take() else {
+            return;
+        };
+        group.kill(&mut child);
         if let Some(owner) = self.owner.take() {
             let _ = owner.spawn_cleanup(async move {
-                let _ = child.wait().await;
+                let _ = group.wait(&mut child).await;
+            });
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = group.wait(&mut child).await;
             });
         }
     }
 }
 
-/// Run a foreground command and capture its output. On timeout or cancellation
-/// the direct child is killed and, with an owner, its exit is awaited there.
-// ponytail: direct child only; a shell's own children can outlive it. Process-group kill needs a SIGINT handler in forge run first.
+/// Run a foreground command and capture its output. Pipes are read to the end
+/// before the leader is reaped, so its group is never signalled after reaping.
+/// On timeout or cancellation the group is killed before the exit is awaited.
 pub async fn run_foreground(
     mut cmd: tokio::process::Command,
     timeout: Option<Duration>,
@@ -524,13 +533,14 @@ pub async fn run_foreground(
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(ForegroundError::Spawn)?;
+        .stderr(std::process::Stdio::piped());
+    let (mut child, group) =
+        crate::runtime::process_group::start(&mut cmd).map_err(ForegroundError::Spawn)?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let mut guard = ChildGuard {
         child: Some(child),
+        group: Some(group),
         stdout: Some(stdout),
         stderr: Some(stderr),
         owner: owner.cloned(),
@@ -538,18 +548,18 @@ pub async fn run_foreground(
 
     let wait = async {
         let child = guard.child.as_mut().expect("child present");
+        let group = guard.group.as_mut().expect("group present");
         let stdout = guard.stdout.as_mut().expect("piped stdout");
         let stderr = guard.stderr.as_mut().expect("piped stderr");
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
-        let (status, stdout_res, stderr_res) = tokio::join!(
-            child.wait(),
+        let (stdout_res, stderr_res) = tokio::join!(
             stdout.read_to_end(&mut stdout_buf),
             stderr.read_to_end(&mut stderr_buf),
         );
-        let status = status.map_err(ForegroundError::Wait)?;
         stdout_res.map_err(ForegroundError::Wait)?;
         stderr_res.map_err(ForegroundError::Wait)?;
+        let status = group.wait(child).await.map_err(ForegroundError::Wait)?;
         Ok(std::process::Output {
             status,
             stdout: stdout_buf,
@@ -1097,14 +1107,23 @@ mod tests {
         pid_file: &std::path::Path,
         timeout: Option<Duration>,
     ) -> (HandleId, Arc<Mutex<ProcessState>>) {
+        // The pipe holder sits in a session of its own, outside the command's
+        // group, so the group SIGKILL does not take it: it holds the pipe and
+        // writes the late newline as the test asks.
+        let holder_ready = pid_file.with_extension("holder-ready");
+        let _ = std::fs::remove_file(&holder_ready);
+        const HOLDER: &str = r#"perl -MPOSIX=setsid -e 'POSIX::setsid() != -1 or die "setsid: $!"; open(my $m, ">", $ARGV[1]) or die; close $m; $SIG{ALRM}=sub { exit 1 }; alarm 30; open(my $f, "<", $ARGV[0]) or die; <$f>; print "\n";' "$1" "$3" &"#;
         let mut command = tokio::process::Command::new("sh");
         command.kill_on_drop(true);
         command
             .arg("-c")
-            .arg(r#"{ read _ < "$1"; echo; } & echo "$$ $!" > "$2"; printf 'first\nready' | cat; exec sleep 600"#)
+            .arg(format!(
+                r#"{HOLDER} while [ ! -e "$3" ]; do sleep 0.005; done; echo "$$ $!" > "$2"; printf 'first\nready' | cat; exec sleep 600"#
+            ))
             .arg("sh")
             .arg(go)
-            .arg(pid_file);
+            .arg(pid_file)
+            .arg(&holder_ready);
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
         let handle = mgr
@@ -1232,7 +1251,8 @@ mod tests {
         assert_eq!(first_stdout_line_bounded(&state).await, "first");
         assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
 
-        let (direct_pid, _) = read_pids(&pid_file);
+        let (direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
         let release = release_newline_when_child_gone(direct_pid, go);
         mgr.cancel(&handle).unwrap();
         let watchers = mgr.take_watchers();
@@ -1269,7 +1289,8 @@ mod tests {
         assert_eq!(first_stdout_line_bounded(&state).await, "first");
         assert_eq!(state.lock().unwrap().stdout_buf, vec!["first".to_string()]);
 
-        let (direct_pid, _) = read_pids(&pid_file);
+        let (direct_pid, grandchild_pid) = read_pids(&pid_file);
+        let _grandchild = KillPid(grandchild_pid);
         let release = release_newline_when_child_gone(direct_pid, go);
         let watchers = mgr.take_watchers();
         for watcher in watchers {

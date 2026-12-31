@@ -4449,23 +4449,15 @@ impl TaskExecutor {
                                     // `when sure / else` dispatch routes failure through
                                     // `else`, mirroring `reason`/`classify` semantics. A budget
                                     // error is never demoted into application failure (#602).
-                                    let result = match self.tracer.as_ref() {
-                                        Some(tracer) => {
-                                            skill_executor
-                                                .execute_with_tracer(
-                                                    &skill_name,
-                                                    &method_name,
-                                                    &arg_map,
-                                                    Some(tracer),
-                                                )
-                                                .await
-                                        }
-                                        None => {
-                                            skill_executor
-                                                .execute(&skill_name, &method_name, &arg_map)
-                                                .await
-                                        }
-                                    };
+                                    let result = skill_executor
+                                        .execute_with_tracer(
+                                            &skill_name,
+                                            &method_name,
+                                            &arg_map,
+                                            self.tracer.as_ref(),
+                                            self.run_owner(),
+                                        )
+                                        .await;
                                     return match result {
                                         Ok(val) => Ok(val),
                                         Err(crate::runtime::skill::SkillError::Budget(e)) => {

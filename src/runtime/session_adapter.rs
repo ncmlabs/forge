@@ -424,10 +424,10 @@ pub struct ProcessController {
 }
 
 impl ProcessController {
-    pub fn new(child: Child) -> Self {
+    pub fn new(child: Child, group: crate::runtime::process_group::GroupHandle) -> Self {
         let (requests, requests_rx) = mpsc::unbounded_channel();
         let (outcome_tx, outcome_rx) = watch::channel(None);
-        tokio::spawn(run_process_owner(child, requests_rx, outcome_tx));
+        tokio::spawn(run_process_owner(child, group, requests_rx, outcome_tx));
         Self {
             requests,
             outcome: outcome_rx,
@@ -475,6 +475,7 @@ impl SessionController for ProcessController {
 /// here, and the exit outcome is published once through the watch channel.
 async fn run_process_owner(
     mut child: Child,
+    mut group: crate::runtime::process_group::GroupHandle,
     mut requests: mpsc::UnboundedReceiver<ControlRequest>,
     outcome_tx: watch::Sender<Option<ProcessOutcome>>,
 ) {
@@ -482,7 +483,7 @@ async fn run_process_owner(
 
     while outcome.is_none() {
         let event = tokio::select! {
-            status = child.wait() => OwnerEvent::Exit(status.map_err(|e| e.to_string())),
+            status = group.wait(&mut child) => OwnerEvent::Exit(status.map_err(|e| e.to_string())),
             request = requests.recv() => OwnerEvent::Request(request),
         };
         match event {
@@ -493,22 +494,18 @@ async fn run_process_owner(
             OwnerEvent::Request(Some(ControlRequest::Cancel { reply })) => {
                 let _ = reply.send(send_sigint(&child));
             }
-            OwnerEvent::Request(Some(ControlRequest::Kill { reply })) => match child.start_kill() {
-                Ok(()) => {
-                    let status = child.wait().await.map_err(|e| e.to_string());
-                    let reply_result = status.clone().map(|_| ());
-                    outcome = Some(status.clone());
-                    let _ = outcome_tx.send(Some(status));
-                    let _ = reply.send(reply_result);
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error.to_string()));
-                }
-            },
+            OwnerEvent::Request(Some(ControlRequest::Kill { reply })) => {
+                group.kill(&mut child);
+                let status = group.wait(&mut child).await.map_err(|e| e.to_string());
+                let reply_result = status.clone().map(|_| ());
+                outcome = Some(status.clone());
+                let _ = outcome_tx.send(Some(status));
+                let _ = reply.send(reply_result);
+            }
             OwnerEvent::Request(None) => {
                 // The controller is gone: end the process and reap it.
-                let _ = child.start_kill();
-                let status = child.wait().await.map_err(|e| e.to_string());
+                group.kill(&mut child);
+                let status = group.wait(&mut child).await.map_err(|e| e.to_string());
                 let _ = outcome_tx.send(Some(status));
                 break;
             }
@@ -779,15 +776,14 @@ impl ConfigDrivenDriver {
             command.current_dir(wd);
         }
 
-        let mut child = command
-            .spawn()
+        let (mut child, group) = crate::runtime::process_group::start(&mut command)
             .map_err(|e| format!("failed to spawn '{}': {}", cmd.program, e))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("failed to capture stdout")?;
         let stderr = child.stderr.take().ok_or("failed to capture stderr")?;
 
         let process_id = child.id();
-        let controller = ProcessController::new(child);
+        let controller = ProcessController::new(child, group);
         let reader_outcome = controller.outcome.clone();
         let prompt_outcome = controller.outcome.clone();
         let controller = Arc::new(controller);
