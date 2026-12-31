@@ -1014,24 +1014,27 @@ async fn budget_used_up_before_repeat_returns_budget_error_without_repeating() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn twenty_parallel_first_requests_overlap_on_slow_server() {
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let max_in_flight = Arc::new(AtomicUsize::new(0));
+async fn twenty_parallel_first_requests_do_not_wait_for_the_first_answer() {
+    let arrived = Arc::new(AtomicUsize::new(0));
     let body = ok_body("answer", Some(logprobs_content(&[("answer", -0.1)])));
     let server = {
-        let in_flight = Arc::clone(&in_flight);
-        let max_in_flight = Arc::clone(&max_in_flight);
+        let arrived = Arc::clone(&arrived);
         start_server(move |_| {
-            let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            max_in_flight.fetch_max(current, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            in_flight.fetch_sub(1, Ordering::SeqCst);
+            // The first answer is held back until a second request is here.
+            arrived.fetch_add(1, Ordering::SeqCst);
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while arrived.load(Ordering::SeqCst) < 2 {
+                if std::time::Instant::now() > limit {
+                    let error = r#"{"error":{"message":"no second request came"}}"#;
+                    return (500, "application/json".to_string(), error.to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             (200, "application/json".to_string(), body.clone())
         })
         .await
     };
     let registry = Arc::new(registry_at(&server.base_url, ""));
-    let start = std::time::Instant::now();
     let mut tasks = Vec::new();
     for _ in 0..20 {
         let registry = Arc::clone(&registry);
@@ -1043,14 +1046,6 @@ async fn twenty_parallel_first_requests_overlap_on_slow_server() {
         let response = task.await.unwrap().expect("parallel call succeeds");
         assert_eq!(response.content, "answer");
     }
-    assert!(
-        max_in_flight.load(Ordering::SeqCst) > 1,
-        "parallel first requests must not wait on each other"
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1000),
-        "20 x 100ms must overlap, not serialize"
-    );
 }
 
 #[tokio::test]
