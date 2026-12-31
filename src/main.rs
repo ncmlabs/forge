@@ -361,7 +361,7 @@ fn main() -> anyhow::Result<()> {
     forge::cli_output::start_clock();
     // Run on a large stack with a large-stack tokio runtime
     // (`forge::run_on_big_stack`); a panic stays a panic of the process.
-    forge::run_on_big_stack(run())
+    forge::run_on_big_stack(run())?
 }
 
 async fn run() -> anyhow::Result<()> {
