@@ -10,11 +10,9 @@ use uuid::Uuid;
 
 use crate::ast::*;
 use crate::llm::registry::ProviderRegistry;
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{min_confidence, ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use crate::runtime::executor::{
-    min_confidence, Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor,
-};
+use crate::runtime::executor::{Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor};
 use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -1991,11 +1989,7 @@ fn truthy(cv: &ConfidentValue) -> bool {
 /// The whole-event record keeps the lowest confidence of its fields (#851).
 fn event_record(fields: &HashMap<String, ConfidentValue>) -> ConfidentValue {
     let confidence = min_confidence(fields.values());
-    if matches!(confidence, Some(c) if c >= 1.0) {
-        ConfidentValue::deterministic(Value::Record(fields.clone()))
-    } else {
-        ConfidentValue::derived(Value::Record(fields.clone()), confidence)
-    }
+    ConfidentValue::combined(Value::Record(fields.clone()), confidence)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
