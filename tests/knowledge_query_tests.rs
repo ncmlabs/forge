@@ -16,7 +16,7 @@ fn seed_store(path: &Path, project_id: Option<&str>, contents: &[&str]) {
     let mut store =
         KnowledgeStore::new_scoped(&shell_path(path), project_id, Some(100), None).unwrap();
     for content in contents {
-        store.learn_direct(content).unwrap();
+        store.learn_direct(content, None, Some(1.0)).unwrap();
     }
 }
 
@@ -891,10 +891,11 @@ fn knowledge_supersede_export_and_import_see_only_current_entries() {
     let store_path = dir.path().join("source-store");
     let store = shell_path(&store_path);
     let mut ks = KnowledgeStore::new_scoped(&store, None, Some(100), None).unwrap();
-    ks.learn_direct("OLDONLY superseded export fact").unwrap();
+    ks.learn_direct("OLDONLY superseded export fact", None, Some(1.0))
+        .unwrap();
     let old_id = ks.export_entries()[0].id.clone();
     let new_id = ks
-        .supersede(&old_id, "NEWONLY current export fact")
+        .supersede(&old_id, "NEWONLY current export fact", Some(1.0))
         .unwrap();
 
     let program = write_program(

@@ -82,7 +82,7 @@ pub enum ConfidenceSource {
     ConsensusAgreement(f32),
     /// Propagated from upstream
     Derived(f32),
-    /// Retrieved from knowledge store (confidence = retrieval relevance)
+    /// Retrieved from knowledge store (confidence = lower of match and returned stored confidence)
     KnowledgeRecall(f32),
     /// Imported from an external agent package (confidence = capped value)
     ImportedKnowledge(f32),

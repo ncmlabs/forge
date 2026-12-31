@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ast::{DurationUnit, Expr, KnowledgeDecl, Program, TemplatePart, TopLevel};
-use crate::runtime::confidence::{ConfidentValue, Value};
+use crate::runtime::confidence::{combine_confidence, ConfidentValue, Value};
 use crate::runtime::executor::RuntimeError;
 use crate::runtime::persistence::{write_file_atomic, WriteFileError};
 use crate::types::ConfidenceSource;
@@ -55,7 +55,7 @@ pub struct KnowledgeEntry {
     pub id: String,
     pub content: String,
     pub source: KnowledgeSource,
-    pub confidence: f32,
+    pub confidence: Option<f32>,
     #[serde(default)]
     pub category: Option<String>,
     /// Id of the current revision that replaced this entry, if any.
@@ -84,7 +84,7 @@ pub enum KnowledgeSource {
     Interaction {
         question: String,
         answer: String,
-        confidence: f32,
+        confidence: Option<f32>,
     },
     Document {
         path: String,
@@ -465,34 +465,18 @@ impl KnowledgeStore {
 
     // ── Learn ──────────────────────────────────────────────
 
-    pub fn learn_direct(&mut self, content: &str) -> Result<(), RuntimeError> {
-        let entry = KnowledgeEntry {
-            id: Uuid::new_v4().to_string(),
-            content: content.to_string(),
-            source: KnowledgeSource::Direct,
-            confidence: 1.0,
-            category: None,
-            superseded_by: None,
-            project_id: None,
-            created_at: Utc::now(),
-            last_accessed: Utc::now(),
-            access_count: 0,
-            success_associations: 0,
-        };
-        self.add_entry(entry)
-    }
-
-    pub fn learn_direct_categorized(
+    pub fn learn_direct(
         &mut self,
         content: &str,
-        category: &str,
+        category: Option<&str>,
+        confidence: Option<f32>,
     ) -> Result<(), RuntimeError> {
         let entry = KnowledgeEntry {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
             source: KnowledgeSource::Direct,
-            confidence: 1.0,
-            category: Some(category.to_string()),
+            confidence: normalize_confidence(confidence),
+            category: category.map(str::to_string),
             superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
@@ -507,27 +491,8 @@ impl KnowledgeStore {
         &mut self,
         question: &str,
         answer: &str,
-        confidence: f32,
-    ) -> Result<(), RuntimeError> {
-        self.learn_from_interaction_impl(question, answer, confidence, None)
-    }
-
-    pub fn learn_from_interaction_categorized(
-        &mut self,
-        question: &str,
-        answer: &str,
-        confidence: f32,
-        category: &str,
-    ) -> Result<(), RuntimeError> {
-        self.learn_from_interaction_impl(question, answer, confidence, Some(category.to_string()))
-    }
-
-    fn learn_from_interaction_impl(
-        &mut self,
-        question: &str,
-        answer: &str,
-        confidence: f32,
-        category: Option<String>,
+        confidence: Option<f32>,
+        category: Option<&str>,
     ) -> Result<(), RuntimeError> {
         let confidence = normalize_confidence(confidence);
         let content = format!("Q: {question}\nA: {answer}");
@@ -540,7 +505,7 @@ impl KnowledgeStore {
                 confidence,
             },
             confidence,
-            category,
+            category: category.map(str::to_string),
             superseded_by: None,
             project_id: None,
             created_at: Utc::now(),
@@ -582,7 +547,7 @@ impl KnowledgeStore {
                 source: KnowledgeSource::Document {
                     path: path.to_string(),
                 },
-                confidence: 1.0,
+                confidence: Some(1.0),
                 category: category.clone(),
                 superseded_by: None,
                 project_id: None,
@@ -603,12 +568,19 @@ impl KnowledgeStore {
         // `merge_imported` preserves the original entry's project_id instead.
         entry.project_id = self.project_id.clone();
 
-        // Content deduplication: exact match
-        if self
-            .entries
-            .iter()
-            .any(|e| e.is_current() && e.content == entry.content)
-        {
+        // Content deduplication: exact match in this scope. The more certain
+        // confidence counts.
+        if let Some(idx) = self.entries.iter().position(|e| {
+            e.is_current() && e.content == entry.content && e.project_id == entry.project_id
+        }) {
+            let previous = self.entries[idx].clone();
+            if !upgrade_confidence(&mut self.entries[idx], entry.confidence) {
+                return Ok(());
+            }
+            if let Err(err) = self.save() {
+                self.entries[idx] = previous;
+                return Err(err);
+            }
             return Ok(());
         }
 
@@ -719,11 +691,7 @@ impl KnowledgeStore {
     /// result (confidence 0.0) is returned.
     pub fn recall(&mut self, query: &str, token_budget: usize) -> ConfidentValue {
         if token_budget == 0 || self.entries.is_empty() {
-            return ConfidentValue {
-                value: Value::Text(String::new()),
-                confidence: Some(0.0),
-                source: ConfidenceSource::KnowledgeRecall(0.0),
-            };
+            return knowledge_recall_value(Value::Text(String::new()), Some(0.0));
         }
 
         let (query_terms, scores) = self.ranked_matching_entries(query);
@@ -736,6 +704,7 @@ impl KnowledgeStore {
         let mut result_parts = Vec::new();
         let mut tokens_used = 0;
         let mut first_returned: Option<usize> = None;
+        let mut stored_confidence = Some(1.0);
 
         for (pos, (idx, _)) in scores.iter().enumerate() {
             let entry = &self.entries[*idx];
@@ -751,6 +720,8 @@ impl KnowledgeStore {
             }
 
             first_returned.get_or_insert(pos);
+            stored_confidence =
+                combine_confidence(stored_confidence, normalize_confidence(entry.confidence));
             result_parts.push(entry.content.clone());
             tokens_used += separator_cost + entry_tokens;
 
@@ -760,16 +731,13 @@ impl KnowledgeStore {
         }
 
         let Some(p) = first_returned else {
-            return ConfidentValue {
-                value: Value::Text(String::new()),
-                confidence: Some(0.0),
-                source: ConfidenceSource::KnowledgeRecall(0.0),
-            };
+            return knowledge_recall_value(Value::Text(String::new()), Some(0.0));
         };
 
         // Compute confidence from the first entry actually returned: a
         // better-placed entry skipped as too large must not inflate it.
-        let confidence = self.match_confidence(&query_terms, &scores, p);
+        let match_confidence = self.match_confidence(&query_terms, &scores, p);
+        let confidence = combine_confidence(Some(match_confidence), stored_confidence);
         let text = result_parts.join(SEPARATOR);
 
         if let Err(err) = self.save() {
@@ -779,11 +747,7 @@ impl KnowledgeStore {
             }
         }
 
-        ConfidentValue {
-            value: Value::Text(text),
-            confidence: Some(confidence),
-            source: ConfidenceSource::KnowledgeRecall(confidence),
-        }
+        knowledge_recall_value(Value::Text(text), confidence)
     }
 
     /// List matching references within `limit` entries, best match first.
@@ -791,11 +755,7 @@ impl KnowledgeStore {
     /// `tokens`; never the entry text or an interaction's question. Changes
     /// no access metadata and saves nothing.
     pub fn list(&self, query: &str, limit: usize) -> ConfidentValue {
-        let empty = || ConfidentValue {
-            value: Value::List(Vec::new()),
-            confidence: Some(0.0),
-            source: ConfidenceSource::KnowledgeRecall(0.0),
-        };
+        let empty = || knowledge_recall_value(Value::List(Vec::new()), Some(0.0));
         if limit == 0 || self.entries.is_empty() {
             return empty();
         }
@@ -804,7 +764,15 @@ impl KnowledgeStore {
         if scores.is_empty() {
             return empty();
         }
-        let confidence = self.match_confidence(&query_terms, &scores, 0);
+        let match_confidence = self.match_confidence(&query_terms, &scores, 0);
+        let mut stored_confidence = Some(1.0);
+        for (idx, _) in scores.iter().take(limit) {
+            stored_confidence = combine_confidence(
+                stored_confidence,
+                normalize_confidence(self.entries[*idx].confidence),
+            );
+        }
+        let confidence = combine_confidence(Some(match_confidence), stored_confidence);
         let records = scores
             .iter()
             .take(limit)
@@ -827,9 +795,12 @@ impl KnowledgeStore {
                 );
                 fields.insert(
                     "confidence".into(),
-                    ConfidentValue::deterministic(Value::Number(normalize_confidence(
-                        entry.confidence,
-                    ) as f64)),
+                    match normalize_confidence(entry.confidence) {
+                        Some(confidence) => {
+                            ConfidentValue::deterministic(Value::Number(confidence as f64))
+                        }
+                        None => ConfidentValue::unknown(Value::Unit),
+                    },
                 );
                 fields.insert(
                     "tokens".into(),
@@ -837,19 +808,11 @@ impl KnowledgeStore {
                         estimate_tokens(&entry.content) as f64
                     )),
                 );
-                ConfidentValue {
-                    value: Value::Record(fields),
-                    confidence: Some(confidence),
-                    source: ConfidenceSource::KnowledgeRecall(confidence),
-                }
+                knowledge_recall_value(Value::Record(fields), confidence)
             })
             .collect();
 
-        ConfidentValue {
-            value: Value::List(records),
-            confidence: Some(confidence),
-            source: ConfidenceSource::KnowledgeRecall(confidence),
-        }
+        knowledge_recall_value(Value::List(records), confidence)
     }
 
     /// Open one entry in this store's project scope by id. Returns its whole
@@ -890,11 +853,7 @@ impl KnowledgeStore {
             }
         }
 
-        Ok(ConfidentValue {
-            value: Value::Text(text),
-            confidence: Some(confidence),
-            source: ConfidenceSource::KnowledgeRecall(confidence),
-        })
+        Ok(knowledge_recall_value(Value::Text(text), confidence))
     }
 
     /// Follow `superseded_by` links to the last known id in the chain. Stops
@@ -918,11 +877,18 @@ impl KnowledgeStore {
         current
     }
 
-    /// Supersede the current entry `id` with `content`, linking the old entry
-    /// to its successor in one write and returning the current id. A current
-    /// entry in scope with exactly `content` is reused instead of storing a
-    /// duplicate; `content` equal to the entry itself changes nothing.
-    pub fn supersede(&mut self, id: &str, content: &str) -> Result<String, RuntimeError> {
+    /// Supersede the current entry `id` with `content` at `confidence`, linking
+    /// the old entry to its successor in one write and returning the current
+    /// id. A current entry in scope with exactly `content` is reused instead
+    /// of storing a duplicate; `content` equal to the entry itself changes
+    /// nothing.
+    pub fn supersede(
+        &mut self,
+        id: &str,
+        content: &str,
+        confidence: Option<f32>,
+    ) -> Result<String, RuntimeError> {
+        let confidence = normalize_confidence(confidence);
         let Some(old_idx) = self
             .entries
             .iter()
@@ -956,6 +922,7 @@ impl KnowledgeStore {
                 if existing_idx == old_idx {
                     return Ok(id.to_string());
                 }
+                upgrade_confidence(&mut self.entries[existing_idx], confidence);
                 (existing_id, None)
             }
             None => {
@@ -964,7 +931,7 @@ impl KnowledgeStore {
                     id: new_id.clone(),
                     content: content.to_string(),
                     source: KnowledgeSource::Direct,
-                    confidence: 1.0,
+                    confidence,
                     category: self.entries[old_idx].category.clone(),
                     superseded_by: None,
                     project_id: self.project_id.clone(),
@@ -1220,7 +1187,9 @@ impl KnowledgeStore {
     }
 
     pub fn export_above_confidence(&self, min_confidence: f32) -> Vec<KnowledgeEntry> {
-        self.export_filtered(|e| e.confidence >= min_confidence)
+        self.export_filtered(|e| {
+            normalize_confidence(e.confidence).is_some_and(|c| c >= min_confidence)
+        })
     }
 
     pub fn merge_imported(&mut self, entries: Vec<KnowledgeEntry>) -> Result<usize, RuntimeError> {
@@ -1239,6 +1208,7 @@ impl KnowledgeStore {
         let previous_entries = self.entries.clone();
 
         let mut added = 0;
+        let mut changed = false;
         for entry in entries {
             // A transferred entry that this store already replaced is skipped
             // so the replacement stays in force and the id is not stored twice.
@@ -1247,6 +1217,11 @@ impl KnowledgeStore {
             }
             let key = (entry.content.clone(), entry.project_id.clone());
             if !existing.insert(key) {
+                if let Some(stored) = self.entries.iter_mut().find(|e| {
+                    e.is_current() && e.content == entry.content && e.project_id == entry.project_id
+                }) {
+                    changed |= upgrade_confidence(stored, entry.confidence);
+                }
                 continue;
             }
             // Evict LRU if at capacity
@@ -1255,9 +1230,10 @@ impl KnowledgeStore {
             }
             self.entries.push(entry);
             added += 1;
+            changed = true;
         }
 
-        if added > 0 {
+        if changed {
             self.rebuild_index();
             if let Err(err) = self.save() {
                 self.entries = previous_entries;
@@ -1285,11 +1261,38 @@ fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
-fn normalize_confidence(confidence: f32) -> f32 {
-    if confidence.is_finite() {
-        confidence.clamp(0.0, 1.0)
-    } else {
-        0.0
+fn normalize_confidence(confidence: Option<f32>) -> Option<f32> {
+    confidence.map(|c| {
+        if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
+}
+
+fn upgrade_confidence(entry: &mut KnowledgeEntry, confidence: Option<f32>) -> bool {
+    let Some(new) = normalize_confidence(confidence) else {
+        return false;
+    };
+    if normalize_confidence(entry.confidence).is_some_and(|old| old >= new) {
+        return false;
+    }
+    entry.confidence = Some(new);
+    if let KnowledgeSource::Interaction { confidence, .. } = &mut entry.source {
+        *confidence = Some(new);
+    }
+    true
+}
+
+fn knowledge_recall_value(value: Value, confidence: Option<f32>) -> ConfidentValue {
+    match confidence {
+        Some(c) => ConfidentValue {
+            value,
+            confidence: Some(c),
+            source: ConfidenceSource::KnowledgeRecall(c),
+        },
+        None => ConfidentValue::unknown(value),
     }
 }
 
@@ -1351,12 +1354,14 @@ mod tests {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store
-            .learn_direct("Rust is a systems programming language")
+            .learn_direct("Rust is a systems programming language", None, Some(1.0))
             .unwrap();
         store
-            .learn_direct("Python is great for data science")
+            .learn_direct("Python is great for data science", None, Some(1.0))
             .unwrap();
-        store.learn_direct("FORGE is built with Rust").unwrap();
+        store
+            .learn_direct("FORGE is built with Rust", None, Some(1.0))
+            .unwrap();
 
         let result = store.recall("Rust programming", 1000);
         assert!(matches!(result.confidence, Some(c) if c > 0.0));
@@ -1379,7 +1384,8 @@ mod tests {
             .learn_from_interaction(
                 "How do I search GPU offers?",
                 "Use vastai search offers",
-                0.9,
+                Some(0.9),
+                None,
             )
             .unwrap();
 
@@ -1398,7 +1404,9 @@ mod tests {
 
         {
             let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-            store.learn_direct("persistent fact").unwrap();
+            store
+                .learn_direct("persistent fact", None, Some(1.0))
+                .unwrap();
         }
 
         // Reload
@@ -1419,10 +1427,10 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(3), None).unwrap();
 
-        store.learn_direct("fact one").unwrap();
-        store.learn_direct("fact two").unwrap();
-        store.learn_direct("fact three").unwrap();
-        store.learn_direct("fact four").unwrap();
+        store.learn_direct("fact one", None, Some(1.0)).unwrap();
+        store.learn_direct("fact two", None, Some(1.0)).unwrap();
+        store.learn_direct("fact three", None, Some(1.0)).unwrap();
+        store.learn_direct("fact four", None, Some(1.0)).unwrap();
 
         assert_eq!(store.entry_count(), 3);
     }
@@ -1452,13 +1460,17 @@ mod tests {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store
-            .learn_direct("[TASKS] FORGE task declaration pattern needs gives do give")
+            .learn_direct(
+                "[TASKS] FORGE task declaration pattern needs gives do give",
+                None,
+                Some(1.0),
+            )
             .unwrap();
         store
-            .learn_direct("Python is great for data science")
+            .learn_direct("Python is great for data science", None, Some(1.0))
             .unwrap();
         store
-            .learn_direct("Unrelated content about cooking recipes")
+            .learn_direct("Unrelated content about cooking recipes", None, Some(1.0))
             .unwrap();
 
         // High coverage: all query terms match the first entry
@@ -1496,8 +1508,8 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
-        store.learn_direct("fact alpha").unwrap();
-        store.learn_direct("fact beta").unwrap();
+        store.learn_direct("fact alpha", None, Some(1.0)).unwrap();
+        store.learn_direct("fact beta", None, Some(1.0)).unwrap();
 
         let exported = store.export_entries();
         assert_eq!(exported.len(), 2);
@@ -1515,14 +1527,16 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
-        store.learn_direct("existing fact").unwrap();
+        store
+            .learn_direct("existing fact", None, Some(1.0))
+            .unwrap();
 
         let imported = vec![
             KnowledgeEntry {
                 id: Uuid::new_v4().to_string(),
                 content: "existing fact".to_string(),
                 source: KnowledgeSource::Direct,
-                confidence: 1.0,
+                confidence: Some(1.0),
                 category: None,
                 superseded_by: None,
                 project_id: None,
@@ -1535,7 +1549,7 @@ mod tests {
                 id: Uuid::new_v4().to_string(),
                 content: "new imported fact".to_string(),
                 source: KnowledgeSource::Direct,
-                confidence: 1.0,
+                confidence: Some(1.0),
                 category: None,
                 superseded_by: None,
                 project_id: None,
@@ -1569,14 +1583,22 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
-        store.learn_direct("FORGE is a language").unwrap();
-        store.learn_direct("FORGE is a language").unwrap(); // duplicate
-        store.learn_direct("FORGE is a language").unwrap(); // duplicate
+        store
+            .learn_direct("FORGE is a language", None, Some(1.0))
+            .unwrap();
+        store
+            .learn_direct("FORGE is a language", None, Some(1.0))
+            .unwrap(); // duplicate
+        store
+            .learn_direct("FORGE is a language", None, Some(1.0))
+            .unwrap(); // duplicate
 
         assert_eq!(store.entry_count(), 1);
 
         // But different content is accepted
-        store.learn_direct("Rust is a language").unwrap();
+        store
+            .learn_direct("Rust is a language", None, Some(1.0))
+            .unwrap();
         assert_eq!(store.entry_count(), 2);
     }
 
@@ -1591,12 +1613,14 @@ mod tests {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         store
-            .learn_direct("Rust is a systems programming language")
+            .learn_direct("Rust is a systems programming language", None, Some(1.0))
             .unwrap();
         store
-            .learn_direct("Python is great for data science")
+            .learn_direct("Python is great for data science", None, Some(1.0))
             .unwrap();
-        store.learn_direct("FORGE is built with Rust").unwrap();
+        store
+            .learn_direct("FORGE is built with Rust", None, Some(1.0))
+            .unwrap();
 
         // Recall should work correctly with incrementally-built index
         let result = store.recall("Rust programming", 1000);
@@ -1618,7 +1642,7 @@ mod tests {
         // 9,014 bytes: 2,254 estimated tokens, over a 2,000 budget.
         let oversized = format!("sample {}ENDMARK", "abcdefgh ".repeat(1000));
         assert_eq!(estimate_tokens(&oversized), 2254);
-        store.learn_direct(&oversized).unwrap();
+        store.learn_direct(&oversized, None, Some(1.0)).unwrap();
 
         let result = store.recall("sample", 2000);
         assert_eq!(result.confidence, Some(0.0));
@@ -1635,7 +1659,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("alpha beta").unwrap();
+        store.learn_direct("alpha beta", None, Some(1.0)).unwrap();
 
         let result = store.recall("alpha", 0);
         assert_eq!(format!("{}", result.value), "");
@@ -1655,8 +1679,10 @@ mod tests {
 
         // Repeated terms give this oversized entry the best score, and it
         // covers both query terms — the small entry only covers "sample".
-        store.learn_direct(&"sample zebra ".repeat(1500)).unwrap();
-        store.learn_direct("sample tiny").unwrap();
+        store
+            .learn_direct(&"sample zebra ".repeat(1500), None, Some(1.0))
+            .unwrap();
+        store.learn_direct("sample tiny", None, Some(1.0)).unwrap();
 
         let result = store.recall("sample zebra", 2000);
         assert_eq!(format!("{}", result.value), "sample tiny");
@@ -1668,7 +1694,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let mut solo = KnowledgeStore::new(&solo_path, Some(100), None).unwrap();
-        solo.learn_direct("sample tiny").unwrap();
+        solo.learn_direct("sample tiny", None, Some(1.0)).unwrap();
         let solo_result = solo.recall("sample zebra", 2000);
         assert_eq!(format!("{}", solo_result.value), "sample tiny");
         assert_eq!(result.confidence, solo_result.confidence);
@@ -1690,9 +1716,11 @@ mod tests {
         // The oversized entry ties the small hit on score but is skipped as too
         // large. The tie must not read as separation, and confidence must
         // describe the first entry actually returned.
-        store.learn_direct("alpha beta").unwrap();
-        store.learn_direct(&"alpha beta ".repeat(1000)).unwrap();
-        store.learn_direct("alpha gamma").unwrap();
+        store.learn_direct("alpha beta", None, Some(1.0)).unwrap();
+        store
+            .learn_direct(&"alpha beta ".repeat(1000), None, Some(1.0))
+            .unwrap();
+        store.learn_direct("alpha gamma", None, Some(1.0)).unwrap();
 
         let result = store.recall("alpha beta delta", 2000);
         assert_eq!(format!("{}", result.value), "alpha beta\n---\nalpha gamma");
@@ -1716,8 +1744,10 @@ mod tests {
             .to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
-        store.learn_direct("alpha beta gamma").unwrap();
-        store.learn_direct("alpha delta").unwrap();
+        store
+            .learn_direct("alpha beta gamma", None, Some(1.0))
+            .unwrap();
+        store.learn_direct("alpha delta", None, Some(1.0)).unwrap();
 
         // 4 + 3 entry tokens + 2 for the "\n---\n" separator = 9.
         let result = store.recall("alpha", 9);
@@ -1772,9 +1802,13 @@ mod tests {
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
-        store.learn_direct("alpha beta").unwrap();
-        store.learn_direct("alpha alpha beta").unwrap();
-        store.learn_direct("alpha gamma delta").unwrap();
+        store.learn_direct("alpha beta", None, Some(1.0)).unwrap();
+        store
+            .learn_direct("alpha alpha beta", None, Some(1.0))
+            .unwrap();
+        store
+            .learn_direct("alpha gamma delta", None, Some(1.0))
+            .unwrap();
         let ids: Vec<String> = store.export_entries().into_iter().map(|e| e.id).collect();
 
         let query = store.recall("alpha", 1000);
@@ -1825,8 +1859,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("alpha beta").unwrap();
-        store.learn_direct("alpha gamma").unwrap();
+        store.learn_direct("alpha beta", None, Some(1.0)).unwrap();
+        store.learn_direct("alpha gamma", None, Some(1.0)).unwrap();
 
         let listed = store.list("alpha zebra", 5);
         assert!(
@@ -1858,17 +1892,21 @@ mod tests {
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store
-            .learn_from_interaction("high question", "answer", 5.0)
+            .learn_from_interaction("high question", "answer", Some(5.0), None)
             .unwrap();
         store
-            .learn_from_interaction("low question", "answer", -3.0)
+            .learn_from_interaction("low question", "answer", Some(-3.0), None)
             .unwrap();
         store
-            .learn_from_interaction("nan question", "answer", f32::NAN)
+            .learn_from_interaction("nan question", "answer", Some(f32::NAN), None)
             .unwrap();
 
         let assert_learned = |entries: &[KnowledgeEntry]| {
-            let expected = [(1.0, 1.0), (0.0, 0.0), (0.0, 0.0)];
+            let expected = [
+                (Some(1.0), Some(1.0)),
+                (Some(0.0), Some(0.0)),
+                (Some(0.0), Some(0.0)),
+            ];
             assert_eq!(entries.len(), expected.len());
             for (entry, (confidence, source_confidence)) in entries.iter().zip(expected) {
                 assert_eq!(entry.confidence, confidence);
@@ -1915,11 +1953,11 @@ mod tests {
         let mut entries = Vec::new();
         for (marker, confidence) in [("high", 5.0), ("low", -3.0), ("nan", f32::NAN)] {
             let mut legacy = entry(&format!("legacy {marker} fact"));
-            legacy.confidence = confidence;
+            legacy.confidence = Some(confidence);
             legacy.source = KnowledgeSource::Interaction {
                 question: format!("legacy {marker} question"),
                 answer: "answer".to_string(),
-                confidence,
+                confidence: Some(confidence),
             };
             entries.push(legacy);
         }
@@ -1954,9 +1992,9 @@ mod tests {
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("alpha beta").unwrap();
+        store.learn_direct("alpha beta", None, Some(1.0)).unwrap();
         store
-            .learn_from_interaction("marker question", "marker answer", 0.9)
+            .learn_from_interaction("marker question", "marker answer", Some(0.9), None)
             .unwrap();
 
         let json_path = store_dir.join("knowledge.json");
@@ -1982,9 +2020,16 @@ mod tests {
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store
-            .learn_from_interaction("SECRET-QUESTION-MARKER", "public answer body", 0.9)
+            .learn_from_interaction(
+                "SECRET-QUESTION-MARKER",
+                "public answer body",
+                Some(0.9),
+                None,
+            )
             .unwrap();
-        store.learn_direct("DIRECT-BODY-MARKER").unwrap();
+        store
+            .learn_direct("DIRECT-BODY-MARKER", None, Some(1.0))
+            .unwrap();
 
         let listed = store.list("marker", 10);
         let records = listed_records(&listed);
@@ -2041,12 +2086,16 @@ mod tests {
         let root = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store_a =
             KnowledgeStore::new_scoped(&root, Some("pkg-a"), Some(100), None).unwrap();
-        store_a.learn_direct("scope marker a").unwrap();
+        store_a
+            .learn_direct("scope marker a", None, Some(1.0))
+            .unwrap();
         let id_a = store_a.export_entries()[0].id.clone();
 
         let mut store_b =
             KnowledgeStore::new_scoped(&root, Some("pkg-b"), Some(100), None).unwrap();
-        store_b.learn_direct("scope marker b").unwrap();
+        store_b
+            .learn_direct("scope marker b", None, Some(1.0))
+            .unwrap();
         let id_b = store_b.export_entries()[0].id.clone();
 
         let list_a = store_a.list("marker", 10);
@@ -2084,7 +2133,7 @@ mod tests {
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store
-            .learn_from_interaction("question", "answer body", 0.9)
+            .learn_from_interaction("question", "answer body", Some(0.9), None)
             .unwrap();
         let id = store.export_entries()[0].id.clone();
         let before_last = store.export_entries()[0].last_accessed;
@@ -2115,7 +2164,7 @@ mod tests {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         let content = "abcdefgh ".repeat(10);
         let tokens = estimate_tokens(&content);
-        store.learn_direct(&content).unwrap();
+        store.learn_direct(&content, None, Some(1.0)).unwrap();
         let id = store.export_entries()[0].id.clone();
 
         let exact = store.open(&id, tokens).unwrap();
@@ -2160,7 +2209,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut first = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        first.learn_direct("shared marker fact").unwrap();
+        first
+            .learn_direct("shared marker fact", None, Some(1.0))
+            .unwrap();
         let id = first.export_entries()[0].id.clone();
 
         let mut second = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
@@ -2179,7 +2230,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             content: content.to_string(),
             source: KnowledgeSource::Direct,
-            confidence: 1.0,
+            confidence: Some(1.0),
             category: None,
             superseded_by: None,
             project_id: None,
@@ -2208,7 +2259,7 @@ mod tests {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         let err = store
-            .learn_direct("lesson")
+            .learn_direct("lesson", None, Some(1.0))
             .expect_err("learn into an unwritable path must fail");
 
         match &err {
@@ -2237,12 +2288,12 @@ mod tests {
         let store_path = blocker.join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
-        assert!(store.learn_direct("retry lesson").is_err());
+        assert!(store.learn_direct("retry lesson", None, Some(1.0)).is_err());
         assert_eq!(store.entry_count(), 0);
 
         fs::remove_file(&blocker).unwrap();
         store
-            .learn_direct("retry lesson")
+            .learn_direct("retry lesson", None, Some(1.0))
             .expect("retry should persist once the path is writable");
         assert_eq!(store.entry_count(), 1);
 
@@ -2256,7 +2307,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("recall fact").unwrap();
+        store.learn_direct("recall fact", None, Some(1.0)).unwrap();
 
         // Make the store path unwritable after the entries were loaded.
         fs::remove_dir_all(&store_path).unwrap();
@@ -2299,7 +2350,7 @@ mod tests {
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("earlier fact").unwrap();
+        store.learn_direct("earlier fact", None, Some(1.0)).unwrap();
 
         let json_path = store_dir.join("knowledge.json");
         let before = fs::read(&json_path).unwrap();
@@ -2309,7 +2360,7 @@ mod tests {
         fs::set_permissions(&json_path, readonly_permissions).unwrap();
 
         let err = store
-            .learn_direct("new fact")
+            .learn_direct("new fact", None, Some(1.0))
             .expect_err("a read-only target must reject the write");
         let after = fs::read(&json_path).unwrap();
         let names = dir_entries(&store_dir);
@@ -2342,7 +2393,7 @@ mod tests {
         fs::create_dir_all(store_dir.join("knowledge.json")).unwrap();
 
         let err = store
-            .learn_direct("lesson")
+            .learn_direct("lesson", None, Some(1.0))
             .expect_err("rename over a directory must fail");
 
         assert!(
@@ -2367,8 +2418,8 @@ mod tests {
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(2), None).unwrap();
-        store.learn_direct("alpha fact").unwrap();
-        store.learn_direct("beta fact").unwrap();
+        store.learn_direct("alpha fact", None, Some(1.0)).unwrap();
+        store.learn_direct("beta fact", None, Some(1.0)).unwrap();
 
         let before_entries: Vec<String> = store
             .export_entries()
@@ -2384,7 +2435,7 @@ mod tests {
         fs::set_permissions(&json_path, readonly_permissions).unwrap();
 
         let err = store
-            .learn_direct("gamma fact")
+            .learn_direct("gamma fact", None, Some(1.0))
             .expect_err("write at capacity must fail when the target is read-only");
         assert!(
             matches!(&err, RuntimeError::Storage { .. }),
@@ -2404,7 +2455,7 @@ mod tests {
 
         assert_eq!(after_recall, before_recall);
         store
-            .learn_direct("gamma fact")
+            .learn_direct("gamma fact", None, Some(1.0))
             .expect("retry at capacity should succeed once writable");
         assert_eq!(store.entry_count(), 2);
         assert!(store
@@ -2416,6 +2467,58 @@ mod tests {
             .export_entries()
             .iter()
             .any(|e| e.content == "gamma fact"));
+    }
+
+    #[test]
+    fn learning_a_text_of_another_project_stores_an_own_entry() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ks").to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new_scoped(&root, Some("repo-a"), Some(100), None).unwrap();
+        let mut foreign = entry("shared marker fact");
+        foreign.project_id = Some("repo-b".to_string());
+        foreign.confidence = Some(0.4);
+        store.merge_imported(vec![foreign]).unwrap();
+
+        store
+            .learn_direct("shared marker fact", None, Some(0.9))
+            .unwrap();
+
+        let stored: Vec<_> = store
+            .export_entries()
+            .into_iter()
+            .map(|e| (e.project_id.unwrap(), e.confidence))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                ("repo-b".to_string(), Some(0.4)),
+                ("repo-a".to_string(), Some(0.9))
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_confidence_upgrade_restores_stored_confidence() {
+        let tmp = TempDir::new().unwrap();
+        let store_dir = tmp.path().join("ks");
+        let store_path = store_dir.to_string_lossy().to_string();
+        let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
+        store.learn_direct("fact", None, Some(0.3)).unwrap();
+
+        let json_path = store_dir.join("knowledge.json");
+        let original_permissions = fs::metadata(&json_path).unwrap().permissions();
+        let mut readonly_permissions = fs::metadata(&json_path).unwrap().permissions();
+        readonly_permissions.set_readonly(true);
+        fs::set_permissions(&json_path, readonly_permissions).unwrap();
+
+        assert!(store.learn_direct("fact", None, Some(1.0)).is_err());
+        assert_eq!(store.export_entries()[0].confidence, Some(0.3));
+        assert!(store.merge_imported(vec![entry("fact")]).is_err());
+        assert_eq!(store.export_entries()[0].confidence, Some(0.3));
+
+        fs::set_permissions(&json_path, original_permissions).unwrap();
+        store.learn_direct("fact", None, Some(1.0)).unwrap();
+        assert_eq!(store.export_entries()[0].confidence, Some(1.0));
     }
 
     #[cfg(unix)]
@@ -2433,7 +2536,9 @@ mod tests {
 
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, None, None).unwrap();
-        store.learn_direct("symlink lesson").unwrap();
+        store
+            .learn_direct("symlink lesson", None, Some(1.0))
+            .unwrap();
 
         assert!(fs::symlink_metadata(&link_path)
             .unwrap()
@@ -2458,13 +2563,13 @@ mod tests {
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("first fact").unwrap();
+        store.learn_direct("first fact", None, Some(1.0)).unwrap();
 
         let json_path = store_dir.join("knowledge.json");
         fs::set_permissions(&json_path, fs::Permissions::from_mode(0o640)).unwrap();
         let before = fs::metadata(&json_path).unwrap().permissions().mode() & 0o777;
 
-        store.learn_direct("second fact").unwrap();
+        store.learn_direct("second fact", None, Some(1.0)).unwrap();
 
         let after = fs::metadata(&json_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
@@ -2605,7 +2710,7 @@ mod tests {
                 shared
                     .lock()
                     .unwrap()
-                    .learn_direct(&format!("concurrent fact {i}"))
+                    .learn_direct(&format!("concurrent fact {i}"), None, Some(1.0))
                     .unwrap();
                 shared
             }));
@@ -2652,7 +2757,11 @@ mod tests {
             tmp.path().join("ks").to_string_lossy().to_string(),
         ];
         let first = KnowledgeStore::open_shared(&spellings[0], None, None, None).unwrap();
-        first.lock().unwrap().learn_direct("spelled fact").unwrap();
+        first
+            .lock()
+            .unwrap()
+            .learn_direct("spelled fact", None, Some(1.0))
+            .unwrap();
         for spelling in &spellings[1..] {
             let other = KnowledgeStore::open_shared(spelling, None, None, None).unwrap();
             assert!(
@@ -2683,7 +2792,7 @@ mod tests {
         first
             .lock()
             .unwrap()
-            .learn_direct("via symlinked parent")
+            .learn_direct("via symlinked parent", None, Some(1.0))
             .unwrap();
         assert!(fs::read_to_string(real_store.join("knowledge.json"))
             .unwrap()
@@ -2714,7 +2823,7 @@ mod tests {
         via_link
             .lock()
             .unwrap()
-            .learn_direct("updated through symlink")
+            .learn_direct("updated through symlink", None, Some(1.0))
             .unwrap();
         assert!(fs::symlink_metadata(&link_json)
             .unwrap()
@@ -2743,11 +2852,15 @@ mod tests {
         lexical
             .lock()
             .unwrap()
-            .learn_direct("lexical store")
+            .learn_direct("lexical store", None, Some(1.0))
             .unwrap();
         let linked =
             KnowledgeStore::open_shared(linked_path.to_str().unwrap(), None, None, None).unwrap();
-        linked.lock().unwrap().learn_direct("linked store").unwrap();
+        linked
+            .lock()
+            .unwrap()
+            .learn_direct("linked store", None, Some(1.0))
+            .unwrap();
 
         let through_link = KnowledgeStore::open_shared(
             tmp.path().join("link/../ks").to_str().unwrap(),
@@ -2814,7 +2927,9 @@ agent keeper
         let ks = tmp.path().join("ks");
         {
             let mut store = KnowledgeStore::new(ks.to_str().unwrap(), Some(100), None).unwrap();
-            store.learn_direct("existing fact").unwrap();
+            store
+                .learn_direct("existing fact", None, Some(1.0))
+                .unwrap();
         }
         let json = ks.join("knowledge.json");
         let before = fs::read(&json).unwrap();
@@ -2831,7 +2946,11 @@ agent keeper
         assert_eq!(shared.lock().unwrap().entry_count(), 1);
         assert!(!tmp.path().join("missing").exists());
 
-        shared.lock().unwrap().learn_direct("new fact").unwrap();
+        shared
+            .lock()
+            .unwrap()
+            .learn_direct("new fact", None, Some(1.0))
+            .unwrap();
         assert!(!tmp.path().join("missing").exists());
         drop(shared);
 
@@ -2854,7 +2973,11 @@ agent keeper
             "open_shared creates the parent directory"
         );
         assert!(!store_path.join("knowledge.json").exists());
-        first.lock().unwrap().learn_direct("first fact").unwrap();
+        first
+            .lock()
+            .unwrap()
+            .learn_direct("first fact", None, Some(1.0))
+            .unwrap();
         assert!(store_path.join("knowledge.json").exists());
 
         let second = KnowledgeStore::open_shared(path, None, None, None).unwrap();
@@ -2911,7 +3034,11 @@ agent keeper
             matches!(&err, RuntimeError::Storage { key, .. } if key == first_root.to_str().unwrap()),
             "expected Storage error for declared root, got: {err:?}"
         );
-        unscoped.lock().unwrap().learn_direct("unscoped").unwrap();
+        unscoped
+            .lock()
+            .unwrap()
+            .learn_direct("unscoped", None, Some(1.0))
+            .unwrap();
         assert!(first_root.join("proj/knowledge.json").exists());
 
         let second_root = tmp.path().join("second");
@@ -2925,7 +3052,11 @@ agent keeper
             matches!(&err, RuntimeError::Storage { key, .. } if key == aliased_path.to_str().unwrap()),
             "expected Storage error for declared alias, got: {err:?}"
         );
-        scoped.lock().unwrap().learn_direct("scoped").unwrap();
+        scoped
+            .lock()
+            .unwrap()
+            .learn_direct("scoped", None, Some(1.0))
+            .unwrap();
         assert!(second_root.join("proj/knowledge.json").exists());
     }
 
@@ -2962,7 +3093,7 @@ agent keeper
             generous
                 .lock()
                 .unwrap()
-                .learn_direct(&format!("fact {i}"))
+                .learn_direct(&format!("fact {i}"), None, Some(1.0))
                 .unwrap();
         }
         let err = KnowledgeStore::open_shared(max_first.to_str().unwrap(), None, Some(2), None)
@@ -2984,7 +3115,11 @@ agent keeper
         let max_second = tmp.path().join("max-second");
         let tight =
             KnowledgeStore::open_shared(max_second.to_str().unwrap(), None, Some(2), None).unwrap();
-        tight.lock().unwrap().learn_direct("only fact").unwrap();
+        tight
+            .lock()
+            .unwrap()
+            .learn_direct("only fact", None, Some(1.0))
+            .unwrap();
         let err = KnowledgeStore::open_shared(max_second.to_str().unwrap(), None, Some(10), None)
             .unwrap_err();
         let message = match err {
@@ -3074,7 +3209,11 @@ agent keeper
         fs::write(&json_path, b"[]").unwrap();
         let first = KnowledgeStore::open_shared(store_path, None, None, None).unwrap();
         assert_eq!(first.lock().unwrap().entry_count(), 0);
-        first.lock().unwrap().learn_direct("first fact").unwrap();
+        first
+            .lock()
+            .unwrap()
+            .learn_direct("first fact", None, Some(1.0))
+            .unwrap();
         drop(first);
 
         fs::write(&json_path, b"[]").unwrap();
@@ -3272,8 +3411,16 @@ agent keeper
                 Arc::ptr_eq(&first, &second),
                 "case-only store spellings must share one instance"
             );
-            first.lock().unwrap().learn_direct("from lower").unwrap();
-            second.lock().unwrap().learn_direct("from upper").unwrap();
+            first
+                .lock()
+                .unwrap()
+                .learn_direct("from lower", None, Some(1.0))
+                .unwrap();
+            second
+                .lock()
+                .unwrap()
+                .learn_direct("from upper", None, Some(1.0))
+                .unwrap();
             let reloaded = KnowledgeStore::new(&lower_str, None, None).unwrap();
             assert_eq!(reloaded.entry_count(), 2);
             assert!(reloaded
@@ -3289,8 +3436,16 @@ agent keeper
                 !Arc::ptr_eq(&first, &second),
                 "case-sensitive volumes keep distinct stores"
             );
-            first.lock().unwrap().learn_direct("from lower").unwrap();
-            second.lock().unwrap().learn_direct("from upper").unwrap();
+            first
+                .lock()
+                .unwrap()
+                .learn_direct("from lower", None, Some(1.0))
+                .unwrap();
+            second
+                .lock()
+                .unwrap()
+                .learn_direct("from upper", None, Some(1.0))
+                .unwrap();
             let lower_store = KnowledgeStore::new(&lower_str, None, None).unwrap();
             let upper_store = KnowledgeStore::new(&upper_str, None, None).unwrap();
             assert_eq!(lower_store.entry_count(), 1);
@@ -3308,7 +3463,11 @@ agent keeper
         let root_str = root.to_string_lossy().to_string();
 
         let first = KnowledgeStore::open_shared(&root_str, Some("Proj"), None, None).unwrap();
-        first.lock().unwrap().learn_direct("first entry").unwrap();
+        first
+            .lock()
+            .unwrap()
+            .learn_direct("first entry", None, Some(1.0))
+            .unwrap();
         let second = KnowledgeStore::open_shared(&root_str, Some("proj"), None, None);
         if case_insensitive {
             let err = second.expect_err(
@@ -3323,7 +3482,11 @@ agent keeper
         } else {
             let second = second.unwrap();
             assert!(!Arc::ptr_eq(&first, &second));
-            second.lock().unwrap().learn_direct("second entry").unwrap();
+            second
+                .lock()
+                .unwrap()
+                .learn_direct("second entry", None, Some(1.0))
+                .unwrap();
             assert_eq!(first.lock().unwrap().entry_count(), 1);
             assert_eq!(second.lock().unwrap().entry_count(), 1);
         }
@@ -3355,7 +3518,11 @@ agent keeper
                     Arc::ptr_eq(&first, &second),
                     "an opened dangling-link store must share the target instance"
                 );
-                first.lock().unwrap().learn_direct("linked entry").unwrap();
+                first
+                    .lock()
+                    .unwrap()
+                    .learn_direct("linked entry", None, Some(1.0))
+                    .unwrap();
                 assert!(second
                     .lock()
                     .unwrap()
@@ -3397,7 +3564,7 @@ agent keeper
         let err = shared
             .lock()
             .unwrap()
-            .learn_direct("blocked fact")
+            .learn_direct("blocked fact", None, Some(1.0))
             .expect_err("learn must report the write error");
         match &err {
             RuntimeError::Storage { key, message } => {
@@ -3445,7 +3612,11 @@ agent keeper
         let second = KnowledgeStore::open_shared(store_path, None, None, None).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
-        second.lock().unwrap().learn_direct("learned fact").unwrap();
+        second
+            .lock()
+            .unwrap()
+            .learn_direct("learned fact", None, Some(1.0))
+            .unwrap();
         assert!(fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
@@ -3565,10 +3736,11 @@ agent keeper
         let mut a = KnowledgeStore::new(&path_a, Some(100), None).unwrap();
         let mut b = KnowledgeStore::new(&path_b, Some(100), None).unwrap();
 
-        a.learn_direct("OLDONLY alpha beta").unwrap();
+        a.learn_direct("OLDONLY alpha beta", None, Some(1.0))
+            .unwrap();
         for content in ["alpha gamma", "alpha delta"] {
-            a.learn_direct(content).unwrap();
-            b.learn_direct(content).unwrap();
+            a.learn_direct(content, None, Some(1.0)).unwrap();
+            b.learn_direct(content, None, Some(1.0)).unwrap();
         }
         let old_id = a
             .export_entries()
@@ -3577,8 +3749,8 @@ agent keeper
             .unwrap()
             .id;
         let replacement = "alpha beta NEWONLY";
-        let new_id = a.supersede(&old_id, replacement).unwrap();
-        b.learn_direct(replacement).unwrap();
+        let new_id = a.supersede(&old_id, replacement, Some(1.0)).unwrap();
+        b.learn_direct(replacement, None, Some(1.0)).unwrap();
 
         assert_eq!(a.entry_count(), 3);
         assert_eq!(a.entry_count(), b.entry_count());
@@ -3627,11 +3799,13 @@ agent keeper
         let root = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new_scoped(&root, Some("pkg-a"), Some(100), None).unwrap();
         store
-            .learn_direct_categorized("old scope fact", "FACTS")
+            .learn_direct("old scope fact", Some("FACTS"), Some(1.0))
             .unwrap();
         let old_id = store.export_entries()[0].id.clone();
 
-        let new_id = store.supersede(&old_id, "new scope fact").unwrap();
+        let new_id = store
+            .supersede(&old_id, "new scope fact", Some(1.0))
+            .unwrap();
         assert_ne!(new_id, old_id);
 
         let exported = store.export_entries();
@@ -3640,7 +3814,7 @@ agent keeper
         assert_eq!(new.id, new_id);
         assert_eq!(new.content, "new scope fact");
         assert!(matches!(new.source, KnowledgeSource::Direct));
-        assert_eq!(new.confidence, 1.0);
+        assert_eq!(new.confidence, Some(1.0));
         assert_eq!(new.category.as_deref(), Some("FACTS"));
         assert_eq!(new.project_id.as_deref(), Some("pkg-a"));
         assert!(new.superseded_by.is_none());
@@ -3658,9 +3832,13 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("first revision").unwrap();
+        store
+            .learn_direct("first revision", None, Some(1.0))
+            .unwrap();
         let old_id = store.export_entries()[0].id.clone();
-        let new_id = store.supersede(&old_id, "second revision").unwrap();
+        let new_id = store
+            .supersede(&old_id, "second revision", Some(1.0))
+            .unwrap();
 
         let err = store
             .open(&old_id, 100)
@@ -3679,10 +3857,10 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("rev one").unwrap();
+        store.learn_direct("rev one", None, Some(1.0)).unwrap();
         let id_a = store.export_entries()[0].id.clone();
-        let id_b = store.supersede(&id_a, "rev two").unwrap();
-        let id_c = store.supersede(&id_b, "rev three").unwrap();
+        let id_b = store.supersede(&id_a, "rev two", Some(1.0)).unwrap();
+        let id_c = store.supersede(&id_b, "rev three", Some(1.0)).unwrap();
 
         for old in [&id_a, &id_b] {
             let open_err = store
@@ -3693,7 +3871,7 @@ agent keeper
                 "open must name the current id {id_c}: {open_err:?}"
             );
             let supersede_err = store
-                .supersede(old, "rev four")
+                .supersede(old, "rev four", Some(1.0))
                 .expect_err("superseding a superseded entry must fail");
             match supersede_err {
                 RuntimeError::FlowError(message) => {
@@ -3704,7 +3882,7 @@ agent keeper
             }
         }
 
-        let id_d = store.supersede(&id_c, "rev four").unwrap();
+        let id_d = store.supersede(&id_c, "rev four", Some(1.0)).unwrap();
         assert_eq!(store.entry_count(), 1);
         assert_eq!(
             format!("{}", store.open(&id_d, 100).unwrap().value),
@@ -3718,18 +3896,22 @@ agent keeper
         let root = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store_a =
             KnowledgeStore::new_scoped(&root, Some("pkg-a"), Some(100), None).unwrap();
-        store_a.learn_direct("scope a fact").unwrap();
+        store_a
+            .learn_direct("scope a fact", None, Some(1.0))
+            .unwrap();
         let id_a = store_a.export_entries()[0].id.clone();
         let mut store_b =
             KnowledgeStore::new_scoped(&root, Some("pkg-b"), Some(100), None).unwrap();
-        store_b.learn_direct("scope b fact").unwrap();
+        store_b
+            .learn_direct("scope b fact", None, Some(1.0))
+            .unwrap();
 
         for (store, id, expected) in [
             (&mut store_a, "missing-id", "missing-id"),
             (&mut store_b, id_a.as_str(), id_a.as_str()),
         ] {
             let err = store
-                .supersede(id, "replacement")
+                .supersede(id, "replacement", Some(1.0))
                 .expect_err("unknown or out-of-scope id must fail");
             match err {
                 RuntimeError::FlowError(message) => {
@@ -3751,11 +3933,11 @@ agent keeper
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("same text").unwrap();
+        store.learn_direct("same text", None, Some(1.0)).unwrap();
         let id = store.export_entries()[0].id.clone();
         let before = fs::read(store_dir.join("knowledge.json")).unwrap();
 
-        assert_eq!(store.supersede(&id, "same text").unwrap(), id);
+        assert_eq!(store.supersede(&id, "same text", Some(1.0)).unwrap(), id);
 
         assert_eq!(fs::read(store_dir.join("knowledge.json")).unwrap(), before);
         assert_eq!(store.entry_count(), 1);
@@ -3769,12 +3951,15 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("alpha fact").unwrap();
-        store.learn_direct("beta fact").unwrap();
+        store.learn_direct("alpha fact", None, Some(1.0)).unwrap();
+        store.learn_direct("beta fact", None, Some(1.0)).unwrap();
         let id_alpha = store.export_entries()[0].id.clone();
         let id_beta = store.export_entries()[1].id.clone();
 
-        assert_eq!(store.supersede(&id_alpha, "beta fact").unwrap(), id_beta);
+        assert_eq!(
+            store.supersede(&id_alpha, "beta fact", Some(1.0)).unwrap(),
+            id_beta
+        );
 
         assert_eq!(store.entries.len(), 2, "no third entry is stored");
         assert_eq!(store.entry_count(), 1);
@@ -3805,12 +3990,15 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("alpha fact").unwrap();
-        store.learn_direct("beta fact").unwrap();
+        store.learn_direct("alpha fact", None, Some(1.0)).unwrap();
+        store.learn_direct("beta fact", None, Some(1.0)).unwrap();
         let id_alpha = store.export_entries()[0].id.clone();
         let id_beta = store.export_entries()[1].id.clone();
-        assert_eq!(store.supersede(&id_alpha, "beta fact").unwrap(), id_beta);
-        store.learn_direct("gamma fact").unwrap();
+        assert_eq!(
+            store.supersede(&id_alpha, "beta fact", Some(1.0)).unwrap(),
+            id_beta
+        );
+        store.learn_direct("gamma fact", None, Some(1.0)).unwrap();
         let id_gamma = store
             .export_entries()
             .into_iter()
@@ -3818,7 +4006,7 @@ agent keeper
             .unwrap()
             .id;
 
-        let new_id = store.supersede(&id_gamma, "alpha fact").unwrap();
+        let new_id = store.supersede(&id_gamma, "alpha fact", Some(1.0)).unwrap();
         assert_ne!(new_id, id_alpha);
         let exported = store.export_entries();
         let alpha = exported
@@ -3837,12 +4025,12 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("old fact").unwrap();
+        store.learn_direct("old fact", None, Some(1.0)).unwrap();
         let old_id = store.export_entries()[0].id.clone();
-        store.supersede(&old_id, "new fact").unwrap();
+        store.supersede(&old_id, "new fact", Some(1.0)).unwrap();
         assert_eq!(store.entry_count(), 1);
 
-        store.learn_direct("old fact").unwrap();
+        store.learn_direct("old fact", None, Some(1.0)).unwrap();
         assert_eq!(store.entry_count(), 2);
         let exported = store.export_entries();
         assert!(exported.iter().any(|e| e.content == "new fact"));
@@ -3855,11 +4043,13 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(2), None).unwrap();
-        store.learn_direct("first fact").unwrap();
-        store.learn_direct("second fact").unwrap();
+        store.learn_direct("first fact", None, Some(1.0)).unwrap();
+        store.learn_direct("second fact", None, Some(1.0)).unwrap();
         let old_id = store.export_entries()[0].id.clone();
 
-        let new_id = store.supersede(&old_id, "replacement fact").unwrap();
+        let new_id = store
+            .supersede(&old_id, "replacement fact", Some(1.0))
+            .unwrap();
 
         assert_eq!(store.entries.len(), 2);
         assert_eq!(store.entry_count(), 2);
@@ -3901,8 +4091,8 @@ agent keeper
         let store_dir = tmp.path().join("ks");
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(2), None).unwrap();
-        store.learn_direct("alpha fact").unwrap();
-        store.learn_direct("beta fact").unwrap();
+        store.learn_direct("alpha fact", None, Some(1.0)).unwrap();
+        store.learn_direct("beta fact", None, Some(1.0)).unwrap();
         let old_id = store.export_entries()[0].id.clone();
         let before_entries: Vec<String> = store
             .export_entries()
@@ -3917,7 +4107,7 @@ agent keeper
         fs::set_permissions(&json_path, readonly_permissions).unwrap();
 
         let err = store
-            .supersede(&old_id, "gamma fact")
+            .supersede(&old_id, "gamma fact", Some(1.0))
             .expect_err("supersede on a read-only target must fail");
         assert!(
             matches!(&err, RuntimeError::Storage { .. }),
@@ -3938,7 +4128,7 @@ agent keeper
 
         fs::set_permissions(&json_path, original_permissions).unwrap();
         let new_id = store
-            .supersede(&old_id, "gamma fact")
+            .supersede(&old_id, "gamma fact", Some(1.0))
             .expect("retry once writable should succeed");
         assert_eq!(store.entry_count(), 2);
         let exported = store.export_entries();
@@ -3955,10 +4145,12 @@ agent keeper
         let store_path = store_dir.to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store
-            .learn_direct_categorized("old reload fact", "FACTS")
+            .learn_direct("old reload fact", Some("FACTS"), Some(1.0))
             .unwrap();
         let old_id = store.export_entries()[0].id.clone();
-        let new_id = store.supersede(&old_id, "new reload fact").unwrap();
+        let new_id = store
+            .supersede(&old_id, "new reload fact", Some(1.0))
+            .unwrap();
 
         let raw = fs::read_to_string(store_dir.join("knowledge.json")).unwrap();
         let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -4003,7 +4195,7 @@ agent keeper
         let id = store.export_entries()[0].id.clone();
         assert!(store.export_entries()[0].is_current());
         assert!(format!("{}", store.recall("legacy", 1000).value).contains("legacy fact"));
-        let new_id = store.supersede(&id, "modern fact").unwrap();
+        let new_id = store.supersede(&id, "modern fact", Some(1.0)).unwrap();
         assert_ne!(new_id, id);
         assert_eq!(store.entry_count(), 1);
     }
@@ -4041,7 +4233,7 @@ agent keeper
             other => panic!("expected FlowError, got: {other:?}"),
         }
         let supersede_err = store
-            .supersede(&id_a, "replacement")
+            .supersede(&id_a, "replacement", Some(1.0))
             .expect_err("a cycle still refuses superseding twice");
         match supersede_err {
             RuntimeError::FlowError(message) => {
@@ -4073,7 +4265,7 @@ agent keeper
             other => panic!("expected FlowError, got: {other:?}"),
         }
         match dangling_store
-            .supersede(&dangling_id, "replacement")
+            .supersede(&dangling_id, "replacement", Some(1.0))
             .unwrap_err()
         {
             RuntimeError::FlowError(message) => {
@@ -4088,12 +4280,14 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct_categorized("old A fact", "CAT").unwrap();
         store
-            .learn_direct_categorized("keep B fact", "CAT")
+            .learn_direct("old A fact", Some("CAT"), Some(1.0))
             .unwrap();
         store
-            .learn_from_interaction("low question", "low answer", 0.4)
+            .learn_direct("keep B fact", Some("CAT"), Some(1.0))
+            .unwrap();
+        store
+            .learn_from_interaction("low question", "low answer", Some(0.4), None)
             .unwrap();
         let old_id = store
             .export_entries()
@@ -4101,7 +4295,7 @@ agent keeper
             .find(|e| e.content == "old A fact")
             .unwrap()
             .id;
-        let new_id = store.supersede(&old_id, "new A fact").unwrap();
+        let new_id = store.supersede(&old_id, "new A fact", Some(1.0)).unwrap();
 
         let all = store.export_entries();
         assert_eq!(all.len(), 3);
@@ -4128,9 +4322,9 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("alpha fact").unwrap();
+        store.learn_direct("alpha fact", None, Some(1.0)).unwrap();
         let old_id = store.export_entries()[0].id.clone();
-        store.supersede(&old_id, "beta fact").unwrap();
+        store.supersede(&old_id, "beta fact", Some(1.0)).unwrap();
 
         let added = store
             .merge_imported(vec![entry("alpha fact"), entry("beta fact")])
@@ -4152,9 +4346,9 @@ agent keeper
         let tmp = TempDir::new().unwrap();
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
-        store.learn_direct("alpha fact").unwrap();
+        store.learn_direct("alpha fact", None, Some(1.0)).unwrap();
         let old_id = store.export_entries()[0].id.clone();
-        let new_id = store.supersede(&old_id, "beta fact").unwrap();
+        let new_id = store.supersede(&old_id, "beta fact", Some(1.0)).unwrap();
 
         let mut incoming = entry("alpha fact");
         incoming.id = old_id.clone();
@@ -4169,7 +4363,7 @@ agent keeper
             Err(RuntimeError::FlowError(message)) if message.contains(&new_id)
         ));
         assert!(matches!(
-            store.supersede(&old_id, "gamma fact"),
+            store.supersede(&old_id, "gamma fact", Some(1.0)),
             Err(RuntimeError::FlowError(message)) if message.contains(&new_id)
         ));
     }

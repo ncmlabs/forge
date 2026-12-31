@@ -2171,9 +2171,10 @@ mod tests {
         let store_path = tmp.path().join("ks").to_string_lossy().to_string();
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
         store
-            .learn_direct_categorized(
+            .learn_direct(
                 "SWARM-MASTERY specialist:planner project:demo level:novice score:50 clean:1 regress:0 total:1 last_task:T1",
-                "mastery-planner-demo",
+                Some("mastery-planner-demo"),
+                Some(1.0),
             )
             .unwrap();
         let old_id = store.export_entries()[0].id.clone();
@@ -2181,6 +2182,7 @@ mod tests {
             .supersede(
                 &old_id,
                 "SWARM-MASTERY specialist:planner project:demo level:master score:90 clean:3 regress:0 total:3 last_task:T3",
+                Some(1.0),
             )
             .unwrap();
         let shared: SharedKnowledgeStore = Arc::new(Mutex::new(store));
