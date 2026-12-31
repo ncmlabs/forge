@@ -652,6 +652,123 @@ async fn other_refusal_keeps_error_with_logprobs_false_hint() {
     assert_eq!(server.bodies().len(), 1, "no repeat for another refusal");
 }
 
+#[tokio::test]
+async fn logprobs_named_after_2000_chars_still_repeats() {
+    // The refusal check looks at the whole body, not the shortened error.
+    let body = format!("{} logprobs", "a".repeat(2500));
+    let server = start_server(move |request| {
+        if request.get("logprobs").is_some() {
+            (400, "text/plain".to_string(), body.clone())
+        } else {
+            (200, "application/json".to_string(), ok_body("answer", None))
+        }
+    })
+    .await;
+    let registry = registry_at(&server.base_url, "");
+    let response = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect("mention past 2,000 characters repeats once");
+    assert_eq!(response.content, "answer");
+    assert_eq!(server.bodies().len(), 2);
+}
+
+#[tokio::test]
+async fn refusal_naming_logprobs_repeats_only_for_eligible_4xx() {
+    for status in [401u16, 403, 404, 500] {
+        let server = start_server(move |_| {
+            (
+                status,
+                "application/json".to_string(),
+                r#"{"error":{"message":"unknown field: logprobs"}}"#.to_string(),
+            )
+        })
+        .await;
+        let registry = registry_at(&server.base_url, "");
+        let error = complete(&registry, CompletionRequest::simple("q"))
+            .await
+            .expect_err("ineligible status stays an error");
+        assert!(
+            matches!(error, ProviderError::Rejected { .. }),
+            "status {status}: {error:?}"
+        );
+        assert_eq!(server.bodies().len(), 1, "status {status} must not repeat");
+    }
+
+    let server = start_server(move |_| {
+        (
+            429,
+            "application/json".to_string(),
+            r#"{"error":{"message":"unknown field: logprobs"}}"#.to_string(),
+        )
+    })
+    .await;
+    let registry = registry_at(&server.base_url, "");
+    let error = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect_err("rate limit stays an error");
+    assert!(matches!(error, ProviderError::RateLimited { .. }), "{error:?}");
+    assert_eq!(server.bodies().len(), 1, "429 must not repeat");
+}
+
+#[tokio::test]
+async fn provider_name_containing_logprobs_does_not_repeat() {
+    let server = start_server(move |_| {
+        (
+            400,
+            "application/json".to_string(),
+            r#"{"error":{"message":"bad request body"}}"#.to_string(),
+        )
+    })
+    .await;
+    let toml = format!(
+        r#"[llm]
+default = "logprobs-provider"
+
+[providers.logprobs-provider]
+type = "openai-compat"
+model = "m"
+base_url = "{base_url}"
+timeout_secs = 5
+"#,
+        base_url = server.base_url
+    );
+    let config = ForgeConfig::from_toml_str(&toml).expect("config parses");
+    let registry = ProviderRegistry::from_config(config).expect("registry builds");
+    let error = complete(&registry, CompletionRequest::simple("q"))
+        .await
+        .expect_err("refusal stays an error");
+    assert!(matches!(error, ProviderError::Rejected { .. }), "{error:?}");
+    assert_eq!(
+        server.bodies().len(),
+        1,
+        "word in the provider name is not a refusal of the field"
+    );
+}
+
+#[tokio::test]
+async fn request_without_logprobs_never_repeats_and_gets_no_hint() {
+    let server = start_server(move |_| {
+        (
+            400,
+            "application/json".to_string(),
+            r#"{"error":{"message":"unknown field: logprobs"}}"#.to_string(),
+        )
+    })
+    .await;
+    let registry = registry_at(&server.base_url, "");
+    let mut request = CompletionRequest::simple("q");
+    request.logprobs = false;
+    let error = complete(&registry, request)
+        .await
+        .expect_err("refusal stays an error");
+    assert!(matches!(error, ProviderError::Rejected { .. }), "{error:?}");
+    assert!(
+        !error.to_string().contains("logprobs = false"),
+        "no hint when the request did not carry the field: {error}"
+    );
+    assert_eq!(server.bodies().len(), 1);
+}
+
 struct ExhaustingRefusingProvider {
     tracker: CostTracker,
     calls: AtomicUsize,
@@ -673,7 +790,7 @@ impl LLMProvider for ExhaustingRefusingProvider {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if request.logprobs {
             let _ = self.tracker.record_usage(0, 0, 2.0);
-            Err(ProviderError::Rejected {
+            Err(ProviderError::LogprobsRefused {
                 provider: "p".to_string(),
                 reason: "unknown field logprobs".to_string(),
             })

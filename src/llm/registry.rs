@@ -445,20 +445,35 @@ impl ProviderRegistry {
         let result = provider.complete(attempt).await;
         match result {
             Ok(resp) => Ok(resp),
+            Err(ProviderError::LogprobsRefused {
+                provider: provider_name,
+                reason,
+            }) => {
+                if !use_logprobs {
+                    // A provider must only return this variant when the
+                    // request really carried the field; never leak it.
+                    return Err(ProviderError::Rejected {
+                        provider: provider_name,
+                        reason,
+                    });
+                }
+                self.logprobs_disabled
+                    .lock()
+                    .expect("logprobs state poisoned")
+                    .insert(name.to_string());
+                // The budget check stops the repeat: the budget error is
+                // returned instead of the refusal variant.
+                if let Some(tracker) = admission {
+                    tracker.check_exhausted()?;
+                }
+                let mut retry = request.clone();
+                retry.logprobs = false;
+                provider.complete(retry).await
+            }
             Err(error) => {
-                let names_logprobs = error.to_string().to_ascii_lowercase().contains("logprobs");
-                if use_logprobs && names_logprobs {
-                    self.logprobs_disabled
-                        .lock()
-                        .expect("logprobs state poisoned")
-                        .insert(name.to_string());
-                    if let Some(tracker) = admission {
-                        tracker.check_exhausted()?;
-                    }
-                    let mut retry = request.clone();
-                    retry.logprobs = false;
-                    provider.complete(retry).await
-                } else if use_logprobs {
+                // The hint is added only when the failed request really
+                // carried the field.
+                if use_logprobs {
                     Err(add_logprobs_hint(error))
                 } else {
                     Err(error)

@@ -254,6 +254,13 @@ pub enum ProviderError {
     #[error("provider '{provider}' rejected request: {reason}")]
     Rejected { provider: String, reason: String },
 
+    /// The endpoint refused a request that really carried `logprobs`, on an
+    /// eligible 4xx, naming the field in its error body (#814). Only the
+    /// registry acts on this variant: it repeats once without the field.
+    /// It must not leave the registry except as a budget error.
+    #[error("provider '{provider}' refused logprobs: {reason}")]
+    LogprobsRefused { provider: String, reason: String },
+
     #[error("cost limit exceeded: estimated ${estimate:.4}, budget ${budget:.4}")]
     BudgetExceeded { estimate: f32, budget: f32 },
 

@@ -160,6 +160,7 @@ impl OpenAICompatProvider {
         &self,
         status: reqwest::StatusCode,
         http_resp: reqwest::Response,
+        asked_logprobs: bool,
     ) -> ProviderError {
         if status == 429 {
             let retry_after = http_resp
@@ -175,9 +176,9 @@ impl OpenAICompatProvider {
         }
 
         let body = http_resp.text().await.unwrap_or_default();
-        // The whole body is the message: the `logprobs` search in the
-        // registry works on what is kept, so only the parsed code is taken
-        // out separately. Shorten to 2,000 characters on a char boundary.
+        // The whole body is the message: only the parsed code is taken out
+        // separately. The `logprobs` refusal check below uses the whole
+        // body, not the shortened text built further down.
         let code = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| {
@@ -186,8 +187,7 @@ impl OpenAICompatProvider {
                     .map(str::to_owned)
             });
         // Redact before shortening, or a key straddling the cut stays partly
-        // visible. The `logprobs` decision below uses the whole body, not
-        // this shortened text.
+        // visible.
         let redacted = self.redact_key(body.trim().to_string());
         let text: String = redacted.chars().take(2000).collect();
         let message = if text.is_empty() {
@@ -201,10 +201,23 @@ impl OpenAICompatProvider {
                 max: self.caps.max_context_tokens,
             };
         }
+        // A refusal of `logprobs` itself: only when this request really
+        // carried the field, on a 4xx other than 401/403/404 (429 is handled
+        // above), and the whole body names the field.
+        if asked_logprobs
+            && status.is_client_error()
+            && !matches!(status.as_u16(), 401 | 403 | 404)
+            && body.to_ascii_lowercase().contains("logprobs")
+        {
+            return ProviderError::LogprobsRefused {
+                provider: self.name.clone(),
+                reason: message,
+            };
+        }
 
         ProviderError::Rejected {
             provider: self.name.clone(),
-            reason: self.redact_key(message),
+            reason: message,
         }
     }
 }
@@ -486,7 +499,7 @@ impl LLMProvider for OpenAICompatProvider {
         let latency_ms = start.elapsed().as_millis() as u64;
 
         if !status.is_success() {
-            return Err(self.http_error(status, http_resp).await);
+            return Err(self.http_error(status, http_resp, ask_logprobs).await);
         }
 
         let body_text = http_resp
@@ -571,7 +584,7 @@ impl LLMProvider for OpenAICompatProvider {
         if status.is_success() || status == 404 || status == 405 {
             Ok(())
         } else {
-            Err(self.http_error(status, http_resp).await)
+            Err(self.http_error(status, http_resp, false).await)
         }
     }
 }
