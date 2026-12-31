@@ -58,8 +58,7 @@ pub async fn guarded<T: Send>(
         kind = &mut signal => Some(kind),
         _ = std::future::ready(()) => None,
     } {
-        let mut no_run: Option<crate::runtime::executor::RunFuture<'_>> = None;
-        let _ = crate::runtime::executor::stop_program_work(stop, STOP_LIMIT, &mut no_run).await;
+        stop_run_for_exit(stop).await;
         return Err(kind);
     }
     let mut result = None;
@@ -77,6 +76,18 @@ pub async fn guarded<T: Send>(
     };
     drop(run);
     outcome.map(|()| result.take().expect("guarded work completed"))
+}
+
+/// [`guarded`], printing the interrupted line and exiting with the signal's
+/// code on the first signal.
+pub async fn guarded_or_exit<T: Send>(
+    name: &str,
+    work: impl std::future::Future<Output = T> + Send,
+    stop: &crate::runtime::executor::ProgramStop,
+) -> T {
+    guarded(work, stop)
+        .await
+        .unwrap_or_else(|kind| interrupted_line(name, kind))
 }
 
 /// The common stop for a prepared run, at a normal or error end: owners,
