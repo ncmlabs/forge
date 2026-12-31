@@ -3561,10 +3561,10 @@ async fn run_agent(file: &Path) -> anyhow::Result<()> {
         })
         .ok_or_else(|| anyhow::anyhow!("no agent declaration found in {}", file.display()))?;
 
-    let states_decl = program.items.iter().find_map(|item| match &item.node {
-        TopLevel::States(s) => Some(s.clone()),
-        _ => None,
-    });
+    let states_decl = forge::compose::find_states(
+        &program,
+        agent_decl.lifecycle.as_ref().map(|l| l.node.as_str()),
+    );
 
     // Check before storage, providers or anything starts, with the skills from
     // the usual configuration plus the `forge.project.toml` beside the file.
@@ -3936,10 +3936,10 @@ async fn send_to_agent(
         })
         .ok_or_else(|| anyhow::anyhow!("no agent declaration found in {}", file.display()))?;
 
-    let states_decl = program.items.iter().find_map(|item| match &item.node {
-        TopLevel::States(s) => Some(s.clone()),
-        _ => None,
-    });
+    let states_decl = forge::compose::find_states(
+        &program,
+        agent_decl.lifecycle.as_ref().map(|l| l.node.as_str()),
+    );
 
     // Check before storage, providers or anything starts, with the skills from
     // the usual configuration plus the `forge.project.toml` beside the file.

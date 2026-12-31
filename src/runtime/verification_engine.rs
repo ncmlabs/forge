@@ -250,12 +250,12 @@ impl Validator for SchemaValidator {
             ));
         }
 
-        // Check confidence field exists.
+        // Check confidence field exists and carries a score; a field whose
+        // own confidence is unknown is no confidence score (#814).
         let has_confidence = ctx
             .agent_fields
             .get("confidence")
-            .map(|cv| matches!(&cv.value, Value::Number(_)))
-            .unwrap_or(false);
+            .is_some_and(|cv| cv.confidence.is_some() && matches!(&cv.value, Value::Number(_)));
 
         if has_confidence {
             evidence.push(Evidence::new(
@@ -873,6 +873,30 @@ mod tests {
             .evidence
             .iter()
             .all(|e| e.polarity == EvidencePolarity::Supports));
+    }
+
+    #[tokio::test]
+    async fn schema_validator_unknown_confidence_is_no_confidence_score() {
+        for confidence_field in [
+            ConfidentValue::unknown(Value::Number(0.9)),
+            ConfidentValue::unknown(Value::Unit),
+        ] {
+            let mut fields = HashMap::new();
+            fields.insert("plan".to_string(), text_cv("implement feature X"));
+            fields.insert("confidence".to_string(), confidence_field);
+            let ctx = make_context(None, fields, Vec::new());
+
+            let result = SchemaValidator.validate(&ctx).await;
+            assert_eq!(result.evidence.len(), 1, "plan only");
+            assert!(
+                result
+                    .evidence
+                    .iter()
+                    .all(|e| e.description != "AgentResult contains a confidence score"),
+                "{:?}",
+                result.evidence
+            );
+        }
     }
 
     #[tokio::test]

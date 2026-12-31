@@ -8,6 +8,8 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::runtime::cost_aggregator::{CostAggregator, SharedCostAggregator};
+
 type TraceLog = Vec<(String, serde_json::Value)>;
 
 /// Per-instance run statistics for one trace bucket.
@@ -222,6 +224,9 @@ pub struct Tracer {
     start: Instant,
     captured: Option<Arc<Mutex<TraceLog>>>,
     live_tx: Option<broadcast::Sender<String>>,
+    /// Server cost totals (#847), recorded directly by [`Tracer::emit`] and
+    /// shared with every clone and scoped child, like the live stream.
+    cost_aggregator: Option<SharedCostAggregator>,
     /// Run-summary counters, shared with every clone (#479).
     stats: Arc<RunStats>,
     /// Write events to stderr. `false` only for [`Tracer::counting`].
@@ -242,7 +247,8 @@ pub struct LLMResponseInfo<'a> {
     pub tokens_in: u32,
     pub tokens_out: u32,
     pub cost_usd: f32,
-    pub confidence: f32,
+    /// `None` is unknown and traces as `null` (#814).
+    pub confidence: Option<f32>,
     pub agent_name: Option<&'a str>,
     pub request_id: &'a str,
     /// Routing phase declared at the call-site (#361). Drives the per-phase
@@ -256,6 +262,7 @@ impl Tracer {
             start: Instant::now(),
             captured: None,
             live_tx: None,
+            cost_aggregator: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
             identity: None,
@@ -268,6 +275,7 @@ impl Tracer {
             start: Instant::now(),
             captured: Some(Arc::new(Mutex::new(Vec::new()))),
             live_tx: None,
+            cost_aggregator: None,
             stats: Arc::new(RunStats::default()),
             stderr: true,
             identity: None,
@@ -280,6 +288,7 @@ impl Tracer {
             start: Instant::now(),
             captured: None,
             live_tx: Some(tx),
+            cost_aggregator: Some(Arc::new(Mutex::new(CostAggregator::new()))),
             stats: Arc::new(RunStats::default()),
             stderr: true,
             identity: None,
@@ -294,6 +303,7 @@ impl Tracer {
             start: Instant::now(),
             captured: None,
             live_tx: None,
+            cost_aggregator: None,
             stats: Arc::new(RunStats::default()),
             stderr: false,
             identity: None,
@@ -301,7 +311,8 @@ impl Tracer {
     }
 
     /// Clone this tracer with an agent identity attached to the listed event
-    /// kinds. Capture, live stream and statistics are shared with the parent.
+    /// kinds. Capture, live stream, cost totals and statistics are shared with
+    /// the parent.
     pub fn scoped(&self, identity: AgentIdentity) -> Tracer {
         let mut tracer = self.clone();
         tracer.identity = Some(Arc::new(identity));
@@ -319,6 +330,11 @@ impl Tracer {
     /// The run-summary counters this tracer feeds, shared with its clones.
     pub fn stats(&self) -> Arc<RunStats> {
         self.stats.clone()
+    }
+
+    /// The server cost totals this tracer records into, shared with its clones.
+    pub fn cost_aggregator(&self) -> Option<SharedCostAggregator> {
+        self.cost_aggregator.clone()
     }
 
     /// Return captured event type names in order.
@@ -382,6 +398,20 @@ impl Tracer {
             }
         }
         self.stats.record(event, &obj, identity);
+        if matches!(
+            event,
+            "llm_response" | "schedule_skipped_budget" | "schedule_skipped_concurrent"
+        ) {
+            if let Some(ref cost_aggregator) = self.cost_aggregator {
+                let mut aggregator = cost_aggregator.lock().unwrap_or_else(|e| e.into_inner());
+                match event {
+                    "llm_response" => aggregator.record_llm_event(&obj),
+                    "schedule_skipped_budget" => aggregator.record_budget_skip(&obj),
+                    "schedule_skipped_concurrent" => aggregator.record_concurrent_skip(&obj),
+                    _ => {}
+                }
+            }
+        }
         if let serde_json::Value::Object(ref mut root) = obj {
             root.insert("ts_ms".to_string(), serde_json::json!(self.ts_ms()));
             root.insert("event".to_string(), serde_json::json!(event));
@@ -1204,7 +1234,7 @@ mod tests {
             tokens_in: 10,
             tokens_out: 4,
             cost_usd: 0.0001,
-            confidence,
+            confidence: Some(confidence),
             agent_name: None,
             phase: None,
         }
@@ -1260,12 +1290,30 @@ mod tests {
     }
 
     #[test]
+    fn unknown_confidence_traces_null_and_leaves_the_spread() {
+        let tracer = Tracer::with_capture();
+        let stats = tracer.stats();
+        tracer.llm_response(&LLMResponseInfo {
+            confidence: None,
+            ..response(0.9)
+        });
+        tracer.llm_response(&response(0.4));
+        let log = tracer.captured_log();
+        assert_eq!(log[0].1["confidence"], serde_json::Value::Null);
+        // The call counts, the unknown confidence does not join the spread.
+        assert_eq!(stats.llm_calls(), 2);
+        let confidences = stats.confidences();
+        assert_eq!(confidences.len(), 1);
+        assert!((confidences[0] - 0.4).abs() < 1e-6, "{confidences:?}");
+    }
+
+    #[test]
     fn embedding_calls_count_but_do_not_join_the_confidence_spread() {
         let tracer = Tracer::counting();
         let stats = tracer.stats();
         tracer.llm_response(&LLMResponseInfo {
             operation: "embed",
-            confidence: 1.0,
+            confidence: Some(1.0),
             ..response(1.0)
         });
         assert_eq!(stats.llm_calls(), 1);
@@ -2116,7 +2164,7 @@ mod tests {
         for operation in ["embed", "search"] {
             scoped.llm_response(&LLMResponseInfo {
                 operation,
-                confidence: 1.0,
+                confidence: Some(1.0),
                 cost_usd: 0.25,
                 ..response(1.0)
             });

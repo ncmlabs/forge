@@ -721,7 +721,7 @@ impl KnowledgeStore {
         if token_budget == 0 || self.entries.is_empty() {
             return ConfidentValue {
                 value: Value::Text(String::new()),
-                confidence: 0.0,
+                confidence: Some(0.0),
                 source: ConfidenceSource::KnowledgeRecall(0.0),
             };
         }
@@ -762,7 +762,7 @@ impl KnowledgeStore {
         let Some(p) = first_returned else {
             return ConfidentValue {
                 value: Value::Text(String::new()),
-                confidence: 0.0,
+                confidence: Some(0.0),
                 source: ConfidenceSource::KnowledgeRecall(0.0),
             };
         };
@@ -781,7 +781,7 @@ impl KnowledgeStore {
 
         ConfidentValue {
             value: Value::Text(text),
-            confidence,
+            confidence: Some(confidence),
             source: ConfidenceSource::KnowledgeRecall(confidence),
         }
     }
@@ -793,7 +793,7 @@ impl KnowledgeStore {
     pub fn list(&self, query: &str, limit: usize) -> ConfidentValue {
         let empty = || ConfidentValue {
             value: Value::List(Vec::new()),
-            confidence: 0.0,
+            confidence: Some(0.0),
             source: ConfidenceSource::KnowledgeRecall(0.0),
         };
         if limit == 0 || self.entries.is_empty() {
@@ -839,7 +839,7 @@ impl KnowledgeStore {
                 );
                 ConfidentValue {
                     value: Value::Record(fields),
-                    confidence,
+                    confidence: Some(confidence),
                     source: ConfidenceSource::KnowledgeRecall(confidence),
                 }
             })
@@ -847,7 +847,7 @@ impl KnowledgeStore {
 
         ConfidentValue {
             value: Value::List(records),
-            confidence,
+            confidence: Some(confidence),
             source: ConfidenceSource::KnowledgeRecall(confidence),
         }
     }
@@ -892,7 +892,7 @@ impl KnowledgeStore {
 
         Ok(ConfidentValue {
             value: Value::Text(text),
-            confidence,
+            confidence: Some(confidence),
             source: ConfidenceSource::KnowledgeRecall(confidence),
         })
     }
@@ -1359,7 +1359,7 @@ mod tests {
         store.learn_direct("FORGE is built with Rust").unwrap();
 
         let result = store.recall("Rust programming", 1000);
-        assert!(result.confidence > 0.0);
+        assert!(matches!(result.confidence, Some(c) if c > 0.0));
 
         let text = format!("{}", result.value);
         assert!(text.contains("Rust"));
@@ -1384,7 +1384,7 @@ mod tests {
             .unwrap();
 
         let result = store.recall("GPU offers search", 1000);
-        assert!(result.confidence > 0.0);
+        assert!(matches!(result.confidence, Some(c) if c > 0.0));
     }
 
     #[test]
@@ -1406,7 +1406,7 @@ mod tests {
         assert_eq!(store.entry_count(), 1);
 
         let result = store.recall("persistent", 1000);
-        assert!(result.confidence > 0.0);
+        assert!(matches!(result.confidence, Some(c) if c > 0.0));
     }
 
     #[test]
@@ -1438,7 +1438,7 @@ mod tests {
         let mut store = KnowledgeStore::new(&store_path, Some(100), None).unwrap();
 
         let result = store.recall("anything", 1000);
-        assert_eq!(result.confidence, 0.0);
+        assert_eq!(result.confidence, Some(0.0));
     }
 
     #[test]
@@ -1464,23 +1464,24 @@ mod tests {
         // High coverage: all query terms match the first entry
         let result = store.recall("FORGE task declaration needs gives", 1000);
         assert!(
-            result.confidence >= 0.8,
-            "Full term coverage should produce sure confidence, got {}",
+            matches!(result.confidence, Some(c) if c >= 0.8),
+            "Full term coverage should produce sure confidence, got {:?}",
             result.confidence
         );
 
         // Partial coverage: only some terms match
         let result = store.recall("FORGE agent lifecycle", 1000);
         assert!(
-            result.confidence < 0.8 && result.confidence > 0.0,
-            "Partial coverage should produce unsure or lower confidence, got {}",
+            matches!(result.confidence, Some(c) if c < 0.8 && c > 0.0),
+            "Partial coverage should produce unsure or lower confidence, got {:?}",
             result.confidence
         );
 
         // No coverage: no terms match
         let result = store.recall("quantum computing blockchain", 1000);
         assert_eq!(
-            result.confidence, 0.0,
+            result.confidence,
+            Some(0.0),
             "No matches should produce zero confidence"
         );
     }
@@ -1599,7 +1600,7 @@ mod tests {
 
         // Recall should work correctly with incrementally-built index
         let result = store.recall("Rust programming", 1000);
-        assert!(result.confidence > 0.0);
+        assert!(matches!(result.confidence, Some(c) if c > 0.0));
         let text = format!("{}", result.value);
         assert!(text.contains("Rust"));
     }
@@ -1620,7 +1621,7 @@ mod tests {
         store.learn_direct(&oversized).unwrap();
 
         let result = store.recall("sample", 2000);
-        assert_eq!(result.confidence, 0.0);
+        assert_eq!(result.confidence, Some(0.0));
         assert_eq!(format!("{}", result.value), "");
         assert_eq!(store.export_entries()[0].access_count, 0);
     }
@@ -1638,7 +1639,7 @@ mod tests {
 
         let result = store.recall("alpha", 0);
         assert_eq!(format!("{}", result.value), "");
-        assert_eq!(result.confidence, 0.0);
+        assert_eq!(result.confidence, Some(0.0));
         assert_eq!(store.export_entries()[0].access_count, 0);
     }
 
@@ -1696,8 +1697,11 @@ mod tests {
         let result = store.recall("alpha beta delta", 2000);
         assert_eq!(format!("{}", result.value), "alpha beta\n---\nalpha gamma");
         assert!(
-            (result.confidence - 2.0 / 3.0).abs() < 1e-6,
-            "expected 2/3 coverage with no separation bonus, got {}",
+            result
+                .confidence
+                .map(|c| (c - 2.0 / 3.0).abs() < 1e-6)
+                .unwrap_or(false),
+            "expected 2/3 coverage with no separation bonus, got {:?}",
             result.confidence
         );
     }
@@ -1777,7 +1781,7 @@ mod tests {
         let listed = store.list("alpha", 2);
         assert_eq!(listed.confidence, query.confidence);
         assert!(
-            matches!(listed.source, ConfidenceSource::KnowledgeRecall(c) if c == listed.confidence)
+            matches!(listed.source, ConfidenceSource::KnowledgeRecall(c) if Some(c) == listed.confidence)
         );
 
         let records = listed_records(&listed);
@@ -1806,14 +1810,14 @@ mod tests {
         // limit 0 and no match both give an empty list with confidence 0.
         let zero = store.list("alpha", 0);
         assert!(listed_records(&zero).is_empty());
-        assert_eq!(zero.confidence, 0.0);
+        assert_eq!(zero.confidence, Some(0.0));
         assert!(matches!(
             zero.source,
             ConfidenceSource::KnowledgeRecall(c) if c == 0.0
         ));
         let none = store.list("omega", 10);
         assert!(listed_records(&none).is_empty());
-        assert_eq!(none.confidence, 0.0);
+        assert_eq!(none.confidence, Some(0.0));
     }
 
     #[test]
@@ -1826,8 +1830,8 @@ mod tests {
 
         let listed = store.list("alpha zebra", 5);
         assert!(
-            listed.confidence < 0.8,
-            "expected match confidence below sure, got {}",
+            matches!(listed.confidence, Some(c) if c < 0.8),
+            "expected match confidence below sure, got {:?}",
             listed.confidence
         );
         let records = listed_records(&listed);
@@ -1835,14 +1839,14 @@ mod tests {
         for record in records {
             assert_eq!(record.confidence, listed.confidence);
             assert!(
-                matches!(record.source, ConfidenceSource::KnowledgeRecall(c) if c == listed.confidence)
+                matches!(record.source, ConfidenceSource::KnowledgeRecall(c) if Some(c) == listed.confidence)
             );
             assert_eq!(record_number(record, "confidence"), 1.0);
             let Value::Record(fields) = &record.value else {
                 panic!("expected a record, got {:?}", record.value);
             };
             for field in fields.values() {
-                assert_eq!(field.confidence, 1.0);
+                assert_eq!(field.confidence, Some(1.0));
                 assert!(matches!(field.source, ConfidenceSource::Deterministic));
             }
         }
@@ -1898,7 +1902,7 @@ mod tests {
 
         for (id, expected) in [(&ids[0], 1.0), (&ids[1], 0.0), (&ids[2], 0.0)] {
             let opened = reloaded.open(id, 100).unwrap();
-            assert_eq!(opened.confidence, expected);
+            assert_eq!(opened.confidence, Some(expected));
             assert!(matches!(opened.source, ConfidenceSource::KnowledgeRecall(c) if c == expected));
         }
     }
@@ -1939,7 +1943,7 @@ mod tests {
 
         for (idx, expected) in [(0, 1.0), (1, 0.0), (2, 0.0)] {
             let opened = store.open(&ids[idx], 100).unwrap();
-            assert_eq!(opened.confidence, expected);
+            assert_eq!(opened.confidence, Some(expected));
             assert!(matches!(opened.source, ConfidenceSource::KnowledgeRecall(c) if c == expected));
         }
     }
@@ -2087,7 +2091,10 @@ mod tests {
 
         let opened = store.open(&id, 100).unwrap();
         assert_eq!(format!("{}", opened.value), "Q: question\nA: answer body");
-        assert!((opened.confidence - 0.9).abs() < 1e-6);
+        assert!(opened
+            .confidence
+            .map(|c| (c - 0.9).abs() < 1e-6)
+            .unwrap_or(false));
         assert!(matches!(
             opened.source,
             ConfidenceSource::KnowledgeRecall(c) if (c - 0.9).abs() < 1e-6
@@ -3580,9 +3587,9 @@ agent keeper
         let recall_b = b.recall("alpha", 1000);
         assert_eq!(format!("{}", recall_a.value), format!("{}", recall_b.value));
         assert_eq!(recall_a.confidence, recall_b.confidence);
-        assert_eq!(a.recall("OLDONLY", 1000).confidence, 0.0);
+        assert_eq!(a.recall("OLDONLY", 1000).confidence, Some(0.0));
         assert!(
-            a.recall("NEWONLY", 1000).confidence > 0.0,
+            matches!(a.recall("NEWONLY", 1000).confidence, Some(c) if c > 0.0),
             "new text must be recallable"
         );
 
@@ -3784,7 +3791,7 @@ agent keeper
                 .as_deref(),
             Some(id_beta.as_str())
         );
-        assert_eq!(store.recall("alpha", 1000).confidence, 0.0);
+        assert_eq!(store.recall("alpha", 1000).confidence, Some(0.0));
         assert!(listed_records(&store.list("alpha", 5)).is_empty());
         assert!(format!("{}", store.open(&id_beta, 100).unwrap().value).contains("beta fact"));
         assert!(matches!(
@@ -3969,7 +3976,7 @@ agent keeper
         assert_eq!(exported[0].id, new_id);
         assert_eq!(exported[0].content, "new reload fact");
         assert_eq!(exported[0].category.as_deref(), Some("FACTS"));
-        assert_eq!(reloaded.recall("old", 1000).confidence, 0.0);
+        assert_eq!(reloaded.recall("old", 1000).confidence, Some(0.0));
         assert!(
             format!("{}", reloaded.recall("new reload", 1000).value).contains("new reload fact")
         );

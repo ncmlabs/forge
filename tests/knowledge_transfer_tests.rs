@@ -78,7 +78,7 @@ fn export_by_category_with_confidence_cap() {
     // Child should be able to recall TASKS knowledge
     let result = child.recall("FORGE tasks", 1000);
     assert!(
-        result.confidence > 0.0,
+        matches!(result.confidence, Some(c) if c > 0.0),
         "child should recall transferred knowledge"
     );
     let text = format!("{}", result.value);
@@ -174,7 +174,7 @@ fn full_transfer_cycle_seed_export_cap_merge_recall() {
     // 5. Child recalls TASKS knowledge
     let result = child.recall("FORGE task declaration needs gives", 2000);
     assert!(
-        result.confidence > 0.0,
+        matches!(result.confidence, Some(c) if c > 0.0),
         "child should find relevant TASKS knowledge"
     );
     let text = format!("{}", result.value);
@@ -408,7 +408,7 @@ system transfer
         Value::List(items) => assert!(items.is_empty(), "old text must not be listed: {items:?}"),
         other => panic!("expected a list, got: {other:?}"),
     }
-    assert_eq!(child.recall("OLDONLY", 1000).confidence, 0.0);
+    assert_eq!(child.recall("OLDONLY", 1000).confidence, Some(0.0));
     match child.open(&old_id, 100).unwrap_err() {
         forge::runtime::executor::RuntimeError::FlowError(message) => {
             assert!(message.contains(&current_id), "{message}");
@@ -442,7 +442,7 @@ fn transfer_export_and_merge_skip_superseded_entries() {
     let mut child = KnowledgeStore::new(&child_path, Some(100), None).unwrap();
     assert_eq!(child.merge_imported(transferred).unwrap(), 1);
     assert_eq!(child.entry_count(), 1);
-    assert_eq!(child.recall("OLDONLY", 1000).confidence, 0.0);
+    assert_eq!(child.recall("OLDONLY", 1000).confidence, Some(0.0));
     assert!(format!("{}", child.recall("NEWONLY", 1000).value).contains("NEWONLY task fact"));
 }
 

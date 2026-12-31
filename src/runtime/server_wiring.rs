@@ -9,7 +9,7 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
@@ -162,12 +162,13 @@ pub async fn wire_server(
         .as_ref()
         .map(|sr| sr.collect_signal_senders());
 
-    // Cost aggregator (issue #142) — subscribe before server consumes events_tx
-    let cost_aggregator = Arc::new(tokio::sync::RwLock::new(CostAggregator::new()));
-    crate::runtime::cost_aggregator::spawn_cost_listener(
-        events_tx.subscribe(),
-        cost_aggregator.clone(),
-    );
+    // Cost aggregator (issue #142, #847): the live tracer records the counted
+    // events directly, so take its shared totals; a server whose executor has
+    // no live tracer still exposes an empty costs endpoint.
+    let cost_aggregator = executor
+        .tracer()
+        .and_then(|tracer| tracer.cost_aggregator())
+        .unwrap_or_else(|| Arc::new(Mutex::new(CostAggregator::new())));
 
     // Task-history aggregator (issue #304) — subscribe to `TaskCompleted`
     // on the event bus so the mastery tile has per-task `review_rounds`

@@ -428,7 +428,7 @@ fn exec_confidence_from_success() {
         0.9,
     );
     assert!(cv.sure(), "exit 0 should produce sure result");
-    assert_eq!(cv.confidence, 0.9);
+    assert_eq!(cv.confidence, Some(0.9));
     assert!(matches!(cv.source, ConfidenceSource::ExecResult(0.9)));
 }
 
@@ -439,7 +439,7 @@ fn exec_confidence_from_failure() {
         0.3,
     );
     assert!(cv.unreliable(), "exit 1 should produce unreliable result");
-    assert_eq!(cv.confidence, 0.3);
+    assert_eq!(cv.confidence, Some(0.3));
 }
 
 #[test]
@@ -448,7 +448,11 @@ fn skill_confidence_capped() {
         forge::runtime::confidence::Value::Text("result".to_string()),
         1.0,
     );
-    assert_eq!(cv.confidence, 0.99, "skill confidence should cap at 0.99");
+    assert_eq!(
+        cv.confidence,
+        Some(0.99),
+        "skill confidence should cap at 0.99"
+    );
     assert!(matches!(cv.source, ConfidenceSource::SkillInvocation(_)));
 }
 

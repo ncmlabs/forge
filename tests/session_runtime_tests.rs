@@ -548,14 +548,14 @@ impl Validator for AlwaysContradicted {
                 claim: Claim {
                     kind: ClaimKind::FilesChanged,
                     description: "the claimed files were not found".to_string(),
-                    confidence: 0.9,
+                    confidence: Some(0.9),
                     source: ConfidenceSource::Derived(0.9),
                 },
                 evidence: Evidence {
                     kind: EvidenceKind::FileExists,
                     description: "nonexistent_file.rs is missing".to_string(),
                     polarity: EvidencePolarity::Contradicts,
-                    confidence: 0.9,
+                    confidence: Some(0.9),
                 },
                 severity: ContradictionSeverity::High,
             }],

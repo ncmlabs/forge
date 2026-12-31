@@ -1,5 +1,7 @@
 // Server startup knowledge-store tests (#721): real `forge serve` processes.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -96,19 +98,7 @@ async fn wait_for_listening(dir: &Path, program: &Path, port: u16) -> Child {
         let stderr = read_stderr(&mut child).await;
         panic!("forge serve exited before listening; stderr: {stderr}");
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("forge serve did not accept connections");
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
     child
 }
 

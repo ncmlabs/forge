@@ -284,20 +284,11 @@ pub fn find_agent(program: &Program, name: Option<&str>) -> Option<AgentDecl> {
     })
 }
 
-/// Find a states declaration by name, or the first one if no name given.
+/// Find a states declaration by name. No name means no states.
 pub fn find_states(program: &Program, name: Option<&str>) -> Option<StatesDecl> {
+    let name = name?;
     program.items.iter().find_map(|item| match &item.node {
-        TopLevel::States(s) => {
-            if let Some(n) = name {
-                if s.name.node == n {
-                    Some(s.clone())
-                } else {
-                    None
-                }
-            } else {
-                Some(s.clone())
-            }
-        }
+        TopLevel::States(s) if s.name.node == name => Some(s.clone()),
         _ => None,
     })
 }
