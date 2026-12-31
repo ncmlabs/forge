@@ -1497,7 +1497,6 @@ fn static_number_literal(expr: &Spanned<Expr>) -> Option<f64> {
     }
 }
 
-/// Declared `gives` types to check; opaque built-ins and removed types are unchecked.
 /// Capitalized names a transition condition may use: every custom type name
 /// in a task/pure/flow/endpoint output type (`gives Winner or Draw`).
 fn collect_output_variants(output: &Option<Spanned<OutputType>>, variants: &mut HashSet<String>) {
@@ -1519,6 +1518,7 @@ fn collect_type_variant(ty: &TypeName, variants: &mut HashSet<String>) {
     }
 }
 
+/// Declared `gives` types to check; opaque built-ins and removed types are unchecked.
 fn declared_types(
     ot: &Option<Spanned<OutputType>>,
     known: &HashSet<String>,
