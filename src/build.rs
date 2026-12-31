@@ -89,8 +89,17 @@ impl BuildPipeline {
             });
         }
 
-        // Step 3: Cross-file boundary check (on pre-merge programs)
+        // Built programs do not carry skills (#795): report E172 with the other
+        // diagnostics, so every error in the program is shown before cargo runs.
         let mut diagnostics = Vec::new();
+        for sf in &source_files {
+            diagnostics.extend(crate::checker::resolution_checker::check_build_skills(
+                &sf.program,
+                &sf.path,
+            ));
+        }
+
+        // Step 3: Cross-file boundary check (on pre-merge programs)
         let boundary_refs: Vec<_> = source_files
             .iter()
             .map(|sf| (&sf.program, sf.path.as_str()))
@@ -122,6 +131,13 @@ impl BuildPipeline {
             diagnostics.extend(
                 errors
                     .iter()
+                    .filter(|e| {
+                        !matches!(
+                            e,
+                            crate::resolver::ResolveError::UnknownCapability { name, .. }
+                                if name == "skill" || name.starts_with("skill.")
+                        )
+                    })
                     .map(|e| e.to_diagnostic(&merged_fname, &registry)),
             );
         }
@@ -280,6 +296,20 @@ serde_json = "1"
         );
         std::fs::write(crate_dir.join("Cargo.toml"), cargo_toml)?;
 
+        let content_entries = if kind == ProgramKind::Server {
+            let content_dir = source_paths
+                .first()
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| Path::new("."))
+                .join("content");
+            crate::runtime::server_wiring::content_pages(&content_dir)
+                .into_iter()
+                .map(|(slug, content)| format!("    ({slug:?}, {content:?})"))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+
         // Generate src/main.rs based on program kind
         let main_rs = match kind {
             ProgramKind::Executable => generate_executable_main(&source_entries, embed_config),
@@ -288,7 +318,9 @@ serde_json = "1"
                 let agent_info = self.extract_agent_info(source_paths)?;
                 generate_agent_cli_main(&source_entries, embed_config, &agent_info)
             }
-            ProgramKind::Server => generate_server_main(&source_entries, embed_config),
+            ProgramKind::Server => {
+                generate_server_main(&source_entries, embed_config, &content_entries)
+            }
             ProgramKind::System => unreachable!("system kind rejected earlier"),
         };
         std::fs::write(src_dir.join("main.rs"), main_rs)?;
@@ -1066,8 +1098,13 @@ fn main() -> anyhow::Result<()> {{
 
 // ── Template: Server ──────────────────────────────────────────
 
-fn generate_server_main(source_entries: &[String], embed_config: Option<&str>) -> String {
+fn generate_server_main(
+    source_entries: &[String],
+    embed_config: Option<&str>,
+    content_entries: &[String],
+) -> String {
     let sources_array = source_entries.join(",\n    ");
+    let content_array = content_entries.join(",\n    ");
     let config_code = config_resolution_code(embed_config);
 
     format!(
@@ -1076,6 +1113,10 @@ use std::sync::Arc;
 
 const SOURCES: &[(&str, &str)] = &[
 {sources}
+];
+
+const CONTENT: &[(&str, &str)] = &[
+{content}
 ];
 
 {config}
@@ -1260,7 +1301,7 @@ fn main() -> anyhow::Result<()> {{
             forge::runtime::session_manager::SessionRunContext::with_tracker(Some(cost_tracker.clone())),
         )
         .await;
-    let mut executor = forge::runtime::executor::TaskExecutor::new(
+    let executor = forge::runtime::executor::TaskExecutor::new(
         program, Arc::new(registry), tracer.clone(),
     ).with_sources(SOURCES)
     .with_config(config.clone()).with_command_manager(cmd_mgr).with_session_manager(session_mgr)
@@ -1287,17 +1328,44 @@ fn main() -> anyhow::Result<()> {{
     );
     std::fs::create_dir_all(&storage_root).ok();
     let storage_path = storage_root.join("store.redb");
+    // Wake secrets live where `forge wake rotate` writes them (#795): the
+    // configured storage root, independent of a declared knowledge store path.
+    let wake_root = forge::runtime::storage::ForgeStorage::resolve_root(
+        config.storage.as_ref(),
+        None,
+    );
+    std::fs::create_dir_all(&wake_root).ok();
+    let wake_path =
+        wake_root.join(forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB);
+    let same_wake_storage =
+        std::fs::canonicalize(&storage_root).ok() == std::fs::canonicalize(&wake_root).ok();
 
-    // --reset: clear persisted state before opening storage (including wake secrets)
+    let vectors_path = storage_root.join("vectors.json");
+
+    // --reset: clear persisted state before opening storage or the vector index
+    // (including wake secrets and the index).
     if cli.reset {{
-        if storage_path.exists() {{
-            std::fs::remove_file(&storage_path).ok();
-            eprintln!("  Reset: cleared persisted state at {{}} (including wake secrets; run forge wake rotate again)", storage_path.display());
+        for path in [&storage_path, &wake_path, &vectors_path] {{
+            if path.exists() {{
+                std::fs::remove_file(path).ok();
+                eprintln!("  Reset: cleared persisted state at {{}} (including wake secrets; run forge wake rotate again)", path.display());
+            }}
         }}
     }}
 
+    // Wire embeddings like `forge serve`, with the index in the storage root.
+    let mut executor = forge::runtime::server_wiring::configure_embeddings(
+        executor,
+        &config,
+        &vectors_path,
+    )?;
+
     let inspect_storage = match forge::runtime::storage::ForgeStorage::open(&storage_path) {{
         Ok(storage) => {{
+            let seeded = forge::runtime::server_wiring::seed_content_pages(&storage, CONTENT);
+            if seeded > 0 {{
+                eprintln!("  Seeded {{seeded}} content pages");
+            }}
             let shared = Arc::new(storage);
             executor = executor.with_storage(shared.clone());
             Some(shared)
@@ -1307,7 +1375,17 @@ fn main() -> anyhow::Result<()> {{
             None
         }}
     }};
-    let wake_storage = inspect_storage.clone();
+    let wake_storage = if same_wake_storage {{
+        inspect_storage.clone()
+    }} else {{
+        match forge::runtime::storage::ForgeStorage::open(&wake_path) {{
+            Ok(storage) => Some(Arc::new(storage)),
+            Err(e) => {{
+                eprintln!("Warning: could not open wake storage: {{}}", e);
+                None
+            }}
+        }}
+    }};
     // Attach the first declared store as the endpoint and mastery store (#309).
     let executor = if let Some(first_store) = declared_stores.first() {{
         executor.with_shared_knowledge_store_arc(first_store.clone())
@@ -1333,6 +1411,7 @@ fn main() -> anyhow::Result<()> {{
 }}
 "#,
         sources = sources_array,
+        content = content_array,
         config = config_code,
         name = "forge-server",
     )
@@ -1380,7 +1459,7 @@ mod tests {
             r#"    ("agent.forge", include_str!("../sources/agent.forge"))"#.to_string(),
         ];
 
-        let main_rs = generate_server_main(&source_entries, None);
+        let main_rs = generate_server_main(&source_entries, None, &[]);
 
         let open_pos = main_rs
             .find("forge::runtime::knowledge_store::open_server_stores(")
@@ -1414,10 +1493,9 @@ mod tests {
             main_rs.contains("Tracer::with_live(events_tx.clone())"),
             "generated server must wire a live tracer from its events channel"
         );
-        assert!(
-            main_rs.contains("let wake_storage = inspect_storage.clone();"),
-            "generated server must pass its opened storage as the wake-secret storage"
-        );
+        assert!(main_rs.contains("let wake_storage = if same_wake_storage {"));
+        assert!(main_rs.contains("configure_embeddings("));
+        assert!(main_rs.contains("seed_content_pages(&storage, CONTENT)"));
         assert!(
             main_rs.contains("including wake secrets; run forge wake rotate again"),
             "generated server --reset message must mention wake secrets"
@@ -1439,7 +1517,7 @@ mod tests {
 
     #[test]
     fn generated_install_service_validates_config_before_creating_logs() {
-        let main_rs = generate_server_main(&[], None);
+        let main_rs = generate_server_main(&[], None, &[]);
         let validate = main_rs
             .find("canonical_service_config(cli.config.as_deref())")
             .expect("install-service must validate --config");
@@ -1493,7 +1571,7 @@ mod tests {
         for main_rs in [
             generate_executable_main(&[], None),
             generate_agent_cli_main(&[], None, &agent),
-            generate_server_main(&[], None),
+            generate_server_main(&[], None, &[]),
         ] {
             assert!(
                 main_rs.contains("forge::run_on_big_stack(async"),
