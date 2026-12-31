@@ -258,7 +258,9 @@ AUC).
 Acceptance for #814: the FORGE confidence row scores AUC > 0.8 for `reason`
 and for `classify`. The 2027-01-01 result in `results/` reaches it (AUC 0.900
 for `reason`, 0.936 for `classify`), but it measures one model only, and 41 of
-201 `sure` `reason` answers were wrong. Earlier results under the
+201 `sure` `reason` answers were wrong. A separate run of the same benchmark
+on the same day gave AUC 0.898 and 0.921, with 29 of 193 `sure` `reason`
+answers wrong: expect 15 to 20 % between runs. Earlier results under the
 direct-request method are kept in `results/` with `confidence.source` naming
 that earlier method; they do not count toward this.
 
