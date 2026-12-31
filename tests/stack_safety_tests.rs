@@ -1148,38 +1148,24 @@ fn startup_under_low_address_space_limits_is_a_clean_error() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn tokio_worker_threads_env_one_allows_startup_below_the_default_worker_limit() {
-    const LIMIT: u64 = 420 * 1024 * 1024;
+fn worker_count_from_the_environment_decides_whether_startup_fits() {
+    // One worker needs the 256 MiB thread and 64 MiB; sixteen need 1280 MiB.
+    const LIMIT: u64 = 768 * 1024 * 1024;
     let dir = tempfile::tempdir().expect("tempdir");
     let file = write_program(&dir, "one.forge", "fn main\n  say 1\n");
     let path = file.to_str().unwrap();
 
     let one = run_under_address_limit(&["run", path], LIMIT, &[("TOKIO_WORKER_THREADS", "1")]);
-    assert!(
-        one.status.success(),
-        "TOKIO_WORKER_THREADS=1 must start under {LIMIT} bytes: status={:?} stderr={}",
-        one.status.code(),
-        String::from_utf8_lossy(&one.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&one.stdout).contains('1'),
-        "output: {}",
-        String::from_utf8_lossy(&one.stdout)
-    );
+    let stderr = String::from_utf8_lossy(&one.stderr);
+    assert!(one.status.success(), "status={:?} {stderr}", one.status);
+    assert!(String::from_utf8_lossy(&one.stdout).contains('1'));
 
-    let default_workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if default_workers > 1 {
-        let default = run_under_address_limit(&["run", path], LIMIT, &[]);
-        assert_eq!(
-            default.status.code(),
-            Some(1),
-            "default workers must fail under {LIMIT} bytes"
-        );
-        let stderr = String::from_utf8_lossy(&default.stderr);
-        assert!(
-            stderr.contains("failed to build the tokio runtime"),
-            "stderr={stderr}"
-        );
-        assert!(!stderr.contains("panicked"), "stderr={stderr}");
-    }
+    let many = run_under_address_limit(&["run", path], LIMIT, &[("TOKIO_WORKER_THREADS", "16")]);
+    let stderr = String::from_utf8_lossy(&many.stderr);
+    assert_eq!(many.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("failed to build the tokio runtime"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }
