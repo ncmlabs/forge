@@ -281,7 +281,7 @@ async fn stop_program_work_count<'a>(
 ) -> (bool, usize) {
     let deadline = tokio::time::Instant::now() + within;
     let mut clean = true;
-    let mut outstanding_total = 0;
+    let mut outstanding = vec![0usize; stop.owners.len()];
     for owner in &stop.owners {
         owner.owner.seal();
     }
@@ -302,25 +302,60 @@ async fn stop_program_work_count<'a>(
             .unwrap_or_else(|e| e.into_inner())
             .shutdown_all();
     }
-    // Stop sessions before the owner stop: an inherited worktree's last
-    // lease goes when its session ends, and the removal task it schedules is
-    // then awaited by the owner stop (#904).
-    if stop.sessions {
+    // Stop the sessions and the owners concurrently within the same deadline:
+    // a slow session stop must not starve owner cleanup. An inherited
+    // worktree's last lease goes when its session ends and schedules a removal
+    // task under an owner, which is awaited again below (#904).
+    let mut owner_stops = tokio::task::JoinSet::new();
+    for (index, owner) in stop.owners.iter().cloned().enumerate() {
+        owner_stops.spawn(async move {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let count = owner
+                .owner
+                .stop(&owner.registry, owner.bus.as_ref(), remaining)
+                .await;
+            (index, count)
+        });
+    }
+    let session_stop = async {
+        if !stop.sessions {
+            return true;
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if !SessionStop::global().stop(remaining).await {
-            clean = false;
+        SessionStop::global().stop(remaining).await
+    };
+    let drain_owners = async {
+        while let Some(joined) = owner_stops.join_next().await {
+            match joined {
+                Ok((index, count)) => outstanding[index] = count,
+                Err(error) => {
+                    eprintln!("owner stop task failed: {}", error);
+                    clean = false;
+                }
+            }
+        }
+    };
+    let (sessions_clean, ()) = tokio::join!(session_stop, drain_owners);
+    if !sessions_clean {
+        clean = false;
+    }
+    if stop.sessions {
+        // A session that ended may have released the last worktree lease and
+        // scheduled its removal under an owner whose first stop returned
+        // earlier. Re-stop each owner with what is left of the limit; the
+        // latest count replaces the first so finished work is not counted
+        // twice.
+        for (index, owner) in stop.owners.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            outstanding[index] = owner
+                .owner
+                .stop(&owner.registry, owner.bus.as_ref(), remaining)
+                .await;
         }
     }
-    for owner in &stop.owners {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let outstanding = owner
-            .owner
-            .stop(&owner.registry, owner.bus.as_ref(), remaining)
-            .await;
-        if outstanding > 0 {
-            clean = false;
-        }
-        outstanding_total += outstanding;
+    let outstanding_total: usize = outstanding.iter().sum();
+    if outstanding_total > 0 {
+        clean = false;
     }
     (clean, outstanding_total)
 }
