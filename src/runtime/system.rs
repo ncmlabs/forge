@@ -79,6 +79,16 @@ impl Drop for AbortTasks {
     }
 }
 
+/// Start progress of a serving system (#615): `Starting` until every initial
+/// agent has taken over its stored state, then `Ready`; a fatal state error
+/// before that is `Failed`.
+#[derive(Debug, Clone)]
+pub enum SystemStart {
+    Starting,
+    Ready,
+    Failed(RuntimeError),
+}
+
 /// Everything the single stop path needs, kept outside the run future so
 /// dropping that future at any await loses no handle (#643).
 struct RunState {
@@ -205,6 +215,8 @@ pub struct SystemRuntime {
     shutdown: SystemShutdownHandle,
     /// Keep consuming results for the lifetime of an HTTP server (#632).
     serve_lifetime: bool,
+    /// Start progress for a serving process (#615).
+    start_tx: watch::Sender<SystemStart>,
     #[cfg(test)]
     monitor_rounds: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -374,6 +386,7 @@ impl SystemRuntime {
         let max_agents = config.and_then(|c| c.max_agents);
         #[cfg(test)]
         let (idle_signal, _) = watch::channel(0u64);
+        let (start_tx, _) = watch::channel(SystemStart::Starting);
 
         Ok(Self {
             name,
@@ -397,6 +410,7 @@ impl SystemRuntime {
             run_owner: RunOwner::new(),
             shutdown: SystemShutdownHandle::new(),
             serve_lifetime: false,
+            start_tx,
             #[cfg(test)]
             monitor_rounds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -412,6 +426,33 @@ impl SystemRuntime {
     pub fn with_shutdown_handle(mut self, handle: SystemShutdownHandle) -> Self {
         self.shutdown = handle;
         self
+    }
+
+    /// Observe this system's start progress (#615). Call before `.start()`.
+    pub fn start_status(&self) -> watch::Receiver<SystemStart> {
+        self.start_tx.subscribe()
+    }
+
+    fn mark_start_ready(&self) {
+        self.start_tx.send_if_modified(|status| {
+            if matches!(status, SystemStart::Starting) {
+                *status = SystemStart::Ready;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn mark_start_failed(&self, error: &RuntimeError) {
+        self.start_tx.send_if_modified(|status| {
+            if matches!(status, SystemStart::Starting) {
+                *status = SystemStart::Failed(error.clone());
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Stay alive after every agent exits so wakes under `forge serve` keep a
@@ -845,6 +886,9 @@ impl SystemRuntime {
             Ok(Err(e)) => {
                 let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT;
                 self.stop_system_work(&mut state, deadline).await;
+                if crate::runtime::executor::is_fatal_state_error(&e) {
+                    self.mark_start_failed(&e);
+                }
                 Err(e)
             }
             Err(deadline) => {
@@ -893,6 +937,7 @@ impl SystemRuntime {
         // All subscriptions exist: open the gate. The sender lives until
         // `start()` returns, so a warden restart never blocks on a closed gate.
         let _ = state.gate_tx.send(true);
+        self.mark_start_ready();
 
         let total_agents = self.bindings.len(); // all bound agents were spawned
         eprintln!(
