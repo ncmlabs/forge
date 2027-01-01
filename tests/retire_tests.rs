@@ -3,9 +3,10 @@
 //! `retire "name"` asks the target to finish the handler it is in, deliver its
 //! emitted events, save its state and end like a plain `retire`. Only a target
 //! that has not ended at the stop limit is cut off. The target is matched by
-//! instance alias only: an agent started from a detached child, inline under
-//! `fn main` or a system binds an alias, while a warden-managed agent has no
-//! alias and its declaration name does not match. An agent naming itself
+//! instance alias only: a spawned agent (detached or inline under `fn main`)
+//! binds an alias only when `as` gives one, a system agent binds its system
+//! binding's alias, and a warden-managed agent has no alias; an agent without
+//! an alias is not matched by its declaration name. An agent naming itself
 //! retires normally, and a target that cannot be ended is an error that stays
 //! registered.
 

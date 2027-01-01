@@ -3812,11 +3812,12 @@ the path and never counts as done. A failed hook or a dropped expression
 therefore waits for the session. A session without its own `isolate` holds
 the caller's worktree instead, and the last holder removes that worktree too.
 The worktree of a session that is still live when the program ends stays,
-with its stored state still `running`; a session with an accepted stop is
-stored `cancelled` and its worktree is removed. A worktree that a process
-group still holds at the stop limit stays too. Known limit: a
-process that moves itself into another session or process group is not
-recognised as holding the worktree.
+also when it inherited the worktree from an agent, with its stored state still
+`running`; a session with an accepted stop is stored `cancelled` and gives up
+its lease, and the last holder removes the worktree. A worktree that a process
+group still holds at the stop limit stays too. Known limit: a process that
+moves itself into another session or process group is not recognised as
+holding the worktree.
 
 Without `gives AgentResult`, a `session` expression is `Text`: its text is the
 result's `plan` field, or `patch_summary` when `plan` is missing or empty; when
@@ -4157,22 +4158,51 @@ worktree stays, a warning names the path (`warning: worktree '<path>' left
 behind: <error>`), and the stop reports it as outstanding; nothing is removed
 under a running process, and new processes in a closed worktree are refused. A
 removal that fails is reported the same way with its path and never counts as
-done; a path that cannot be inspected is a failed removal. Creating a worktree
-is one operation: starts in it are refused until it is complete, it is tracked
-as cleanup of the run owner, a program stop waits for it and removes a
-worktree the stopped run dropped, and a failed creation leaves neither the
-folder nor the branch it made itself (a folder or branch that already existed
-stays). When the rollback of a failed creation fails, the creation error names
-the path or branch it could not clean up and the failure. A process of another
-agent that explicitly runs in this worktree (`in "<worktree>"`) is waited for
-too; processes elsewhere are not. The last holder removes an inherited
-worktree: the end of the owner does not wait for an inheriting child or
-session and does not remove the worktree while one lives; at the end of the
-run all holders are stopped first and then the worktree is removed. Known
-limits: a command that changes into the directory by itself (`sh -c "cd ..."`)
-is not recognised (the reservation is the directory the process was started
-in), and a process that moves itself into another session or process group is
-not recognised as holding the worktree.
+done; a path that cannot be inspected is a failed removal.
+
+Removal trusts git's answer: `git worktree remove --force` runs with its
+standard streams closed and a 30-second limit. When it reports success,
+nothing more is deleted, so a directory recreated afterwards stays and is not
+an error. Only a git removal that reports a failure deletes the directory
+directly and prunes its metadata; a git removal that fails to start or is
+stopped at the limit leaves the worktree behind with the warning and as
+outstanding.
+
+Across FORGE processes, a creation takes an exclusive file lock for the
+worktree name at `.forge-data/worktrees/.locks/<slug>` before the directory is
+made and holds it until the worktree is really removed, also while it is left
+behind. A second FORGE process that wants the same name gets the collision
+error, the lock file itself is never deleted, and the system releases the lock
+when its process dies.
+
+Creating a worktree is one operation: a start and a creation cannot slip past
+each other's check, starts in it are refused until it is complete, it is
+tracked as cleanup of the run owner, and a program stop waits for it and
+removes a worktree the stopped run dropped. A start whose working directory
+does not exist yet is judged by its nearest existing parent with the missing
+path components appended, so a start below a worktree that is being created
+is refused as being created; outside a worktree the spawn still reports the
+unusable directory. When the first `git worktree add` fails, the creation
+makes a missing branch in its own `git branch` step and retries the add.
+Rollback deletes only a branch made by that step, using `git branch -d`, so a
+branch with commits of its own, one checked out elsewhere, or one made by
+someone else stays and the refusal names the branch in the creation error; a
+folder or branch that already existed also stays. When the rollback of a
+failed creation fails, the creation error names the path or branch it could
+not clean up and the failure. A process of another agent that explicitly runs
+in this worktree (`in "<worktree>"`) is waited for too; processes elsewhere are
+not. The last holder removes an inherited worktree: the end of the owner does
+not wait for an inheriting child or session and does not remove the worktree
+while one lives; at the end of the run all holders are stopped first and then
+the worktree is removed. A session that is still live at the end of the
+program keeps the worktree, also when it inherited it from an agent, because
+it is needed to resume; an accepted stop gives up its lease and the last
+holder removes the worktree. Known limits: a command that changes into the
+directory by itself (`sh -c "cd ..."`) is not recognised (the reservation is
+the directory the process was started in), a process that moves itself into
+another session or process group is not recognised as holding the worktree, a
+command that another FORGE process starts in this worktree is not seen, and
+somebody who works by hand in `.forge-data/worktrees` is not protected.
 
 The category in `with knowledge where category == <expr>` is any Text expression — a literal, an interpolation or a variable — evaluated when the agent is spawned; a non-Text value is a runtime type error.
 
@@ -4208,21 +4238,22 @@ retire "specialist_FORGE"
 ```
 
 `retire "<name>"` asks the target first: it looks the instance up by alias
-only. An agent started as a spawned child, inline under `fn main` or as a
-system agent binds an alias; a warden-managed agent has no alias, so its
-declaration name does not match. It lets the target finish the handler it is
-in, deliver its emitted events and save its state, and then the target ends
-like after a plain `retire`. The wait ends when the target's result is settled
-— its state saved and its emitted events delivered — not when its cleanup
-finishes. Only a target that has not ended at the stop limit (3 seconds) is
-cut off. A target that had already decided its result, for example through
-`proc.exit` or a startup rejection such as a duplicate state or storage error,
-keeps that result: cancellation while `finish_run` or startup error handling
-runs waits for the decided result and its cleanup, bounded by the stop limit,
-instead of cutting it off. A target cut off before it decided anything closes
-its inbox (queued events fail delivery) and forgets its owned instance. An
-agent that names itself retires normally. A target that still cannot be ended
-is an error and stays registered.
+only. A spawned agent (detached or inline under `fn main`) binds an alias only
+when `as` gives one, a system agent binds its system binding's alias, and a
+warden-managed agent has no alias; an agent without an alias is not matched by
+its declaration name. It lets the target finish the handler it is in, deliver
+its emitted events and save its state, and then the target ends like after a
+plain `retire`. The wait ends when the target's result is settled — its state
+saved and its emitted events delivered — not when its cleanup finishes. Only
+a target that has not ended at the stop limit (3 seconds) is cut off. A target
+that had already decided its result, for example through `proc.exit` or a
+startup rejection such as a duplicate state or storage error, keeps that
+result: cancellation while `finish_run` or startup error handling runs waits
+for the decided result and its cleanup, bounded by the stop limit, instead of
+cutting it off. A target cut off before it decided anything closes its inbox
+(queued events fail delivery) and forgets its owned instance. An agent that
+names itself retires normally. A target that still cannot be ended is an error
+and stays registered.
 
 ---
 

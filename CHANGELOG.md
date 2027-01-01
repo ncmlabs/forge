@@ -685,25 +685,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process group still holding it at the limit leaves the worktree in place
   with a warning naming the path and counts as outstanding at the stop. A
   removal that fails is reported the same way with its path and never counts
-  as done; a path that cannot be inspected is a failed removal. An old
-  removal only touches the worktree it was started for, so it never removes or
-  changes a worktree recreated at the same path; creating one is refused while
-  an old worktree there still has a reservation or exists, and succeeds after
-  it is removed. Creating a worktree is one operation: starts in it are refused
-  until it is complete, it is tracked as cleanup of the run owner so a stop
-  waits for it and removes a worktree the stopped run dropped, a cancelled
-  creator finishes creation and removes the worktree again, and a failed
-  creation leaves neither the folder nor the branch it made itself (a folder
-  or branch that already existed stays). When the rollback of a failed
-  creation fails, the creation error names the path or branch it could not
-  clean up and the failure. A command keeps the working directory the caller
+  as done; a path that cannot be inspected is a failed removal. Removal trusts
+  git's answer: a successful `git worktree remove` ends it without deleting
+  anything more, so a directory recreated afterwards stays; only a git removal
+  that reports failure deletes the directory directly and prunes its metadata.
+  Git removal runs with closed standard streams and a 30-second limit; a
+  timeout or start failure leaves the worktree behind with the warning and as
+  outstanding. Across FORGE processes, a creation takes an exclusive file lock
+  per name at `.forge-data/worktrees/.locks/<slug>` before the directory is
+  made and holds it until the worktree is really removed, also while left
+  behind; a second FORGE process that wants the same name gets the collision
+  error, the lock file itself is never deleted, and the system releases the
+  lock when its process dies. An old removal only touches the worktree it was
+  started for, so it never removes or changes a worktree recreated at the same
+  path; creating one is refused while an old worktree there still has a
+  reservation or exists, and succeeds after it is removed. Creating a worktree
+  is one operation: starts in it are refused until it is complete, a start and
+  a creation cannot slip past each other's check, a start whose directory does
+  not exist yet is judged by its nearest existing parent with the missing
+  components appended, it is tracked as cleanup of the run owner so a stop
+  waits for it and removes a worktree the stopped run dropped, and a cancelled
+  creator finishes creation and removes the worktree again. A missing branch
+  is made in its own `git branch` step and the add is retried; rollback deletes
+  only a branch from that step with `git branch -d`, so a branch with commits
+  of its own, one checked out elsewhere, or one made by someone else stays and
+  the refusal names the branch in the creation error (a folder or branch that
+  already existed stays). When the rollback of a failed creation fails, the
+  creation error names the path or branch it could not clean up and the
+  failure. A command keeps the working directory the caller
   gave it: FORGE never resolves or rewrites it for the spawn, resolves a
   canonical directory only for a reservation while some worktree is active,
   and lets the spawn report a directory it cannot use (including `in ""`).
   Foreground commands, flow stages, pool workers, skills, background commands
   and sessions are covered. `retire "name"` asks the target first — it looks
-  the instance up by alias only (a warden-managed agent has no alias, so its
-  declaration name does not match), lets it finish the handler it is in,
+  the instance up by alias only (a spawned agent binds an alias only when `as`
+  gives one, a system agent binds its system binding's alias, and a
+  warden-managed agent has no alias; a declaration name never matches), lets
+  it finish the handler it is in,
   deliver its events and save its state, and ends it like a plain `retire`
   once that result is settled, not waiting for cleanup; only a target that has
   not ended at the stop limit is cut off, an agent naming itself retires
@@ -714,13 +732,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and forgets its owned instance. An agent or session without its own
   `isolate` holds an inherited worktree, and the last holder removes it after
   the owner ends (#902); a session still live at program end keeps its
-  worktree and stored `running` state, while an accepted stop stores
-  `cancelled` and removes its worktree. A stop shares one limit between
+  worktree, also when it inherited it from an agent, and stays stored
+  `running`, while an accepted stop stores `cancelled`, gives up its lease,
+  and the last holder removes the worktree. A stop shares one limit between
   sessions and owners, and starts the session stop together with an awaited
   system stop so the system cannot leave the sessions no time. Known limits: a
   command that changes directory itself (`sh -c "cd ..."`) is not recognised,
-  and a process that moves itself into another session or process group is not
-  seen as holding the worktree.
+  a process that moves itself into another session or process group is not
+  seen as holding the worktree, a command that another FORGE process starts in
+  this worktree is not seen, and somebody who works by hand in
+  `.forge-data/worktrees` is not protected.
 - A warden's `stop_agents` keeps a budget, exit or retry-limit error of an
   agent that ended at the same moment as another agent's storage error;
   storage errors keep precedence (#904).
