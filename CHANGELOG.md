@@ -368,21 +368,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A wake of a warden-supervised agent with no live instance now goes through
   its warden (#737): `mode: wake` schedules, correlation routing and webhooks
   ask the supervising warden to start the agent with its usual state claim,
-  `max_agents` limit, run owner, tracer, cost tracker and skills, and publish
-  the event once the new instance is subscribed. The wake-started instance is
-  attempt 1 with a fresh lineage and is an ordinary supervised agent from then
-  on. The wake is refused, each with its own text, after an escalation
+  `max_agents` limit, run owner, tracer, cost tracker and skills; the warden
+  answers with the new instance's handle and the bus read guard of its
+  registration, so the event is published under that guard and a quick exit is
+  not mistaken for a second wake. The wake handle reports the new instance
+  (`webhook_received.rehydrated` is `true`) with its restored memory keys
+  (`schedule_rehydrated.memory_keys_restored`). The wake-started instance is
+  attempt 1 with a fresh lineage, starts with a clean per-agent retry count and
+  backoff streak as after `release` while the warden-wide `max_retries` window
+  keeps counting, and is an ordinary supervised agent from then on. A wake
+  releases admission while it waits for its warden, so a slow warden does not
+  hold up other agents. The wake is refused, each with its own text, after an
+  escalation
   (`agent '<name>' was escalated to a person and cannot be woken`), while the
   agent waits for its restart (`agent '<name>' is restarting and cannot be
   woken yet`, including an ended instance whose end the warden has not handled
-  yet), when `max_agents` is reached (a restart is not refused for that, as before), or when the run has stopped
+  yet), when `max_agents` is reached (a restart is not refused for that, as
+  before), or when the run has stopped
   (`agent '<name>' is supervised by a warden whose run has stopped`). A
   webhook answers `503`, repeatable, for a restarting agent and the same
   response as before for the other refusals; a schedule records the reason as
-  its error and a correlation logs it as before. Under `forge serve` and in
-  generated servers a warden whose agents have all ended stays until the server
-  stops, so later wakes still go through it; under `forge run` the warden ends
-  with its agents as before.
+  its error and a correlation logs it as before. Running out of time while
+  asking a warden has its own message (`agent '<name>' did not get an answer
+  from its warden within the wake bound`) and a webhook still answers `503`.
+  Under `forge serve` and in generated servers a warden whose agents have all
+  ended stays until the server stops, so later wakes still go through it;
+  under `forge run` the warden ends with its agents as before.
 - Stuck detection and `nudge` (#594): the similar-responses and
   unchanged-memory signs now count only when every turn in the window
   handled the same input (same event, same field values), so an agent that
