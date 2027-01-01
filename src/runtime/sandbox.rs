@@ -295,6 +295,13 @@ fn still_registered(inner: &Arc<WorktreeInner>) -> bool {
         .is_some_and(|entry| Arc::ptr_eq(entry, inner))
 }
 
+/// Whether a worktree path exists; a path that cannot be inspected is an
+/// error, never "gone" (#904).
+fn worktree_exists(dir: &Path) -> Result<bool, String> {
+    dir.try_exists()
+        .map_err(|e| format!("failed to inspect worktree '{}': {}", dir.display(), e))
+}
+
 /// Reserve every worktree containing the resolved process directory. Fails
 /// when a containing worktree is closed for new processes.
 pub(crate) fn reserve_process_dir(dir: &Path) -> std::io::Result<ProcessReservation> {
@@ -509,16 +516,16 @@ fn git_worktree_remove(wt_str: &str) -> Result<(), String> {
         .args(["worktree", "remove", "--force", wt_str])
         .output()
         .map_err(|e| format!("failed to run git worktree remove: {}", e))?;
-    if !output.status.success() || path.exists() {
+    if !output.status.success() || worktree_exists(path)? {
         let remove_error = std::fs::remove_dir_all(path).err();
         let _ = Command::new("git").args(["worktree", "prune"]).output();
         if let Some(err) = remove_error {
-            if path.exists() {
+            if worktree_exists(path)? {
                 return Err(format!("failed to remove worktree '{}': {}", wt_str, err));
             }
         }
     }
-    if path.exists() {
+    if worktree_exists(path)? {
         return Err(format!(
             "worktree directory still exists after removal: {}",
             wt_str
@@ -544,7 +551,7 @@ fn git_path(dir: &Path) -> PathBuf {
 }
 
 fn remove_git_worktree(dir: &Path) -> Result<(), String> {
-    if !dir.exists() {
+    if !worktree_exists(dir)? {
         return Ok(());
     }
     git_worktree_remove(&git_path(dir).to_string_lossy())
@@ -626,7 +633,7 @@ fn create_worktree_blocking(
                     Phase::Open => return Err(collision_error(branch)),
                     Phase::Removing => Some(existing),
                     Phase::Removed | Phase::LeftBehind => {
-                        if lock_state(&existing).reservations > 0 || dir.exists() {
+                        if lock_state(&existing).reservations > 0 || worktree_exists(&dir)? {
                             return Err(collision_error(branch));
                         }
                         registry.worktrees.remove(&dir);
@@ -634,7 +641,7 @@ fn create_worktree_blocking(
                         None
                     }
                 }
-            } else if dir.exists() {
+            } else if worktree_exists(&dir)? {
                 return Err(collision_error(branch));
             } else {
                 registry.creating.insert(dir.clone());
@@ -656,7 +663,7 @@ fn create_worktree_blocking(
         }
     }
 
-    let dir_existed = dir.exists();
+    let dir_existed = worktree_exists(&dir)?;
     let branch_existed = git_branch_exists(branch);
     if let Err(error) = git_worktree_add(&dir, branch) {
         rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
@@ -1182,4 +1189,29 @@ mod tests {
         unregister_synthetic(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_inspected_is_a_failed_removal() {
+        let (_tmp, root) = canonical_temp_root("unreadable");
+        let blocker = root.join("file");
+        std::fs::write(&blocker, "not a directory").expect("write blocker file");
+        let dir = blocker.join("worktree");
+
+        let direct = match git_worktree_remove(&dir.to_string_lossy()) {
+            Ok(()) => panic!("a path that cannot be inspected must fail removal"),
+            Err(error) => error,
+        };
+        assert!(
+            direct.contains(&dir.display().to_string()),
+            "the error must name the path: {direct}"
+        );
+        let removal = match remove_git_worktree(&dir) {
+            Ok(()) => panic!("a path that cannot be inspected must fail removal"),
+            Err(error) => error,
+        };
+        assert!(
+            removal.contains(&dir.display().to_string()),
+            "the error must name the path: {removal}"
+        );
+    }
 }
