@@ -57,7 +57,7 @@ task analyze
 
 ## 5. One idiom per primitive
 
-**`pure` / `task` / `when`**
+**`pure` / `task` / `when`** — a `task` may end with an `if fails` block: it runs on any error `try ... or` catches, sees only the task's parameters (a body-bound name is `E168`), and its `give` is the task's result.
 ```forge
 pure slugify
   needs title: Text

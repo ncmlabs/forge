@@ -37,9 +37,10 @@ Tasks can declare failure behavior with `if_fails`:
 task risky_analysis
   needs data: Text
   gives Text
-  if_fails: give "Analysis unavailable"
   do
     give reason "Analyze: {data}"
+  if fails
+    give "Analysis unavailable"
 ```
 
 ## Key Properties
