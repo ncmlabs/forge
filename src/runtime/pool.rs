@@ -80,6 +80,13 @@ pub struct PoolExecutor {
     output: Arc<std::sync::Mutex<Vec<String>>>,
     stdout_echo: bool,
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
+    /// The caller's skill executor, inherited with the rest of the run's
+    /// wiring; `None` keeps workers without skills.
+    skill_executor: Option<Arc<crate::runtime::skill_executor::SkillExecutor>>,
+    /// The calling executor's working directory (e.g. an isolated agent's
+    /// worktree), inherited so a worker's skills run there too; `None` keeps
+    /// workers in the process's current directory.
+    working_dir: Option<std::path::PathBuf>,
     /// The run's registry and owner, inherited from the executor that owns the
     /// pool (#631): a worker's descendants are then the run's, so `forge run`
     /// waits for them and reads their terminal errors. `None` keeps the old
@@ -133,6 +140,8 @@ impl PoolExecutor {
             output: Arc::new(std::sync::Mutex::new(Vec::new())),
             stdout_echo: true,
             cost_tracker: None,
+            skill_executor: None,
+            working_dir: None,
             instance_registry: None,
             run_owner: None,
             call_depth: 0,
@@ -178,6 +187,27 @@ impl PoolExecutor {
     ) -> Self {
         if let Some(tracker) = tracker {
             self.cost_tracker = Some(tracker);
+        }
+        self
+    }
+
+    /// Let workers inherit the caller's skill executor. `None` leaves them
+    /// without one, matching a directly built pool.
+    pub fn with_skill_executor_opt(
+        mut self,
+        skill_executor: Option<Arc<crate::runtime::skill_executor::SkillExecutor>>,
+    ) -> Self {
+        if let Some(skill_executor) = skill_executor {
+            self.skill_executor = Some(skill_executor);
+        }
+        self
+    }
+
+    /// Let workers inherit the calling executor's working directory. `None`
+    /// leaves workers in the process's current directory.
+    pub fn with_working_dir_opt(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        if let Some(dir) = dir {
+            self.working_dir = Some(dir);
         }
         self
     }
@@ -417,6 +447,8 @@ impl PoolExecutor {
                     let output = self.output.clone();
                     let stdout_echo = self.stdout_echo;
                     let cost_tracker = self.cost_tracker.clone();
+                    let skill_executor = self.skill_executor.clone();
+                    let working_dir = self.working_dir.clone();
                     let registry = self.instance_registry.clone();
                     let owner = self.run_owner.clone();
                     let source = self.source.clone();
@@ -429,6 +461,12 @@ impl PoolExecutor {
                         .with_shared_output(output)
                         .with_stdout_echo(stdout_echo)
                         .with_cost_tracker_opt(cost_tracker);
+                        if let Some(skill_executor) = skill_executor {
+                            process = process.with_skill_executor(skill_executor);
+                        }
+                        if let Some(dir) = working_dir {
+                            process = process.with_working_dir(dir);
+                        }
                         if let Some(source) = source {
                             process = process.with_source_files(Some(source));
                         }
@@ -526,6 +564,12 @@ impl PoolExecutor {
                 .unwrap_or_else(|e| e.into_inner())
                 .set_owner(owner.clone());
             executor = executor.with_run_owner(owner.clone());
+        }
+        if let Some(ref skill_executor) = self.skill_executor {
+            executor = executor.with_skill_executor(skill_executor.clone());
+        }
+        if let Some(ref dir) = self.working_dir {
+            executor = executor.with_working_dir(dir.clone());
         }
         executor
     }

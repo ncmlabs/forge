@@ -2717,12 +2717,13 @@ impl TaskExecutor {
             let system_config = self.config.as_ref().and_then(|c| c.system.as_ref());
             // System agents write into this run's record (#550): same `say`
             // buffer, stdout echo and cost tracker as `fn main` and children.
-            let mut system_runtime = crate::runtime::system::SystemRuntime::new(
+            let mut system_runtime = crate::runtime::system::SystemRuntime::new_with_skills(
                 system_decl,
                 &self.program,
                 self.providers.clone(),
                 self.tracer.clone(),
                 system_config,
+                self.skill_executor.clone(),
             )?
             .with_run_record(
                 self.output.clone(),
@@ -3548,6 +3549,9 @@ impl TaskExecutor {
                         None,
                     )
                     .with_inbox_capacity(self.inbox_capacity);
+                    if let Some(ref se) = self.skill_executor {
+                        child_process = child_process.with_skill_executor(se.clone());
+                    }
                     child_process = child_process.with_source_files(self.sources.clone());
                     // The worktree reaches the child before its startup error is
                     // read, so a process that fails startup still owns it and
@@ -4587,6 +4591,7 @@ impl TaskExecutor {
                                             &arg_map,
                                             self.tracer.as_ref(),
                                             self.run_owner(),
+                                            self.working_dir.as_deref(),
                                         )
                                         .await;
                                     return match result {
@@ -4645,8 +4650,10 @@ impl TaskExecutor {
                                 .with_cost_tracker_opt(self.cost_tracker.clone())
                                 .with_instance_registry_opt(self.instance_registry.clone())
                                 .with_run_owner_opt(self.run_owner().cloned())
+                                .with_skill_executor_opt(self.skill_executor.clone())
                                 .with_call_depth(self.current_call_depth())
-                                .with_source_opt(self.sources.clone());
+                                .with_source_opt(self.sources.clone())
+                                .with_working_dir_opt(self.working_dir.clone());
                                 return pool.send(&event, payload).await;
                             }
                         }
@@ -4922,8 +4929,10 @@ impl TaskExecutor {
                         .with_cost_tracker_opt(self.cost_tracker.clone())
                         .with_instance_registry_opt(self.instance_registry.clone())
                         .with_run_owner_opt(self.run_owner().cloned())
+                        .with_skill_executor_opt(self.skill_executor.clone())
                         .with_call_depth(self.current_call_depth())
-                        .with_source_opt(self.sources.clone());
+                        .with_source_opt(self.sources.clone())
+                        .with_working_dir_opt(self.working_dir.clone());
                         let event = arg_vals
                             .first()
                             .map(|v| format!("{}", v.value))

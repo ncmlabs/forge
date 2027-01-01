@@ -127,7 +127,7 @@ impl SkillExecutor {
         method: &str,
         args: &HashMap<String, ConfidentValue>,
     ) -> Result<ConfidentValue, SkillError> {
-        self.execute_with_tracer(skill_name, method, args, self.tracer.as_deref(), None)
+        self.execute_with_tracer(skill_name, method, args, self.tracer.as_deref(), None, None)
             .await
     }
 
@@ -141,6 +141,7 @@ impl SkillExecutor {
         args: &HashMap<String, ConfidentValue>,
         tracer: Option<&Tracer>,
         owner: Option<&RunOwner>,
+        working_dir: Option<&std::path::Path>,
     ) -> Result<ConfidentValue, SkillError> {
         let skill = {
             let registry = self.skill_registry.lock().unwrap();
@@ -171,7 +172,7 @@ impl SkillExecutor {
 
         let start = std::time::Instant::now();
         let result = self
-            .execute_with_skill(&skill, method, args, tracer, owner)
+            .execute_with_skill(&skill, method, args, tracer, owner, working_dir)
             .await;
         let elapsed = start.elapsed();
 
@@ -193,10 +194,11 @@ impl SkillExecutor {
         args: &HashMap<String, ConfidentValue>,
         tracer: Option<&Tracer>,
         owner: Option<&RunOwner>,
+        working_dir: Option<&std::path::Path>,
     ) -> Result<ConfidentValue, SkillError> {
         if let Some(executor) = skill.deterministic_executor(method) {
             return self
-                .execute_deterministic_with_owner(skill, method, executor, args, owner)
+                .execute_deterministic_with_owner(skill, method, executor, args, owner, working_dir)
                 .await;
         }
 
@@ -234,6 +236,7 @@ impl SkillExecutor {
                 &skill.manifest.default_confidence,
                 tracer,
                 owner,
+                working_dir,
             )
             .await
         })
@@ -256,7 +259,7 @@ impl SkillExecutor {
         executor: &SkillCapabilityExecutor,
         args: &HashMap<String, ConfidentValue>,
     ) -> Result<ConfidentValue, SkillError> {
-        self.execute_deterministic_with_owner(skill, method, executor, args, None)
+        self.execute_deterministic_with_owner(skill, method, executor, args, None, None)
             .await
     }
 
@@ -267,6 +270,7 @@ impl SkillExecutor {
         executor: &SkillCapabilityExecutor,
         args: &HashMap<String, ConfidentValue>,
         owner: Option<&RunOwner>,
+        working_dir: Option<&std::path::Path>,
     ) -> Result<ConfidentValue, SkillError> {
         match executor.kind {
             SkillExecutorKind::Command => {
@@ -280,6 +284,9 @@ impl SkillExecutor {
 
                 let mut cmd = tokio::process::Command::new(program);
                 cmd.args(program_args);
+                if let Some(dir) = working_dir {
+                    cmd.current_dir(dir);
+                }
                 let output = run_foreground(
                     cmd,
                     Some(Duration::from_secs(skill.manifest.timeout_secs)),
@@ -366,6 +373,7 @@ impl SkillExecutor {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn agentic_loop(
         &self,
         system: &str,
@@ -374,6 +382,7 @@ impl SkillExecutor {
         default_confidence: &f32,
         tracer: Option<&Tracer>,
         owner: Option<&RunOwner>,
+        working_dir: Option<&std::path::Path>,
     ) -> Result<ConfidentValue, SkillError> {
         let mut prompt = initial_prompt.to_string();
         // Probabilities are requested until the first tool call in this
@@ -428,7 +437,7 @@ impl SkillExecutor {
             // Execute tool calls and build continuation prompt
             let mut tool_results = Vec::new();
             for tool_call in &response.tool_calls {
-                let result = self.execute_tool(tool_call, owner).await;
+                let result = self.execute_tool(tool_call, owner, working_dir).await;
                 tool_results.push(format!(
                     "Tool '{}' result: {}",
                     tool_call.name,
@@ -458,6 +467,7 @@ impl SkillExecutor {
         &self,
         tool_call: &crate::llm::ToolCallRequest,
         owner: Option<&RunOwner>,
+        working_dir: Option<&std::path::Path>,
     ) -> Result<String, SkillError> {
         match tool_call.name.as_str() {
             "bash_exec" => {
@@ -472,6 +482,9 @@ impl SkillExecutor {
 
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.arg("-c").arg(command);
+                if let Some(dir) = working_dir {
+                    cmd.current_dir(dir);
+                }
                 let output = run_foreground(cmd, None, owner).await.map_err(|e| {
                     SkillError::ExecutionFailed {
                         name: "bash_exec".to_string(),
