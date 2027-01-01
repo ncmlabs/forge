@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::ast::*;
+use crate::builtins;
 use crate::diagnostic::Diagnostic;
-use crate::resolver::CapabilityRegistry;
 use crate::types::{agent_result_fields, from_type_name, ForgeType};
 
 /// Bare `Call` targets the runtime dispatches itself — see `Expr::Call` in
@@ -29,13 +29,10 @@ pub const BUILTIN_CALLS: &[&str] = &["winning_lines"];
 fn runtime_namespaces() -> &'static HashSet<String> {
     static NAMESPACES: OnceLock<HashSet<String>> = OnceLock::new();
     NAMESPACES.get_or_init(|| {
-        let mut namespaces: HashSet<String> = CapabilityRegistry::builtin()
-            .names()
-            .filter_map(|name| name.split_once('.').map(|(ns, _)| ns.to_string()))
-            .collect();
-        // Skills are a runtime namespace even when none are installed.
-        namespaces.insert("skill".to_string());
-        namespaces
+        builtins::NAMESPACES
+            .iter()
+            .map(|spec| spec.name.to_string())
+            .collect()
     })
 }
 
@@ -83,6 +80,7 @@ struct Index {
     callable: HashSet<String>,
     /// Declared `type` names plus [`BUILTIN_TYPES`].
     types: HashSet<String>,
+    type_fields: HashMap<String, HashMap<String, ForgeType>>,
     /// Declared `gives` by task/pure/flow name.
     gives: HashMap<String, Vec<ForgeType>>,
     /// Pure/task names whose every `give` is a Text literal → those literals.
@@ -98,6 +96,7 @@ struct Index {
     /// emit uses an undeclared label, and this is a complete program rather
     /// than one composed source.
     event_fields: HashMap<String, HashSet<String>>,
+    event_types: HashMap<String, HashMap<String, ForgeType>>,
     /// Declared pool names — valid as the receiver of `.send(...)`.
     pools: HashSet<String>,
     /// Declared type names and `gives` variants — capitalized names a
@@ -107,6 +106,8 @@ struct Index {
     bound_agents: HashMap<String, Vec<BoundAgent>>,
     /// Report skill uses as `E172` for `forge build` (#795).
     build_skills: bool,
+    /// Field names a value can have: declared, event, memory and runtime fields.
+    global_fields: HashSet<String>,
 }
 
 /// An agent bound to a `states` block, with its declared memory fields.
@@ -130,6 +131,7 @@ impl Index {
         let mut index = Self {
             callable: HashSet::new(),
             types: BUILTIN_TYPES.iter().map(|s| s.to_string()).collect(),
+            type_fields: HashMap::new(),
             gives: HashMap::new(),
             literal_gives: HashMap::new(),
             composed: program.boundary.is_some()
@@ -139,16 +141,21 @@ impl Index {
                     .any(|i| matches!(i.node, TopLevel::Import(_))),
             states: HashMap::new(),
             event_fields: HashMap::new(),
+            event_types: HashMap::new(),
             pools: HashSet::new(),
             variants: HashSet::new(),
             bound_agents: HashMap::new(),
             build_skills,
+            global_fields: HashSet::new(),
         };
         // Collect declared type names first: a `gives` can precede its `type`.
         for item in &program.items {
             if let TopLevel::TypeDef(d) = &item.node {
                 index.types.insert(d.name.node.clone());
                 index.variants.insert(d.name.node.clone());
+                let fields = field_types(&d.fields);
+                index.global_fields.extend(fields.keys().cloned());
+                index.type_fields.insert(d.name.node.clone(), fields);
             }
         }
         for item in &program.items {
@@ -179,12 +186,21 @@ impl Index {
                     if let Some(types) = declared_types(&d.gives, &index.types) {
                         index.gives.insert(d.name.node.clone(), types);
                     }
+                    // A stage exports the variables it binds as a record.
+                    let mut stage_fields = HashSet::new();
+                    d.stages.iter().for_each(|stage| {
+                        collect_bound_names_in_stmts(&stage.node.body, &mut stage_fields);
+                    });
+                    index.global_fields.extend(stage_fields);
                 }
                 TopLevel::Pool(d) => {
                     index.callable.insert(d.name.node.clone());
                     index.pools.insert(d.name.node.clone());
                 }
                 TopLevel::Agent(d) => {
+                    index
+                        .global_fields
+                        .extend(d.memory.iter().map(|f| f.node.name.clone()));
                     if let Some(lifecycle) = &d.lifecycle {
                         index
                             .bound_agents
@@ -202,13 +218,16 @@ impl Index {
                     }
                 }
                 TopLevel::Event(d) => {
+                    let typed = field_types(&d.fields);
                     let fields = event_fields.entry(d.name.node.clone()).or_default();
-                    for field in &d.fields {
-                        fields.insert(field.node.name.clone());
-                    }
-                    for (field, _) in runtime_event_fields(&d.name.node, &spawn_schedules) {
-                        fields.insert(field.to_string());
-                    }
+                    fields.extend(typed.keys().cloned());
+                    fields.extend(
+                        runtime_event_fields(&d.name.node, &spawn_schedules)
+                            .into_iter()
+                            .map(|(field, _)| field.to_string()),
+                    );
+                    index.global_fields.extend(typed.keys().cloned());
+                    index.event_types.insert(d.name.node.clone(), typed);
                 }
                 TopLevel::States(d) => {
                     let states = index.states.entry(d.name.node.clone()).or_default();
@@ -244,12 +263,25 @@ impl Index {
                 opaque_events.insert(name.node.clone());
             }
         });
+        index.global_fields.extend(
+            event_fields
+                .keys()
+                .flat_map(|event| runtime_event_fields(event, &spawn_schedules))
+                .map(|(field, _)| field.to_string()),
+        );
         if !index.composed {
             index.event_fields = event_fields
                 .into_iter()
                 .filter(|(event, _)| !opaque_events.contains(event))
                 .collect();
         }
+        index.global_fields.extend(
+            RESERVED_EVENT_FIELDS
+                .iter()
+                .flat_map(|(_, fields)| *fields)
+                .chain(APPROVAL_RESPONSE_RUNTIME_FIELDS.iter())
+                .map(|(field, _)| (*field).to_string()),
+        );
         index
     }
 
@@ -274,13 +306,26 @@ struct ConditionInfo {
     reported_fields: HashSet<(String, String)>,
 }
 
+/// Inferred type; `e171` is false for shapes only E173 sees.
+#[derive(Clone, PartialEq)]
+struct Inferred {
+    ty: ForgeType,
+    e171: bool,
+}
+
+impl Inferred {
+    fn new(ty: ForgeType, e171: bool) -> Self {
+        Self { ty, e171 }
+    }
+}
+
 /// State threaded through one body walk: the names and bound values visible at
 /// the current point, the diagnostics sink, and whether E168 applies.
 struct Ctx<'a> {
     bindings: HashMap<String, Values>,
     /// Certain type of each visible name, on every path to this point. A name
     /// whose binding differs on some path is absent: unknown, never flagged.
-    types: HashMap<String, ForgeType>,
+    types: HashMap<String, Inferred>,
     /// The enclosing declaration's declared `gives`, when it has one.
     expected: Option<Vec<ForgeType>>,
     names: HashSet<String>,
@@ -366,7 +411,7 @@ impl<'a> Ctx<'a> {
     fn branch(
         &mut self,
         run: impl FnOnce(&mut Ctx<'_>),
-    ) -> (HashSet<String>, HashMap<String, ForgeType>) {
+    ) -> (HashSet<String>, HashMap<String, Inferred>) {
         let mut child = self.fork();
         run(&mut child);
         let Ctx {
@@ -534,6 +579,14 @@ fn check_mode(program: &Program, file: &str, build_skills: bool) -> Vec<Diagnost
                         file,
                         &mut diagnostics,
                     );
+                    ctx.types = param_types(&handler.node.params, &index.types);
+                    if let Some(types) = index.event_types.get(event).filter(|_| known) {
+                        for (name, ty) in types {
+                            ctx.types
+                                .entry(name.clone())
+                                .or_insert_with(|| Inferred::new(ty.clone(), false));
+                        }
+                    }
                     for requires in &handler.node.requires {
                         index.expr_with(&requires.node.condition, &mut ctx);
                         if let Some(on_fail) = &requires.node.on_fail {
@@ -563,6 +616,9 @@ fn check_mode(program: &Program, file: &str, build_skills: bool) -> Vec<Diagnost
                 names.insert("request".to_string());
                 let mut ctx = Ctx::new(names, true, false, false, file, &mut diagnostics);
                 ctx.types = param_types(&d.params, &index.types);
+                ctx.types
+                    .entry("request".to_string())
+                    .or_insert_with(|| Inferred::new(ForgeType::Request, false));
                 ctx.expected = declared_types(&d.return_type, &index.types);
                 index.stmts_with(&d.body, &mut ctx);
             }
@@ -726,7 +782,11 @@ impl Index {
         let Some(expected) = &ctx.expected else {
             return;
         };
-        let Some(actual) = infer_type(expr, ctx, self) else {
+        let Some(Inferred {
+            ty: actual,
+            e171: true,
+        }) = infer_type(expr, ctx, self)
+        else {
             return;
         };
         if expected
@@ -887,7 +947,10 @@ impl Index {
             Stmt::For(f) => {
                 self.expr_with(&f.iterable, ctx);
                 let elem_type = match infer_type(&f.iterable, ctx, self) {
-                    Some(ForgeType::Array(inner, _)) => Some(*inner),
+                    Some(Inferred {
+                        ty: ForgeType::Array(inner, _),
+                        e171,
+                    }) => Some(Inferred { ty: *inner, e171 }),
                     _ => None,
                 };
                 let mut assigned = HashSet::new();
@@ -1207,7 +1270,13 @@ impl Index {
                     }
                 }
             }
-            Expr::CommandMethod(_, args) | Expr::SessionMethod(_, args) => {
+            Expr::CommandMethod(method, args) | Expr::SessionMethod(method, args) => {
+                let ns = if matches!(&expr.node, Expr::CommandMethod(..)) {
+                    "command"
+                } else {
+                    "session"
+                };
+                self.check_namespace_member(ns, method, args, expr.span, ctx);
                 for arg in args {
                     self.expr_with(&arg.node.value, ctx);
                 }
@@ -1235,8 +1304,11 @@ impl Index {
                     self.check_condition_memory_field(field, ctx);
                     return;
                 }
-                if !matches!(&e.node, Expr::Ident(name) if name == "skill") {
+                if !self.is_skill_receiver(e, ctx) {
                     self.expr_with(e, ctx);
+                    if ctx.condition.is_none() {
+                        self.check_value_member(e, field, false, expr.span, ctx);
+                    }
                 }
             }
             Expr::Compose(items) => {
@@ -1266,22 +1338,75 @@ impl Index {
                         }
                     }
                 }
-                if let Some((spec, call_args)) = expr.node.knowledge_call() {
-                    check_knowledge_call_args(expr, spec, call_args, ctx.file, ctx.diagnostics);
-                }
-                let exempt_receiver = match &inner.node {
-                    Expr::Ident(ns) => is_runtime_namespace(ns) || self.pools.contains(ns),
-                    Expr::FieldAccess(target, _) => {
-                        matches!(&target.node, Expr::Ident(prefix) if prefix == "skill")
+                let ns_call = match &inner.node {
+                    Expr::Ident(ns) if !self.pools.contains(ns) => {
+                        builtins::namespace_call(ns, &method.node, ctx.names.contains(ns))
                     }
-                    _ => false,
+                    _ => None,
                 };
+                if matches!(
+                    ns_call,
+                    Some(builtins::NamespaceCall::Builtin | builtins::NamespaceCall::Unknown)
+                ) {
+                    if matches!(ns_call, Some(builtins::NamespaceCall::Builtin)) {
+                        if let Some((spec, call_args)) = expr.node.knowledge_call() {
+                            check_knowledge_call_args(
+                                expr,
+                                spec,
+                                call_args,
+                                ctx.file,
+                                ctx.diagnostics,
+                            );
+                        }
+                    }
+                    if matches!(ns_call, Some(builtins::NamespaceCall::Unknown)) {
+                        if let Expr::Ident(ns) = &inner.node {
+                            self.check_namespace_member(ns, method, args, expr.span, ctx);
+                        }
+                    }
+                    for arg in args {
+                        self.expr_with(&arg.node.value, ctx);
+                    }
+                    return;
+                }
+                let ns = match &inner.node {
+                    Expr::Ident(ns) if !ctx.names.contains(ns) => Some(ns.as_str()),
+                    _ => None,
+                };
+                let exempt_receiver = ns
+                    .is_some_and(|ns| is_runtime_namespace(ns) || self.pools.contains(ns))
+                    || self.is_skill_receiver(inner, ctx);
                 if !exempt_receiver {
                     self.expr_with(inner, ctx);
                 }
                 for arg in args {
                     self.expr_with(&arg.node.value, ctx);
                 }
+                if let Some(ns) = ns {
+                    if self.pools.contains(ns) {
+                        if !builtins::POOL_METHODS.contains(&method.node.as_str()) {
+                            ctx.diagnostics.push(
+                                Diagnostic::error(
+                                    "E173",
+                                    ctx.file,
+                                    format!("unknown method `{ns}.{}()`", method.node),
+                                    expr.span.start..expr.span.end,
+                                    "a pool only has `send`",
+                                )
+                                .with_help(format!("use `{ns}.send(...)`")),
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(spec) = builtins::namespace(ns) {
+                        self.check_namespace_member(spec.name, method, args, expr.span, ctx);
+                        return;
+                    }
+                }
+                if self.is_skill_receiver(inner, ctx) {
+                    return;
+                }
+                self.check_value_member(inner, method, true, expr.span, ctx);
             }
             Expr::Session(s) => {
                 self.expr_with(&s.name, ctx);
@@ -1353,6 +1478,186 @@ impl Index {
                         .push(impossible_pattern(name, subject, values, pattern, ctx.file));
                 }
             }
+        }
+    }
+
+    /// E173 — an unknown member of a built-in namespace (`text.length(t)`).
+    fn check_namespace_member(
+        &self,
+        ns: &str,
+        member: &Spanned<String>,
+        args: &[Spanned<CallArg>],
+        span: Span,
+        ctx: &mut Ctx,
+    ) {
+        let Some(spec) = builtins::namespace(ns).filter(|_| {
+            matches!(
+                builtins::namespace_call(ns, &member.node, false),
+                Some(builtins::NamespaceCall::Unknown)
+            )
+        }) else {
+            return;
+        };
+        let name = member.node.as_str();
+        let form = args
+            .first()
+            .filter(|arg| arg.node.label.is_none())
+            .and_then(|arg| {
+                let receiver = render_value_expr(&arg.node.value)?;
+                let ty = infer_type(&arg.node.value, ctx, self).map(|ty| ty.ty);
+                let known = match ty.as_ref() {
+                    Some(ty) if is_opaque_builtin(ty) => return None,
+                    Some(ty) if builtins::is_known_value_type(ty, &self.type_fields) => Some(ty),
+                    _ => None,
+                };
+                let (property, method) = match known {
+                    Some(ty) => (
+                        builtins::member_allowed(ty, name, false, &self.type_fields),
+                        builtins::member_allowed(ty, name, true, &self.type_fields),
+                    ),
+                    None => (
+                        builtins::value_property(name).is_some(),
+                        builtins::value_method(name).is_some(),
+                    ),
+                };
+                match (property, method) {
+                    (true, _) => Some(format!("{receiver}.{name}")),
+                    (false, true) => {
+                        render_value_args(&args[1..]).map(|r| format!("{receiver}.{name}({r})"))
+                    }
+                    _ => None,
+                }
+            });
+        let closest = spec
+            .members
+            .iter()
+            .copied()
+            .min_by_key(|c| (edit_distance(name, c), *c));
+        let help = match form {
+            Some(form) => format!("use `{form}`"),
+            None => {
+                let prefix = closest.map_or_else(String::new, |c| {
+                    format!("closest member is `{}.{c}`; ", spec.name)
+                });
+                format!("{prefix}available: {}", spec.members.join(", "))
+            }
+        };
+        ctx.diagnostics.push(
+            Diagnostic::error(
+                "E173",
+                ctx.file,
+                format!("unknown function `{}.{name}`", spec.name),
+                span.start..span.end,
+                "no such built-in function",
+            )
+            .with_help(help),
+        );
+    }
+
+    fn check_value_member(
+        &self,
+        receiver: &Spanned<Expr>,
+        member: &Spanned<String>,
+        is_method: bool,
+        span: Span,
+        ctx: &mut Ctx,
+    ) {
+        let name = member.node.as_str();
+        let has_value = match &receiver.node {
+            Expr::Ident(name) => {
+                ctx.names.contains(name)
+                    || (ctx.event_args && is_event_arg_name(name))
+                    || (ctx.pool_args && is_pool_arg_name(name))
+                    || name == "memory"
+                    || name.starts_with(|c: char| c.is_uppercase())
+            }
+            _ => true,
+        };
+        if ctx.condition.is_some() || self.is_skill_receiver(receiver, ctx) || !has_value {
+            return;
+        }
+        let kind = if is_method { "method" } else { "property" };
+        let label = render_value_expr(receiver);
+        let suffix = if is_method { "()" } else { "" };
+        let full = format!("{}.{}{suffix}", label.as_deref().unwrap_or(""), name);
+        let ty = infer_type(receiver, ctx, self).map(|ty| ty.ty);
+        let known = match ty.as_ref() {
+            Some(ty) if is_opaque_builtin(ty) => return,
+            Some(ty) if builtins::is_known_value_type(ty, &self.type_fields) => {
+                if builtins::member_allowed(ty, name, is_method, &self.type_fields) {
+                    return;
+                }
+                Some(ty)
+            }
+            _ => None,
+        };
+        let options = builtins::member_options(known, &self.type_fields, &self.global_fields);
+        if known.is_none()
+            && (!ctx.check_names || self.composed || options.iter().any(|(n, _)| n == name))
+        {
+            return;
+        }
+        let target = known.map(|ty| format!(" on {ty}")).unwrap_or_default();
+        let reason = match known {
+            Some(_) if is_method => "no method matches this name for this type",
+            Some(_) => "no property or field matches this name for this type",
+            None => "no built-in type, record field, event field, pool, agent, skill or memory has this name",
+        };
+        let message = format!("unknown {kind} `{full}`{target}");
+        let display = label.as_deref().unwrap_or("value");
+        let help = self.member_help(known, &options, display, name, is_method);
+        ctx.diagnostics.push(
+            Diagnostic::error("E173", ctx.file, message, span.start..span.end, reason)
+                .with_help(help),
+        );
+    }
+
+    fn member_help(
+        &self,
+        ty: Option<&ForgeType>,
+        options: &[(String, &'static str)],
+        label: &str,
+        member: &str,
+        is_method: bool,
+    ) -> String {
+        if let Some(ty) = ty {
+            if builtins::member_allowed(ty, member, !is_method, &self.type_fields) {
+                return if is_method {
+                    format!("use `{label}.{member}`")
+                } else {
+                    format!("use `{label}.{member}{}`", builtins::method_syntax(member))
+                };
+            }
+        }
+        let closest = options
+            .iter()
+            .map(|(base, suffix)| (base.as_str(), *suffix, edit_distance(member, base)))
+            .min_by_key(|(base, suffix, d)| (*d, *base, *suffix));
+        if let Some((base, suffix, _)) = closest.filter(|(_, _, d)| *d <= 3) {
+            return if is_method && suffix.is_empty() {
+                format!("use `{label}.{base}`")
+            } else {
+                format!("did you mean `{label}.{base}{suffix}`?")
+            };
+        }
+        let kind = if is_method { "method" } else { "property" };
+        match ty {
+            Some(ty) => format!(
+                "no `{member}` on {ty}; available: {}",
+                builtins::format_member_options(options)
+            ),
+            None => format!("no {kind} `{member}` on any built-in value"),
+        }
+    }
+
+    fn is_skill_receiver(&self, expr: &Spanned<Expr>, ctx: &Ctx) -> bool {
+        match &expr.node {
+            Expr::Ident(name) => name == "skill" && !ctx.names.contains(name),
+            Expr::FieldAccess(base, _) => {
+                matches!(&base.node, Expr::Ident(name) if name == "skill")
+                    || self.is_skill_receiver(base, ctx)
+            }
+            _ => false,
         }
     }
 }
@@ -1632,7 +1937,8 @@ fn forge_type_of(ty: &TypeName) -> ForgeType {
 
 /// Built-in names with no runtime value of their own accept anything.
 fn is_opaque_builtin(ty: &ForgeType) -> bool {
-    matches!(
+    let map = matches!(ty, ForgeType::Named(name) if name == "Map");
+    map || matches!(
         ty,
         ForgeType::Results
             | ForgeType::Report
@@ -1657,13 +1963,20 @@ fn type_is_unknown(ty: &ForgeType, known: &HashSet<String>) -> bool {
     }
 }
 
-fn param_types(params: &[Spanned<Param>], known: &HashSet<String>) -> HashMap<String, ForgeType> {
+fn field_types(fields: &[Spanned<FieldDef>]) -> HashMap<String, ForgeType> {
+    fields
+        .iter()
+        .map(|f| (f.node.name.clone(), forge_type_of(&f.node.type_name.node)))
+        .collect()
+}
+
+fn param_types(params: &[Spanned<Param>], known: &HashSet<String>) -> HashMap<String, Inferred> {
     params
         .iter()
         .filter_map(|param| {
             let ty = forge_type_of(&param.node.type_name.node);
             (!contains_removed_type(&param.node.type_name.node) && !type_is_unknown(&ty, known))
-                .then(|| (param.node.name.clone(), ty))
+                .then(|| (param.node.name.clone(), Inferred::new(ty, true)))
         })
         .collect()
 }
@@ -1678,36 +1991,49 @@ fn same_ignoring_size(a: &ForgeType, b: &ForgeType) -> bool {
     }
 }
 
-/// Keep only names holding the same type on every branch path.
-fn intersect_types(maps: Vec<HashMap<String, ForgeType>>) -> HashMap<String, ForgeType> {
+/// Keep only names holding the same type on every branch path. A type that is
+/// widened-only on any path is not certain for E171.
+fn intersect_types(maps: Vec<HashMap<String, Inferred>>) -> HashMap<String, Inferred> {
     let mut iter = maps.into_iter();
     let mut acc = iter.next().unwrap_or_default();
     for map in iter {
-        acc.retain(|name, ty| map.get(name) == Some(ty));
+        acc.retain(|name, ty| {
+            map.get(name).is_some_and(|other| {
+                ty.e171 &= other.e171;
+                other.ty == ty.ty
+            })
+        });
     }
     acc
 }
 
-/// The certain type of an expression; anything not obvious is unknown.
-fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeType> {
+/// The type of an expression, plus whether E171 may rely on it. Shapes only
+/// E173 can see (record fields, built-in and method results) stay `e171:false`.
+fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<Inferred> {
+    let some = |ty: ForgeType, e171: bool| Some(Inferred { ty, e171 });
     match &expr.node {
         Expr::Paren(inner) => infer_type(inner, ctx, index),
-        Expr::NumberLit(_) => Some(ForgeType::Number),
-        Expr::BoolLit(_) => Some(ForgeType::Bool),
-        Expr::Template(_) => Some(ForgeType::Text),
+        Expr::NumberLit(_) => some(ForgeType::Number, true),
+        Expr::BoolLit(_) => some(ForgeType::Bool, true),
+        Expr::Template(_) => some(ForgeType::Text, true),
         Expr::Ident(name) if name != "_pipe" => ctx.types.get(name).cloned(),
         Expr::ArrayLit(elems) => {
             let mut iter = elems.iter();
             let first = infer_type(iter.next()?, ctx, index)?;
+            let mut e171 = first.e171;
             iter.all(|elem| {
-                infer_type(elem, ctx, index).is_some_and(|ty| same_ignoring_size(&ty, &first))
+                infer_type(elem, ctx, index).is_some_and(|ty| {
+                    e171 &= ty.e171;
+                    same_ignoring_size(&ty.ty, &first.ty)
+                })
             })
-            .then(|| ForgeType::Array(Box::new(first), None))
+            .then(|| Inferred::new(ForgeType::Array(Box::new(first.ty), None), e171))
         }
         Expr::UnaryOp(op, inner) => match op.node {
-            UnaryOp::Not => Some(ForgeType::Bool),
-            UnaryOp::Neg => (infer_type(inner, ctx, index) == Some(ForgeType::Number))
-                .then_some(ForgeType::Number),
+            UnaryOp::Not => some(ForgeType::Bool, true),
+            UnaryOp::Neg => infer_type(inner, ctx, index).and_then(|ty| {
+                (ty.ty == ForgeType::Number).then(|| Inferred::new(ForgeType::Number, ty.e171))
+            }),
         },
         Expr::BinOp(..) => {
             let (first, steps) = crate::ast::binop_chain(expr);
@@ -1722,64 +2048,115 @@ fn infer_type(expr: &Spanned<Expr>, ctx: &Ctx, index: &Index) -> Option<ForgeTyp
                     | BinOp::Le
                     | BinOp::Ge
                     | BinOp::And
-                    | BinOp::Or => Some(ForgeType::Bool),
-                    BinOp::Add => match (ty, right_ty) {
-                        (Some(ForgeType::Number), Some(ForgeType::Number)) => {
-                            Some(ForgeType::Number)
-                        }
-                        (Some(ForgeType::Text), Some(ForgeType::Text)) => Some(ForgeType::Text),
-                        (Some(ForgeType::Array(inner, _)), Some(ForgeType::Array(other, _)))
-                            if same_ignoring_size(&inner, &other) =>
-                        {
-                            Some(ForgeType::Array(inner, None))
+                    | BinOp::Or => some(ForgeType::Bool, true),
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => match (ty, right_ty) {
+                        (Some(a), Some(b)) => {
+                            let e171 = a.e171 && b.e171;
+                            match (op.node, &a.ty, &b.ty) {
+                                (_, ForgeType::Number, ForgeType::Number) => {
+                                    some(ForgeType::Number, e171)
+                                }
+                                (BinOp::Add, ForgeType::Text, ForgeType::Text) => {
+                                    some(ForgeType::Text, e171)
+                                }
+                                (
+                                    BinOp::Add,
+                                    ForgeType::Array(inner, _),
+                                    ForgeType::Array(other, _),
+                                ) if same_ignoring_size(inner, other) => {
+                                    some(ForgeType::Array(inner.clone(), None), e171)
+                                }
+                                _ => None,
+                            }
                         }
                         _ => None,
                     },
-                    BinOp::Sub | BinOp::Mul => (ty == Some(ForgeType::Number)
-                        && right_ty == Some(ForgeType::Number))
-                    .then_some(ForgeType::Number),
                     BinOp::Div => None,
                 };
             }
             ty
         }
-        Expr::Constructor(c) => Some(forge_type_of(&c.type_name.node)),
+        Expr::Constructor(c) => some(forge_type_of(&c.type_name.node), true),
         Expr::Call(c) => {
             // Declared callables dispatch before tags and ignore locals.
             if index.callable.contains(&c.name.node) {
                 return index
                     .gives
                     .get(&c.name.node)
-                    .and_then(|gives| (gives.len() == 1).then(|| gives[0].clone()));
+                    .filter(|gives| gives.len() == 1)
+                    .map(|gives| Inferred::new(gives[0].clone(), true));
             }
             if c.name.node.starts_with(|ch: char| ch.is_uppercase()) && !c.args.is_empty() {
-                return Some(ForgeType::Named(c.name.node.clone()));
+                return some(ForgeType::Named(c.name.node.clone()), true);
             }
             None
         }
-        Expr::FieldAccess(base, field) => match infer_type(base, ctx, index) {
-            Some(ForgeType::Array(_, _))
-                if matches!(field.node.as_str(), "len" | "length" | "count") =>
-            {
-                Some(ForgeType::Number)
+        Expr::FieldAccess(base, field) => {
+            let base = infer_type(base, ctx, index)?;
+            let field = field.node.as_str();
+            let (ty, e171) = match &base.ty {
+                ForgeType::Array(_, _) if matches!(field, "len" | "length" | "count") => {
+                    (ForgeType::Number, base.e171)
+                }
+                ForgeType::Text if matches!(field, "len" | "length") => {
+                    (ForgeType::Number, base.e171)
+                }
+                ForgeType::AgentResult => (
+                    agent_result_fields()
+                        .into_iter()
+                        .find(|(name, _)| *name == field)
+                        .map(|(_, ty)| ty)?,
+                    base.e171,
+                ),
+                ty if is_opaque_builtin(ty) => (ty.clone(), false),
+                ForgeType::Array(inner, _) => match field {
+                    "first" => ((**inner).clone(), false),
+                    "all_same" => (ForgeType::Bool, false),
+                    _ => return None,
+                },
+                ForgeType::Named(name) => (index.type_fields.get(name)?.get(field)?.clone(), false),
+                _ => return None,
+            };
+            some(ty, e171)
+        }
+        Expr::MethodCall(inner, method, _args) => {
+            if let Expr::Ident(ns) = &inner.node {
+                match builtins::namespace_call(ns, &method.node, ctx.names.contains(ns)) {
+                    Some(builtins::NamespaceCall::Builtin) => {
+                        return builtins::namespace_result_type(ns, &method.node)
+                            .map(|ty| Inferred::new(ty, false));
+                    }
+                    Some(builtins::NamespaceCall::Unknown | builtins::NamespaceCall::Dynamic) => {
+                        return None
+                    }
+                    Some(builtins::NamespaceCall::LocalValue) | None => {}
+                }
             }
-            Some(ForgeType::Text) if matches!(field.node.as_str(), "len" | "length") => {
-                Some(ForgeType::Number)
-            }
-            Some(ForgeType::AgentResult) => agent_result_fields()
-                .into_iter()
-                .find(|(name, _)| *name == field.node.as_str())
-                .map(|(_, ty)| ty),
-            _ => None,
-        },
-        Expr::Index(base, _) => match infer_type(base, ctx, index) {
-            Some(ForgeType::Array(inner, _)) => Some(*inner),
+            let ty = match method.node.as_str() {
+                "len" | "count" => ForgeType::Number,
+                "contains" | "any" | "all_same" | "none" => ForgeType::Bool,
+                "lower" | "upper" | "trim" | "join" => ForgeType::Text,
+                "split" => ForgeType::Array(Box::new(ForgeType::Text), None),
+                "first" => match infer_type(inner, ctx, index)?.ty {
+                    ForgeType::Array(inner_ty, _) => *inner_ty,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            some(ty, false)
+        }
+        Expr::Index(base, _) => match infer_type(base, ctx, index)? {
+            Inferred {
+                ty: ForgeType::Array(inner, _),
+                e171,
+            } => some(*inner, e171),
             _ => None,
         },
         Expr::TryOr(a, b) => {
             let left = infer_type(a, ctx, index)?;
             let right = infer_type(b, ctx, index)?;
-            same_ignoring_size(&left, &right).then_some(left)
+            same_ignoring_size(&left.ty, &right.ty)
+                .then(|| Inferred::new(left.ty, left.e171 && right.e171))
         }
         Expr::Compose(parts) => parts.last().and_then(|last| infer_type(last, ctx, index)),
         _ => None,
@@ -2160,6 +2537,35 @@ fn edit_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[b.len()]
+}
+
+fn render_value_expr(expr: &Spanned<Expr>) -> Option<String> {
+    match &expr.node {
+        Expr::Ident(name) if name != "_pipe" && !name.starts_with(|c: char| c.is_uppercase()) => {
+            Some(name.clone())
+        }
+        Expr::FieldAccess(base, field) => {
+            Some(format!("{}.{}", render_value_expr(base)?, field.node))
+        }
+        Expr::Index(base, idx) => match &idx.node {
+            Expr::NumberLit(n) => Some(format!("{}[{n}]", render_value_expr(base)?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn render_value_args(args: &[Spanned<CallArg>]) -> Option<String> {
+    args.iter()
+        .map(|a| {
+            a.node
+                .label
+                .is_none()
+                .then(|| render_value_expr(&a.node.value))
+                .flatten()
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|args| args.join(", "))
 }
 
 #[cfg(test)]

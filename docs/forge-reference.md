@@ -1073,7 +1073,7 @@ user.email
 
 results[0]
 
-text.uppercase()
+text.trim()
 
 arguments[2].score
 
@@ -1143,35 +1143,25 @@ FORGE provides a set of built-in methods for operating on values. Methods are ca
 
 ### String Methods
 
-#### `.lower()`
-Converts text to lowercase.
+#### `.lower()` / `.upper()`
+Convert text to lowercase or uppercase.
 
 - **Returns:** Text
+- **Works on:** Text
 - **Preserves:** Confidence metadata
-- **Example:**
-  ```
-  "HELLO".lower()  // "hello"
-  ```
-
-#### `.upper()`
-Converts text to uppercase.
-
-- **Returns:** Text
-- **Preserves:** Confidence metadata
-- **Example:**
-  ```
-  "hello".upper()  // "HELLO"
-  ```
 
 #### `.trim()`
 Strips leading and trailing whitespace from text.
 
 - **Returns:** Text
+- **Works on:** Text
 - **Preserves:** Confidence metadata
-- **Example:**
-  ```
-  "  hello world  ".trim()  // "hello world"
-  ```
+
+#### `.split(separator)`
+Splits text into an `Array` of `Text` around every separator.
+
+- **Returns:** Array
+- **Works on:** Text
 
 ### Array and Collection Methods
 
@@ -1179,36 +1169,41 @@ Strips leading and trailing whitespace from text.
 Returns the length or element count.
 
 - **Returns:** Number
-- **Works on:** Array, List, Text (character count)
-- **Example:**
-  ```
-  [1, 2, 3].len()       // 3
-  "hello".len()         // 5
-  ```
+- **Works on:** Array, List, Text (UTF-8 byte length)
 
 #### `.contains(x)` / `.any(x)`
 Checks if a value contains an element or substring.
 
 - **Returns:** Bool
-- **Works on:** 
-  - Array (element match)
-  - Text (substring match)
-- **Example:**
-  ```
-  [1, 2, 3].contains(2)           // true
-  "hello world".contains("world") // true
-  ```
+- **Works on:** any value: Array/List match an element, Text matches a substring, other values return `false`
 
 #### `.none(x)`
-Returns true if an array does **NOT** contain the specified element.
+Returns true if an Array/List does **NOT** contain the specified element; other values return `true`.
 
 - **Returns:** Bool
-- **Works on:** Array
-- **Example:**
-  ```
-  [1, 2, 3].none(4)  // true
-  [1, 2, 3].none(2)  // false
-  ```
+- **Works on:** any value (element match for Array/List)
+
+#### `.all_same()`
+Returns true when every element equals the first; empty arrays and lists are `true` and non-collections are `false`.
+
+- **Returns:** Bool
+- **Works on:** any value (Array/List compare elements)
+
+#### `.first()`
+Returns the first element of an Array/List, or `Unit` when empty.
+
+- **Returns:** element type (or `Unit`)
+- **Works on:** Array, List
+
+#### `.join(separator)`
+Joins an Array/List of values into `Text` with the separator between elements.
+
+- **Returns:** Text
+- **Works on:** Array, List
+
+### Properties
+
+Zero-argument methods also exist as properties: `.len` and `.length` on Text and Array/List; `.count`, `.first` and `.all_same` on Array/List. Use a property without parentheses (`t.length`) and a method call with them (`t.lower()`, `t.split(",")`).
 
 ### Method Chaining
 
@@ -1221,7 +1216,10 @@ user_input.trim().upper().len()
 
 ### Syntax Notes
 
-- **Zero-argument methods require parentheses:** `arr.len()` not `arr.len`
+- **Known types use that type:** a Text value accepts the Text methods and properties; an Array/List accepts its collection methods and properties; a record accepts its fields and any-value methods. A name that no built-in type, record field, event field, pool, agent, skill or memory can have is `E173`.
+- **Unknown types are not guessed:** on a value whose type is not known, a name that exists on some value is accepted.
+- **A namespace member wins over a local value:** `text.to_number(t)` is the built-in even when a local or parameter is named `text` (for example `needs text: Text` with `give text.to_number(text, 0)`). Only a name the namespace does not have uses the local value: `text.lower()` on a local `text` calls the value method. If neither exists it is `E173`.
+- **Unknown built-ins are `E173`:** an unknown namespace member, method or property is reported by `forge check` (``unknown function `text.length` ``, ``unknown method `t.to_lower()` ``); at run time the error names the whole call too.
 - Methods preserve metadata (such as confidence scores) where applicable
 
 ---
@@ -3437,7 +3435,7 @@ The scrutinee's value set is known in exactly three cases: it is bound from `cla
 
 Patterns naming a declared or built-in type are never flagged, and neither are `_` or bindings. `E160` suggests the closest declared name within edit distance 2; `E168` suggests the closest name in scope or runtime namespace within edit distance 2.
 
-For `E168` the runtime is the reference for what is in scope: parameters, bindings, loop variables, pattern bindings, `_pipe`, memory, lifecycle and state names, event fields, event-bus `argN` (`arg0`, `arg1`, ...), pool `arg_N` (`arg_0`, `arg_1`, ...) and runtime namespaces. The check accepts both forms in every handler where one can occur (`arg_N` in every handler, `argN` in event handlers but not `on start` or timer `.expired` handlers) and does not follow which way an event arrives. A name bound on only one branch, or in an earlier loop pass, is not reported. An assignment reads its right side before binding its left, so `x = x + 1` reports the right-hand `x`. A name that is not declared is also reported inside `try ... or`, although the run would use the fallback. A declared event's fields are known only when no webhook emits the event and every `emit` statement or session hook of it uses declared labels only; names are not reported in a handler or `subscribe ... where` filter whose event payload is unknown, including any declared event in a composed source (a `#! boundary:` directive or an `import`), because a sibling may emit more fields. Reserved warden events, a declared `ApprovalResponse` (whose approval webhook delivers `request_id`, `approved` and `comment`; an `emit` carries only what it writes), a schedule's `prompt`, lifecycle `start` and timer `.expired` events keep their known fields. If an agent's `lifecycle` `states` block is not declared here, names are not reported in its handlers, `requires` or stuck policy, because `lifecycle` and the state names are not bound until that block is visible (for example in a merged check). `clock.now()` and `time.now()` are not built-ins and are reported. Not reported, because whether the name is bound depends on the path the program takes, are a timer `context` when the timer was started without one, a declared event field that an `emit` leaves out, and an unknown method or field on a runtime namespace.
+For `E168` the runtime is the reference for what is in scope: parameters, bindings, loop variables, pattern bindings, `_pipe`, memory, lifecycle and state names, event fields, event-bus `argN` (`arg0`, `arg1`, ...), pool `arg_N` (`arg_0`, `arg_1`, ...) and runtime namespaces. The check accepts both forms in every handler where one can occur (`arg_N` in every handler, `argN` in event handlers but not `on start` or timer `.expired` handlers) and does not follow which way an event arrives. A name bound on only one branch, or in an earlier loop pass, is not reported. An assignment reads its right side before binding its left, so `x = x + 1` reports the right-hand `x`. A name that is not declared is also reported inside `try ... or`, although the run would use the fallback. A declared event's fields are known only when no webhook emits the event and every `emit` statement or session hook of it uses declared labels only; names are not reported in a handler or `subscribe ... where` filter whose event payload is unknown, including any declared event in a composed source (a `#! boundary:` directive or an `import`), because a sibling may emit more fields. Reserved warden events, a declared `ApprovalResponse` (whose approval webhook delivers `request_id`, `approved` and `comment`; an `emit` carries only what it writes), a schedule's `prompt`, lifecycle `start` and timer `.expired` events keep their known fields. If an agent's `lifecycle` `states` block is not declared here, names are not reported in its handlers, `requires` or stuck policy, because `lifecycle` and the state names are not bound until that block is visible (for example in a merged check). `clock.now()` and `time.now()` are not built-ins and are reported. Not reported, because whether the name is bound depends on the path the program takes, are a timer `context` when the timer was started without one and a declared event field that an `emit` leaves out. Unknown namespace members, methods and properties are `E173` (below), not `E168`.
 
 `forge check` only sees the files it is handed, so a call or name that looks undeclared may live in a sibling source of the same project (a `forge.project.toml` `sources` entry). When the file imports a package or carries a boundary directive — or, for `E160`, when no close name is found at all — the help adds: *if it is declared in another file of this project, check the files together: `forge check --merge <files>` or `forge check --manifest forge.project.toml`*. A merged check sees every source, so a boundary directive in one file does not hide its declared event fields from a sibling.
 
@@ -3511,6 +3509,35 @@ pure f
 ```
 
 is an `E171` (`` `give` value of type `Number` does not match declared type `Text` ``); `give "42"` is not.
+
+### Built-in and Method Checks (E173)
+
+An unknown call or member of a built-in namespace, or an unknown method or
+property of a value, is `E173`. Built-in namespaces and their callable members:
+`text` (`to_number`, `replace`, `short_id`), `data` (`store`, `get`, `list`,
+`delete`, `embed`, `search`), `knowledge` (`query`, `list`, `open`,
+`supersede`), `file` (`read`, `write`), `json` (`parse`), `toml` (`parse`),
+`web` (`fetch`, `post`), `env` (`get`), `proc` (`exit`), `command` (`status`,
+`output`, `cancel`), `session` (`status`), `llm` (`reason` and `classify` are
+language forms, not method calls) and `skill` (methods resolved from the
+project manifest, so any member is accepted). `web.search` is not a method:
+it is the `use` capability that the `search "..."` expression requires.
+
+Value methods are `len()`, `count()`, `contains(x)`, `any(x)`, `none(x)`,
+`all_same()`, `first()`, `lower()`, `upper()`, `trim()`, `split(sep)` and
+`join(sep)`; properties are `.len`, `.length`, `.count`, `.first` and
+`.all_same`. The checker and runtime share one table
+(`src/builtins.rs`), so a name known to one side is known to the other.
+
+| Code | Rule |
+|------|------|
+| `E173` | A method or property that no built-in type, record field, event field, pool, agent, skill or memory can have is unknown. A value of a known type only accepts that type's members; a value whose type is not known is not rejected when the name exists on some type. A namespace member wins over a local value with the same name (`text.to_number(text, 0)` with a local `text` is the built-in); a name the namespace does not have uses the local value's method or property (`text.lower()` on a local `text`), and is `E173` only when neither exists. The message names the whole call (``unknown function `text.length` ``, ``unknown method `t.to_lower()` ``) and the help names the closest member, plus the receiver form when the name is a value method or property (``use `t.length` ``, ``use `t.lower()` ``) |
+
+`forge check` rejects `text.length(t)` (help: ``use `t.length` ``),
+`text.lower(t)` (``use `t.lower()` ``), `knowledge.nonsense("a")`,
+`t.nonsense()` and `t.to_lower()`; a local `text = "Ab"` still gives
+`text.lower()` and `text.length`, while `text.to_number(text, 0)` is the
+built-in function.
 
 ---
 
@@ -3998,7 +4025,7 @@ Built-in capability families:
 | Family | Examples | Allowed in `pure`? |
 |--------|----------|--------------------|
 | LLM | `llm.reason`, `llm.classify` | No (`E034`; language forms `reason`/`classify` are `E030`) |
-| Web | `web.search`, `web.fetch`, `web.post` | No (`E034`) |
+| Web | `web.search` (capability for `search "..."`, not a method), `web.fetch`, `web.post` | No (`E034`) |
 | Data | `data.store`, `data.get`, `data.list`, `data.delete`, `data.embed`, `data.search` | No (`E034`) |
 | Command | `command.status`, `command.output`, `command.cancel` | No (`E034`) |
 | Files | `file.read`, `file.write` (server-only) | No (`E034`) |
@@ -4265,6 +4292,7 @@ Diagnostics have a fixed order: by file in the order given, then by source posit
 | `E170` | duplicate checker (duplicate top-level declaration) |
 | `E171` | resolution checker (`give` whose certain type cannot be the declared type) |
 | `E172` | build (skill in a built program) |
+| `E173` | resolution checker (unknown built-in function or method) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 

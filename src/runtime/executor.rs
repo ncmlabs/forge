@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::*;
+use crate::builtins;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::{AnswerConfidence, CompletionRequest};
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
@@ -38,6 +39,12 @@ const DEFAULT_RECALL_TOKEN_BUDGET: usize = 2000;
 pub enum RuntimeError {
     #[error("undefined variable: {name}")]
     UndefinedVariable { name: String },
+
+    #[error("unknown function `{name}`")]
+    UnknownFunction { name: String },
+
+    #[error("unknown method `{name}`")]
+    UnknownMethod { name: String },
 
     #[error("type error: expected {expected}, got {got}")]
     TypeError { expected: String, got: String },
@@ -2346,6 +2353,8 @@ impl TaskExecutor {
     fn trace_error_kind(error: &RuntimeError) -> &'static str {
         match error {
             RuntimeError::UndefinedVariable { .. } => "undefined_variable",
+            RuntimeError::UnknownFunction { .. } => "unknown_function",
+            RuntimeError::UnknownMethod { .. } => "unknown_method",
             RuntimeError::TypeError { .. } => "type_error",
             RuntimeError::NoMainFunction => "no_main_function",
             RuntimeError::NotCallable { .. } => "not_callable",
@@ -2389,6 +2398,8 @@ impl TaskExecutor {
             }
             // Failures: catchable by both `try ... or` and `if fails`.
             RuntimeError::UndefinedVariable { .. }
+            | RuntimeError::UnknownFunction { .. }
+            | RuntimeError::UnknownMethod { .. }
             | RuntimeError::TypeError { .. }
             | RuntimeError::NoMainFunction
             | RuntimeError::NotCallable { .. }
@@ -4002,26 +4013,29 @@ impl TaskExecutor {
                     let obj = self.eval_expr(obj_expr, env).await?;
                     match (&obj.value, field.node.as_str()) {
                         // Array/List property accessors (no-arg methods as properties)
-                        (Value::Array(v) | Value::List(v), "first") => {
-                            Ok(v.first().cloned().unwrap_or(
-                                ConfidentValue::deterministic(Value::Unit).capped(obj.confidence),
-                            ))
+                        (Value::Array(v) | Value::List(v), f) if builtins::is_array_property(f) => {
+                            match f {
+                                "first" => Ok(v.first().cloned().unwrap_or(
+                                    ConfidentValue::deterministic(Value::Unit)
+                                        .capped(obj.confidence),
+                                )),
+                                "all_same" => {
+                                    let same = if v.is_empty() {
+                                        true
+                                    } else {
+                                        let first = &v[0].value;
+                                        v.iter().all(|item| values_equal(&item.value, first))
+                                    };
+                                    Ok(ConfidentValue::deterministic(Value::Bool(same))
+                                        .capped(obj.confidence))
+                                }
+                                _ => {
+                                    Ok(ConfidentValue::deterministic(Value::Number(v.len() as f64))
+                                        .capped(obj.confidence))
+                                }
+                            }
                         }
-                        (Value::Array(v) | Value::List(v), "all_same") => {
-                            let same = if v.is_empty() {
-                                true
-                            } else {
-                                let first = &v[0].value;
-                                v.iter().all(|item| values_equal(&item.value, first))
-                            };
-                            Ok(ConfidentValue::deterministic(Value::Bool(same))
-                                .capped(obj.confidence))
-                        }
-                        (Value::Array(v) | Value::List(v), "len" | "length" | "count") => {
-                            Ok(ConfidentValue::deterministic(Value::Number(v.len() as f64))
-                                .capped(obj.confidence))
-                        }
-                        (Value::Text(s), "len" | "length") => {
+                        (Value::Text(s), f) if builtins::is_text_property(f) => {
                             Ok(ConfidentValue::deterministic(Value::Number(s.len() as f64))
                                 .capped(obj.confidence))
                         }
@@ -4079,6 +4093,19 @@ impl TaskExecutor {
                 }
 
                 Expr::MethodCall(obj_expr, method, args) => {
+                    let ns_call = match &obj_expr.node {
+                        Expr::Ident(ns) => {
+                            builtins::namespace_call(ns, &method.node, env.lookup(ns).is_ok())
+                        }
+                        _ => None,
+                    };
+                    if let (Some(builtins::NamespaceCall::Unknown), Expr::Ident(ns)) =
+                        (ns_call, &obj_expr.node)
+                    {
+                        return Err(RuntimeError::UnknownFunction {
+                            name: format!("{}.{}", ns, method.node),
+                        });
+                    }
                     // knowledge.query / knowledge.list / knowledge.open /
                     // knowledge.supersede — capability calls parsed as method
                     // calls on the contextual namespace.
@@ -4174,7 +4201,7 @@ impl TaskExecutor {
 
                     // web.fetch() / web.post() — built-in HTTP client capabilities
                     if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "web" {
+                        if ns == "web" && builtins::namespace_has_member("web", &method.node) {
                             let mut arg_vals = Vec::new();
                             for arg in args {
                                 arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
@@ -4220,10 +4247,9 @@ impl TaskExecutor {
                                     }
                                 }
                                 other => {
-                                    return Err(RuntimeError::Unsupported(format!(
-                                        "web.{}()",
-                                        other
-                                    )));
+                                    return Err(RuntimeError::UnknownFunction {
+                                        name: format!("web.{}", other),
+                                    });
                                 }
                             }
                         }
@@ -4231,7 +4257,7 @@ impl TaskExecutor {
 
                     // data.store() / data.get() / data.list() / data.delete() — KV persistence
                     if let Expr::Ident(ref ns) = obj_expr.node {
-                        if ns == "data" {
+                        if ns == "data" && builtins::namespace_has_member("data", &method.node) {
                             let mut arg_vals = Vec::new();
                             for arg in args {
                                 arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
@@ -4523,10 +4549,9 @@ impl TaskExecutor {
                                     ));
                                 }
                                 other => {
-                                    return Err(RuntimeError::Unsupported(format!(
-                                        "data.{}()",
-                                        other
-                                    )));
+                                    return Err(RuntimeError::UnknownFunction {
+                                        name: format!("data.{}", other),
+                                    });
                                 }
                             }
                         }
@@ -4628,6 +4653,11 @@ impl TaskExecutor {
                     }
 
                     let obj = self.eval_expr(obj_expr, env).await?;
+                    if !builtins::is_value_method(&method.node) {
+                        return Err(RuntimeError::UnknownMethod {
+                            name: runtime_method_call_label(obj_expr, &method.node),
+                        });
+                    }
                     let (result, max_conf) = match method.node.as_str() {
                         "len" | "count" => {
                             let len = match &obj.value {
@@ -4843,7 +4873,9 @@ impl TaskExecutor {
                             )
                         }
                         other => {
-                            return Err(RuntimeError::Unsupported(format!("method .{}()", other)))
+                            return Err(RuntimeError::UnknownMethod {
+                                name: runtime_method_call_label(obj_expr, other),
+                            })
                         }
                     };
                     Ok(result.capped(max_conf))
@@ -5215,6 +5247,13 @@ impl TaskExecutor {
 
                 // ── command.method() expressions (issue #162) ────────────────
                 Expr::CommandMethod(method, args) => {
+                    if builtins::namespace_call("command", &method.node, false)
+                        == Some(builtins::NamespaceCall::Unknown)
+                    {
+                        return Err(RuntimeError::UnknownFunction {
+                            name: format!("command.{}", method.node),
+                        });
+                    }
                     let mut arg_vals = Vec::new();
                     for arg in args {
                         arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
@@ -5246,12 +5285,21 @@ impl TaskExecutor {
                                 .map_err(RuntimeError::FlowError)?;
                             Ok(ConfidentValue::deterministic(Value::Unit))
                         }
-                        other => Err(RuntimeError::Unsupported(format!("command.{}()", other))),
+                        other => Err(RuntimeError::UnknownFunction {
+                            name: format!("command.{}", other),
+                        }),
                     }
                 }
 
                 // ── session.method() expressions (issue #192) ────────────────
                 Expr::SessionMethod(method, args) => {
+                    if builtins::namespace_call("session", &method.node, false)
+                        == Some(builtins::NamespaceCall::Unknown)
+                    {
+                        return Err(RuntimeError::UnknownFunction {
+                            name: format!("session.{}", method.node),
+                        });
+                    }
                     let mut arg_vals = Vec::new();
                     for arg in args {
                         arg_vals.push(self.eval_expr(&arg.node.value, env).await?);
@@ -5289,7 +5337,9 @@ impl TaskExecutor {
                                 id
                             )))),
                         },
-                        other => Err(RuntimeError::Unsupported(format!("session.{}()", other))),
+                        other => Err(RuntimeError::UnknownFunction {
+                            name: format!("session.{}", other),
+                        }),
                     }
                 }
 
@@ -6055,6 +6105,24 @@ impl TaskExecutor {
 }
 
 // ── Helper functions ──────────────────────────────────────────────────────────
+
+fn runtime_expr_label(expr: &Spanned<Expr>) -> Option<String> {
+    match &expr.node {
+        Expr::Ident(name) => Some(name.clone()),
+        Expr::Paren(inner) => runtime_expr_label(inner).map(|inner| format!("({inner})")),
+        Expr::FieldAccess(base, field) => {
+            Some(format!("{}.{}", runtime_expr_label(base)?, field.node))
+        }
+        _ => None,
+    }
+}
+
+fn runtime_method_call_label(obj: &Spanned<Expr>, method: &str) -> String {
+    match runtime_expr_label(obj) {
+        Some(receiver) => format!("{receiver}.{method}()"),
+        None => format!(".{method}()"),
+    }
+}
 
 /// Convert an `InstanceInfo` into a deterministic `Value::Record` for the `find` expression.
 fn instance_info_to_record(info: &InstanceInfo) -> ConfidentValue {
