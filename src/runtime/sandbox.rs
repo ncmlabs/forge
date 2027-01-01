@@ -592,17 +592,49 @@ fn git_branch_exists(branch: &str) -> bool {
 }
 
 /// Undo what a failed `git worktree add` left behind, but only the directory
-/// and branch this attempt created; pre-existing ones stay.
-fn rollback_failed_creation(dir: &Path, branch: &str, dir_existed: bool, branch_existed: bool) {
-    if !dir_existed && dir.exists() {
-        let _ = remove_git_worktree(dir);
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(dir);
+/// and branch this attempt created; pre-existing ones stay. Removals that fail
+/// are reported so the creation error names what was left behind (#904).
+fn rollback_failed_creation(
+    dir: &Path,
+    branch: &str,
+    dir_existed: bool,
+    branch_existed: bool,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if !dir_existed {
+        match worktree_exists(dir) {
+            Ok(true) => {
+                if let Err(error) = remove_git_worktree(dir) {
+                    failures.push(error);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => failures.push(error),
         }
-        let _ = Command::new("git").args(["worktree", "prune"]).output();
     }
     if !branch_existed && git_branch_exists(branch) {
-        let _ = Command::new("git").args(["branch", "-D", branch]).output();
+        let output = Command::new("git").args(["branch", "-D", branch]).output();
+        if git_branch_exists(branch) {
+            let detail = output
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stderr).trim().to_string())
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "branch still exists".to_string());
+            failures.push(format!("failed to remove branch '{}': {}", branch, detail));
+        }
+    }
+    failures
+}
+
+fn creation_error(error: String, rollback_failures: Vec<String>) -> String {
+    if rollback_failures.is_empty() {
+        error
+    } else {
+        format!(
+            "{}; rollback failed: {}",
+            error,
+            rollback_failures.join("; ")
+        )
     }
 }
 
@@ -666,17 +698,20 @@ fn create_worktree_blocking(
     let dir_existed = worktree_exists(&dir)?;
     let branch_existed = git_branch_exists(branch);
     if let Err(error) = git_worktree_add(&dir, branch) {
-        rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
+        let failures = rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
         lock_registry().creating.remove(&dir);
-        return Err(error);
+        return Err(creation_error(error, failures));
     }
 
     let dir = match std::fs::canonicalize(&dir) {
         Ok(dir) => dir,
         Err(e) => {
-            rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
+            let failures = rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
             lock_registry().creating.remove(&dir);
-            return Err(format!("failed to resolve worktree path: {}", e));
+            return Err(creation_error(
+                format!("failed to resolve worktree path: {}", e),
+                failures,
+            ));
         }
     };
     let inner = Arc::new(WorktreeInner {
