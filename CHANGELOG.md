@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Checker warning `W091` (#880): a warden policy or an agent's
+  `warden_override` policy that answers with `restart` or `replace` and has
+  neither an `after N: escalate` step nor a `max_retries` cap on the warden
+  warns once per policy at that policy; a warden policy every managed agent
+  overrides for its failure type is not warned, `max_retries` covers the
+  overrides too, and `forge explain W091` shows both ways to set a limit.
 - Blank lines and comment lines between any two lines of a program (#868):
   they mean nothing, a body still ends where the indentation ends, and a
   comment line's indentation does not matter.
@@ -359,6 +365,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Warden restarts pause between consecutive failures of the same agent (#880):
+  the first restart is immediate, then the pause doubles from 100 ms up to
+  10 s, and 10 s running without a failure resets the streak. The agent has
+  no running instance during the pause and stays in the snapshot's
+  `managed_agents`, `WardenRestarted` is published when the restart happens,
+  and `after N` / `max_retries` counts still happen at the failure. Scope
+  siblings restart together after the pause only while they are still the
+  same running instance captured at the failure; a queued `Shutdown` wins
+  over a restart that becomes due.
 - Storage now uses `redb` 5.0.1 instead of 4.2.0; existing stores open and
   read unchanged, with no migration. **Before upgrading on Linux, stop every
   `forge` process that uses the same storage:** an older `forge` does not see

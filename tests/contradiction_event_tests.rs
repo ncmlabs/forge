@@ -145,6 +145,7 @@ fn checker_warns_missing_contradiction_coverage() {
   on hallucination: replace, downstream
   on budget: escalate, self
   on timeout: restart, self
+  max_retries 3 per 1h then escalate
 
 agent worker
   on start
@@ -176,6 +177,7 @@ fn checker_full_six_type_coverage_no_warnings() {
   on contradiction: nudge, self
   on budget: escalate, self
   on timeout: restart, self
+  max_retries 3 per 1h then escalate
 
 agent worker
   on start

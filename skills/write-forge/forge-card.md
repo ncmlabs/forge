@@ -164,12 +164,11 @@ pool checkers
 fn main
   say checkers.send("check", "the sky is blue")
 ```
-**`warden`** — cover all six failure types; `manages` must name a declared agent/pool/flow:
+**`warden`** — cover all six failure types; give `restart`/`replace` a limit (`after N: escalate` on the policy or `max_retries ...` on the warden) or `forge check` warns `W091` (agent `warden_override` policies too); consecutive restarts pause 100 ms, doubling to 10 s:
 ```forge
 agent bot
   on start
     say "ready"
-
 warden supervisor
   manages [bot]
   on stuck: nudge, self
@@ -178,6 +177,7 @@ warden supervisor
   on contradiction: escalate, self
   on budget: downgrade, self
   on timeout: restart, self
+  max_retries 3 per 1h then escalate
 ```
 **`contract` / `system`**
 ```forge

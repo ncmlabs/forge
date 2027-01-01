@@ -157,6 +157,33 @@ fn correlate_code_snippets_report_their_code_and_right_passes_check() {
 }
 
 #[test]
+fn w091_snippets_report_their_code_and_right_passes_check() {
+    let (wrong, right) = snippet_pair("W091");
+
+    let program =
+        parse(&wrong).unwrap_or_else(|e| panic!("W091 Wrong snippet does not parse: {e}\n{wrong}"));
+    let diags = check_all(&program, "wrong.forge");
+    let codes: Vec<&str> = diags
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::Warning))
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["W091"],
+        "W091 Wrong must report only W091: {diags:#?}"
+    );
+
+    let program =
+        parse(&right).unwrap_or_else(|e| panic!("W091 Right snippet does not parse: {e}\n{right}"));
+    let diags = check_all(&program, "right.forge");
+    assert!(
+        diags.is_empty(),
+        "W091 Right must pass forge check, got: {diags:#?}"
+    );
+}
+
+#[test]
 fn e020_snippets_report_their_code_and_right_passes_check() {
     let (wrong, right) = snippet_pair("E020");
 

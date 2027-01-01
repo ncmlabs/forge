@@ -2931,6 +2931,34 @@ Responses are ordered by severity. Escalation ladders must increase in severity:
 
 A warden-supervised agent with no live instance (after `retire`, escalation, or between stop and restart) cannot be woken outside its warden: `mode: wake`, correlation routing and webhooks report a refusal instead of spawning an unsupervised instance.
 
+### Restart backoff
+
+A restart-like response (`nudge`, `downgrade`, `restart`, `replace`) pauses
+between consecutive failures of the same agent: the first restart is
+immediate, then the pause doubles from 100 ms up to 10 s. An instance that
+runs for 10 s without a failure starts the streak from the beginning. The
+agent is stopped at the failure and has no running instance during the pause
+(the snapshot still lists it in `managed_agents` as supervised), so wakes are
+refused as between stop and restart; the pause never delays a
+stop, other agents, signals, or the counts for `after N` and `max_retries`,
+which happen at the failure. Scope siblings are restarted together with the
+failing agent after its pause, but only a sibling whose current instance is
+the same instance that was running at the failure and is still running: one
+that was escalated, released and adopted as a new instance, restarted by its
+own policy, or already ended during the pause is left alone. `release`
+cancels a restart still waiting out its pause, and a terminal error or stop
+drops it at once. The
+`WardenRestarted` event (and the replacement's `on start`) happens when the
+restart happens, not when it is decided.
+
+A warden policy or an agent's `warden_override` policy that answers with
+`restart` or `replace` and has neither an `after N: escalate` step nor a
+`max_retries` cap on the warden warns as `W091` — the restart may run
+forever, which the backoff only slows. A warden policy that every managed
+agent overrides for its failure type is not warned; each override is checked
+in its place, and `max_retries` covers the overrides at run time too. The
+warning is not an error: a server may want to restart forever.
+
 ### Scopes
 
 | Scope | Description |
@@ -3032,6 +3060,7 @@ warden foreman
   on contradiction: escalate, self
   on budget: downgrade, self
   on timeout: restart, self
+  max_retries 10 per 60s then escalate
 ```
 
 Limits:
@@ -3069,6 +3098,7 @@ The warden checker produces **warnings** for:
 | Warning | Description |
 |---------|-------------|
 | Incomplete failure coverage | The warden does not define policies for all six failure types |
+| Unbounded restart (`W091`) | A warden or `warden_override` policy answers with `restart` or `replace` and has neither an `after N: escalate` step nor a `max_retries` cap on the warden; a warden policy every managed agent overrides for its failure type is not warned |
 
 ### Agent-Level Overrides
 
@@ -3083,6 +3113,9 @@ agent classifier
     say "ready"
 ```
 
+`W091` checks an override like a warden policy, at the override; `max_retries`
+on the warden still caps the restarts.
+
 ### Examples
 
 **Basic warden with escalation ladder:**
@@ -3096,6 +3129,7 @@ warden supervisor
   manages [bot]
   on stuck: nudge, self
     after 3: restart
+    after 5: escalate
 ```
 
 **Comprehensive warden with rate limiting:**

@@ -3,9 +3,12 @@
 // escalation ladder ordering, coverage warnings.
 // See issue #24 for specification.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::ast::{FailureType, Program, SystemDecl, TopLevel, WardenDecl};
+use crate::ast::{
+    AgentDecl, FailureType, Program, Spanned, SystemDecl, TopLevel, WardPolicy, WardResponse,
+    WardenDecl,
+};
 use crate::diagnostic::Diagnostic;
 
 /// Run all warden checks on a single program.
@@ -25,11 +28,21 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         })
         .collect();
 
+    let agents: HashMap<&str, &AgentDecl> = program
+        .items
+        .iter()
+        .filter_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some((agent.name.node.as_str(), agent.as_ref())),
+            _ => None,
+        })
+        .collect();
+
     for item in &program.items {
         if let TopLevel::Warden(warden) = &item.node {
             check_manages_exist(warden, &declared_names, file, &mut diagnostics);
             check_escalation_ladder(warden, file, &mut diagnostics);
             check_failure_type_coverage(warden, file, &mut diagnostics);
+            check_unbounded_restart(warden, &agents, file, &mut diagnostics);
         }
     }
 
@@ -222,10 +235,279 @@ fn check_failure_type_coverage(warden: &WardenDecl, file: &str, diagnostics: &mu
     }
 }
 
+/// W091 — a policy answers with `restart` or `replace` (as its response or
+/// in an `after` step) and nothing ends the repetition: no `after N:
+/// escalate` step on that policy and no `max_retries` on the warden. A
+/// warden policy overridden by every managed agent for its failure type is
+/// not warned; each managed agent's `warden_override` policy is checked in
+/// the same way. `max_retries` covers the overrides at run time too.
+/// One warning per policy, anchored at the first `restart`/`replace`.
+/// A warning, not an error: a server may want to restart forever.
+fn check_unbounded_restart(
+    warden: &WardenDecl,
+    agents: &HashMap<&str, &AgentDecl>,
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if warden.max_retries.is_some() {
+        return;
+    }
+    for policy in &warden.policies {
+        let failure_type = policy.node.failure_type.node;
+        let overridden_by_all = !warden.manages.is_empty()
+            && warden.manages.iter().all(|managed| {
+                agents.get(managed.node.as_str()).is_some_and(|agent| {
+                    agent.warden_override.iter().any(|override_policy| {
+                        override_policy.node.failure_type.node == failure_type
+                    })
+                })
+            });
+        if overridden_by_all {
+            continue;
+        }
+        check_policy_unbounded_restart(
+            &format!("warden `{}`", warden.name.node),
+            policy,
+            file,
+            diagnostics,
+        );
+    }
+    for managed in &warden.manages {
+        let Some(agent) = agents.get(managed.node.as_str()) else {
+            continue;
+        };
+        for policy in &agent.warden_override {
+            check_policy_unbounded_restart(
+                &format!("warden `{}`: agent `{}`", warden.name.node, agent.name.node),
+                policy,
+                file,
+                diagnostics,
+            );
+        }
+    }
+}
+
+fn check_policy_unbounded_restart(
+    owner: &str,
+    policy: &Spanned<WardPolicy>,
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if policy
+        .node
+        .after_clauses
+        .iter()
+        .any(|after| after.node.response.node == WardResponse::Escalate)
+    {
+        return;
+    }
+    let Some(first) = is_restart_like(policy.node.response.node)
+        .then_some(policy.node.response.span)
+        .or_else(|| {
+            policy.node.after_clauses.iter().find_map(|after| {
+                is_restart_like(after.node.response.node).then_some(after.node.response.span)
+            })
+        })
+    else {
+        return;
+    };
+    diagnostics.push(
+        Diagnostic::warning(
+            "W091",
+            file,
+            format!(
+                "{owner}: policy for `{}` restarts or replaces without a limit",
+                policy.node.failure_type.node.as_str()
+            ),
+            first.start..first.end,
+            "unbounded restart",
+        )
+        .with_help(
+            "add `after N: escalate` to this policy or `max_retries ... then escalate` to the warden",
+        ),
+    );
+}
+
+fn is_restart_like(response: WardResponse) -> bool {
+    matches!(response, WardResponse::Restart | WardResponse::Replace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parser::parse;
+
+    fn warnings(src: &str) -> Vec<Diagnostic> {
+        let program = parse(src).expect("parse failed");
+        check(&program, "test.forge")
+            .into_iter()
+            .filter(|d| d.code == "W091")
+            .collect()
+    }
+
+    const WARDEN_HEAD: &str =
+        "agent bot\n  on start\n    say \"hi\"\n\nwarden supervisor\n  manages [bot]\n";
+
+    #[test]
+    fn restart_without_limit_is_w091() {
+        let ds = warnings(&format!("{WARDEN_HEAD}  on crash: restart, self\n"));
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert!(ds[0].message.contains("`supervisor`"), "{}", ds[0].message);
+        assert!(ds[0].message.contains("`crash`"), "{}", ds[0].message);
+        assert_eq!(
+            &format!("{WARDEN_HEAD}  on crash: restart, self\n")[ds[0].span.start..ds[0].span.end],
+            "restart"
+        );
+        let help = ds[0].help.as_deref().unwrap();
+        assert!(help.contains("after N: escalate"), "{help}");
+        assert!(help.contains("max_retries"), "{help}");
+    }
+
+    #[test]
+    fn replace_without_limit_is_w091() {
+        let ds = warnings(&format!(
+            "{WARDEN_HEAD}  on hallucination: replace, downstream\n"
+        ));
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert!(
+            ds[0].message.contains("`hallucination`"),
+            "{}",
+            ds[0].message
+        );
+    }
+
+    #[test]
+    fn restart_in_after_step_without_escalate_is_w091() {
+        let ds = warnings(&format!(
+            "{WARDEN_HEAD}  on stuck: nudge, self\n    after 3: restart\n"
+        ));
+        assert_eq!(ds.len(), 1, "{ds:?}");
+    }
+
+    #[test]
+    fn restart_with_after_escalate_is_clean() {
+        let ds = warnings(&format!(
+            "{WARDEN_HEAD}  on crash: restart, self\n    after 2: escalate\n"
+        ));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn restart_with_max_retries_is_clean() {
+        let ds = warnings(&format!(
+            "{WARDEN_HEAD}  on crash: restart, self\n  max_retries 3 per 1h then escalate\n"
+        ));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn nudge_without_limit_is_clean() {
+        let ds = warnings(&format!("{WARDEN_HEAD}  on crash: nudge, self\n"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn one_w091_per_unbounded_policy() {
+        let ds = warnings(&format!(
+            "{WARDEN_HEAD}  on crash: restart, self\n  on timeout: restart, self\n  on stuck: nudge, self\n    after 3: restart\n"
+        ));
+        assert_eq!(ds.len(), 3, "{ds:?}");
+    }
+
+    const OVERRIDE_HEAD: &str = "agent bot\n";
+
+    #[test]
+    fn override_restart_without_limit_is_w091_at_the_override() {
+        let src = format!(
+            "{OVERRIDE_HEAD}  warden_override\n    on crash: restart, self\n  on start\n    say \"hi\"\n\nwarden supervisor\n  manages [bot]\n  on crash: restart, self\n    after 2: escalate\n"
+        );
+        // The warden's bounded crash policy does not bound the override.
+        let ds = warnings(&src);
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert!(ds[0].message.contains("`bot`"), "{}", ds[0].message);
+        assert!(ds[0].message.contains("`crash`"), "{}", ds[0].message);
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "restart");
+    }
+
+    #[test]
+    fn override_replace_without_limit_is_w091() {
+        let src = format!(
+            "{OVERRIDE_HEAD}  warden_override\n    on hallucination: replace, self\n  on start\n    say \"hi\"\n\nwarden supervisor\n  manages [bot]\n"
+        );
+        let ds = warnings(&src);
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert!(
+            ds[0].message.contains("`hallucination`"),
+            "{}",
+            ds[0].message
+        );
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "replace");
+    }
+
+    #[test]
+    fn override_with_after_escalate_is_clean() {
+        let src = format!(
+            "{OVERRIDE_HEAD}  warden_override\n    on crash: restart, self\n    after 2: escalate\n  on start\n    say \"hi\"\n\nwarden supervisor\n  manages [bot]\n  on crash: restart, self\n"
+        );
+        let ds = warnings(&src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn override_restart_with_max_retries_is_clean() {
+        let src = format!(
+            "{OVERRIDE_HEAD}  warden_override\n    on crash: restart, self\n  on start\n    say \"hi\"\n\nwarden supervisor\n  manages [bot]\n  max_retries 3 per 1h then escalate\n"
+        );
+        let ds = warnings(&src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn warden_policy_overridden_by_every_managed_agent_is_clean() {
+        let src = r#"agent bot
+  warden_override
+    on crash: restart, self
+    after 2: escalate
+  on start
+    say "hi"
+
+agent other
+  warden_override
+    on crash: nudge, self
+  on start
+    say "hi"
+
+warden supervisor
+  manages [bot, other]
+  on crash: restart, self
+"#;
+        let ds = warnings(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn warden_policy_not_overridden_by_every_managed_agent_still_warns() {
+        let src = r#"agent bot
+  warden_override
+    on crash: restart, self
+    after 2: escalate
+  on start
+    say "hi"
+
+agent other
+  on start
+    say "hi"
+
+warden supervisor
+  manages [bot, other]
+  on crash: restart, self
+"#;
+        let ds = warnings(src);
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert!(ds[0].message.contains("`supervisor`"), "{}", ds[0].message);
+        assert!(!ds[0].message.contains("`bot`"), "{}", ds[0].message);
+        assert_eq!(&src[ds[0].span.start..ds[0].span.end], "restart");
+    }
 
     fn errors(src: &str) -> Vec<Diagnostic> {
         let program = parse(src).expect("parse failed");

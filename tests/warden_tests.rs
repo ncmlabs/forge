@@ -213,6 +213,7 @@ fn checker_warns_incomplete_coverage() {
   manages [worker]
 
   on crash: restart, all
+    after 2: escalate
 
 agent worker
   on start
@@ -298,6 +299,7 @@ fn checker_full_coverage_no_warnings() {
   on contradiction: nudge, self
   on budget: escalate, self
   on timeout: restart, self
+  max_retries 3 per 1h then escalate
 
 agent worker
   on start
