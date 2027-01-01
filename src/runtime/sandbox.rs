@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -41,9 +40,8 @@ enum Phase {
 }
 
 struct WorktreeState {
-    closed: bool,
     phase: Phase,
-    reservations: HashSet<u64>,
+    reservations: usize,
 }
 
 /// Shared worktree bookkeeping. Process reservations keep this alive, never the
@@ -215,7 +213,6 @@ impl<'de> Deserialize<'de> for WorkDir {
 /// A process's reservation of a worktree: it must stay until the process is
 /// confirmed to have exited, whatever happens to the process handle.
 pub(crate) struct ProcessReservation {
-    id: u64,
     targets: Vec<Arc<WorktreeInner>>,
 }
 
@@ -223,9 +220,8 @@ impl Drop for ProcessReservation {
     fn drop(&mut self) {
         for inner in self.targets.drain(..) {
             let mut state = lock_state(&inner);
-            if state.reservations.remove(&self.id) {
-                notify(&inner);
-            }
+            state.reservations = state.reservations.saturating_sub(1);
+            notify(&inner);
         }
     }
 }
@@ -242,8 +238,6 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
     })
 });
 
-static NEXT_RESERVATION: AtomicU64 = AtomicU64::new(1);
-
 fn lock_registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -251,33 +245,25 @@ fn lock_registry() -> MutexGuard<'static, Registry> {
 /// Reserve every worktree containing the resolved process directory. Fails
 /// when a containing worktree is closed for new processes.
 pub(crate) fn reserve_process_dir(dir: &Path) -> std::io::Result<ProcessReservation> {
-    let id = NEXT_RESERVATION.fetch_add(1, Ordering::Relaxed);
     let registry = lock_registry();
     let mut targets = Vec::new();
     for inner in registry.worktrees.values() {
         if !dir.starts_with(&inner.dir) {
             continue;
         }
-        let mut state = lock_state(inner);
-        if state.closed {
+        if lock_state(inner).phase != Phase::Open {
             let dir_display = inner.dir.display().to_string();
-            drop(state);
-            for target in targets.drain(..) {
-                let inner: Arc<WorktreeInner> = target;
-                let mut state = lock_state(&inner);
-                if state.reservations.remove(&id) {
-                    notify(&inner);
-                }
-            }
             return Err(std::io::Error::other(format!(
                 "worktree '{}' is being removed; cannot start a process in it",
                 dir_display
             )));
         }
-        state.reservations.insert(id);
         targets.push(Arc::clone(inner));
     }
-    Ok(ProcessReservation { id, targets })
+    for inner in &targets {
+        lock_state(inner).reservations += 1;
+    }
+    Ok(ProcessReservation { targets })
 }
 
 fn collision_error(branch: &str) -> String {
@@ -298,11 +284,8 @@ fn begin_close(inner: &WorktreeInner) {
         return;
     }
     let mut state = lock_state(inner);
-    if !state.closed {
-        state.closed = true;
-        if state.phase == Phase::Open {
-            state.phase = Phase::Removing;
-        }
+    if state.phase == Phase::Open {
+        state.phase = Phase::Removing;
         notify(inner);
     }
 }
@@ -348,7 +331,7 @@ async fn wait_drained_async(inner: &Arc<WorktreeInner>, limit: Duration) -> bool
     let mut rx = inner.changed.subscribe();
     let deadline = tokio::time::Instant::now() + limit;
     loop {
-        if lock_state(inner).reservations.is_empty() {
+        if lock_state(inner).reservations == 0 {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -366,7 +349,7 @@ fn wait_drained_sync(inner: &WorktreeInner, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     let mut state = lock_state(inner);
     loop {
-        if state.reservations.is_empty() {
+        if state.reservations == 0 {
             return true;
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -380,7 +363,7 @@ fn wait_drained_sync(inner: &WorktreeInner, limit: Duration) -> bool {
             .wait_timeout(state, remaining)
             .unwrap_or_else(|e| e.into_inner());
         state = guard;
-        if timeout.timed_out() && !state.reservations.is_empty() {
+        if timeout.timed_out() && state.reservations != 0 {
             return false;
         }
     }
@@ -399,7 +382,6 @@ fn leave_behind(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
             .is_some_and(|entry| Arc::ptr_eq(entry, inner))
         {
             let mut state = lock_state(inner);
-            state.closed = true;
             state.phase = Phase::LeftBehind;
             notify(inner);
         }
@@ -562,9 +544,8 @@ pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
     let inner = Arc::new(WorktreeInner {
         dir: dir.clone(),
         state: Mutex::new(WorktreeState {
-            closed: false,
             phase: Phase::Open,
-            reservations: HashSet::new(),
+            reservations: 0,
         }),
         changed: watch::channel(0).0,
         condvar: Condvar::new(),
@@ -586,7 +567,7 @@ pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
 mod tests {
     use super::*;
     use std::process::Stdio;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::runtime::instance_registry::InstanceRegistry;
 
@@ -598,9 +579,8 @@ mod tests {
         let inner = Arc::new(WorktreeInner {
             dir: dir.to_path_buf(),
             state: Mutex::new(WorktreeState {
-                closed: false,
                 phase: Phase::Open,
-                reservations: HashSet::new(),
+                reservations: 0,
             }),
             changed: watch::channel(0).0,
             condvar: Condvar::new(),
@@ -663,20 +643,20 @@ mod tests {
 
         let sibling = reserve_process_dir(&root.join("foo-2")).expect("sibling reserve");
         assert!(
-            lock_state(&inner).reservations.is_empty(),
+            lock_state(&inner).reservations == 0,
             "a sibling sharing a name prefix must not reserve the worktree"
         );
         drop(sibling);
 
         let sub = reserve_process_dir(&dir.join("sub")).expect("subdir reserve");
-        assert_eq!(lock_state(&inner).reservations.len(), 1);
+        assert_eq!(lock_state(&inner).reservations, 1);
         let exact = reserve_process_dir(&dir).expect("exact reserve");
-        assert_eq!(lock_state(&inner).reservations.len(), 2);
+        assert_eq!(lock_state(&inner).reservations, 2);
 
         drop(sub);
-        assert_eq!(lock_state(&inner).reservations.len(), 1);
+        assert_eq!(lock_state(&inner).reservations, 1);
         drop(exact);
-        assert!(lock_state(&inner).reservations.is_empty());
+        assert_eq!(lock_state(&inner).reservations, 0);
         unregister_synthetic(&dir);
     }
 
@@ -700,7 +680,7 @@ mod tests {
             message.contains("being removed"),
             "the refusal must say why: {message}"
         );
-        assert!(lock_state(&inner).reservations.is_empty());
+        assert_eq!(lock_state(&inner).reservations, 0);
         unregister_synthetic(&dir);
     }
 
@@ -772,7 +752,7 @@ mod tests {
         .await
         .expect("the removal must leave the worktree behind at the stop limit");
         assert!(dir.exists(), "the worktree must stay while it is held");
-        assert!(lock_state(&inner).closed);
+        assert_ne!(lock_state(&inner).phase, Phase::Open);
 
         let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
         let outstanding = owner.stop(&registry, None, Duration::from_secs(1)).await;
@@ -839,7 +819,7 @@ mod tests {
             "a relative directory is made absolute without canonicalizing it"
         );
         assert_eq!(
-            lock_state(&inner).reservations.len(),
+            lock_state(&inner).reservations,
             1,
             "the start must reserve the worktree while the process runs"
         );
@@ -848,7 +828,7 @@ mod tests {
         let status = group.wait().await.expect("wait");
         assert!(status.success());
         assert!(
-            lock_state(&inner).reservations.is_empty(),
+            lock_state(&inner).reservations == 0,
             "the reservation must end once the process exited"
         );
         unregister_synthetic(&real);

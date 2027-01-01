@@ -3396,7 +3396,6 @@ impl TaskExecutor {
                     let mut knowledge_category: Option<String> = None;
                     let mut confidence_cap: Option<f32> = None;
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
-                    let mut isolate_branch: Option<String> = None;
                     let mut isolate_dir: Option<WorkDir> = None;
 
                     for opt in &spawn.options {
@@ -3444,7 +3443,6 @@ impl TaskExecutor {
                                 if let Some(ref owner) = owner {
                                     worktree.attach_owner(owner);
                                 }
-                                isolate_branch = Some(branch);
                                 isolate_dir = Some(WorkDir::worktree(worktree));
                             }
                         }
@@ -3588,11 +3586,10 @@ impl TaskExecutor {
                         }
                         // e. Register and claim the child for the run.
                         if let Some(ref mut reg) = reg {
-                            reg.register_with_id_with_worktree_and_state(
+                            reg.register_with_id_with_state(
                                 instance_id,
                                 template_name,
                                 alias,
-                                isolate_branch.clone(),
                                 process_state.clone(),
                             );
                         }
@@ -3681,11 +3678,10 @@ impl TaskExecutor {
                                 None => None,
                             };
                             let registered_id = registry.as_mut().map(|registry| {
-                                registry.register_with_id_with_worktree_and_state(
+                                registry.register_with_id_with_state(
                                     instance_id,
                                     template_name,
                                     alias,
-                                    isolate_branch.clone(),
                                     process_state.clone(),
                                 )
                             });
@@ -3700,11 +3696,10 @@ impl TaskExecutor {
                             registered_id
                         } else {
                             let registered_id = if let Some(ref ir) = self.instance_registry {
-                                let id = ir.write().await.register_with_id_with_worktree_and_state(
+                                let id = ir.write().await.register_with_id_with_state(
                                     instance_id,
                                     template_name,
                                     alias,
-                                    isolate_branch.clone(),
                                     process_state.clone(),
                                 );
                                 Some(id)

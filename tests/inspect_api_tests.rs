@@ -134,11 +134,10 @@ async fn inspect_agents_reports_ended_status() {
     let process_state = SharedProcessState::running();
     let id = {
         let mut guard = registry.write().await;
-        guard.register_with_id_with_worktree_and_state(
+        guard.register_with_id_with_state(
             uuid::Uuid::new_v4(),
             "ended_agent",
             Some("ended_alias"),
-            None,
             process_state.clone(),
         )
     };

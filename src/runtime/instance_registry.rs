@@ -112,8 +112,6 @@ pub struct InstanceInfo {
     pub(crate) process_state: SharedProcessState,
     /// Optional handle to the agent's runtime context (for deep introspection).
     pub context: Option<Arc<Mutex<AgentContext>>>,
-    /// Worktree branch name for sandbox cleanup on unregister (issue #194).
-    pub worktree_branch: Option<String>,
     /// Handle of the spawned task that runs the agent, so `retire "<alias>"`
     /// can end it before its worktree goes (#904).
     pub(crate) abort_handle: Option<tokio::task::AbortHandle>,
@@ -385,27 +383,6 @@ impl InstanceRegistry {
         self.register_inner(Some(id), agent_name, alias, Some(context))
     }
 
-    /// Register a new agent instance with worktree branch for sandbox isolation (issue #194).
-    pub fn register_with_worktree(
-        &mut self,
-        agent_name: &str,
-        alias: Option<&str>,
-        worktree_branch: Option<String>,
-    ) -> Uuid {
-        self.register_full(None, agent_name, alias, None, worktree_branch, None)
-    }
-
-    /// Register an agent instance under a caller-supplied ID with a worktree branch.
-    pub fn register_with_id_with_worktree(
-        &mut self,
-        id: Uuid,
-        agent_name: &str,
-        alias: Option<&str>,
-        worktree_branch: Option<String>,
-    ) -> Uuid {
-        self.register_full(Some(id), agent_name, alias, None, worktree_branch, None)
-    }
-
     /// Register an agent instance under a caller-supplied ID with a shared
     /// context and the process-owned shared state (#768).
     pub fn register_with_id_with_context_and_state(
@@ -421,29 +398,20 @@ impl InstanceRegistry {
             agent_name,
             alias,
             Some(context),
-            None,
             Some(process_state),
         )
     }
 
-    /// Register an agent instance under a caller-supplied ID with a worktree
-    /// branch and the process-owned shared state (#768).
-    pub fn register_with_id_with_worktree_and_state(
+    /// Register an agent instance under a caller-supplied ID with the
+    /// process-owned shared state (#768).
+    pub fn register_with_id_with_state(
         &mut self,
         id: Uuid,
         agent_name: &str,
         alias: Option<&str>,
-        worktree_branch: Option<String>,
         process_state: SharedProcessState,
     ) -> Uuid {
-        self.register_full(
-            Some(id),
-            agent_name,
-            alias,
-            None,
-            worktree_branch,
-            Some(process_state),
-        )
+        self.register_full(Some(id), agent_name, alias, None, Some(process_state))
     }
 
     fn register_inner(
@@ -453,7 +421,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
     ) -> Uuid {
-        self.register_full(id, agent_name, alias, context, None, None)
+        self.register_full(id, agent_name, alias, context, None)
     }
 
     fn register_full(
@@ -462,7 +430,6 @@ impl InstanceRegistry {
         agent_name: &str,
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
-        worktree_branch: Option<String>,
         process_state: Option<SharedProcessState>,
     ) -> Uuid {
         let id = id.unwrap_or_else(Uuid::new_v4);
@@ -478,7 +445,6 @@ impl InstanceRegistry {
             status: InstanceStatus::Running,
             process_state: process_state.unwrap_or_else(SharedProcessState::running),
             context,
-            worktree_branch,
             abort_handle: None,
         };
         self.by_id.insert(id, info);
@@ -722,20 +688,21 @@ mod tests {
     }
 
     #[test]
-    fn register_with_id_with_worktree_stores_given_id() {
+    fn register_with_id_with_state_stores_given_id_and_state() {
         let mut reg = InstanceRegistry::new();
         let id = Uuid::new_v4();
-        let returned = reg.register_with_id_with_worktree(
-            id,
-            "worker",
-            Some("worktree_bot"),
-            Some("wt".into()),
-        );
+        let state = SharedProcessState::running();
+        let returned =
+            reg.register_with_id_with_state(id, "worker", Some("state_bot"), state.clone());
 
         assert_eq!(returned, id);
-        let info = reg.find_by_alias("worktree_bot").expect("alias lookup");
+        let info = reg.find_by_alias("state_bot").expect("alias lookup");
         assert_eq!(info.instance_id, id);
-        assert_eq!(info.worktree_branch.as_deref(), Some("wt"));
+        state.mark_ended();
+        assert_eq!(
+            reg.find_by_alias("state_bot").expect("alias lookup").status,
+            InstanceStatus::Ended
+        );
     }
 
     #[test]
@@ -947,7 +914,7 @@ mod tests {
         state: SharedProcessState,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        reg.register_with_id_with_worktree_and_state(id, name, alias, None, state);
+        reg.register_with_id_with_state(id, name, alias, state);
         id
     }
 
