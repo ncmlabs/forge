@@ -135,7 +135,7 @@ impl ProcessGroup {
 /// starts, without a reservation.
 fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>> {
     let Some(dir) = command.as_std().get_current_dir() else {
-        return match std::env::current_dir().and_then(|cwd| std::fs::canonicalize(cwd)) {
+        return match std::env::current_dir().and_then(std::fs::canonicalize) {
             Ok(dir) => Ok(Some(reserve_process_dir(&dir)?)),
             Err(_) => Ok(None),
         };

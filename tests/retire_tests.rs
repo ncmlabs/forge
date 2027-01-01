@@ -235,17 +235,13 @@ async fn spawn_registered(
     tokio::spawn(async move { process.run().await })
 }
 
-fn publish_never(
-    bus: &forge::runtime::event_bus::SharedEventBus,
-) -> impl std::future::Future<Output = ()> + '_ {
-    async move {
-        bus.read().await.publish(&EventPayload {
-            event_name: "Never".to_string(),
-            args: vec![],
-            source_agent: "test".to_string(),
-            fields: HashMap::new(),
-        });
-    }
+async fn publish_never(bus: &forge::runtime::event_bus::SharedEventBus) {
+    bus.read().await.publish(&EventPayload {
+        event_name: "Never".to_string(),
+        args: vec![],
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
