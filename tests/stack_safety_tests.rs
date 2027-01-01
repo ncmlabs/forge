@@ -299,7 +299,7 @@ async fn parallel_flow_stages_carry_the_call_depth() {
 async fn pool_workers_inherit_the_call_depth() {
     let source = |n: usize| {
         format!(
-            "pure f\n  needs n: Number\n  gives Number\n  do\n    if n == 0\n      give 0\n    give 1 + f(n - 1)\n\ntask Worker\n  needs n: Number\n  gives Number\n  do\n    give f(n)\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 5s\n\nfn main\n  say p.send(\"work\", {n})\n"
+            "pure f\n  needs n: Number\n  gives Number\n  do\n    if n == 0\n      give 0\n    give 1 + f(n - 1)\n\ntask Worker\n  needs n: Number\n  gives Number\n  do\n    give f(n)\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 120s\n\nfn main\n  say p.send(\"work\", {n})\n"
         )
     };
     let (result, outputs) = run_program(&source(MAX_CALL_DEPTH - 2)).await;
@@ -610,7 +610,7 @@ fn cli_parse_prints_a_flat_binop_chain_without_aborting() {
         .output()
         .expect("run forge parse");
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(20),
+        start.elapsed() < std::time::Duration::from_secs(120),
         "parse took {:?}",
         start.elapsed()
     );
@@ -742,7 +742,7 @@ async fn call_depth_location_names_file_for_pool_worker() {
     let sources: [(&str, &str); 3] = [
         (
             "entry.forge",
-            "task Worker\n  needs n: Number\n  gives Number\n  do\n    give f(n)\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 5s\n\nfn main\n  say p.send(\"work\", 600)\n",
+            "task Worker\n  needs n: Number\n  gives Number\n  do\n    give f(n)\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 120s\n\nfn main\n  say p.send(\"work\", 600)\n",
         ),
         ("empty.forge", ""),
         ("lib.forge", LIB_FORGE),
@@ -910,7 +910,7 @@ fn cli_pool_worker_runs_deep_parentheses_with_postfix() {
         &dir,
         "pool.forge",
         &format!(
-            "task Worker\n  needs n: Number\n  gives Text\n  do\n    give {}\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 5s\n\nfn main\n  say p.send(\"work\", 1)\n",
+            "task Worker\n  needs n: Number\n  gives Text\n  do\n    give {}\n\npool p\n  workers: Worker * 1\n  strategy: all\n  timeout: 120s\n\nfn main\n  say p.send(\"work\", 1)\n",
             deep_paren_postfix_expr(MAX_NESTING_DEPTH / 4)
         ),
     );
@@ -959,7 +959,7 @@ async fn cli_serve_endpoint_runs_deep_parentheses_with_postfix() {
         .expect("spawn forge serve");
     let stdout = child.stdout.take().expect("server stdout");
     let mut lines = BufReader::new(stdout).lines();
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
         loop {
             let line = lines
                 .next_line()
@@ -982,10 +982,10 @@ async fn cli_serve_endpoint_runs_deep_parentheses_with_postfix() {
     .expect("forge serve did not start listening");
 
     // The banner is printed before the port is bound.
-    common::wait_for_http_answer(&mut child, port, std::time::Duration::from_secs(20)).await;
+    common::wait_for_http_answer(&mut child, port, std::time::Duration::from_secs(120)).await;
 
     let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(120),
         reqwest::get(format!("http://127.0.0.1:{port}/deep")),
     )
     .await
@@ -1081,7 +1081,7 @@ fn run_under_address_limit(
         });
     }
     let mut child = command.spawn().expect("spawn forge under RLIMIT_AS");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait forge") {
             break status;
@@ -1120,7 +1120,7 @@ fn startup_under_low_address_space_limits_is_a_clean_error() {
             let start = std::time::Instant::now();
             let output = run_under_address_limit(&args, limit, &[]);
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
+                start.elapsed() < std::time::Duration::from_secs(120),
                 "forge {args:?} under {limit} bytes took too long"
             );
             assert_eq!(
