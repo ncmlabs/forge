@@ -22,7 +22,7 @@ use crate::runtime::session_manager::{
     SessionRunError, SessionStop, SharedSessionManager,
 };
 use crate::runtime::system::SystemShutdownHandle;
-use crate::runtime::task_owner::{spawn_refused, RunOwner};
+use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{AgentIdentity, LLMResponseInfo, Tracer};
@@ -315,6 +315,17 @@ async fn stop_program_work_count<'a>(
 
 /// The refusal returned by a closed flow-wave publish gate (#741, #777).
 const PUBLISH_REFUSED: &str = "publish refused: the flow stage has ended";
+
+/// Refusals that mean the run is stopping rather than a failed operation.
+fn is_stop_refusal(message: &str) -> bool {
+    matches!(
+        message,
+        "exec refused: the run is stopping"
+            | "command refused: the run is stopping"
+            | "flow refused: the run is stopping"
+            | "session manager is stopping for exit"
+    ) || (message.starts_with("pool '") && message.ends_with(": refused, the run is stopping"))
+}
 
 /// Closes a flow wave's publishing (#741): the gates live in the stage task's
 /// `ACTIVE_PUBLISH_GATES` scope. The lock orders a publish that has begun with
@@ -2308,13 +2319,45 @@ impl TaskExecutor {
         }
     }
 
+    /// Whether an error is a control-flow signal or a terminal stop that
+    /// `try ... or` and a task's `if fails` must both let through. Every
+    /// `RuntimeError` variant is listed so a new variant cannot default into
+    /// being catchable.
     fn is_uncatchable_runtime_error(error: &RuntimeError) -> bool {
-        matches!(
-            error,
-            RuntimeError::BudgetExceeded { .. }
-                | RuntimeError::InboxOverflow { .. }
-                | RuntimeError::Exit(_)
-        ) || matches!(error, RuntimeError::FlowError(message) if message == PUBLISH_REFUSED)
+        match error {
+            // Control-flow signals: not failures.
+            RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal | RuntimeError::Exit(_) => {
+                true
+            }
+            // Budget and run-level terminal stops.
+            RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. } => true,
+            // Refusals caused by a stopped run or a closed flow-stage gate.
+            RuntimeError::FlowError(message)
+                if message == PUBLISH_REFUSED
+                    || message == SPAWN_REFUSED
+                    || is_stop_refusal(message) =>
+            {
+                true
+            }
+            RuntimeError::PoolError(message) if is_stop_refusal(message) => true,
+            // Failures: catchable by both `try ... or` and `if fails`.
+            RuntimeError::UndefinedVariable { .. }
+            | RuntimeError::TypeError { .. }
+            | RuntimeError::NoMainFunction
+            | RuntimeError::NotCallable { .. }
+            | RuntimeError::CallDepthExceeded { .. }
+            | RuntimeError::DivisionByZero
+            | RuntimeError::IndexOutOfBounds { .. }
+            | RuntimeError::LLMError(_)
+            | RuntimeError::Unsupported(_)
+            | RuntimeError::FlowError(_)
+            | RuntimeError::PoolError(_)
+            | RuntimeError::RetryLimitExceeded { .. }
+            | RuntimeError::Storage { .. }
+            | RuntimeError::DuplicateAgentState { .. }
+            | RuntimeError::HandlerTimeout { .. }
+            | RuntimeError::StuckRecoveryFailed { .. } => false,
+        }
     }
 
     /// Consume the detached registry while a `fn main` body runs (#623
@@ -4770,16 +4813,8 @@ impl TaskExecutor {
                     }
 
                     if let Some(task_decl) = self.task_map.get(name).cloned() {
-                        if let Some(ref tracer) = self.tracer {
-                            tracer.task_call(name);
-                        }
-                        let result = self
-                            .call_task_at(&task_decl, arg_vals, call.name.span)
-                            .await;
-                        if let Some(ref tracer) = self.tracer {
-                            tracer.task_return(name, result.is_ok());
-                        }
-                        result
+                        self.call_task_at(&task_decl, arg_vals, call.name.span)
+                            .await
                     } else if let Some(pure_decl) = self.pure_map.get(name).cloned() {
                         self.call_pure_at(&pure_decl, arg_vals, call.name.span)
                             .await
@@ -5468,6 +5503,16 @@ impl TaskExecutor {
     }
     // ── Task/Pure call helpers ─────────────────────────────────────────────────
 
+    fn bind_task_params(env: &mut Env, decl: &TaskDecl, args: &[ConfidentValue]) {
+        for (i, param) in decl.needs.iter().enumerate() {
+            let val = args
+                .get(i)
+                .cloned()
+                .unwrap_or(ConfidentValue::deterministic(Value::Unit));
+            env.bind(&param.node.name, val);
+        }
+    }
+
     pub(crate) async fn call_task(
         &self,
         decl: &TaskDecl,
@@ -5482,25 +5527,67 @@ impl TaskExecutor {
         args: Vec<ConfidentValue>,
         call_site: Span,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let _depth = self.enter_call(&decl.name.node, call_site)?;
-        tokio::task::consume_budget().await;
-        let mut env = Env::new();
-        for (i, param) in decl.needs.iter().enumerate() {
-            let val = args
-                .get(i)
-                .cloned()
-                .unwrap_or(ConfidentValue::deterministic(Value::Unit));
-            env.bind(&param.node.name, val);
+        if let Some(ref tracer) = self.tracer {
+            tracer.task_call(&decl.name.node);
         }
 
-        match &decl.body.node {
-            TaskBody::Do(stmts) => match self.exec_stmts(stmts, &mut env).await {
-                Ok(val) => Ok(val),
-                Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
-                Err(e) => Err(e),
-            },
-            TaskBody::Is(expr) => self.eval_expr(expr, &mut env).await,
+        // The body's call frame ends before `if fails` runs, so the block
+        // sees the same state as a `try task() or ...` fallback.
+        let body_result = {
+            let _depth = match self.enter_call(&decl.name.node, call_site) {
+                Ok(depth) => depth,
+                Err(error) => return self.finish_task_call(&decl.name.node, Err(error), None),
+            };
+            tokio::task::consume_budget().await;
+            let mut env = Env::new();
+            Self::bind_task_params(&mut env, decl, &args);
+            match &decl.body.node {
+                TaskBody::Do(stmts) => match self.exec_stmts(stmts, &mut env).await {
+                    Ok(val) => Ok(val),
+                    Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
+                    Err(e) => Err(e),
+                },
+                TaskBody::Is(expr) => self.eval_expr(expr, &mut env).await,
+            }
+        };
+
+        let failure = match body_result {
+            Ok(val) => return self.finish_task_call(&decl.name.node, Ok(val), None),
+            Err(error) if Self::is_uncatchable_runtime_error(&error) => {
+                return self.finish_task_call(&decl.name.node, Err(error), None);
+            }
+            Err(error) => error,
+        };
+
+        let Some(if_fails) = &decl.if_fails else {
+            return self.finish_task_call(&decl.name.node, Err(failure), None);
+        };
+
+        let error_text = failure.to_string();
+        let mut fail_env = Env::new();
+        Self::bind_task_params(&mut fail_env, decl, &args);
+        let result = match self.exec_stmts(if_fails, &mut fail_env).await {
+            Ok(val) => Ok(val),
+            Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
+            Err(error) => Err(error),
+        };
+        let handled = result.is_ok().then_some(error_text.as_str());
+        self.finish_task_call(&decl.name.node, result, handled)
+    }
+
+    fn finish_task_call(
+        &self,
+        name: &str,
+        result: Result<ConfidentValue, RuntimeError>,
+        handled: Option<&str>,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ref tracer) = self.tracer {
+            match handled {
+                Some(error) => tracer.task_return_handled(name, error),
+                None => tracer.task_return(name, result.is_ok()),
+            }
         }
+        result
     }
 
     async fn call_pure_at(
