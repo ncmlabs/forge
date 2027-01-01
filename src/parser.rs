@@ -1827,7 +1827,7 @@ fn build_when_block(pair: Pair) -> anyhow::Result<Spanned<Stmt>> {
 
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::when_clause | Rule::when_clause_i3 => {
+            Rule::when_clause | Rule::when_clause_i3 | Rule::when_clause_i1 => {
                 clauses.push(build_when_clause(child)?);
             }
             Rule::else_clause => {
@@ -2012,12 +2012,16 @@ fn build_statement(pair: Pair) -> anyhow::Result<Spanned<Stmt>> {
     // a single inner child that is the actual statement variant
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
-        Rule::when_block | Rule::when_block_i3 => build_when_block(inner),
-        Rule::match_stmt | Rule::match_stmt_i3 => build_match_stmt(inner),
-        Rule::if_else_stmt | Rule::if_else_stmt_i3 => build_if_else_stmt(inner),
-        Rule::for_loop | Rule::for_loop_i3 => build_for_loop(inner),
-        Rule::spawn_stmt | Rule::spawn_stmt_i3 => build_spawn_stmt(inner),
-        Rule::retire_stmt | Rule::retire_stmt_i3 => build_retire_stmt(inner),
+        // `statement_i1` falls back to `statement`; unwrap that level too.
+        Rule::statement | Rule::statement_i1 => build_statement(inner),
+        Rule::when_block | Rule::when_block_i3 | Rule::when_block_i1 => build_when_block(inner),
+        Rule::match_stmt | Rule::match_stmt_i3 | Rule::match_stmt_i1 => build_match_stmt(inner),
+        Rule::if_else_stmt | Rule::if_else_stmt_i3 | Rule::if_else_stmt_i1 => {
+            build_if_else_stmt(inner)
+        }
+        Rule::for_loop | Rule::for_loop_i3 | Rule::for_loop_i1 => build_for_loop(inner),
+        Rule::spawn_stmt | Rule::spawn_stmt_i3 | Rule::spawn_stmt_i1 => build_spawn_stmt(inner),
+        Rule::retire_stmt | Rule::retire_stmt_i3 | Rule::retire_stmt_i1 => build_retire_stmt(inner),
         Rule::bind_stmt => build_bind_stmt(inner),
         Rule::give_stmt => build_give_stmt(inner),
         Rule::say_stmt => build_say_stmt(inner),
@@ -2269,7 +2273,7 @@ fn build_endpoint_decl(pair: Pair) -> anyhow::Result<Spanned<TopLevel>> {
             Rule::output_type => {
                 return_type = Some(build_output_type(child)?);
             }
-            Rule::statement => {
+            Rule::statement_i1 => {
                 body.push(build_statement(child)?);
             }
             _ => {}
@@ -2921,7 +2925,7 @@ fn build_fn_main_decl(pair: Pair) -> anyhow::Result<Spanned<TopLevel>> {
     let span = to_span(&pair);
     let mut body = Vec::new();
     for child in pair.into_inner() {
-        if child.as_rule() == Rule::statement {
+        if child.as_rule() == Rule::statement_i1 {
             body.push(build_statement(child)?);
         }
     }
@@ -3084,6 +3088,17 @@ pub fn parse_at(source: &str, base: usize) -> Result<Program, ParseError> {
     parsed
 }
 
+/// A grammar rule as named in an error message, without the indent level that
+/// only tells variants of one rule apart (`statement_i3` -> `statement`).
+fn rule_name(rule: &Rule) -> String {
+    let name = format!("{rule:?}").to_lowercase();
+    let name = match name.rsplit_once("_i") {
+        Some((base, "1" | "3" | "4")) => base,
+        _ => &name,
+    };
+    name.replace('_', " ")
+}
+
 fn parse_source(source: &str) -> Result<Program, ParseError> {
     check_nesting_depth(source)?;
     let pairs = ForgeParser::parse(Rule::program, source).map_err(|e| {
@@ -3099,17 +3114,11 @@ fn parse_source(source: &str) -> Result<Program, ParseError> {
             } => {
                 let mut parts = Vec::new();
                 if !positives.is_empty() {
-                    let names: Vec<String> = positives
-                        .iter()
-                        .map(|r| format!("{:?}", r).to_lowercase().replace('_', " "))
-                        .collect();
+                    let names: Vec<String> = positives.iter().map(rule_name).collect();
                     parts.push(format!("expected {}", names.join(", ")));
                 }
                 if !negatives.is_empty() {
-                    let names: Vec<String> = negatives
-                        .iter()
-                        .map(|r| format!("{:?}", r).to_lowercase().replace('_', " "))
-                        .collect();
+                    let names: Vec<String> = negatives.iter().map(rule_name).collect();
                     parts.push(format!("unexpected {}", names.join(", ")));
                 }
                 if parts.is_empty() {

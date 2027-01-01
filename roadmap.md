@@ -117,7 +117,7 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | [#603](https://github.com/ncmlabs/forge/issues/603) | runtime: warden action events — observe restart and escalation outcomes | Done ✅ |
 | [#605](https://github.com/ncmlabs/forge/issues/605) | trace: agent instance identity, request ids and per-agent run summary (slices #675–#685) | Done ✅ |
 | [#609](https://github.com/ncmlabs/forge/issues/609) | proof: engineering-team proof asserts the fixed behaviour | Done ✅ |
-| [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when the retry cap trips (run ownership landed in #662; process-group kill remains in #643) | In progress |
+| [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when a run stops on an error (#662, #865) | Done ✅ |
 | [#615](https://github.com/ncmlabs/forge/issues/615) | runtime: resume checks on wake, correlation and signal-race paths | Open |
 | [#617](https://github.com/ncmlabs/forge/issues/617) | runtime: budget follow-ups for sessions and health checks | Open |
 | [#623](https://github.com/ncmlabs/forge/issues/623) | runtime: a budget error from a child spawned by a spawned agent under `fn main` does not fail the run | Done ✅ |

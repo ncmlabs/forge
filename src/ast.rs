@@ -31,6 +31,83 @@ pub struct Program {
     pub items: Vec<Spanned<TopLevel>>,
 }
 
+/// One body in a program, with the declaration that owns it. `TaskIs` is an
+/// expression body (a task has either `do` or `is`), included so the command
+/// gate sees every body in declaration order.
+#[derive(Clone, Copy)]
+pub enum StatementBody<'a> {
+    Task(&'a TaskDecl, &'a [Spanned<Stmt>]),
+    TaskIfFails(&'a TaskDecl, &'a [Spanned<Stmt>]),
+    TaskIs(&'a TaskDecl, &'a Spanned<Expr>),
+    Pure(&'a PureDecl),
+    FlowStage(&'a FlowDecl, &'a Spanned<StageDecl>),
+    AgentHandler(&'a AgentDecl, &'a Spanned<OnHandler>),
+    AgentStuck(&'a AgentDecl, &'a [Spanned<Stmt>]),
+    Endpoint(&'a EndpointDecl),
+    FnMain(&'a FnMainDecl),
+}
+
+impl<'a> StatementBody<'a> {
+    /// The statement list of a statement body. Panics for `TaskIs`.
+    pub fn stmts(self) -> &'a [Spanned<Stmt>] {
+        match self {
+            Self::Task(_, stmts) | Self::TaskIfFails(_, stmts) | Self::AgentStuck(_, stmts) => {
+                stmts
+            }
+            Self::Pure(d) => &d.body,
+            Self::FlowStage(_, stage) => &stage.node.body,
+            Self::AgentHandler(_, handler) => &handler.node.body,
+            Self::Endpoint(d) => &d.body,
+            Self::FnMain(d) => &d.body,
+            Self::TaskIs(..) => panic!("task `is` body has no statements"),
+        }
+    }
+}
+
+/// Visit every body in a program in declaration order: task `do`/`if fails`,
+/// pure functions, flow stages, agent handlers and `if stuck`, endpoints,
+/// `fn main`, plus a task's `is` expression body.
+pub fn for_each_stmt_body<'a>(program: &'a Program, mut f: impl FnMut(StatementBody<'a>)) {
+    for item in &program.items {
+        match &item.node {
+            TopLevel::Task(d) => {
+                match &d.body.node {
+                    TaskBody::Do(stmts) => f(StatementBody::Task(d, stmts)),
+                    TaskBody::Is(expr) => f(StatementBody::TaskIs(d, expr)),
+                }
+                if let Some(stmts) = &d.if_fails {
+                    f(StatementBody::TaskIfFails(d, stmts));
+                }
+            }
+            TopLevel::Pure(d) => f(StatementBody::Pure(d)),
+            TopLevel::Flow(d) => {
+                for stage in &d.stages {
+                    f(StatementBody::FlowStage(d, stage));
+                }
+            }
+            TopLevel::Agent(d) => {
+                for handler in &d.handlers {
+                    f(StatementBody::AgentHandler(d, handler));
+                }
+                if let Some(stuck) = &d.stuck_policy {
+                    f(StatementBody::AgentStuck(d, &stuck.node.body));
+                }
+            }
+            TopLevel::Endpoint(d) => f(StatementBody::Endpoint(d)),
+            TopLevel::FnMain(d) => f(StatementBody::FnMain(d)),
+            TopLevel::Use(_)
+            | TopLevel::Pool(_)
+            | TopLevel::Warden(_)
+            | TopLevel::Contract(_)
+            | TopLevel::System(_)
+            | TopLevel::Event(_)
+            | TopLevel::States(_)
+            | TopLevel::TypeDef(_)
+            | TopLevel::Import(_) => {}
+        }
+    }
+}
+
 // ── Top-level declarations ────────────────────────────────────
 
 #[derive(Debug, Clone)]

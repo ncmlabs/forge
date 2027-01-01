@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Blank lines and comment lines between any two lines of a program (#868):
+  they mean nothing, a body still ends where the indentation ends, and a
+  comment line's indentation does not matter.
+- Block statements in `fn main` and endpoints at normal indentation (#863): `when … else`,
+  `if … else if … else`, `for` and `match` are indented as in a task. The
+  indentation needed before (bodies at 6 spaces, `else` at 4) still works.
 - Build diagnostic (`E172`): `forge build` refuses any skill use (`use` entry
   or call) with the program's other diagnostics before `cargo` runs. The error
   names the skill, its location and `forge run` / `forge serve`; a declared
@@ -338,13 +344,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
-- Model answers now carry a measured confidence from token probabilities or are
-  unknown (#814): unknown matches no `sure`/`unsure`/`unreliable` predicate, so
-  `else` runs, and the trace says why and where the value came from. Programs on
-  Anthropic and other providers without probabilities must handle `else`, set
-  `assumed_confidence` (0..1) in the provider section, or use a pool. An older
-  FORGE cannot read agent memory that contains an unknown confidence. Old
-  recordings keep their branches; new recordings store value and origin.
+- **Breaking: E020 is checked in endpoints, task `if fails` and agent `if stuck`
+  (#871).** An oracle result, alias, indexed or loop value that reaches `give`
+  without `when`/`match` is an `unhandled uncertain` error, and inline oracle
+  `give` is E021; bind the result to a name, then `give` it in a `when` or
+  `match`. Code after `retire` is not checked. The boundary check (`E05x`)
+  now also covers `if fails` and `if stuck`, the spawn check (`W080`) also
+  covers endpoints and `if stuck`.
+- **Breaking: model answers carry a measured confidence or none at all
+  (#814).** The wording-based estimate (0.85, less for hedging) is gone.
+  `reason` and `classify` use the geometric mean of answer-token
+  probabilities, or are **unknown**: `sure`, `unsure` and `unreliable` do
+  not match, so `else` runs. That covers Anthropic, other providers without
+  probabilities, `logprobs = false`, and skills after the first tool call.
+  `assumed_confidence = <0..1>` in `[providers.<name>]` fills only unknown
+  values; an off-list `classify` label is 0.0, the mock provider reports
+  0.85, and a refused `logprobs` request gets one retry without the field.
+  The trace records the number or `null` with `confidence_origin` (and
+  `confidence_reason` for unknown); recordings keep v1 estimates and store
+  value and origin from now on. A three-part `when` chain
+  (`sure`/`unsure`/`unreliable`) with no `else` on a value that can be
+  unknown warns as `W020`. An older FORGE cannot read agent memory that
+  holds an unknown confidence.
+- **Breaking:** `when` lines on the same level in `fn main` and endpoints are one block, as in a
+  task: only the first match runs, also when the lines ask about different
+  values (#863). Before, each line was a block of its own. To test two values
+  independently, put another statement between the lines.
 - `forge send`, `forge agent` and generated agent commands now refuse saved
   agent state they cannot read instead of silently starting fresh and
   overwriting it (#854). A damaged memory value, an unknown stored lifecycle
@@ -358,6 +383,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named storage file away to start without saved state; it holds the state
   of every agent using it. The stored values stay unchanged after a refusal.
   Valid saved state behaves as before.
+- Unix: `command`, `exec`, skills and sessions now start in their own session
+  and process group (`setsid`), with SIGINT and SIGTERM reset to the default
+  action and an empty signal mask. A stop, timeout, cancel escalation or
+  forced session end sends SIGKILL to the group. Cancel, budget and timeout
+  session stops send SIGINT to the group, wait `cancel_timeout_secs` and then
+  SIGKILL it; when a stop was requested, the group is killed before the leader
+  is reaped, so a child that ignored SIGINT does not survive a leader that
+  exited on it. A command or session that ends by itself still lets detached
+  children go, background commands keep program stdin, and the second signal
+  closes new starts, waits at most 1 second for starts already in flight, then
+  SIGKILLs live groups (#643 slice 5).
 - Library callers: `wire_server` returns `WiredServer` and `ForgeServer::run` takes a shutdown future (#643).
 - Conditions on state transitions are now evaluated at runtime and checked
   (#835). A `when` condition sees only `memory.<field>` (no handler
@@ -591,6 +627,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `learn` keeps the confidence of what it stores (#849): `learn x` stores the confidence of `x` (a number or unknown); `learn from interaction(question, answer)` stores the confidence of `answer` (a third `Number` argument is stored as stated, limited to 0..1; any other value is a runtime type error); `learn from document` stays `1.0`.
+  `knowledge.supersede` stores the confidence of `content`, and learning, importing or superseding with a text that another current entry already has keeps the more certain confidence (a number replaces unknown or lower; otherwise nothing changes).
+  A text that only another project's entry has is stored for the own project; before, `learn` dropped it.
+  `recall`, `knowledge.query` and `knowledge.list` are never more certain than the entries returned (`knowledge.open` gives the stored confidence): the result takes the lower of the match and the returned stored confidences, unknown wins over numbers unless a value is `0.0` (which wins), and an unknown result has source `Unknown`.
+  A `knowledge.list` reference field shows stored confidence as a deterministic `Number` or unknown (`()`/JSON `null`).
+  Spawn and import confidence caps leave unknown entries unknown (a `0.0` cap makes every entry `0.0`), and exporting above a confidence skips unknown entries.
+  Known-confidence store and package JSON is unchanged and existing stores load unchanged; unknown confidence serializes as `null`, which older readers reject instead of reading as certain, and package `avg_confidence` counts unknown as `0.0`.
 - Built servers behave like `forge serve` (#795): `[embeddings]` opens the
   vector index at `<storage root>/vectors.json` (provider failures warn);
   `content/` is read from the first source's folder and seeded as
@@ -980,9 +1023,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   children, wake-created agents, pool workers, flow stages, timers and
   commands — within the single deadline, and late wakes publish nothing (part
   of #613). Stopping one run no longer sweeps a registry shared with another
-  run. Only the direct child process of `command`/`exec` is killed, on Unix and
-  Windows; a shell command's grandchildren can survive, so use the argv form
-  where termination matters. A background `command` still running when `fn
+  run. A background `command` still running when `fn
   main` completes is ended with the run; a successful run waits for its cleanup
   (worktree removal, command reaping) before returning, and stop warnings count
   outstanding tasks and still-owned instances. Any error raised by the `fn
@@ -992,9 +1033,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the wake service to stop at the seal, and a warden handles no signal queued
   before it (#655). A warden's terminal stop aborts every agent it manages, not
   only the ones the run owner tracks, so an agent spawned before the owner was
-  attached cannot outlive it. A skill subprocess is not owned by the run: a stop
-  kills a subprocess with the task that started it but does not wait for its
-  exit. #613 stays open on #643.
+  attached cannot outlive it.
 - A `fn main` run now owns an instance registry, so a budget or retry-limit
   error raised by a descendant spawned from an agent handler fails the run
   instead of being dropped, and a successful run waits for every detached

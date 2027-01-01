@@ -8,7 +8,7 @@
 // =============================================================
 
 // --- Program structure ---
-program   = { SOI ~ (boundary_directive ~ nl)? ~ (blank_line | top_level)* ~ EOI }
+program   = { SOI ~ (boundary_directive ~ nl)? ~ (blank_lines ~ top_level)* ~ blank_lines ~ (_s_opt ~ comment? ~ !ANY)? ~ EOI }
 top_level = {
     import_decl
   | use_decl
@@ -31,8 +31,8 @@ top_level = {
 sp         = _{ " " | "\t" }
 _s         = _{ sp+ }
 _s_opt     = _{ sp* }
-nl         = _{ _s_opt ~ comment? ~ NEWLINE }
-blank_line = _{ _s_opt ~ comment? ~ NEWLINE }
+nl          = _{ _s_opt ~ comment? ~ NEWLINE }
+blank_lines = _{ (_s_opt ~ comment? ~ NEWLINE)* }
 NEWLINE    = _{ "\r\n" | "\n" }
 comment    = _{ "#" ~ (!NEWLINE ~ ANY)* }
 i1         = _{ "  " }
@@ -175,7 +175,7 @@ boundary_kind      = @{ ("server" | "client" | "shared") ~ !(ASCII_ALPHANUMERIC 
 // --- use declaration ---
 use_decl = {
     "use" ~ nl ~
-    (i1 ~ cap_path ~ nl)+
+    (blank_lines ~ i1 ~ cap_path ~ nl)+
 }
 cap_path = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ ("." ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")*)+ }
 
@@ -188,10 +188,10 @@ import_layer_list = { ident ~ (_s_opt ~ "," ~ _s_opt ~ ident)* }
 // --- task declaration ---
 task_decl = {
     "task" ~ _s ~ ident ~ nl ~
-    (i1 ~ needs_clause ~ nl)? ~
-    (i1 ~ gives_clause ~ nl)? ~
-    ( i1 ~ do_block | i1 ~ is_clause ~ nl ) ~
-    (i1 ~ if_fails_block)?
+    (blank_lines ~ i1 ~ needs_clause ~ nl)? ~
+    (blank_lines ~ i1 ~ gives_clause ~ nl)? ~
+    (blank_lines ~ i1 ~ do_block | blank_lines ~ i1 ~ is_clause ~ nl) ~
+    (blank_lines ~ i1 ~ if_fails_block)?
 }
 
 needs_clause = { "needs" ~ _s ~ param ~ (_s_opt ~ "," ~ _s_opt ~ param)* }
@@ -205,60 +205,60 @@ is_clause = { "is" ~ _s ~ compose_expr }
 
 do_block = {
     "do" ~ nl ~
-    (i2 ~ statement ~ nl)+
+    (blank_lines ~ i2 ~ statement ~ nl)+
 }
 
 if_fails_block = {
     "if" ~ _s ~ "fails" ~ nl ~
-    (i2 ~ statement ~ nl)+
+    (blank_lines ~ i2 ~ statement ~ nl)+
 }
 
 // --- pure declaration ---
 pure_decl = {
     "pure" ~ _s ~ ident ~ nl ~
-    (i1 ~ needs_clause ~ nl)? ~
-    (i1 ~ gives_clause ~ nl)? ~
-    i1 ~ do_block
+    (blank_lines ~ i1 ~ needs_clause ~ nl)? ~
+    (blank_lines ~ i1 ~ gives_clause ~ nl)? ~
+    blank_lines ~ i1 ~ do_block
 }
 
 // --- event declaration ---
 event_decl = {
     "event" ~ _s ~ ident ~ nl ~
-    (i1 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ type_name ~ nl)+
+    (blank_lines ~ i1 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ type_name ~ nl)+
 }
 
 // --- states declaration ---
 states_decl = {
     "states" ~ _s ~ ident ~ nl ~
-    (i1 ~ state_transition ~ nl)+
+    (blank_lines ~ i1 ~ state_transition ~ nl)+
 }
 state_transition = { ident ~ _s_opt ~ "->" ~ _s_opt ~ ident ~ (_s ~ "when" ~ _s ~ expr)? }
 
 // --- type declaration (record types for shared boundary) ---
 type_decl = {
     "type" ~ _s ~ ident ~ nl ~
-    (i1 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ type_name ~ nl)+
+    (blank_lines ~ i1 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ type_name ~ nl)+
 }
 
 // --- endpoint declaration ---
 endpoint_decl = {
     "endpoint" ~ _s ~ ident ~ "(" ~ _s_opt ~ param_list? ~ _s_opt ~ ")" ~
     (_s_opt ~ "->" ~ _s_opt ~ output_type)? ~ nl ~
-    (i1 ~ statement ~ nl)+
+    (blank_lines ~ i1 ~ statement_i1 ~ nl)+
 }
 
 // --- flow declaration ---
 flow_decl = {
     "flow" ~ _s ~ ident ~ nl ~
-    (i1 ~ needs_clause ~ nl)? ~
-    (i1 ~ gives_clause ~ nl)? ~
-    (blank_line | stage_block)+
+    (blank_lines ~ i1 ~ needs_clause ~ nl)? ~
+    (blank_lines ~ i1 ~ gives_clause ~ nl)? ~
+    (blank_lines ~ stage_block)*
 }
 
 stage_block = {
     i1 ~ "stage" ~ _s ~ ident ~ nl ~
-    (i2 ~ "needs" ~ _s ~ needs_ref_list ~ nl)? ~
-    (blank_line | i2 ~ statement ~ nl)+
+    (blank_lines ~ i2 ~ "needs" ~ _s ~ needs_ref_list ~ nl)? ~
+    (blank_lines ~ i2 ~ statement ~ nl)*
 }
 
 needs_ref_list = { needs_ref ~ (_s_opt ~ "," ~ _s_opt ~ needs_ref)* }
@@ -267,18 +267,18 @@ needs_ref      = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ "." ~ ("
 // --- agent declaration ---
 agent_decl = {
     ("exportable" ~ _s)? ~ "agent" ~ _s ~ ident ~ nl ~
-    (i1 ~ lifecycle_clause ~ nl)? ~
-    (i1 ~ memory_block)? ~
-    (i1 ~ knowledge_block)? ~
-    (i1 ~ allows_clause ~ nl)? ~
-    (i1 ~ timer_field ~ nl)* ~
-    (i1 ~ schedule_block)* ~
-    (i1 ~ correlate_block)* ~
-    (i1 ~ webhook_block)* ~
-    (i1 ~ subscribe_line ~ nl)* ~
-    (i1 ~ warden_override_block)? ~
-    (blank_line | on_handler)+ ~
-    (i1 ~ stuck_policy)?
+    (blank_lines ~ i1 ~ lifecycle_clause ~ nl)? ~
+    (blank_lines ~ i1 ~ memory_block)? ~
+    (blank_lines ~ i1 ~ knowledge_block)? ~
+    (blank_lines ~ i1 ~ allows_clause ~ nl)? ~
+    (blank_lines ~ i1 ~ timer_field ~ nl)* ~
+    (blank_lines ~ i1 ~ schedule_block)* ~
+    (blank_lines ~ i1 ~ correlate_block)* ~
+    (blank_lines ~ i1 ~ webhook_block)* ~
+    (blank_lines ~ i1 ~ subscribe_line ~ nl)* ~
+    (blank_lines ~ i1 ~ warden_override_block)? ~
+    (blank_lines ~ on_handler)* ~
+    (blank_lines ~ i1 ~ stuck_policy)?
 }
 
 // Per-agent skill capability allow-list (issue #363 / T9.2). Comma-separated
@@ -297,12 +297,12 @@ lifecycle_clause = { "lifecycle" ~ _s_opt ~ ":" ~ _s_opt ~ ident }
 
 memory_block = {
     "memory" ~ (_s ~ "persistent")? ~ nl ~
-    (i2 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ type_name ~ nl)+
+    (blank_lines ~ i2 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ type_name ~ nl)+
 }
 
 knowledge_block = {
     "knowledge" ~ _s ~ "store" ~ _s_opt ~ ":" ~ _s_opt ~ template_string ~ nl ~
-    (i2 ~ knowledge_option ~ nl)*
+    (blank_lines ~ i2 ~ knowledge_option ~ nl)*
 }
 knowledge_option = {
     "max_entries" ~ _s_opt ~ ":" ~ _s_opt ~ number_lit
@@ -322,7 +322,7 @@ timer_field = { "timer" ~ _s ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ duration }
 // Declared under an agent; runtime wiring lands in #332.
 schedule_block = {
     "schedule" ~ _s ~ ident ~ nl ~
-    (i2 ~ schedule_option ~ nl)+
+    (blank_lines ~ i2 ~ schedule_option ~ nl)+
 }
 schedule_option = {
       schedule_when
@@ -357,7 +357,7 @@ cron_string  = @{ "\"" ~ (!("\"" | NEWLINE) ~ ANY)+ ~ "\"" }
 // Peer driver to `schedule_block`; runtime wiring in #334.
 correlate_block = {
     "correlate" ~ _s ~ "on" ~ _s ~ ident ~ "." ~ ident ~ nl ~
-    (i2 ~ correlate_option ~ nl)+
+    (blank_lines ~ i2 ~ correlate_option ~ nl)+
 }
 correlate_option = {
       correlate_mode
@@ -374,7 +374,7 @@ correlate_emit      = { "emit" ~ _s_opt ~ ":" ~ _s_opt ~ ident }
 // table via the `forge wake` CLI. Runtime wiring in #335.
 webhook_block = {
     "webhook" ~ _s ~ ident ~ nl ~
-    (i2 ~ webhook_option ~ nl)+
+    (blank_lines ~ i2 ~ webhook_option ~ nl)+
 }
 webhook_option = {
       webhook_mode
@@ -391,8 +391,8 @@ on_handler = {
     (_s_opt ~ "(" ~ _s_opt ~ param_list? ~ _s_opt ~ ")")? ~
     (_s_opt ~ ":" ~ _s_opt ~ type_name)? ~
     nl ~
-    (i2 ~ requires_clause ~ nl)* ~
-    (i2 ~ statement ~ nl)+
+    (blank_lines ~ i2 ~ requires_clause ~ nl)* ~
+    (blank_lines ~ i2 ~ statement ~ nl)+
 }
 
 // Supports dotted names like reconnect_window.expired
@@ -412,16 +412,16 @@ fail_policy = {
 
 stuck_policy = {
     "if" ~ _s ~ "stuck" ~ (_s ~ "for" ~ _s ~ number_lit ~ _s ~ "turns")? ~ nl ~
-    (i2 ~ statement ~ nl)+
+    (blank_lines ~ i2 ~ statement ~ nl)+
 }
 
 // --- pool declaration ---
 pool_decl = {
     "pool" ~ _s ~ ident ~ nl ~
-    i1 ~ "workers" ~ _s_opt ~ ":" ~ _s_opt ~ ident ~ _s ~ "*" ~ _s ~ number_lit ~ nl ~
-    i1 ~ "strategy" ~ _s_opt ~ ":" ~ _s_opt ~ pool_strategy ~ nl ~
-    (i1 ~ "timeout" ~ _s_opt ~ ":" ~ _s_opt ~ duration ~ nl)? ~
-    (i1 ~ "fallback" ~ _s_opt ~ ":" ~ _s_opt ~ ident ~ nl)?
+    blank_lines ~ i1 ~ "workers" ~ _s_opt ~ ":" ~ _s_opt ~ ident ~ _s ~ "*" ~ _s ~ number_lit ~ nl ~
+    blank_lines ~ i1 ~ "strategy" ~ _s_opt ~ ":" ~ _s_opt ~ pool_strategy ~ nl ~
+    (blank_lines ~ i1 ~ "timeout" ~ _s_opt ~ ":" ~ _s_opt ~ duration ~ nl)? ~
+    (blank_lines ~ i1 ~ "fallback" ~ _s_opt ~ ":" ~ _s_opt ~ ident ~ nl)?
 }
 
 pool_strategy = {
@@ -434,9 +434,9 @@ duration = @{ ASCII_DIGIT+ ~ ("min" | "s" | "m" | "h" | "d") }
 // --- warden declaration ---
 warden_decl = {
     "warden" ~ _s ~ ident ~ nl ~
-    i1 ~ manages_clause ~ nl ~
-    (blank_line | i1 ~ ward_policy ~ nl)* ~
-    (i1 ~ max_retries_clause ~ nl)?
+    blank_lines ~ i1 ~ manages_clause ~ nl ~
+    (blank_lines ~ i1 ~ ward_policy ~ nl)* ~
+    (blank_lines ~ i1 ~ max_retries_clause ~ nl)?
 }
 
 manages_clause = { "manages" ~ _s_opt ~ "[" ~ _s_opt ~ ident_list ~ _s_opt ~ "]" }
@@ -444,7 +444,7 @@ ident_list     = { ident ~ (_s_opt ~ "," ~ _s_opt ~ ident)* }
 
 ward_policy = {
     "on" ~ _s ~ failure_type ~ _s_opt ~ ":" ~ _s_opt ~ ward_response ~ _s_opt ~ "," ~ _s_opt ~ ward_scope ~
-    (nl ~ i2 ~ after_clause)*
+    (nl ~ blank_lines ~ i2 ~ after_clause)*
 }
 
 failure_type = @{ ("stuck" | "crash" | "hallucination" | "contradiction" | "budget" | "timeout") ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -462,13 +462,13 @@ max_retries_clause = {
 // --- warden_override block inside agent declarations ---
 warden_override_block = {
     "warden_override" ~ nl ~
-    (i2 ~ ward_policy ~ nl)*
+    (blank_lines ~ i2 ~ ward_policy ~ nl)*
 }
 
 // --- contract declaration ---
 contract_decl = {
     "contract" ~ _s ~ ident ~ nl ~
-    (i1 ~ can_signature ~ nl)+
+    (blank_lines ~ i1 ~ can_signature ~ nl)+
 }
 
 can_signature = {
@@ -479,14 +479,14 @@ can_signature = {
 // --- system declaration ---
 system_decl = {
     "system" ~ _s ~ ident ~ nl ~
-    (i1 ~ "use" ~ nl ~ (i2 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ ident ~ nl)+)? ~
-    (blank_line | i1 ~ compose_expr ~ nl)*
+    (blank_lines ~ i1 ~ "use" ~ nl ~ (blank_lines ~ i2 ~ ident ~ _s_opt ~ ":" ~ _s_opt ~ ident ~ nl)+)? ~
+    (blank_lines ~ i1 ~ compose_expr ~ nl)*
 }
 
 // --- fn main ---
 fn_main_decl = {
     "fn" ~ _s ~ "main" ~ nl ~
-    (i1 ~ statement ~ nl)*
+    (blank_lines ~ i1 ~ statement_i1 ~ nl)*
 }
 
 // --- Statements (i2 level, inside do blocks) ---
@@ -510,6 +510,60 @@ statement = {
   | retire_stmt
   | bind_stmt
   | expr_stmt
+}
+
+// --- Statements at i1 level (fn main and endpoint bodies) ---
+// A block there continues two spaces deeper than its first line,
+// like every other body, and its bodies use `statement` (i2 level), so
+// nesting goes i1 -> i2 -> i3 -> i4. The `statement`
+// fallback keeps the old indentation (bodies at i3, else at i2) parsing
+// unchanged. `when` has one line per clause, so both forms are named here: a
+// line at i2 makes the `when` before it the start of an old block.
+statement_i1 = {
+    when_block_i1
+  | match_stmt_i1
+  | if_else_stmt_i1
+  | for_loop_i1
+  | spawn_stmt_i1
+  | retire_stmt_i1
+  | statement
+}
+
+when_block_i1 = {
+    when_clause_i1 ~ (nl ~ blank_lines ~ i2 ~ when_clause_i1)+ ~ (nl ~ blank_lines ~ i2 ~ else_clause)?
+  | when_clause_i1 ~ nl ~ blank_lines ~ i2 ~ else_clause
+  | when_clause_i1 ~
+    (nl ~ blank_lines ~ i1 ~ !(when_clause_i1 ~ nl ~ blank_lines ~ i2 ~ ("when" | "else")) ~ when_clause_i1)* ~
+    (nl ~ blank_lines ~ i1 ~ else_clause)?
+}
+when_clause_i1 = { "when" ~ _s ~ conf_predicate ~ _s_opt ~ "->" ~ _s_opt ~ statement_inline }
+
+match_stmt_i1 = {
+    "match" ~ _s ~ expr ~ nl ~
+    blank_lines ~ i2 ~ match_arm ~ (nl ~ blank_lines ~ i2 ~ match_arm)*
+}
+
+if_else_stmt_i1 = {
+    "if" ~ _s ~ expr ~ nl ~
+    blank_lines ~ i2 ~ statement ~ (nl ~ blank_lines ~ i2 ~ statement)* ~
+    (nl ~ blank_lines ~ i1 ~ "else" ~ _s ~ "if" ~ _s ~ expr ~ nl ~
+     blank_lines ~ i2 ~ statement ~ (nl ~ blank_lines ~ i2 ~ statement)*)* ~
+    (nl ~ blank_lines ~ i1 ~ "else" ~ nl ~
+     blank_lines ~ i2 ~ statement ~ (nl ~ blank_lines ~ i2 ~ statement)*)?
+}
+
+for_loop_i1 = {
+    "for" ~ _s ~ ident ~ _s ~ "in" ~ _s ~ expr ~ nl ~
+    blank_lines ~ i2 ~ statement ~ (nl ~ blank_lines ~ i2 ~ statement)*
+}
+
+spawn_stmt_i1 = {
+    (ident ~ _s_opt ~ "=" ~ _s_opt)? ~
+    "spawn" ~ _s ~ ident ~ (_s ~ "as" ~ _s ~ string_arg)? ~
+    ((nl ~ blank_lines ~ i3 ~ spawn_option)+ | (nl ~ blank_lines ~ i2 ~ spawn_option)*)
+}
+retire_stmt_i1 = {
+    "retire" ~ (_s ~ string_arg)? ~ ((nl ~ blank_lines ~ i3 ~ retire_option)+ | (nl ~ blank_lines ~ i2 ~ retire_option)*)
 }
 
 bind_stmt          = { ident ~ _s_opt ~ "=" ~ _s_opt ~ expr }
@@ -538,12 +592,12 @@ category_clause        = { _s ~ "category" ~ _s_opt ~ ":" ~ _s_opt ~ string_arg 
 spawn_stmt = {
     (ident ~ _s_opt ~ "=" ~ _s_opt)? ~
     "spawn" ~ _s ~ ident ~ (_s ~ "as" ~ _s ~ string_arg)? ~
-    (nl ~ i3 ~ spawn_option)*
+    (nl ~ blank_lines ~ i3 ~ spawn_option)*
 }
 spawn_stmt_i3 = {
     (ident ~ _s_opt ~ "=" ~ _s_opt)? ~
     "spawn" ~ _s ~ ident ~ (_s ~ "as" ~ _s ~ string_arg)? ~
-    (nl ~ i4 ~ spawn_option)*
+    (nl ~ blank_lines ~ i4 ~ spawn_option)*
 }
 spawn_option = {
     spawn_isolate_option | spawn_knowledge_option | spawn_confidence_cap_option | spawn_memory_option
@@ -556,10 +610,10 @@ spawn_memory_option         = { "with" ~ _s ~ "memory" ~ _s ~ ident ~ _s_opt ~ "
 
 // --- retire statement (graceful agent termination, issue #86) ---
 retire_stmt = {
-    "retire" ~ (_s ~ string_arg)? ~ (nl ~ i3 ~ retire_option)*
+    "retire" ~ (_s ~ string_arg)? ~ (nl ~ blank_lines ~ i3 ~ retire_option)*
 }
 retire_stmt_i3 = {
-    "retire" ~ (_s ~ string_arg)? ~ (nl ~ i4 ~ retire_option)*
+    "retire" ~ (_s ~ string_arg)? ~ (nl ~ blank_lines ~ i4 ~ retire_option)*
 }
 retire_option = {
     retire_knowledge_export
@@ -569,14 +623,13 @@ retire_knowledge_export = { "with" ~ _s ~ "knowledge" ~ _s ~ "export" ~ _s_opt ~
 // --- when block (confidence-only branching) ---
 when_block = {
     when_clause ~
-    (same_indent_when ~ when_clause)* ~
-    (same_indent_else ~ else_clause)?
+    (same_indent ~ when_clause)* ~
+    (same_indent ~ else_clause)?
 }
 
-// These rules match the indentation for subsequent when/else lines.
+// Subsequent when/else lines are at the same indent, after blank lines.
 // Inside a do_block (i2 indent), subsequent when/else appear at i2.
-same_indent_when = _{ nl ~ i2 }
-same_indent_else = _{ nl ~ i2 }
+same_indent = _{ nl ~ blank_lines ~ i2 }
 
 when_clause = { "when" ~ _s ~ conf_predicate ~ _s_opt ~ "->" ~ _s_opt ~ statement_inline }
 else_clause = { "else" ~ _s_opt ~ "->" ~ _s_opt ~ statement_inline }
@@ -592,7 +645,7 @@ statement_inline = {
 // Does NOT consume trailing nl — caller (do_block) handles it.
 match_stmt = {
     "match" ~ _s ~ expr ~ nl ~
-    i3 ~ match_arm ~ (nl ~ i3 ~ match_arm)*
+    blank_lines ~ i3 ~ match_arm ~ (nl ~ blank_lines ~ i3 ~ match_arm)*
 }
 
 match_arm = { pattern ~ _s_opt ~ "->" ~ _s_opt ~ statement_inline }
@@ -610,18 +663,18 @@ binding_pattern     = @{ !keyword ~ ASCII_ALPHA_LOWER ~ (ASCII_ALPHANUMERIC | "_
 // Does NOT consume trailing nl — caller (do_block) handles it.
 if_else_stmt = {
     "if" ~ _s ~ expr ~ nl ~
-    i3 ~ statement_i3 ~ (nl ~ i3 ~ statement_i3)* ~
-    (nl ~ i2 ~ "else" ~ _s ~ "if" ~ _s ~ expr ~ nl ~
-     i3 ~ statement_i3 ~ (nl ~ i3 ~ statement_i3)*)* ~
-    (nl ~ i2 ~ "else" ~ nl ~
-     i3 ~ statement_i3 ~ (nl ~ i3 ~ statement_i3)*)?
+    blank_lines ~ i3 ~ statement_i3 ~ (nl ~ blank_lines ~ i3 ~ statement_i3)* ~
+    (nl ~ blank_lines ~ i2 ~ "else" ~ _s ~ "if" ~ _s ~ expr ~ nl ~
+     blank_lines ~ i3 ~ statement_i3 ~ (nl ~ blank_lines ~ i3 ~ statement_i3)*)* ~
+    (nl ~ blank_lines ~ i2 ~ "else" ~ nl ~
+     blank_lines ~ i3 ~ statement_i3 ~ (nl ~ blank_lines ~ i3 ~ statement_i3)*)?
 }
 
 // --- for loop ---
 // Does NOT consume trailing nl — caller (do_block) handles it.
 for_loop = {
     "for" ~ _s ~ ident ~ _s ~ "in" ~ _s ~ expr ~ nl ~
-    i3 ~ statement_i3 ~ (nl ~ i3 ~ statement_i3)*
+    blank_lines ~ i3 ~ statement_i3 ~ (nl ~ blank_lines ~ i3 ~ statement_i3)*
 }
 
 // --- Statements at i3 level (inside if/for/match blocks) ---
@@ -650,28 +703,28 @@ statement_i3 = {
 
 when_block_i3 = {
     when_clause_i3 ~
-    (nl ~ i3 ~ when_clause_i3)* ~
-    (nl ~ i3 ~ else_clause)?
+    (nl ~ blank_lines ~ i3 ~ when_clause_i3)* ~
+    (nl ~ blank_lines ~ i3 ~ else_clause)?
 }
 when_clause_i3 = { "when" ~ _s ~ conf_predicate ~ _s_opt ~ "->" ~ _s_opt ~ statement_inline }
 
 match_stmt_i3 = {
     "match" ~ _s ~ expr ~ nl ~
-    i4 ~ match_arm ~ (nl ~ i4 ~ match_arm)*
+    blank_lines ~ i4 ~ match_arm ~ (nl ~ blank_lines ~ i4 ~ match_arm)*
 }
 
 if_else_stmt_i3 = {
     "if" ~ _s ~ expr ~ nl ~
-    i4 ~ statement_i4 ~ (nl ~ i4 ~ statement_i4)* ~
-    (nl ~ i3 ~ "else" ~ _s ~ "if" ~ _s ~ expr ~ nl ~
-     i4 ~ statement_i4 ~ (nl ~ i4 ~ statement_i4)*)* ~
-    (nl ~ i3 ~ "else" ~ nl ~
-     i4 ~ statement_i4 ~ (nl ~ i4 ~ statement_i4)*)?
+    blank_lines ~ i4 ~ statement_i4 ~ (nl ~ blank_lines ~ i4 ~ statement_i4)* ~
+    (nl ~ blank_lines ~ i3 ~ "else" ~ _s ~ "if" ~ _s ~ expr ~ nl ~
+     blank_lines ~ i4 ~ statement_i4 ~ (nl ~ blank_lines ~ i4 ~ statement_i4)*)* ~
+    (nl ~ blank_lines ~ i3 ~ "else" ~ nl ~
+     blank_lines ~ i4 ~ statement_i4 ~ (nl ~ blank_lines ~ i4 ~ statement_i4)*)?
 }
 
 for_loop_i3 = {
     "for" ~ _s ~ ident ~ _s ~ "in" ~ _s ~ expr ~ nl ~
-    i4 ~ statement_i4 ~ (nl ~ i4 ~ statement_i4)*
+    blank_lines ~ i4 ~ statement_i4 ~ (nl ~ blank_lines ~ i4 ~ statement_i4)*
 }
 
 // --- Statements at i4 level (leaf — no further nesting) ---

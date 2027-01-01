@@ -70,7 +70,8 @@ use
 
 endpoint ask(q: Text) -> Text
   answer = reason "{q}"
-  give answer
+  when answer.sure -> give answer
+  else -> give "unknown"
 "#;
 
 struct SpawnedServer {
