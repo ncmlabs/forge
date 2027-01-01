@@ -344,6 +344,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Storage now uses `redb` 5.0.1 instead of 4.2.0; existing stores open and read unchanged, with no migration.
 - **Breaking: E020 is checked in endpoints, task `if fails` and agent `if stuck`
   (#871).** An oracle result, alias, indexed or loop value that reaches `give`
   without `when`/`match` is an `unhandled uncertain` error, and inline oracle
