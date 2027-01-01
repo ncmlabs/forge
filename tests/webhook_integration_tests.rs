@@ -10,6 +10,7 @@
 // lifecycle is attached, which is enough to cover HMAC / driver / rate-limit
 // behaviour end-to-end.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,10 +18,12 @@ use forge::ast::{Program, ScheduleMode, TopLevel};
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
 use forge::runtime::agent_lifecycle::AgentLifecycle;
+use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::http_server::ForgeServer;
+use forge::runtime::instance_registry::InstanceRegistry;
 use forge::runtime::storage::ForgeStorage;
-use forge::runtime::system::SystemRuntime;
+use forge::runtime::warded::{AgentBlueprint, WakeError, WakeRequest};
 use forge::runtime::webhook_driver::{WebhookDriver, WebhookRegistration};
 use forge::runtime::webhook_rate_limiter::WebhookRateLimiter;
 
@@ -327,7 +330,7 @@ async fn missing_signature_header_returns_401() {
 }
 
 #[tokio::test]
-async fn wake_webhook_refuses_supervised_agent_and_reports_it() {
+async fn wake_webhook_refuses_escalated_supervised_agent_and_reports_it() {
     let src = "\
 event Ping
   k: Text
@@ -352,27 +355,42 @@ system guarded
     w: worker
 ";
     let program = forge::parser::parse(src).expect("program must parse");
-    let system_decl = program
+    let worker_decl = program
         .items
         .iter()
         .find_map(|item| match &item.node {
-            TopLevel::System(s) => Some(s.clone()),
+            TopLevel::Agent(agent) if agent.name.node == "worker" => Some(agent.as_ref().clone()),
             _ => None,
         })
-        .expect("source must contain a system declaration");
-    let mut runtime = SystemRuntime::new(
-        &system_decl,
-        &program,
-        Arc::new(ProviderRegistry::new("mock")),
-        None,
-        None,
-    )
-    .unwrap();
-    let registry = runtime.instance_registry().clone();
-    let lifecycle = runtime.ensure_lifecycle();
-    let driver = runtime
-        .build_webhook_driver()
-        .expect("the agent declares a webhook");
+        .expect("source must contain the worker declaration");
+    let mut blueprints = HashMap::new();
+    blueprints.insert(
+        "worker".to_string(),
+        AgentBlueprint {
+            decl: worker_decl,
+            states: None,
+            program,
+            registry: Arc::new(ProviderRegistry::new("mock")),
+            tracer: None,
+            skill_executor: None,
+            source: None,
+        },
+    );
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let bus = EventBus::new_shared(None);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<WakeRequest>(1);
+    tokio::spawn(async move {
+        if let Some(request) = rx.recv().await {
+            let _ = request.reply.send(Err(WakeError::Escalated));
+        }
+    });
+    let mut wakes = HashMap::new();
+    wakes.insert("worker".to_string(), tx);
+    let lifecycle = Arc::new(
+        AgentLifecycle::new(Arc::new(blueprints), registry.clone(), bus, None, None)
+            .with_warden_wakes(wakes),
+    );
+    let driver = WebhookDriver::new(vec![reg("worker", "ping", "Ping", ScheduleMode::Wake)]);
 
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(ForgeStorage::open(&dir.path().join("db.redb")).unwrap());
@@ -405,7 +423,7 @@ system guarded
     let payload: serde_json::Value = serde_json::from_str(&evt).unwrap();
     let reason = payload["reason"].as_str().unwrap_or_default();
     assert!(
-        reason.contains("Supervised") && reason.contains("worker"),
+        reason.contains("Escalated") && reason.contains("worker"),
         "refusal reason was lost: {reason}"
     );
     assert_eq!(
