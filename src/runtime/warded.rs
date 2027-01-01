@@ -3558,7 +3558,7 @@ warden boss
             .expect("queue signal");
         let (waker, _) = counting_waker();
         {
-            let mut poll = Box::pin(poll_agents(&mut runtime.agents, &runtime.signal_tx));
+            let mut poll = std::pin::pin!(poll_agents(&mut runtime.agents, &runtime.signal_tx));
             assert!(poll_once(poll.as_mut(), &waker).is_pending());
         }
         assert!(!runtime.agents["b"].handle.is_finished());
