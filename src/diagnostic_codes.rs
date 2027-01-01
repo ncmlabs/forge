@@ -168,11 +168,15 @@ task ok
         explain: r#"A value produced by an oracle (`recall`, `reason`, `classify`, ...) may be uncertain and must be dispatched with `when` or `match` before it is used. The rule is the same in every body: task `do` and `if fails`, flow stages, agent handlers and `if stuck`, endpoints, and `fn main`.
 
 Wrong:
+#! boundary: server
+
 endpoint ask(q: Text) -> Text
   answer = reason "answer {q}"
   give answer
 
 Right:
+#! boundary: server
+
 endpoint ask(q: Text) -> Text
   answer = reason "answer {q}"
   when answer.sure -> give answer

@@ -155,3 +155,38 @@ fn correlate_code_snippets_report_their_code_and_right_passes_check() {
         );
     }
 }
+
+#[test]
+fn e020_snippets_report_their_code_and_right_passes_check() {
+    let (wrong, right) = snippet_pair("E020");
+
+    let program =
+        parse(&wrong).unwrap_or_else(|e| panic!("E020 Wrong snippet does not parse: {e}\n{wrong}"));
+    let mut diags = check_all(&program, "wrong.forge");
+    diags.extend(forge::checker::boundary_checker::check(&[(
+        &program,
+        "wrong.forge",
+    )]));
+    let codes: Vec<&str> = diags
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::Error))
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["E020"],
+        "E020 Wrong must report only E020: {diags:#?}"
+    );
+
+    let program =
+        parse(&right).unwrap_or_else(|e| panic!("E020 Right snippet does not parse: {e}\n{right}"));
+    let mut diags = check_all(&program, "right.forge");
+    diags.extend(forge::checker::boundary_checker::check(&[(
+        &program,
+        "right.forge",
+    )]));
+    assert!(
+        diags.is_empty(),
+        "E020 Right must pass forge check, got: {diags:#?}"
+    );
+}
