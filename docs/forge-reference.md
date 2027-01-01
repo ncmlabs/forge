@@ -3247,6 +3247,8 @@ Accepted limits: after a branch or loop, a value counts as checked only if it wa
 
 The uncertain checker rejects any code path where a tainted value reaches `give` without passing through `when` or `match`. The compile error message contains: `unhandled uncertain`.
 
+The rule applies in every statement body: task `do` and `if fails`, flow stages, agent handlers and `if stuck`, endpoints, and `fn main`; endpoint and task parameters are certain values from outside. Pure functions reject oracle operations with E030 instead, and a task's `is` expression body is checked as an E150 sink, not by E020. A name a task body leaves uncertain stays uncertain in its `if fails`; `if stuck` runs in the handler env after the handler gives or ends, so a handler-local name left uncertain there stays uncertain. `give` metadata, `requires ... on fail: give`, schedule/knowledge prompts, subscribe filters, memory assignments, `spawn` options and `retire` expressions are not E020 `give` sinks (E150 covers command/exec values there).
+
 ### Deterministic Gate (E150)
 
 `command` / `exec` results carry a second, stricter taint: they are **unchecked** until the body dispatches them. An unchecked result may not reach `give` (including its `with key: value` metadata), the expression of an `is`-bodied task, an `on fail: give` expression, an `emit` argument (including a session hook's `emit`), a `memory` assignment value or index, a `reason` prompt, a `classify` input, an argument of a task/function/flow call (including `_pipe`), a `spawn` alias or expression-valued option, or leave a flow stage with pending bindings -- that is error **E150**. The rule exists because a failed command must never be reinterpreted as success by an oracle verdict (#431).
