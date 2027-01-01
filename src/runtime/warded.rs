@@ -1445,7 +1445,7 @@ impl WardedRuntime {
                 let running = self
                     .agents
                     .get(&agent_name)
-                    .filter(|agent| !agent.handle.is_finished())
+                    .filter(|agent| !agent.ended && !agent.handle.is_finished())
                     .map(|agent| agent.instance_id);
                 if let Some(instance_id) = running {
                     if self.nudge_instance(&agent_name, instance_id).await {
