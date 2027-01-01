@@ -287,6 +287,14 @@ fn lock_registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// True when `inner` is still the registry entry for its directory.
+fn still_registered(inner: &Arc<WorktreeInner>) -> bool {
+    lock_registry()
+        .worktrees
+        .get(&inner.dir)
+        .is_some_and(|entry| Arc::ptr_eq(entry, inner))
+}
+
 /// Reserve every worktree containing the resolved process directory. Fails
 /// when a containing worktree is closed for new processes.
 pub(crate) fn reserve_process_dir(dir: &Path) -> std::io::Result<ProcessReservation> {
@@ -369,6 +377,10 @@ async fn remove_async(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
     if !wait_drained_async(&inner, REMOVE_LIMIT).await && leave_behind(&inner, owner.as_ref()) {
         return;
     }
+    if !still_registered(&inner) {
+        finish_removal(&inner, owner.as_ref(), None);
+        return;
+    }
     let dir = inner.dir.clone();
     let removed = tokio::task::spawn_blocking(move || remove_git_worktree(&dir))
         .await
@@ -378,6 +390,10 @@ async fn remove_async(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
 
 fn remove_sync(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
     if !wait_drained_sync(inner, REMOVE_LIMIT) && leave_behind(inner, owner) {
+        return;
+    }
+    if !still_registered(inner) {
+        finish_removal(inner, owner, None);
         return;
     }
     let removed = remove_git_worktree(&inner.dir);
@@ -471,16 +487,17 @@ fn finish_removal(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>, failure:
         return;
     }
     let mut registry = lock_registry();
-    if registry
+    let registered = registry
         .worktrees
         .get(&inner.dir)
-        .is_some_and(|entry| Arc::ptr_eq(entry, inner))
-    {
+        .is_some_and(|entry| Arc::ptr_eq(entry, inner));
+    if registered {
         registry.worktrees.remove(&inner.dir);
+        if let Some(owner) = owner {
+            owner.clear_worktree_abandoned(&inner.dir);
+        }
     }
-    if let Some(owner) = owner {
-        owner.clear_worktree_abandoned(&inner.dir);
-    }
+    drop(registry);
     let mut state = lock_state(inner);
     state.phase = Phase::Removed;
     notify(inner);
@@ -606,7 +623,7 @@ fn create_worktree_blocking(branch: &str) -> Result<Arc<Worktree>, String> {
                     Phase::Open => return Err(collision_error(branch)),
                     Phase::Removing => Some(existing),
                     Phase::Removed | Phase::LeftBehind => {
-                        if existing.dir.exists() || dir.exists() {
+                        if lock_state(&existing).reservations > 0 || dir.exists() {
                             return Err(collision_error(branch));
                         }
                         registry.worktrees.remove(&dir);
@@ -1094,4 +1111,45 @@ mod tests {
         );
         unregister_synthetic(&dir);
     }
+
+    #[test]
+    fn old_removal_does_not_touch_a_recreated_worktree() {
+        let (_tmp, root) = canonical_temp_root("recreated");
+        let dir = root.join("worktree");
+        std::fs::create_dir_all(&dir).expect("create worktree dir");
+        let keep = dir.join("keep.txt");
+        std::fs::write(&keep, "new").expect("write file");
+        let old = register_synthetic(&dir);
+        lock_state(&old).phase = Phase::LeftBehind;
+        let new = Arc::new(WorktreeInner {
+            dir: dir.clone(),
+            state: Mutex::new(WorktreeState {
+                phase: Phase::Open,
+                reservations: 0,
+            }),
+            changed: watch::channel(0).0,
+            condvar: Condvar::new(),
+            owner: Mutex::new(None),
+        });
+        lock_registry()
+            .worktrees
+            .insert(dir.clone(), Arc::clone(&new));
+
+        remove_sync(&old, None);
+
+        assert!(
+            keep.exists(),
+            "the old removal must not delete the directory of the new entry"
+        );
+        assert_eq!(lock_state(&old).phase, Phase::Removed);
+        assert!(
+            lock_registry()
+                .worktrees
+                .get(&dir)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &new)),
+            "the new registry entry must stay"
+        );
+        unregister_synthetic(&dir);
+    }
+
 }
