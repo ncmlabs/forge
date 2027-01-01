@@ -1896,7 +1896,9 @@ Lineage rules:
   there is no subject), `signal` (`crash`, `timeout`, `stuck`, `hallucination`,
   `contradiction` or `budget`), `origin` and `current_instance_id` (null when
   no instance holds the name). It is not identity-stamped and adds no run
-  statistics.
+  statistics. A `stuck` or `hallucination` report about turns from before a
+  `nudge` is dropped in the same way, with `origin` equal to
+  `current_instance_id`.
 
 Who inherits and who starts fresh: tasks, flow stages, pool task workers and
 skills called by an agent inherit the executing agent's identity; a pool agent
@@ -2897,9 +2899,9 @@ warden <name>
 | `timeout` | Agent did not respond within the allowed time |
 
 When one dispatch trips both the stuck and hallucination detectors, the warden
-receives `Hallucination` then `Stuck`; if the first action replaces the instance
-the second is dropped (`stale_signal_dropped`), otherwise both policies are
-consulted. Under a warden with a declared `if stuck` body, the body runs first:
+receives `Hallucination` then `Stuck`; if the first action replaces or nudges
+the instance the second is dropped (`stale_signal_dropped`), otherwise both
+policies are consulted. Under a warden with a declared `if stuck` body, the body runs first:
 the warden receives the signals only after a successful body, a retiring body
 sends nothing, and a failed or timed-out body is a single `Stuck` failure (never
 `Crash` or `Hallucination`). When an agent finishes, a clean exit waits until

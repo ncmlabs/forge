@@ -183,10 +183,10 @@ pub enum AgentSignal {
     /// sent it (#679). The warden drops it once that instance is no longer
     /// the current one under the inner signal's name; an unwrapped signal is
     /// an external injection and targets the current instance. `nudges` is
-    /// the number of nudges the sender's context had when the signal was
-    /// sent: after the warden nudges the instance, a `Stuck` or
-    /// `Hallucination` with an older number belongs to the previous episode
-    /// and is dropped.
+    /// the number of nudges the sender's context had when a `Stuck` or
+    /// `Hallucination` report arose: after the warden nudges the instance, one
+    /// with an older number belongs to the previous episode and is dropped.
+    /// The other signals do not use it.
     From {
         origin: Uuid,
         nudges: u64,

@@ -2221,6 +2221,32 @@ async fn handler_timeout_marks_the_instance_stopping_before_it_signals() {
     );
 }
 
+/// Nobody ends an unsupervised agent after a handler timeout: `forge agent`
+/// goes on with the next event, so it is not stopping.
+#[tokio::test(start_paused = true)]
+async fn an_unsupervised_agent_keeps_running_after_a_handler_timeout() {
+    let mut registry = ProviderRegistry::new("pending");
+    registry.register(
+        "pending",
+        Arc::new(PendingOnceProvider {
+            inner: MockProvider::new("pending"),
+            calls: Mutex::new(0),
+            entered: Arc::new(AtomicBool::new(false)),
+        }),
+    );
+    let decl = blocking_on_start_agent("worker");
+    let program = make_program(vec![TopLevel::Agent(Box::new(decl.clone()))]);
+    let registry = Arc::new(registry);
+    let agent = AgentProcess::new(decl, None, registry, None, program, None, None, None);
+
+    let result = agent.dispatch("start", HashMap::new()).await;
+    assert!(
+        matches!(result, Err(RuntimeError::HandlerTimeout { .. })),
+        "expected HandlerTimeout, got {result:?}"
+    );
+    assert_eq!(agent.process_state().get(), ProcessState::Running);
+}
+
 /// What one round of the handler-timeout scenario produced.
 struct TimeoutOutcome {
     timeout_actions: usize,
