@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, watch, OwnedRwLockReadGuard};
 use uuid::Uuid;
 
@@ -38,7 +37,7 @@ use crate::runtime::instance_registry::{
 };
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::task_owner::{InstanceCleanupGuard, RunOwner};
-use crate::runtime::warded::{AgentBlueprint, WakeError, WakeRequest};
+use crate::runtime::warded::{AgentBlueprint, WakeError, WakeReply, WakeRequest};
 
 /// Result of a `rehydrate_or_spawn` call.
 #[derive(Debug, Clone)]
@@ -313,8 +312,7 @@ impl AgentLifecycle {
         if let Some(sender) = self.warden_wakes.get(agent_name).cloned() {
             let result = self.ask_warden(alias, agent_name, sender, deadline).await;
             drop(admission);
-            result?;
-            return Ok(None);
+            return result;
         }
 
         // Enforce max_agents (mirrors SystemRuntime::spawn_unsupervised).
@@ -358,10 +356,6 @@ impl AgentLifecycle {
             None => None,
         };
 
-        // Peek at persisted memory so we can report which keys were actually
-        // restored (intersection of stored JSON keys with declared fields).
-        let memory_keys_restored = self.peek_restored_keys(agent_name, &blueprint.decl.memory);
-
         // Build AgentProcess (restores memory + state machine internally).
         let mut process = AgentProcess::new(
             blueprint.decl.clone(),
@@ -389,6 +383,7 @@ impl AgentLifecycle {
         if let Some(err) = process.take_startup_error() {
             return Err(AgentLifecycleError::Storage(err));
         }
+        let memory_keys_restored = process.restored_memory_keys().to_vec();
 
         let instance_id = process.identity().instance_id;
         let process_state = process.process_state();
@@ -614,7 +609,7 @@ impl AgentLifecycle {
         agent_name: &str,
         sender: mpsc::Sender<WakeRequest>,
         deadline: tokio::time::Instant,
-    ) -> Result<(), AgentLifecycleError> {
+    ) -> Result<Option<(AgentHandle, OwnedRwLockReadGuard<EventBus>)>, AgentLifecycleError> {
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (reply, answer) = tokio::sync::oneshot::channel();
         let request = WakeRequest {
@@ -632,7 +627,11 @@ impl AgentLifecycle {
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, answer).await {
-            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Ok(WakeReply::Started(mut handle, guard)))) => {
+                handle.alias = alias.to_string();
+                Ok(Some((handle, guard)))
+            }
+            Ok(Ok(Ok(WakeReply::AlreadyLive))) => Ok(None),
             Ok(Ok(Err(err))) => Err(Self::warden_refusal(agent_name, err)),
             Ok(Err(_)) => Err(AgentLifecycleError::RunStopped(agent_name.to_string())),
             Err(_) => Err(AgentLifecycleError::EndingTimeout(alias.to_string())),
@@ -653,6 +652,7 @@ impl AgentLifecycle {
     /// Intersect the JSON keys stored at `agent:{name}:memory` with the
     /// declared `memory` field names. Returns keys that will be overwritten
     /// during `AgentMemory::restore_from_json`.
+    #[cfg(test)]
     fn peek_restored_keys(
         &self,
         agent_name: &str,
@@ -665,18 +665,7 @@ impl AgentLifecycle {
         let Ok(Some(json)) = store.get(&key) else {
             return Vec::new();
         };
-        let Ok(JsonValue::Object(map)) = serde_json::from_str::<JsonValue>(&json) else {
-            return Vec::new();
-        };
-        let declared_names: std::collections::HashSet<&str> =
-            declared.iter().map(|fd| fd.node.name.as_str()).collect();
-        let mut keys: Vec<String> = map
-            .keys()
-            .filter(|k| declared_names.contains(k.as_str()))
-            .cloned()
-            .collect();
-        keys.sort();
-        keys
+        crate::runtime::agent::restored_memory_keys(&json, declared)
     }
 }
 

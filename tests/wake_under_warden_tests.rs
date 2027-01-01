@@ -284,6 +284,134 @@ endpoint health() -> Text
   give "ok"
 "#;
 
+const RETIRE_ON_START_SOURCE: &str = r#"#! boundary: server
+
+event Wake
+  n: Number
+
+agent worker
+  webhook flip
+    mode: wake
+    emit: Wake
+  on start
+    retire
+  on Wake(n: Number)
+    say "handled"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system wake_retire_on_start
+  use
+    w: worker
+
+endpoint health() -> Text
+  give "ok"
+"#;
+
+const WEBHOOK_MEMORY_SOURCE: &str = r#"#! boundary: server
+
+event Init
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  webhook flip
+    mode: wake
+    emit: Wake
+  subscribe Init
+  on Init(n: Number)
+    retire
+  on Wake(n: Number)
+    say "handled"
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system wake_webhook_memory
+  use
+    w: worker
+    s: starter
+
+endpoint health() -> Text
+  give "ok"
+"#;
+
+const SCHEDULE_MEMORY_SOURCE: &str = r#"#! boundary: server
+
+event Init
+  n: Number
+
+event Wake
+  n: Number
+
+agent worker
+  memory persistent
+    note: Text
+  schedule check
+    when: every 1s
+    precision: high
+    mode: wake
+    emit: Wake
+  subscribe Init
+  on Init(n: Number)
+    retire
+  on Wake(n: Number)
+    say "handled"
+    retire
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system wake_schedule_memory
+  use
+    w: worker
+    s: starter
+
+endpoint health() -> Text
+  give "ok"
+"#;
+
+fn seed_note_memory(storage: &SharedStorage, agent: &str, text: &str) {
+    let blob = serde_json::json!({
+        "note": {
+            "value": { "Text": text },
+            "confidence": 1.0,
+            "source": "Deterministic",
+        }
+    });
+    storage
+        .store(&format!("agent:{agent}:memory"), &blob.to_string())
+        .expect("seed stored memory");
+}
+
 fn hmac_hex(secret: &str, body: &[u8]) -> String {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
@@ -675,6 +803,104 @@ async fn webhook_wake_revives_retired_supervised_agent_and_crash_restarts_it() {
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn retire_on_start_agent_is_started_once_per_wake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(
+        ForgeStorage::open(&dir.path().join("retire-on-start.redb")).expect("open storage"),
+    );
+    storage
+        .upsert_wake_secret("worker", "flip", "secret")
+        .expect("seed wake secret");
+    let server = start_server(RETIRE_ON_START_SOURCE, storage).await;
+    wait_initial_retired(&server).await;
+    let starts_before = agent_starts(&server.tracer, "worker").len();
+    assert_eq!(starts_before, 1, "initial supervised spawn");
+
+    let response = server
+        .post_wake("worker", "flip", "secret", br#"{"n":1}"#)
+        .await;
+    assert_eq!(response.status().as_u16(), 202);
+    wait_for("the woken worker to start", || async {
+        agent_starts(&server.tracer, "worker").len() > starts_before
+    })
+    .await;
+    wait_for(
+        "the woken worker to retire and the warden to go idle",
+        || async {
+            let registry = server.registry.read().await;
+            let snapshots = server.snapshots.read().await;
+            registry.find_by_name("worker").is_empty()
+                && snapshots
+                    .iter()
+                    .any(|snapshot| snapshot.name == "boss" && snapshot.managed_agents.is_empty())
+        },
+    )
+    .await;
+
+    assert_eq!(
+        agent_starts(&server.tracer, "worker").len(),
+        starts_before + 1,
+        "one wake starts one instance even when `on start` retires it"
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_reports_a_supervised_wake_as_rehydrated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(
+        ForgeStorage::open(&dir.path().join("webhook-memory.redb")).expect("open storage"),
+    );
+    storage
+        .upsert_wake_secret("worker", "flip", "secret")
+        .expect("seed wake secret");
+    seed_note_memory(&storage, "worker", "kept");
+    let mut server = start_server(WEBHOOK_MEMORY_SOURCE, storage).await;
+    wait_initial_retired(&server).await;
+
+    let response = server
+        .post_wake("worker", "flip", "secret", br#"{"n":1}"#)
+        .await;
+    assert_eq!(response.status().as_u16(), 202);
+    let event = next_event(&mut server.events_rx, "webhook_received").await;
+    let payload: serde_json::Value = serde_json::from_str(&event).expect("event json");
+    assert_eq!(
+        payload["rehydrated"],
+        serde_json::json!(true),
+        "a supervised wake reports the instance as rehydrated: {payload}"
+    );
+    wait_for("the woken worker to handle its event", || async {
+        says(&server.tracer, "handled") >= 1
+    })
+    .await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_reports_restored_keys_for_a_supervised_wake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(
+        ForgeStorage::open(&dir.path().join("schedule-memory.redb")).expect("open storage"),
+    );
+    seed_note_memory(&storage, "worker", "kept");
+    let server = start_server(SCHEDULE_MEMORY_SOURCE, storage).await;
+
+    wait_for(
+        "a supervised schedule wake naming its restored memory key",
+        || async {
+            server.tracer.captured_log().iter().any(|(name, value)| {
+                name == "schedule_rehydrated"
+                    && value["memory_keys_restored"]
+                        .as_array()
+                        .is_some_and(|keys| keys.iter().any(|key| key == "note"))
+            })
+        },
+    )
+    .await;
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

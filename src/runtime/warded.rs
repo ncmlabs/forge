@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedRwLockReadGuard};
 use tokio::task::JoinHandle;
 
 use crate::ast::*;
@@ -22,6 +22,7 @@ use tokio::sync::RwLock;
 use crate::runtime::agent::{
     declaration_has_shared_state, AgentProcess, AgentSignal, LiveStateClaim,
 };
+use crate::runtime::agent_lifecycle::AgentHandle;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{is_fatal_state_error, RunRecord, RuntimeError};
@@ -91,10 +92,27 @@ pub enum WakeError {
     Spawn(String),
 }
 
+/// The warden's answer to a wake request (#737): a fresh instance with the
+/// bus read guard under which its registration is published, or a live
+/// instance the lifecycle should look up again.
+pub enum WakeReply {
+    Started(AgentHandle, OwnedRwLockReadGuard<EventBus>),
+    AlreadyLive,
+}
+
+impl std::fmt::Debug for WakeReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Started(handle, _) => f.debug_tuple("Started").field(handle).finish(),
+            Self::AlreadyLive => f.write_str("AlreadyLive"),
+        }
+    }
+}
+
 /// One wake request taken up by the warden's supervision loop (#737).
 pub struct WakeRequest {
     pub agent_name: String,
-    pub reply: tokio::sync::oneshot::Sender<Result<(), WakeError>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<WakeReply, WakeError>>,
 }
 
 /// One admitted replacement to announce once the action's spawns are done (#703).
@@ -103,6 +121,20 @@ struct RestartRecord {
     identity: AgentIdentity,
     cause: &'static str,
     retry_count: u64,
+}
+
+/// One started instance with what a wake needs to publish under its
+/// registration guard (#737).
+struct SpawnedAgent {
+    identity: AgentIdentity,
+    handle: AgentHandle,
+    bus_guard: OwnedRwLockReadGuard<EventBus>,
+}
+
+impl SpawnedAgent {
+    fn into_identity(self) -> AgentIdentity {
+        self.identity
+    }
 }
 
 // ── WardedRuntime ───────────────────────────────────────────────────────────
@@ -717,8 +749,8 @@ impl WardedRuntime {
     /// (#680) — a Restart/Replace/Downgrade subject and each scope
     /// sibling advance their own lineage independently of `RetryTracker`,
     /// which counts failures per type.
-    async fn spawn_one(&mut self, name: &str) -> Result<AgentIdentity, RuntimeError> {
-        let blueprint = self.blueprints.get(name).ok_or_else(|| {
+    async fn spawn_one(&mut self, name: &str) -> Result<SpawnedAgent, RuntimeError> {
+        let blueprint = self.blueprints.get(name).cloned().ok_or_else(|| {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
         // Reserve the declaration's live identity before stored state is read,
@@ -789,19 +821,28 @@ impl WardedRuntime {
             process = process.with_start_gate(gate.clone());
         }
 
+        let instance_id = process.identity().instance_id;
+        let process_state = process.process_state();
         let context_ref = process.context().clone();
+        let agent_handle = AgentHandle {
+            alias: name.to_string(),
+            agent_name: name.to_string(),
+            instance_id,
+            memory_keys_restored: process.restored_memory_keys().to_vec(),
+            was_already_live: false,
+        };
         if let Some(owner) = self.run_owner.clone() {
             // Admission under the system's run owner (#640 decisions 5 and 6):
             // identity before subscription, registry write guard then bus write
-            // guard, and no suspension point after the guards are taken.
-            let instance_id = process.identity().instance_id;
-            let process_state = process.process_state();
+            // guard, and no suspension point after the guards are taken. The
+            // bus guard is downgraded, not dropped, so a wake publishes under
+            // the same registration guard (#737).
             process = process.with_identity_token().with_run_owner(owner.clone());
             let mut registry = self.instance_registry.write().await;
             if owner.is_stopped() {
                 return Err(spawn_refused());
             }
-            let mut bus_guard = self.event_bus.write().await;
+            let mut bus_guard = self.event_bus.clone().write_owned().await;
             if owner.is_stopped() {
                 return Err(spawn_refused());
             }
@@ -828,8 +869,6 @@ impl WardedRuntime {
                     return Err(spawn_refused());
                 }
             };
-            drop(bus_guard);
-            drop(registry);
             self.lineage.insert(name.to_string(), identity.clone());
             self.running_since
                 .insert(name.to_string(), tokio::time::Instant::now());
@@ -843,15 +882,22 @@ impl WardedRuntime {
                     ended: false,
                 },
             );
-            return Ok(identity);
+            let bus_guard = bus_guard.downgrade();
+            drop(registry);
+            return Ok(SpawnedAgent {
+                identity,
+                handle: agent_handle,
+                bus_guard,
+            });
         }
 
         // Lock order: instance registry, then event bus (no path takes them in
         // reverse). Keep the registry write guard until the subscriptions exist
         // so no observer sees a live instance before it is on the bus (#575).
-        let instance_id = process.identity().instance_id;
-        let process_state = process.process_state();
+        process = process.with_identity_token();
         let mut registry = self.instance_registry.write().await;
+        let mut bus_guard = self.event_bus.clone().write_owned().await;
+        process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
         registry.register_with_id_with_context_and_state(
             instance_id,
             name,
@@ -859,12 +905,6 @@ impl WardedRuntime {
             context_ref,
             process_state,
         );
-        process = process
-            .with_identity_token()
-            .with_event_bus(self.event_bus.clone())
-            .await;
-        drop(registry);
-
         let handle = tokio::spawn(async move { process.run().await });
 
         self.lineage.insert(name.to_string(), identity.clone());
@@ -881,7 +921,13 @@ impl WardedRuntime {
             },
         );
 
-        Ok(identity)
+        let bus_guard = bus_guard.downgrade();
+        drop(registry);
+        Ok(SpawnedAgent {
+            identity,
+            handle: agent_handle,
+            bus_guard,
+        })
     }
 
     /// Stop one agent: forget its registry entry and bus subscriptions before
@@ -1373,7 +1419,7 @@ impl WardedRuntime {
             if agent.ended || agent.handle.is_finished() {
                 let _ = reply.send(Err(WakeError::Restarting));
             } else {
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(Ok(WakeReply::AlreadyLive));
             }
             return;
         }
@@ -1390,13 +1436,25 @@ impl WardedRuntime {
             }
         }
         self.lineage.remove(&name);
-        let outcome = match self.spawn_one(&name).await {
-            Ok(_) => Ok(()),
-            Err(err) if Self::is_stop_refusal(&err) => Err(WakeError::Stopped),
-            Err(err) if is_fatal_state_error(&err) => Err(WakeError::Storage(err)),
-            Err(err) => Err(WakeError::Spawn(err.to_string())),
+        let spawned = match self.spawn_one(&name).await {
+            Ok(spawned) => spawned,
+            Err(err) if Self::is_stop_refusal(&err) => {
+                let _ = reply.send(Err(WakeError::Stopped));
+                return;
+            }
+            Err(err) if is_fatal_state_error(&err) => {
+                let _ = reply.send(Err(WakeError::Storage(err)));
+                return;
+            }
+            Err(err) => {
+                let _ = reply.send(Err(WakeError::Spawn(err.to_string())));
+                return;
+            }
         };
-        let _ = reply.send(outcome);
+        let SpawnedAgent {
+            handle, bus_guard, ..
+        } = spawned;
+        let _ = reply.send(Ok(WakeReply::Started(handle, bus_guard)));
     }
 
     /// A refused spawn is the stop, not a failure, even with an open owner
@@ -1703,9 +1761,9 @@ impl WardedRuntime {
         let mut restarts = Vec::new();
         if self.blueprints.contains_key(&agent_name) {
             match self.spawn_one(&agent_name).await {
-                Ok(identity) => restarts.push(RestartRecord {
+                Ok(spawned) => restarts.push(RestartRecord {
                     agent_name: agent_name.clone(),
-                    identity,
+                    identity: spawned.into_identity(),
                     cause: action.failure_type.as_str(),
                     retry_count: action.retry_count,
                 }),
@@ -1846,9 +1904,9 @@ impl WardedRuntime {
         }
         for name in other_names {
             match self.spawn_one(&name).await {
-                Ok(identity) => restarts.push(RestartRecord {
+                Ok(spawned) => restarts.push(RestartRecord {
                     agent_name: name,
-                    identity,
+                    identity: spawned.into_identity(),
                     cause: "scope",
                     retry_count: 0,
                 }),
@@ -4092,7 +4150,10 @@ warden boss
         );
     }
 
-    async fn ask_wake(wake_tx: &mpsc::Sender<WakeRequest>, agent: &str) -> Result<(), WakeError> {
+    async fn ask_wake(
+        wake_tx: &mpsc::Sender<WakeRequest>,
+        agent: &str,
+    ) -> Result<WakeReply, WakeError> {
         let (reply, answer) = tokio::sync::oneshot::channel();
         wake_tx
             .send(WakeRequest {
@@ -4288,7 +4349,7 @@ warden boss
             .unwrap();
         // Requests are taken in order, so the answer for `a` means the dropped
         // request for `b` was taken up first and started nothing.
-        assert!(matches!(ask_wake(&wake_tx, "a").await, Ok(())));
+        assert!(matches!(ask_wake(&wake_tx, "a").await, Ok(_)));
         yield_until(
             || started_count(&tracer, "a") == 1,
             "the request behind the dropped one did not start its agent",
@@ -4315,7 +4376,7 @@ warden boss
         let signals = runtime.signal_sender();
         let supervisor = tokio::spawn(async move { runtime.run().await });
 
-        assert!(matches!(ask_wake(&wake_tx, "worker").await, Ok(())));
+        assert!(matches!(ask_wake(&wake_tx, "worker").await, Ok(_)));
         yield_until(
             || started_count(&tracer, "worker") == 1,
             "the woken agent did not start",
