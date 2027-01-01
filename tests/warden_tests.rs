@@ -893,21 +893,27 @@ fn stuck_detector_hallucination_detection() {
     assert!(!sd.is_hallucinating());
 
     // Add turns with very low confidence
-    sd.record_turn(TurnRecord {
-        response_text: "I don't know".to_string(),
-        confidence: Some(0.1),
-        memory_hash: 1,
-    });
-    sd.record_turn(TurnRecord {
-        response_text: "Maybe something".to_string(),
-        confidence: Some(0.2),
-        memory_hash: 2,
-    });
-    sd.record_turn(TurnRecord {
-        response_text: "Not sure at all".to_string(),
-        confidence: Some(0.15),
-        memory_hash: 3,
-    });
+    sd.record_turn(TurnRecord::new(
+        "I don't know".to_string(),
+        Some(0.1),
+        1,
+        "Ping",
+        1,
+    ));
+    sd.record_turn(TurnRecord::new(
+        "Maybe something".to_string(),
+        Some(0.2),
+        2,
+        "Ping",
+        2,
+    ));
+    sd.record_turn(TurnRecord::new(
+        "Not sure at all".to_string(),
+        Some(0.15),
+        3,
+        "Ping",
+        3,
+    ));
 
     // All 3 recent turns have confidence < 0.3
     assert!(sd.is_hallucinating());
@@ -919,21 +925,27 @@ fn stuck_detector_not_hallucinating_with_mixed_confidence() {
 
     let mut sd = StuckDetector::new(3);
 
-    sd.record_turn(TurnRecord {
-        response_text: "Good answer".to_string(),
-        confidence: Some(0.9),
-        memory_hash: 1,
-    });
-    sd.record_turn(TurnRecord {
-        response_text: "Unsure".to_string(),
-        confidence: Some(0.2),
-        memory_hash: 2,
-    });
-    sd.record_turn(TurnRecord {
-        response_text: "Another good one".to_string(),
-        confidence: Some(0.8),
-        memory_hash: 3,
-    });
+    sd.record_turn(TurnRecord::new(
+        "Good answer".to_string(),
+        Some(0.9),
+        1,
+        "Ping",
+        1,
+    ));
+    sd.record_turn(TurnRecord::new(
+        "Unsure".to_string(),
+        Some(0.2),
+        2,
+        "Ping",
+        2,
+    ));
+    sd.record_turn(TurnRecord::new(
+        "Another good one".to_string(),
+        Some(0.8),
+        3,
+        "Ping",
+        3,
+    ));
 
     // Mixed confidence — not hallucinating
     assert!(!sd.is_hallucinating());

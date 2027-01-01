@@ -1429,6 +1429,15 @@ impl TaskExecutor {
         self.agent_context.as_ref()
     }
 
+    /// Take a warden `nudge` waiting on this agent's context, if any. The
+    /// agent's executor clones share the context, so a `reason` inside a
+    /// task, flow stage or pool worker the agent calls consumes it too.
+    fn take_nudge(&self) -> bool {
+        self.agent_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.lock().unwrap_or_else(|e| e.into_inner()).take_nudge())
+    }
+
     /// Get collected `say` output (for testing)
     pub fn outputs(&self) -> Vec<String> {
         self.output.lock().unwrap().clone()
@@ -5372,7 +5381,11 @@ impl TaskExecutor {
                 // ── LLM expressions ───────────────────────────────────────────
                 Expr::Reason(reason) => {
                     let prompt = self.eval_expr(&reason.prompt, env).await?;
-                    let prompt_text = format!("{}", prompt.value);
+                    let mut prompt_text = format!("{}", prompt.value);
+                    if self.take_nudge() {
+                        prompt_text =
+                            format!("{}\n{}", crate::runtime::agent::NUDGE_LINE, prompt_text);
+                    }
                     let phase = reason.phase.as_ref().map(|s| s.node.clone());
                     let request_id = Tracer::new_request_id();
 

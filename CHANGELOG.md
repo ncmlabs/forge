@@ -365,6 +365,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- Stuck detection and `nudge` (#594): the similar-responses and
+  unchanged-memory signs now count only when every turn in the window
+  handled the same input (same event, same field values), so an agent that
+  handles different events without writing memory is no longer reported as
+  stuck; the low-confidence signs are unchanged. A `nudge` on a running
+  instance is now a hint, not a restart: the instance keeps its memory and
+  attempt number, its turn history restarts, and its next `reason` prompt
+  starts with one fixed line telling it to try a different way. Scope
+  `downstream`/`all` hints the running siblings too, `after N` and
+  `max_retries` still count as before, and a `nudge` on an ended instance
+  still restarts with the backoff pause.
 - Warden restarts pause between consecutive failures of the same agent (#880):
   the first restart is immediate, then the pause doubles from 100 ms up to
   10 s, and 10 s running without a failure resets the streak. The agent has

@@ -2386,11 +2386,13 @@ async fn detector_dispatch_scenario(
             .lock()
             .unwrap()
             .stuck_detector
-            .record_turn(TurnRecord {
-                response_text: "the same answer".to_string(),
-                confidence: Some(confidence),
-                memory_hash: 7,
-            });
+            .record_turn(TurnRecord::new(
+                "the same answer".to_string(),
+                Some(confidence),
+                7,
+                "Ping",
+                7,
+            ));
     }
 
     publish_event(&bus, "ping").await;
@@ -3148,11 +3150,13 @@ fn immediate_registry(outcome: GateOutcome) -> Arc<ProviderRegistry> {
 fn seed_stuck_context(context: &Arc<Mutex<AgentContext>>, confidence: f32) {
     let mut ctx = context.lock().unwrap();
     for _ in 0..6 {
-        ctx.stuck_detector.record_turn(TurnRecord {
-            response_text: "the same answer".to_string(),
-            confidence: Some(confidence),
-            memory_hash: 7,
-        });
+        ctx.stuck_detector.record_turn(TurnRecord::new(
+            "the same answer".to_string(),
+            Some(confidence),
+            7,
+            "Ping",
+            7,
+        ));
     }
 }
 

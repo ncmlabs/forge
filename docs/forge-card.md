@@ -164,7 +164,7 @@ pool checkers
 fn main
   say checkers.send("check", "the sky is blue")
 ```
-**`warden`** — cover all six failure types; give `restart`/`replace` a limit (`after N: escalate` on the policy or `max_retries ...` on the warden) or `forge check` warns `W091` (agent `warden_override` policies too); consecutive restarts pause 100 ms, doubling to 10 s:
+**`warden`** — cover all six failure types; give `restart`/`replace` a limit (`after N: escalate` on the policy or `max_retries ...` on the warden) or `forge check` warns `W091` (agent `warden_override` policies too); consecutive restarts pause 100 ms, doubling to 10 s; `nudge` hints the running instance's next `reason` prompt instead of restarting it:
 ```forge
 agent bot
   on start

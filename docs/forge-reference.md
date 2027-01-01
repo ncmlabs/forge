@@ -1881,10 +1881,12 @@ Lineage rules:
 - A new instance starts at `attempt` 1 with no `previous_instance_id`: an
   unsupervised or system agent, a pool agent worker, an agent spawned by
   another agent, or a name re-adopted after release.
-- A supervised replacement (restart, replace, nudge or downgrade) is
+- A supervised replacement (restart, replace or downgrade) is
   `attempt + 1` with `previous_instance_id` naming the last admitted instance
   of that managed name. Scope `downstream`/`all` siblings are each recreated
-  from their own lineage, so each sibling advances its own attempt.
+  from their own lineage, so each sibling advances its own attempt. A `nudge`
+  on a running instance is not a replacement and advances nothing; a `nudge`
+  on an ended instance restarts, and does advance the lineage.
 - A refused or cancelled spawn that never enters supervision does not advance
   the lineage. Releasing a managed name drops its lineage, so the next spawn
   of that name is attempt 1 again.
@@ -2494,6 +2496,14 @@ uses the same handler time limit as a handler, `FORGE_HANDLER_TIMEOUT_SECS`
 recovery that needs longer than the limit — for example one that waits for a
 person — needs a higher `FORGE_HANDLER_TIMEOUT_SECS`.
 
+An agent is stuck only when it repeats itself on the same input. The
+similar-responses and unchanged-memory signs count only when every turn in
+the window handled the same input — the same event with the same field
+values. Different events answered alike, with no memory writes, are work,
+not a loop. A timer or schedule handler with no field values is the same
+input on every tick, so alike answers on every tick still count. The
+low-confidence signs do not depend on the input.
+
 Unknown turns do not count toward the low-confidence signs: the `stuck`
 check for low confidence and the `hallucination` check need a full window of
 known values, and an unknown turn defeats both. The other signs (similar
@@ -2924,16 +2934,36 @@ Responses are ordered by severity. Escalation ladders must increase in severity:
 
 | Response | Severity | Description |
 |----------|----------|-------------|
-| `nudge` | 1 (lowest) | Send a hint to the agent to retry |
+| `nudge` | 1 (lowest) | Send a hint to the agent to try a different way; the instance stays running |
 | `restart` | 2 | Restart the agent from its initial state |
 | `replace` | 3 | Replace the agent with a fresh instance |
 | `escalate` | 4 (highest) | Escalate to a higher-level supervisor or human |
 
 A warden-supervised agent with no live instance (after `retire`, escalation, or between stop and restart) cannot be woken outside its warden: `mode: wake`, correlation routing and webhooks report a refusal instead of spawning an unsupervised instance.
 
+### Nudge
+
+A `nudge` on a running instance is a hint, not a restart: the instance
+stays, with its memory and attempt number, and no backoff pause applies. Its
+turn history starts from zero, so the next report needs a full window again.
+The next `reason` prompt evaluated on that agent's own executor — including
+one inside a task, flow stage or pool worker the agent calls — starts with
+one fixed line saying its recent turns repeated the same input and that it
+should try a different way; the line is consumed by that one prompt.
+`classify`, `session` and `skill.*` calls do not consume it, and a hint no
+model call consumes does no harm and does not pile up. The intervention is
+traced as a `ward_action` with response `Nudge` and publishes no
+`WardenRestarted`. With scope `downstream` or `all`, the running siblings
+are hinted the same way. A `nudge` still counts for `after N` and
+`max_retries` as before. If the instance has already ended, or its exit is
+being handled (for example a crash), there is nothing to hint: the `nudge`
+restarts, with the backoff pause below. Because the hint changes the prompt,
+a recorded fixture run with a `nudge` replays only if the `nudge` happens
+at the same place in the run.
+
 ### Restart backoff
 
-A restart-like response (`nudge`, `downgrade`, `restart`, `replace`) pauses
+A restart-like response (`downgrade`, `restart`, `replace`) pauses
 between consecutive failures of the same agent: the first restart is
 immediate, then the pause doubles from 100 ms up to 10 s. An instance that
 runs for 10 s without a failure starts the streak from the beginning. The

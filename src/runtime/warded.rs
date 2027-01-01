@@ -25,7 +25,7 @@ use crate::runtime::agent::{
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{is_fatal_state_error, RunRecord, RuntimeError};
-use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+use crate::runtime::instance_registry::{InstanceRegistry, ProcessState, SharedInstanceRegistry};
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
 use crate::tracer::{AgentIdentity, Tracer};
@@ -655,7 +655,7 @@ impl WardedRuntime {
     ///
     /// The first instance of a managed name is attempt 1; every later spawn is
     /// a replacement of the last identity this warden built for that name
-    /// (#680) — a Restart/Replace/Nudge/Downgrade subject and each scope
+    /// (#680) — a Restart/Replace/Downgrade subject and each scope
     /// sibling advance their own lineage independently of `RetryTracker`,
     /// which counts failures per type.
     async fn spawn_one(&mut self, name: &str) -> Result<AgentIdentity, RuntimeError> {
@@ -1427,8 +1427,9 @@ impl WardedRuntime {
         })
     }
 
-    /// Execute a WardAction: nudge/restart/replace/escalate + scope.
-    /// A restart-like response stops the agent at once; when its backoff
+    /// Execute a WardAction: nudge/restart/replace/escalate + scope. A
+    /// `Nudge` on a running instance only hints it; every other response
+    /// restarts. A restart-like response stops the agent at once; when its backoff
     /// pause is non-zero the respawn (and its scope) waits in
     /// `pending_restarts` for the `run` loop, so stops, other agents and
     /// signals are still handled during the pause (#880).
@@ -1436,31 +1437,28 @@ impl WardedRuntime {
         let agent_name = action.agent_name.clone();
 
         match action.response {
-            WardResponse::Nudge
-            | WardResponse::Downgrade
-            | WardResponse::Restart
-            | WardResponse::Replace => {
-                // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
-                let delay = self.backoff_delay(&agent_name);
-                if let Some(err) = self.stop_agent(&agent_name).await {
-                    self.pending_restarts.remove(&agent_name);
-                    return self.terminal_storage_error(err).await;
+            WardResponse::Nudge => {
+                // A hint, not a restart: the instance stays, with its memory
+                // and attempt number. Only an ended instance (or one whose
+                // exit is being handled) has nothing to send a hint to, so
+                // only then does a nudge restart, with the usual pause.
+                let running = self
+                    .agents
+                    .get(&agent_name)
+                    .filter(|agent| !agent.handle.is_finished())
+                    .map(|agent| agent.instance_id);
+                if let Some(instance_id) = running {
+                    if self.nudge_instance(&agent_name, instance_id).await {
+                        for (name, instance_id) in self.scope_targets(&agent_name, action.scope) {
+                            let _ = self.nudge_instance(&name, instance_id).await;
+                        }
+                        return Ok(());
+                    }
                 }
-                let scope_targets = self.scope_targets(&agent_name, action.scope);
-                if delay.is_zero() {
-                    self.restart_now(action, scope_targets).await
-                } else {
-                    self.pending_restarts.insert(
-                        agent_name,
-                        PendingRestart {
-                            action,
-                            due: tokio::time::Instant::now() + delay,
-                            scope_targets,
-                        },
-                    );
-                    self.update_shared_snapshot().await;
-                    Ok(())
-                }
+                self.restart_like(action).await
+            }
+            WardResponse::Downgrade | WardResponse::Restart | WardResponse::Replace => {
+                self.restart_like(action).await
             }
             WardResponse::Escalate => {
                 self.pending_restarts.remove(&agent_name);
@@ -1483,6 +1481,54 @@ impl WardedRuntime {
                 self.trace_supervision_tree();
                 Ok(()) // Continue running — do not crash the runtime
             }
+        }
+    }
+
+    /// Deliver a `nudge` hint to one running instance through its shared
+    /// context: flag its next `reason` prompt and clear its turn history.
+    /// `false` when no live, running instance with a context is registered
+    /// under `instance_id`, so the caller restarts instead.
+    async fn nudge_instance(&self, name: &str, instance_id: Uuid) -> bool {
+        let context = {
+            let registry = self.instance_registry.read().await;
+            registry
+                .find_by_name(name)
+                .into_iter()
+                .find(|instance| instance.instance_id == instance_id)
+                .filter(|instance| instance.process_state() == ProcessState::Running)
+                .and_then(|instance| instance.context)
+        };
+        let Some(context) = context else {
+            return false;
+        };
+        context.lock().unwrap_or_else(|e| e.into_inner()).nudge();
+        true
+    }
+
+    /// Stop the failing agent and respawn it (with its scope) now, or after
+    /// the backoff pause. `Downgrade`, `Restart` and `Replace` always take
+    /// this path; a `Nudge` takes it only when the instance has ended.
+    async fn restart_like(&mut self, action: WardAction) -> Result<(), RuntimeError> {
+        let agent_name = action.agent_name.clone();
+        let delay = self.backoff_delay(&agent_name);
+        if let Some(err) = self.stop_agent(&agent_name).await {
+            self.pending_restarts.remove(&agent_name);
+            return self.terminal_storage_error(err).await;
+        }
+        let scope_targets = self.scope_targets(&agent_name, action.scope);
+        if delay.is_zero() {
+            self.restart_now(action, scope_targets).await
+        } else {
+            self.pending_restarts.insert(
+                agent_name,
+                PendingRestart {
+                    action,
+                    due: tokio::time::Instant::now() + delay,
+                    scope_targets,
+                },
+            );
+            self.update_shared_snapshot().await;
+            Ok(())
         }
     }
 

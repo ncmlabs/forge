@@ -356,10 +356,10 @@ agent implementer
   # warden restarts a fresh worker that announces itself. Stale and duplicate
   # rejections are not the worker's fault, and the count of them is written
   # rather than returned: the stuck detector counts consecutive turns that
-  # return a value while memory is unchanged (src/runtime/agent.rs:640,698,213),
-  # and a handler that returns nothing records no turn at all. Every warden
-  # response to a stuck signal restarts the agent (src/runtime/warded.rs:671),
-  # which would drop this worker's inbox before `Shutdown` reaches it.
+  # return a value on the same input while memory is unchanged, and a handler
+  # that returns nothing records no turn at all. A `restart` response to a
+  # stuck signal would drop this worker's inbox before `Shutdown` reaches it,
+  # so the count is kept in memory instead.
   on Rejected(objective: Text, package: Text, attempt: Number, revision: Text, cause: Text)
     requires cause != "failed_check" on fail: crash
     memory.rejections_absorbed = memory.rejections_absorbed + 1

@@ -220,12 +220,73 @@ impl AgentSignal {
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────
 
+/// The fixed line a warden `nudge` prefixes to the agent's next `reason`
+/// prompt. See `docs/forge-reference.md` (Responses).
+pub const NUDGE_LINE: &str =
+    "[nudge] Your recent turns repeated the same input and answer; try a different way.";
+
 #[derive(Debug, Clone)]
 pub struct TurnRecord {
     pub response_text: String,
     /// `None` is unknown and does not count for the confidence checks.
     pub confidence: Option<f32>,
     pub memory_hash: u64,
+    /// Event the turn handled.
+    pub event: String,
+    /// Hash of the turn's field values, in stable (sorted-key) order.
+    pub input_hash: u64,
+}
+
+impl TurnRecord {
+    pub fn new(
+        response_text: String,
+        confidence: Option<f32>,
+        memory_hash: u64,
+        event: impl Into<String>,
+        input_hash: u64,
+    ) -> Self {
+        Self {
+            response_text,
+            confidence,
+            memory_hash,
+            event: event.into(),
+            input_hash,
+        }
+    }
+}
+
+/// Hash of what a dispatch handled: the event name and its field values, in
+/// sorted-key order. FNV-1a, so the same input hashes the same within a run
+/// without process-random state. A timer or schedule handler with no field
+/// values therefore hashes as the same input on every tick of that timer.
+pub fn input_hash(event: &str, params: &HashMap<String, ConfidentValue>) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    mix(event.as_bytes());
+    let mut keys: Vec<&String> = params.keys().collect();
+    keys.sort();
+    for key in keys {
+        mix(key.as_bytes());
+        let value = &params[key].value;
+        mix(match value {
+            Value::Text(_) => b"text",
+            Value::Number(_) => b"number",
+            Value::Bool(_) => b"bool",
+            Value::Unit => b"unit",
+            Value::List(_) => b"list",
+            Value::Record(_) => b"record",
+            Value::Array(_) => b"array",
+        });
+        mix(format!("{value}").as_bytes());
+    }
+    hash
 }
 
 /// Tracks last N turns to detect stuck loops.
@@ -252,17 +313,25 @@ impl StuckDetector {
     }
 
     /// Returns true if the agent appears stuck.
-    /// Stuck = last N turns have high similarity OR low confidence OR unchanged memory.
+    /// Stuck = last N turns have high similarity OR low confidence OR unchanged
+    /// memory. Similarity and unchanged memory count only when every turn in
+    /// the window handled the same input (same event, same field values);
+    /// different events with alike answers are work, not a loop. The
+    /// confidence checks do not depend on the input.
     pub fn is_stuck(&self) -> bool {
         if self.history.len() < self.threshold {
             return false;
         }
         let recent = &self.history[self.history.len() - self.threshold..];
+        let same_input = recent
+            .windows(2)
+            .all(|pair| pair[0].event == pair[1].event && pair[0].input_hash == pair[1].input_hash);
 
         // Check 1: all responses highly similar (Jaccard > 0.8)
-        let all_similar = recent
-            .windows(2)
-            .all(|pair| jaccard_similarity(&pair[0].response_text, &pair[1].response_text) > 0.8);
+        let all_similar = same_input
+            && recent.windows(2).all(|pair| {
+                jaccard_similarity(&pair[0].response_text, &pair[1].response_text) > 0.8
+            });
 
         // Check 2: average confidence below 0.5 — only over a full window
         // of known values; unknown turns do not count (#814).
@@ -272,9 +341,10 @@ impl StuckDetector {
             !recent.is_empty() && recent.iter().all(|t| t.confidence.is_some()) && avg_conf < 0.5;
 
         // Check 3: memory unchanged across all recent turns
-        let memory_unchanged = recent
-            .windows(2)
-            .all(|pair| pair[0].memory_hash == pair[1].memory_hash);
+        let memory_unchanged = same_input
+            && recent
+                .windows(2)
+                .all(|pair| pair[0].memory_hash == pair[1].memory_hash);
 
         all_similar || low_confidence || (memory_unchanged && self.history.len() >= self.threshold)
     }
@@ -326,6 +396,10 @@ pub struct AgentContext {
     pub timer_manager: TimerManager,
     pub event_sink: EventSink,
     pub stuck_detector: StuckDetector,
+    /// A warden `nudge` is waiting for the next `reason` prompt. A flag, not
+    /// a queue: repeated nudges do not pile up, and an unconsumed hint does
+    /// no harm.
+    pub pending_nudge: bool,
 }
 
 impl AgentContext {
@@ -343,7 +417,21 @@ impl AgentContext {
             timer_manager,
             event_sink: EventSink::new(),
             stuck_detector: StuckDetector::new(stuck_threshold),
+            pending_nudge: false,
         }
+    }
+
+    /// Record a warden `nudge`: the next `reason` prompt carries the hint,
+    /// and the turn history starts from zero so the next report needs a
+    /// full window again.
+    pub fn nudge(&mut self) {
+        self.pending_nudge = true;
+        self.stuck_detector.clear();
+    }
+
+    /// Take a waiting hint, leaving none behind.
+    pub fn take_nudge(&mut self) -> bool {
+        std::mem::take(&mut self.pending_nudge)
     }
 }
 
@@ -1280,11 +1368,13 @@ impl AgentProcess {
             let confidence = v.confidence;
             let mut ctx = self.context.lock().unwrap();
             let memory_hash = ctx.memory.snapshot_hash();
-            ctx.stuck_detector.record_turn(TurnRecord {
+            ctx.stuck_detector.record_turn(TurnRecord::new(
                 response_text,
                 confidence,
                 memory_hash,
-            });
+                event,
+                input_hash(event, &params),
+            ));
         }
 
         // Persist memory and lifecycle state after handler execution.
@@ -2439,16 +2529,8 @@ agent exiter
     #[test]
     fn stuck_not_enough_turns() {
         let mut sd = StuckDetector::new(3);
-        sd.record_turn(TurnRecord {
-            response_text: "hi".into(),
-            confidence: Some(0.9),
-            memory_hash: 1,
-        });
-        sd.record_turn(TurnRecord {
-            response_text: "hi".into(),
-            confidence: Some(0.9),
-            memory_hash: 1,
-        });
+        sd.record_turn(TurnRecord::new("hi".into(), Some(0.9), 1, "Ping", 1));
+        sd.record_turn(TurnRecord::new("hi".into(), Some(0.9), 1, "Ping", 1));
         assert!(!sd.is_stuck());
     }
 
@@ -2456,11 +2538,13 @@ agent exiter
     fn stuck_similar_responses() {
         let mut sd = StuckDetector::new(3);
         for _ in 0..3 {
-            sd.record_turn(TurnRecord {
-                response_text: "I cannot help with that request".into(),
-                confidence: Some(0.9),
-                memory_hash: 42,
-            });
+            sd.record_turn(TurnRecord::new(
+                "I cannot help with that request".into(),
+                Some(0.9),
+                42,
+                "Ping",
+                42,
+            ));
         }
         assert!(sd.is_stuck());
     }
@@ -2469,11 +2553,13 @@ agent exiter
     fn stuck_low_confidence() {
         let mut sd = StuckDetector::new(3);
         for _ in 0..3 {
-            sd.record_turn(TurnRecord {
-                response_text: format!("response {}", rand_text()),
-                confidence: Some(0.3),
-                memory_hash: 42,
-            });
+            sd.record_turn(TurnRecord::new(
+                format!("response {}", rand_text()),
+                Some(0.3),
+                42,
+                "Ping",
+                42,
+            ));
         }
         assert!(sd.is_stuck());
     }
@@ -2482,22 +2568,26 @@ agent exiter
     fn unknown_confidence_is_neither_stuck_nor_hallucinating() {
         let mut sd = StuckDetector::new(3);
         for i in 0..3 {
-            sd.record_turn(TurnRecord {
-                response_text: format!("different response {i}"),
-                confidence: None,
-                memory_hash: i,
-            });
+            sd.record_turn(TurnRecord::new(
+                format!("different response {i}"),
+                None,
+                i,
+                "Ping",
+                i,
+            ));
         }
         assert!(!sd.is_stuck());
         assert!(!sd.is_hallucinating());
         // One unknown in the window defeats the full-window checks.
         let mut sd = StuckDetector::new(3);
         for (i, confidence) in [Some(0.1), Some(0.1), None].into_iter().enumerate() {
-            sd.record_turn(TurnRecord {
-                response_text: format!("different response {i}"),
+            sd.record_turn(TurnRecord::new(
+                format!("different response {i}"),
                 confidence,
-                memory_hash: i as u64,
-            });
+                i as u64,
+                "Ping",
+                i as u64,
+            ));
         }
         assert!(!sd.is_stuck());
         assert!(!sd.is_hallucinating());
@@ -2516,22 +2606,152 @@ agent exiter
     #[test]
     fn not_stuck_different_responses() {
         let mut sd = StuckDetector::new(3);
-        sd.record_turn(TurnRecord {
-            response_text: "hello there friend".into(),
-            confidence: Some(0.9),
-            memory_hash: 1,
-        });
-        sd.record_turn(TurnRecord {
-            response_text: "goodbye world now".into(),
-            confidence: Some(0.9),
-            memory_hash: 2,
-        });
-        sd.record_turn(TurnRecord {
-            response_text: "something completely different here".into(),
-            confidence: Some(0.9),
-            memory_hash: 3,
-        });
+        sd.record_turn(TurnRecord::new(
+            "hello there friend".into(),
+            Some(0.9),
+            1,
+            "Ping",
+            1,
+        ));
+        sd.record_turn(TurnRecord::new(
+            "goodbye world now".into(),
+            Some(0.9),
+            2,
+            "Ping",
+            2,
+        ));
+        sd.record_turn(TurnRecord::new(
+            "something completely different here".into(),
+            Some(0.9),
+            3,
+            "Ping",
+            3,
+        ));
         assert!(!sd.is_stuck());
+    }
+
+    /// Different events, alike answers, unchanged memory: work, not a loop.
+    #[test]
+    fn not_stuck_same_answer_different_events() {
+        let mut sd = StuckDetector::new(3);
+        for event in ["Alpha", "Beta", "Gamma"] {
+            sd.record_turn(TurnRecord::new(
+                "I cannot help with that request".into(),
+                Some(0.9),
+                42,
+                event,
+                input_hash(event, &HashMap::new()),
+            ));
+        }
+        assert!(!sd.is_stuck());
+    }
+
+    /// Same event, different field values: not the same input.
+    #[test]
+    fn not_stuck_same_event_different_values() {
+        let mut sd = StuckDetector::new(3);
+        for n in 0..3u64 {
+            sd.record_turn(TurnRecord::new(
+                "I cannot help with that request".into(),
+                Some(0.9),
+                42,
+                "Ping",
+                input_hash(
+                    "Ping",
+                    &HashMap::from([(
+                        "n".to_string(),
+                        ConfidentValue::deterministic(Value::Number(n as f64)),
+                    )]),
+                ),
+            ));
+        }
+        assert!(!sd.is_stuck());
+    }
+
+    /// Same event and same field values, alike answers, unchanged memory:
+    /// still stuck.
+    #[test]
+    fn stuck_same_event_same_values() {
+        let mut sd = StuckDetector::new(3);
+        for _ in 0..3 {
+            sd.record_turn(TurnRecord::new(
+                "I cannot help with that request".into(),
+                Some(0.9),
+                42,
+                "Ping",
+                input_hash(
+                    "Ping",
+                    &HashMap::from([(
+                        "n".to_string(),
+                        ConfidentValue::deterministic(Value::Number(1.0)),
+                    )]),
+                ),
+            ));
+        }
+        assert!(sd.is_stuck());
+    }
+
+    /// A timer handler with no field values is the same input on every tick,
+    /// so alike answers on every tick are still stuck, as before.
+    #[test]
+    fn stuck_timer_tick_same_input() {
+        let mut sd = StuckDetector::new(3);
+        for _ in 0..3 {
+            sd.record_turn(TurnRecord::new(
+                "tick".into(),
+                Some(0.9),
+                42,
+                "idle.expired",
+                input_hash("idle.expired", &HashMap::new()),
+            ));
+        }
+        assert!(sd.is_stuck());
+    }
+
+    /// Low confidence is not gated on the input: different inputs with a
+    /// full low-confidence window are still stuck.
+    #[test]
+    fn stuck_low_confidence_across_different_inputs() {
+        let mut sd = StuckDetector::new(3);
+        for (i, event) in ["Alpha", "Beta", "Gamma"].into_iter().enumerate() {
+            sd.record_turn(TurnRecord::new(
+                format!("different answer {i}"),
+                Some(0.3),
+                i as u64,
+                event,
+                input_hash(event, &HashMap::new()),
+            ));
+        }
+        assert!(sd.is_stuck());
+    }
+
+    /// `input_hash` does not depend on the field iteration order.
+    #[test]
+    fn input_hash_is_order_independent() {
+        let mut a = HashMap::new();
+        a.insert(
+            "x".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        a.insert(
+            "y".to_string(),
+            ConfidentValue::deterministic(Value::Text("hi".into())),
+        );
+        let mut b = HashMap::new();
+        b.insert(
+            "y".to_string(),
+            ConfidentValue::deterministic(Value::Text("hi".into())),
+        );
+        b.insert(
+            "x".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        assert_eq!(input_hash("Ping", &a), input_hash("Ping", &b));
+        assert_ne!(
+            input_hash("Ping", &a),
+            input_hash("Pong", &a),
+            "the event name is part of the input"
+        );
     }
 
     // ── Jaccard similarity tests ─────────────────────────────────
