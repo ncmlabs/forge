@@ -960,6 +960,12 @@ impl SystemRuntime {
                 drop(registry);
                 if let Ok(mut bus) = self.event_bus.try_write() {
                     bus.unsubscribe_instance(&instance_id);
+                } else {
+                    // The bus is in use: do it later, without blocking here.
+                    let bus = self.event_bus.clone();
+                    let _ = self.run_owner.spawn_cleanup(async move {
+                        bus.write().await.unsubscribe_instance(&instance_id);
+                    });
                 }
                 self.run_owner.forget_instance(&instance_id);
                 let result = match self.unsupervised_agents.get_mut(alias) {

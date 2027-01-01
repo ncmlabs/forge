@@ -19,6 +19,7 @@ use forge::runtime::executor::TaskExecutor;
 use forge::runtime::instance_registry::{InstanceRegistry, InstanceStatus};
 use forge::runtime::server_wiring::wire_server;
 use forge::runtime::storage::ForgeStorage;
+use forge::runtime::system::SystemRuntime;
 use forge::tracer::Tracer;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -597,6 +598,7 @@ async fn correlation_wake_after_last_agent_ended_is_consumed() {
 struct GatedProvider {
     entered: mpsc::UnboundedSender<String>,
     release: Arc<Notify>,
+    panics: bool,
     inner: MockProvider,
 }
 
@@ -613,6 +615,7 @@ impl LLMProvider for GatedProvider {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let _ = self.entered.send(req.prompt.clone());
         self.release.notified().await;
+        assert!(!self.panics, "provider panics on purpose");
         self.inner.complete(req).await
     }
 
@@ -857,6 +860,7 @@ async fn wake_after_last_agent_ended_is_tracked_and_consumed_until_server_stops(
         Arc::new(GatedProvider {
             entered: entered_tx,
             release: release.clone(),
+            panics: false,
             inner: MockProvider::new("mock"),
         }),
     );
@@ -965,4 +969,64 @@ async fn wake_after_last_agent_ended_is_tracked_and_consumed_until_server_stops(
     );
 
     server_task.abort();
+}
+
+/// An agent that panics while the bus is in use leaves no subscription: the
+/// monitor cannot take the bus at once and hands the removal to a cleanup task.
+#[tokio::test(start_paused = true)]
+async fn panicked_agent_is_unsubscribed_when_the_bus_was_busy() {
+    let source = "use\n  llm.reason\n\nevent Flip\n  n: Number\n\nagent worker\n  subscribe Flip\n  on start\n    x = reason \"hi\"\n    say x\n  on Flip(n: Number)\n    retire\n\nsystem s\n  use\n    w: worker\n";
+    let program = forge::parser::parse(source).expect("parse source");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            forge::ast::TopLevel::System(system) => Some(system.clone()),
+            _ => None,
+        })
+        .expect("system declaration");
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new("mock");
+    providers.register(
+        "mock",
+        Arc::new(GatedProvider {
+            entered: entered_tx,
+            release: release.clone(),
+            panics: true,
+            inner: MockProvider::new("mock"),
+        }),
+    );
+    let runtime = SystemRuntime::new(&decl, &program, Arc::new(providers), None, None)
+        .expect("system builds")
+        .with_serve_lifetime();
+    let bus = runtime.event_bus().clone();
+    let owner = runtime.run_owner().clone();
+    let system = tokio::spawn(async move { runtime.start().await });
+    tokio::time::timeout(Duration::from_secs(10), entered_rx.recv())
+        .await
+        .expect("the agent must ask the model")
+        .expect("provider alive");
+
+    let busy = bus.read().await;
+    assert_eq!(busy.subscription_info().len(), 1);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !owner.owned_instances().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the monitor must see the panicked agent while the bus is busy");
+    assert_eq!(busy.subscription_info().len(), 1);
+    drop(busy);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !bus.read().await.subscription_info().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the subscription of the panicked agent must be removed");
+    system.abort();
 }
