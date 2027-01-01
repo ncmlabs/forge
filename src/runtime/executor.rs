@@ -323,6 +323,7 @@ fn is_stop_refusal(message: &str) -> bool {
         "exec refused: the run is stopping"
             | "command refused: the run is stopping"
             | "flow refused: the run is stopping"
+            | "run stopped"
             | "session manager is stopping for exit"
     ) || (message.starts_with("pool '") && message.ends_with(": refused, the run is stopping"))
 }
@@ -2316,6 +2317,34 @@ impl TaskExecutor {
         match error {
             SessionRunError::Budget(error) => Self::runtime_budget_error_from(error),
             SessionRunError::Other(error) => RuntimeError::FlowError(error),
+        }
+    }
+
+    /// Non-sensitive category for a handled failure's trace frame. The error
+    /// message itself stays out: it can carry prompts, output or secrets.
+    fn trace_error_kind(error: &RuntimeError) -> &'static str {
+        match error {
+            RuntimeError::UndefinedVariable { .. } => "undefined_variable",
+            RuntimeError::TypeError { .. } => "type_error",
+            RuntimeError::NoMainFunction => "no_main_function",
+            RuntimeError::NotCallable { .. } => "not_callable",
+            RuntimeError::CallDepthExceeded { .. } => "call_depth_exceeded",
+            RuntimeError::DivisionByZero => "division_by_zero",
+            RuntimeError::IndexOutOfBounds { .. } => "index_out_of_bounds",
+            RuntimeError::LLMError(_) => "llm_error",
+            RuntimeError::Unsupported(_) => "unsupported",
+            RuntimeError::FlowError(_) => "flow_error",
+            RuntimeError::PoolError(_) => "pool_error",
+            RuntimeError::RetryLimitExceeded { .. } => "retry_limit_exceeded",
+            RuntimeError::BudgetExceeded { .. } => "budget_exceeded",
+            RuntimeError::InboxOverflow { .. } => "inbox_overflow",
+            RuntimeError::Storage { .. } => "storage_error",
+            RuntimeError::DuplicateAgentState { .. } => "duplicate_agent_state",
+            RuntimeError::HandlerTimeout { .. } => "handler_timeout",
+            RuntimeError::StuckRecoveryFailed { .. } => "stuck_recovery_failed",
+            RuntimeError::GiveSignal(..) => "give",
+            RuntimeError::RetireSignal => "retire",
+            RuntimeError::Exit(_) => "exit",
         }
     }
 
@@ -5563,7 +5592,7 @@ impl TaskExecutor {
             return self.finish_task_call(&decl.name.node, Err(failure), None);
         };
 
-        let error_text = failure.to_string();
+        let error_kind = Self::trace_error_kind(&failure);
         let mut fail_env = Env::new();
         Self::bind_task_params(&mut fail_env, decl, &args);
         let result = match self.exec_stmts(if_fails, &mut fail_env).await {
@@ -5571,7 +5600,7 @@ impl TaskExecutor {
             Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
             Err(error) => Err(error),
         };
-        let handled = result.is_ok().then_some(error_text.as_str());
+        let handled = result.is_ok().then_some(error_kind);
         self.finish_task_call(&decl.name.node, result, handled)
     }
 
@@ -5583,7 +5612,7 @@ impl TaskExecutor {
     ) -> Result<ConfidentValue, RuntimeError> {
         if let Some(ref tracer) = self.tracer {
             match handled {
-                Some(error) => tracer.task_return_handled(name, error),
+                Some(kind) => tracer.task_return_handled(name, kind),
                 None => tracer.task_return(name, result.is_ok()),
             }
         }

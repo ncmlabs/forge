@@ -15,6 +15,7 @@ use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
 use forge::runtime::agent::AgentProcess;
+use forge::runtime::command_manager::CommandManager;
 use forge::runtime::confidence::ConfidentValue;
 use forge::runtime::event_bus::{EventBus, EventPayload};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
@@ -126,7 +127,7 @@ fn clean_cmd(dir: &std::path::Path, config: Option<&std::path::Path>) -> tokio::
     cmd
 }
 
-fn assert_trace_handled(stderr: &str, task: &str, error_part: &str) {
+fn assert_trace_handled(stderr: &str, task: &str, error_kind: &str) {
     let found = stderr
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -134,13 +135,11 @@ fn assert_trace_handled(stderr: &str, task: &str, error_part: &str) {
             frame["event"] == "task_return"
                 && frame["task"] == task
                 && frame["handled_by"] == "if_fails"
-                && frame["error"]
-                    .as_str()
-                    .is_some_and(|text| text.contains(error_part))
+                && frame["error_kind"] == error_kind
         });
     assert!(
         found,
-        "expected a task_return frame for {task} handled by if_fails with `{error_part}`: {stderr}"
+        "expected a task_return frame for {task} handled by if_fails with `{error_kind}`: {stderr}"
     );
 }
 
@@ -183,7 +182,7 @@ async fn issue_program_runs_through_the_real_binary() {
 }
 
 #[tokio::test]
-async fn trace_shows_failure_text_and_if_fails_handling() {
+async fn trace_shows_failure_kind_and_if_fails_handling() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("issue.forge");
     std::fs::write(&program, ISSUE_PROGRAM).unwrap();
@@ -207,7 +206,11 @@ async fn trace_shows_failure_text_and_if_fails_handling() {
         serde_json::json!(["trying", "recovering", "result: recovered"])
     );
     let trace = String::from_utf8_lossy(&run.stderr);
-    assert_trace_handled(&trace, "risky", "division by zero");
+    assert_trace_handled(&trace, "risky", "division_by_zero");
+    assert!(
+        !trace.contains("division by zero"),
+        "raw error text must stay out of the trace: {trace}"
+    );
 
     let trace_file = clean_cmd(dir.path(), None)
         .args(["trace"])
@@ -222,7 +225,11 @@ async fn trace_shows_failure_text_and_if_fails_handling() {
         String::from_utf8_lossy(&trace_file.stderr)
     );
     let trace = String::from_utf8_lossy(&trace_file.stderr);
-    assert_trace_handled(&trace, "risky", "division by zero");
+    assert_trace_handled(&trace, "risky", "division_by_zero");
+    assert!(
+        !trace.contains("division by zero"),
+        "raw error text must stay out of the trace: {trace}"
+    );
 }
 
 #[tokio::test]
@@ -581,6 +588,69 @@ fn main
 }
 
 #[tokio::test]
+async fn background_command_stop_refusal_passes_through_try_and_if_fails() {
+    let if_fails_src = r#"task caught
+  gives Text
+  do
+    x = 1 / 0
+    give "no"
+  if fails
+    give "caught-ok"
+
+task backgrounder
+  gives Text
+  do
+    c = command "sleep 1" background true
+    give c
+  if fails
+    say "BAD-BG"
+    give "fallback"
+
+fn main
+  say caught()
+  say backgrounder()
+"#;
+    let manager = Arc::new(std::sync::Mutex::new(CommandManager::new()));
+    let owner = RunOwner::new();
+    owner.seal();
+    let program = forge::parser::parse(if_fails_src).expect("parse");
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::counting()))
+        .with_stdout_echo(false)
+        .with_command_manager(manager)
+        .with_run_owner(owner);
+    let result = executor.run().await;
+    assert!(
+        matches!(result, Err(RuntimeError::FlowError(ref message)) if message == "run stopped"),
+        "{result:?}"
+    );
+    assert_eq!(executor.outputs(), vec!["caught-ok"]);
+
+    let try_src = r#"task backgrounder
+  gives Text
+  do
+    c = command "sleep 1" background true
+    give c
+
+fn main
+  say try backgrounder() or "BAD-TRY"
+"#;
+    let manager = Arc::new(std::sync::Mutex::new(CommandManager::new()));
+    let owner = RunOwner::new();
+    owner.seal();
+    let program = forge::parser::parse(try_src).expect("parse");
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::counting()))
+        .with_stdout_echo(false)
+        .with_command_manager(manager)
+        .with_run_owner(owner);
+    let result = executor.run().await;
+    assert!(
+        matches!(result, Err(RuntimeError::FlowError(ref message)) if message == "run stopped"),
+        "{result:?}"
+    );
+    assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());
+}
+
+#[tokio::test]
 async fn inbox_overflow_passes_through_if_fails() {
     let src = r#"#! boundary: server
 
@@ -889,9 +959,9 @@ endpoint status() -> Text
 }
 
 #[tokio::test]
-async fn trace_carries_error_text_for_if_fails() {
-    // The trace carries the same error text as the failure envelope; provider
-    // keys are redacted at source before they can reach it.
+async fn trace_records_error_kind_without_error_text_for_if_fails() {
+    // The trace carries the failure kind and handler, not the error text,
+    // which can carry prompts, output or secrets.
     let src = r#"use
   llm.reason
 
@@ -924,10 +994,12 @@ fn main
         log.iter().any(|(name, frame)| {
             name == "task_return"
                 && frame["handled_by"] == "if_fails"
-                && frame["error"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("provider unreachable"))
+                && frame["error_kind"] == "llm_error"
         }),
         "{log:?}"
+    );
+    assert!(
+        !format!("{log:?}").contains("provider unreachable"),
+        "raw error text must stay out of the trace: {log:?}"
     );
 }

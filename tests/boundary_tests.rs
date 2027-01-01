@@ -526,6 +526,29 @@ pure format
 }
 
 #[test]
+fn client_emit_in_if_fails_is_error() {
+    let source = "\
+#! boundary: client
+
+event Ping
+  n: Number
+
+task t
+  gives Text
+  do
+    give \"ok\"
+  if fails
+    emit Ping(n: 1)
+    give \"fallback\"
+";
+    let diags = check_boundary(&[(source, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 1, "got: {:?}", diags);
+    assert_eq!(errs[0].code, "E052");
+    assert!(errs[0].message.contains("Ping"));
+}
+
+#[test]
 fn minimal_file_no_errors() {
     // A minimal file with no boundary directive and no cross-boundary refs
     let source = "\

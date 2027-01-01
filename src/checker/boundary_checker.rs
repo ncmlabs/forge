@@ -253,14 +253,19 @@ fn check_cross_boundary_refs(
 ) {
     for item in &program.items {
         match &item.node {
-            TopLevel::Task(d) => match &d.body.node {
-                TaskBody::Do(stmts) => {
-                    check_refs_in_stmts(stmts, boundary, registry, file, diagnostics);
+            TopLevel::Task(d) => {
+                match &d.body.node {
+                    TaskBody::Do(stmts) => {
+                        check_refs_in_stmts(stmts, boundary, registry, file, diagnostics);
+                    }
+                    TaskBody::Is(expr) => {
+                        check_refs_in_expr(expr, boundary, registry, file, diagnostics);
+                    }
                 }
-                TaskBody::Is(expr) => {
-                    check_refs_in_expr(expr, boundary, registry, file, diagnostics);
+                if let Some(if_fails) = &d.if_fails {
+                    check_refs_in_stmts(if_fails, boundary, registry, file, diagnostics);
                 }
-            },
+            }
             TopLevel::Pure(d) => {
                 check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
             }
