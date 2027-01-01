@@ -1399,7 +1399,9 @@ terminal error — budget exhaustion, a retry-limit error, an inbox overflow,
 the run: remaining system work is stopped, descendants are cancelled, and the
 error is returned with exit code `1`, or with the `proc.exit` code. Under
 `forge serve` the system stops while the HTTP server stays up. Ordinary
-detached child errors are discarded (#615).
+detached child errors are discarded (#615); under `forge serve` they are
+logged on stderr (`system '<name>': detached agent failed: ...`) and the
+server continues.
 
 **Sessions** count against the run budget too, besides their own `budget`
 (#617):
@@ -1496,9 +1498,21 @@ second signal. On Windows a second Ctrl-C exits FORGE at once without ending
 programs it already started. When FORGE itself is killed with SIGKILL, nothing
 runs and its children survive.
 
-Under `forge serve`, an agent woken after its system has already finished runs
-unobserved: its budget error is recorded and later paid calls are refused, but
-nothing is stopped (#632).
+Under `forge serve` and in built servers, the consumer that reads the results
+of a system's agents lives as long as the server, not as long as the system's
+first agents: when every agent has ended the system stays idle until the
+server stops, so a webhook, schedule or correlation wake after that is
+consumed like one while the agents were still running, and wakes keep working
+after every agent has ended (#632). A terminal error of a woken agent — budget
+exhaustion, retry-limit error, inbox overflow, `proc.exit`, or a fatal state
+error (`Storage`, `DuplicateAgentState`) — stops the system like the same error
+of an agent from the start, reported on stderr (`System runtime error: ...` or
+`system ended with proc.exit(code)`) while the HTTP server stays up; a later
+wake answers `503`. An ordinary woken error is logged (`system '<name>':
+detached agent failed: ...`) or follows the warden policy as before, and the
+server continues. A warden-supervised agent woken without a live instance is
+still refused (#737). `forge run` is unchanged: its system ends when its
+agents have ended.
 
 #### System Settings
 
@@ -1938,7 +1952,7 @@ partial delivery, and an `emit` in an endpoint fails that request with `503`
 and the same `InboxOverflow` text. The server keeps running, and nothing is
 recorded as a terminal overflow.
 
-`retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and a system whose agents have all retired exits.
+`retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and under `forge run` a system whose agents have all retired exits. Under `forge serve` the system stays until the server stops, so later wakes are still consumed (#632).
 
 ### Examples
 
@@ -2290,6 +2304,8 @@ FORGE cron is strict 5-field. Seconds-first (6-field) cron strings are a compile
 `mode: wake` never recreates a warden-supervised agent that has no live instance: the wake is refused, the refusal is reported on stderr, and nothing is published.
 
 All wakes — schedules, correlation routing and webhooks — follow the same admission rule: an instance whose process has ended is replaced by a new instance that restores the last stored state, and if the target instance is stopping, the wake waits up to 5 seconds for it to leave the registry before starting a new one. Reaching that bound fails the wake and publishes nothing (the webhook answers `503`), and so does a wake whose target event (`E` if `emit:` is declared, otherwise the inbound event) reaches no subscriber (webhook `503` with no `webhook_received`; a correlated wake returns the error). A `webhook` block with `mode: wake` implies a subscription on its `emit` event when no subscription for that event is declared; an explicit `subscribe` keeps its `where` filter next to a webhook and still delivers the event once (a `schedule` or `correlate` that targets the same event accepts it unfiltered). A `correlate ... emit: E` block publishes `E` after the inbound event, both carrying the inbound event's fields, so the woken agent receives `E` while other subscribers still receive the inbound event; `E` is published only after a matching hit and a successful wake. When several agents have a stored row matching the same inbound event and value, the driver checks registrations in a deterministic order — event, agent name, then field — and wakes exactly one, so the same agent is always chosen. Events accepted into an inbox but dropped when the agent ends are traced as `event_delivery_failed` with reason `agent ended`.
+
+Under `forge serve` and in built servers these wakes also work after every agent of the system has ended: the system's result consumer stays until the server stops, so each woken agent is tracked and its terminal error stops the system while the server stays up (#632). `forge run` remains unchanged and ends its system when its agents have ended.
 
 An agent's `webhook`, `schedule`, and `correlate` blocks take effect only when the running `system` lists that agent under `use`, not when only a warden manages it; without that, no agent instance is supervised to receive the wake or handle the emitted event, and the `/wake/{agent}/{trigger}` route is not opened. On start, `forge serve` and built servers print one warning line per agent and block kind (`webhook`, `schedule`, or `correlate`) without effect; if the system itself cannot be built, they print only that error.
 
@@ -3922,9 +3938,11 @@ ready_specialists = find all specialist where lifecycle == ready
 An instance's `status` is `running`, `stopping` or `ended`, both in `find` records and in `/__forge/inspect/agents`. An ended child keeps its registry entry so `fn main` can read its result: it is still found, reports `ended`, and does not count toward `max_agents` (a `stopping` instance still counts). `retire "alias"` removes the entry. Whenever an instance is registered, ended entries beyond the 1000 most recently registered ones are dropped, so an ended child can be found until about 1000 newer children have ended. Running and stopping instances do not count and are never dropped.
 
 Inside an agent handler, `spawn` starts a detached child and the parent
-continues; the system waits for detached children before it exits. A detached
-child's terminal budget, retry-limit, inbox-overflow or fatal state error
-fails the run, while ordinary child errors are discarded.
+continues; under `forge run` the system waits for detached children before it
+exits. A detached child's terminal budget, retry-limit, inbox-overflow or
+fatal state error fails the run (under `forge serve` it stops the system while
+the server stays up), while ordinary child errors are discarded (logged under
+`forge serve`).
 
 `retire` shuts down an agent instance and can export knowledge:
 
