@@ -3454,6 +3454,36 @@ async fn supervised_recovery_sends_signals_only_after_the_body_and_not_on_failur
     );
 }
 
+/// A nudge that arrives while the recovery runs answers the report the
+/// recovery belongs to: the report carries the number from before it.
+#[tokio::test]
+async fn a_nudge_during_the_recovery_outdates_its_report() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let decl = agent_decl(&program, "worker");
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Reply);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let agent = AgentProcess::new(decl, None, registry, None, program, None, None, None)
+        .with_warden_signal(tx);
+    let context = agent.context().clone();
+    seed_stuck_context(&context, 0.9);
+    let dispatch = tokio::spawn(async move { agent.dispatch("Trigger", HashMap::new()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    context.lock().unwrap().nudge();
+    open_tx.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), dispatch)
+        .await
+        .expect("dispatch did not finish")
+        .expect("dispatch task panicked")
+        .expect("dispatch failed");
+    match rx.try_recv().expect("the recovery sent no report") {
+        AgentSignal::From { nudges, .. } => assert_eq!(nudges, 0),
+        other => panic!("expected a tagged report, got {other:?}"),
+    }
+}
+
 /// Unsupervised: a recovery body longer than the handler limit is not cut off
 /// and its own error is not wrapped.
 #[tokio::test(start_paused = true)]

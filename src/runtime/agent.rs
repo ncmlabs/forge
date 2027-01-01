@@ -14,7 +14,6 @@ use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{min_confidence, ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor};
-use crate::runtime::http_server::value_to_json;
 use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -242,14 +241,24 @@ pub struct TurnRecord {
 }
 
 /// Hash of what a dispatch handled: the event name and its field values, in
-/// sorted-key order as plain JSON, without confidence at any depth. FNV-1a, so
+/// sorted-key order as serialised, without confidence at any depth. FNV-1a, so
 /// the same input hashes the same within a run without process-random state.
 /// A timer or schedule handler with no field values therefore hashes as the
 /// same input on every tick of that timer.
 pub fn input_hash(event: &str, params: &HashMap<String, ConfidentValue>) -> u64 {
-    let values: BTreeMap<&str, serde_json::Value> = params
+    fn bare(value: &ConfidentValue) -> ConfidentValue {
+        ConfidentValue::deterministic(match &value.value {
+            Value::List(items) => Value::List(items.iter().map(bare).collect()),
+            Value::Array(items) => Value::Array(items.iter().map(bare).collect()),
+            Value::Record(fields) => {
+                Value::Record(fields.iter().map(|(k, v)| (k.clone(), bare(v))).collect())
+            }
+            other => other.clone(),
+        })
+    }
+    let values: BTreeMap<&str, ConfidentValue> = params
         .iter()
-        .map(|(key, value)| (key.as_str(), value_to_json(value)))
+        .map(|(key, value)| (key.as_str(), bare(value)))
         .collect();
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut mix = |bytes: &[u8]| {
@@ -936,17 +945,8 @@ impl AgentProcess {
 
     /// Tag a signal this process sends about itself with its own instance, so
     /// the warden can drop it once this instance has been replaced (#679),
-    /// and with the number of nudges its context had when it was sent.
-    fn self_signal(&self, signal: AgentSignal) -> AgentSignal {
-        let nudges = self
-            .context
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .nudges;
-        self.self_signal_at(nudges, signal)
-    }
-
-    fn self_signal_at(&self, nudges: u64, signal: AgentSignal) -> AgentSignal {
+    /// and with the number of nudges its context had when the report arose.
+    fn self_signal(&self, nudges: u64, signal: AgentSignal) -> AgentSignal {
         AgentSignal::From {
             origin: self.identity.instance_id,
             nudges,
@@ -957,17 +957,12 @@ impl AgentProcess {
     /// Send the warden this dispatch's stuck signals, `Hallucination` before
     /// `Stuck` (#679). A supervised recovery calls this only after its body
     /// succeeds (#692).
-    fn send_stuck_signals(&self, is_stuck: bool, is_hallucinating: bool, event: &str) {
+    fn send_stuck_signals(&self, nudges: u64, is_stuck: bool, is_hallucinating: bool, event: &str) {
         let Some(ref tx) = self.warden_tx else {
             return;
         };
-        let nudges = self
-            .context
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .nudges;
         if is_hallucinating {
-            let _ = tx.try_send(self.self_signal_at(
+            let _ = tx.try_send(self.self_signal(
                 nudges,
                 AgentSignal::Hallucination {
                     agent_name: self.decl.name.node.clone(),
@@ -976,7 +971,7 @@ impl AgentProcess {
             ));
         }
         if is_stuck {
-            let _ = tx.try_send(self.self_signal_at(
+            let _ = tx.try_send(self.self_signal(
                 nudges,
                 AgentSignal::Stuck {
                     agent_name: self.decl.name.node.clone(),
@@ -1325,11 +1320,15 @@ impl AgentProcess {
             }
             Err(_elapsed) => {
                 // Handler timed out — signal warden
-                self.process_state.mark_stopping();
                 if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(self.self_signal(AgentSignal::Timeout {
-                        agent_name: self.decl.name.node.clone(),
-                    }));
+                    // Before the signal: the warden must not nudge it now.
+                    self.process_state.mark_stopping();
+                    let _ = tx.try_send(self.self_signal(
+                        0,
+                        AgentSignal::Timeout {
+                            agent_name: self.decl.name.node.clone(),
+                        },
+                    ));
                 }
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
@@ -1392,9 +1391,12 @@ impl AgentProcess {
         // the local recovery body runs first and the warden is told only after
         // it succeeds (#692): the supervisor's origin check can then drop the
         // second signal if the first replaced the instance (#679).
-        let (is_stuck, is_hallucinating) = {
+        // The nudges are read with the history they belong to: one that comes
+        // during the recovery answers this report.
+        let (nudges, is_stuck, is_hallucinating) = {
             let ctx = self.context.lock().unwrap();
             (
+                ctx.nudges,
                 ctx.stuck_detector.is_stuck(),
                 ctx.stuck_detector.is_hallucinating(),
             )
@@ -1402,7 +1404,7 @@ impl AgentProcess {
         let recovery_first =
             is_stuck && self.warden_tx.is_some() && self.decl.stuck_policy.is_some();
         if !recovery_first {
-            self.send_stuck_signals(is_stuck, is_hallucinating, event);
+            self.send_stuck_signals(nudges, is_stuck, is_hallucinating, event);
         }
         if is_stuck {
             if let Some(ref policy) = self.decl.stuck_policy {
@@ -1468,7 +1470,7 @@ impl AgentProcess {
                             }
                         }
                     }
-                    self.send_stuck_signals(is_stuck, is_hallucinating, event);
+                    self.send_stuck_signals(nudges, is_stuck, is_hallucinating, event);
                 }
                 if let Some(val) = give {
                     return Ok(Some(val));
@@ -2784,6 +2786,22 @@ agent exiter
             input_hash("Ping", &HashMap::from([("r".to_string(), field_a)])),
             input_hash("Ping", &HashMap::from([("r".to_string(), field_b)])),
             "records with different field names are different inputs"
+        );
+        let custom = |name: &str| {
+            let text = ConfidentValue::deterministic(Value::Text(name.into()));
+            let value = ConfidentValue::deterministic(Value::Record(HashMap::from([(
+                "_0".to_string(),
+                ConfidentValue::deterministic(Value::Number(1.0)),
+            )])));
+            ConfidentValue::deterministic(Value::Record(HashMap::from([
+                ("_type".to_string(), text),
+                ("_value".to_string(), value),
+            ])))
+        };
+        assert_ne!(
+            input_hash("Ping", &HashMap::from([("v".to_string(), custom("Foo"))])),
+            input_hash("Ping", &HashMap::from([("v".to_string(), custom("Bar"))])),
+            "the name of a custom type is part of the input"
         );
         let list = |confidence| {
             let item = ConfidentValue {

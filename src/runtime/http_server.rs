@@ -1931,7 +1931,7 @@ fn build_request_record(
     ConfidentValue::deterministic(Value::Record(fields))
 }
 
-pub(crate) fn value_to_json(val: &ConfidentValue) -> serde_json::Value {
+fn value_to_json(val: &ConfidentValue) -> serde_json::Value {
     match &val.value {
         Value::Text(s) => serde_json::Value::String(s.clone()),
         Value::Number(n) => serde_json::json!(n),
