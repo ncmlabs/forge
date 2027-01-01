@@ -179,18 +179,21 @@ impl WorkDir {
     /// Release the lease, awaiting the worktree removal when this is the last
     /// holder (#904). Another holder keeps the worktree open for itself.
     pub(crate) async fn release(self) {
-        let Some(worktree) = self.worktree.as_ref() else {
+        let WorkDir { worktree, .. } = self;
+        let Some(worktree) = worktree else {
             return;
         };
         if worktree.is_kept() {
             return;
         }
-        if Arc::strong_count(worktree) != 1 {
+        // The atomic take elects exactly one of the last holders to wait for
+        // removal; a plain count check lets two holders both see each other.
+        let Some(worktree) = Arc::into_inner(worktree) else {
             return;
-        }
+        };
         let inner = Arc::clone(&worktree.inner);
         let mut changed = inner.changed.subscribe();
-        drop(self);
+        drop(worktree);
         loop {
             match lock_state(&inner).phase {
                 Phase::Removed | Phase::LeftBehind => return,
@@ -915,8 +918,10 @@ pub(crate) async fn create_worktree_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
 
     use crate::runtime::instance_registry::InstanceRegistry;
 
@@ -1245,6 +1250,63 @@ mod tests {
         );
         assert!(!marker.exists(), "the refused command must not run");
         unregister_synthetic(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exactly_one_of_two_last_holders_waits_for_removal() {
+        for round in 0..32 {
+            let (_tmp, root) = canonical_temp_root("release-last");
+            let dir = root.join("worktree");
+            let inner = register_synthetic(&dir);
+            let reservation = reserve_process_dir(&dir).expect("reserve the worktree");
+            let worktree = Arc::new(Worktree {
+                dir: dir.clone(),
+                inner: Arc::clone(&inner),
+                keep: AtomicBool::new(false),
+            });
+            let holders = [
+                WorkDir::worktree(Arc::clone(&worktree)),
+                WorkDir::worktree(Arc::clone(&worktree)),
+            ];
+            drop(worktree);
+
+            let gate = Arc::new(AtomicUsize::new(0));
+            let arrived = Arc::new(AtomicUsize::new(0));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for holder in holders {
+                let gate = Arc::clone(&gate);
+                let arrived = Arc::clone(&arrived);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    while gate.load(Ordering::SeqCst) == 0 {
+                        std::hint::spin_loop();
+                    }
+                    let mut release = Box::pin(holder.release());
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let waited = matches!(release.as_mut().poll(&mut cx), Poll::Pending);
+                    let _ = tx.send(waited);
+                });
+            }
+            while arrived.load(Ordering::SeqCst) < 2 {
+                std::hint::spin_loop();
+            }
+            gate.store(1, Ordering::SeqCst);
+            let first = rx.recv().await.expect("first release outcome");
+            let second = rx.recv().await.expect("second release outcome");
+            let waited = usize::from(first) + usize::from(second);
+
+            let mut changed = inner.changed.subscribe();
+            unregister_synthetic(&dir);
+            drop(reservation);
+            while !matches!(lock_state(&inner).phase, Phase::Removed | Phase::LeftBehind) {
+                changed.changed().await.expect("removal notification");
+            }
+            assert_eq!(
+                waited, 1,
+                "round {round}: exactly one of the two last holders must wait for removal"
+            );
+        }
     }
 
     #[cfg(unix)]
