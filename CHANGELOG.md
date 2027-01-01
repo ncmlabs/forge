@@ -646,6 +646,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Stopping a run no longer leaves work behind (#665): a flow wave under a
+  stopped owner ends within its existing bound — a stop landing while the
+  wave is joining arms the bound from the join wait itself — a terminal
+  stage error (budget, exit, overflow, retry limit, storage, or duplicate
+  state) wins over any other failing stage's error, `retire` and a refusal
+  because of the stop win over an ordinary one, declaration order decides
+  within one class, and, under `forge serve` / `forge send`,
+  aborted stages are drained before the error returns; a background command
+  is never started without its output readers and a stop landing while it
+  is registered kills it and removes the registration; a due schedule does
+  not fire after the wake service is stopped; a warden panic under a stopped
+  owner is not handled as a crash, early returns abort the remaining agents,
+  and a refused spawn with an open owner does not seal it.
 - A second `needs` line after the first in `task`, `pure`, `flow` or a flow
   stage now reports ``only one `needs` line: write `needs tags: Text[],
   target: Text` `` with the combined line; a second `gives` line and `needs`

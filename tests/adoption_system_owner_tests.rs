@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use forge::ast::{Program, SystemDecl, TopLevel, WardenDecl};
-use forge::config::{ForgeConfig, SystemConfig};
+use forge::ast::{Program, TopLevel, WardenDecl};
+use forge::config::SystemConfig;
 use forge::llm::cost_tracker::CostTracker;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
@@ -35,21 +35,6 @@ use tokio::sync::Notify;
 
 const SHUTDOWN_JOIN_LIMIT: Duration = Duration::from_secs(3);
 
-fn parse_program(src: &str) -> Program {
-    forge::parser::parse(src).expect("test source must parse")
-}
-
-fn system_decl(program: &Program) -> SystemDecl {
-    program
-        .items
-        .iter()
-        .find_map(|item| match &item.node {
-            TopLevel::System(s) => Some(s.clone()),
-            _ => None,
-        })
-        .expect("source must declare a system")
-}
-
 fn warden_decl(program: &Program, name: &str) -> WardenDecl {
     program
         .items
@@ -61,12 +46,10 @@ fn warden_decl(program: &Program, name: &str) -> WardenDecl {
         .expect("source must declare the warden")
 }
 
-fn mock_providers() -> Arc<ProviderRegistry> {
-    Arc::new(
-        ProviderRegistry::from_config(ForgeConfig::default_mock_config())
-            .expect("mock provider registry"),
-    )
-}
+#[path = "owner_harness.rs"]
+#[allow(dead_code)]
+mod owner_harness;
+use owner_harness::{mock_providers, parse_program, system_decl};
 
 fn payload(event_name: &str) -> EventPayload {
     let mut fields = HashMap::new();
