@@ -1047,17 +1047,20 @@ impl WardedRuntime {
             if let Some(err) = overflow {
                 return self.stop_for_overflow(err).await;
             }
-            if self
-                .run_owner
-                .as_ref()
-                .is_some_and(|owner| owner.is_stopped())
-            {
-                return self.return_stopped().await;
-            }
             // Done only when no agent runs and no restart is waiting out
-            // its pause (#880). A serving warden waits for wakes instead.
-            if self.agents.is_empty() && self.pending_restarts.is_empty() && !self.serve_lifetime {
-                break;
+            // its pause (#880). An idle serving warden waits for wakes unless
+            // the owner is stopped; without serve lifetime it ends at once.
+            if self.agents.is_empty() && self.pending_restarts.is_empty() {
+                if self
+                    .run_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.is_stopped())
+                {
+                    return self.return_stopped().await;
+                }
+                if !self.serve_lifetime {
+                    break;
+                }
             }
             // The loop waits for the earliest restart due (#880); the other
             // branches still fire during the pause.
