@@ -79,6 +79,31 @@ mod unix {
             }
         }
     }
+
+    /// True once no process is left in the group: the leader is reaped before
+    /// this runs, so a surviving member is a descendant.
+    fn group_is_empty(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes the group; after ESRCH the group id is
+        // never signalled again.
+        let rc = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+        rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    /// Keep `reservation` until the process group is empty (#904). Only a
+    /// reservation holding a worktree starts a waiter, and only when a
+    /// descendant survives the leader; otherwise it is released at once.
+    pub(super) fn release_when_group_empty(pid: i32, reservation: ProcessReservation) {
+        if !reservation.has_targets() || group_is_empty(pid) {
+            drop(reservation);
+            return;
+        }
+        std::thread::spawn(move || {
+            while !group_is_empty(pid) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(reservation);
+        });
+    }
 }
 
 pub struct ProcessGroup {
@@ -175,8 +200,11 @@ impl ProcessGroup {
             .child
             .as_mut()
             .ok_or_else(|| io::Error::other("process group has no child"))?;
+        let reservation = self.reservation.take();
         let status = child.wait().await?;
-        self.reservation = None;
+        if let Some(reservation) = reservation {
+            unix::release_when_group_empty(self.pid, reservation);
+        }
         Ok(status)
     }
 }
@@ -191,6 +219,8 @@ impl ProcessGroup {
         }
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        // Known limit on non-Unix: the reservation ends when the leader exits;
+        // a surviving descendant is not detected.
         let child = self
             .child
             .as_mut()
@@ -203,6 +233,8 @@ impl ProcessGroup {
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        let pid = self.pid;
         #[cfg(unix)]
         if unix::lock().remove(&self.pid).is_some() {
             let _ = unix::signal(self.pid, libc::SIGKILL);
@@ -222,6 +254,11 @@ impl Drop for ProcessGroup {
                     Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
+            #[cfg(unix)]
+            if let Some(reservation) = reservation {
+                unix::release_when_group_empty(pid, reservation);
+            }
+            #[cfg(not(unix))]
             drop(reservation);
         });
     }

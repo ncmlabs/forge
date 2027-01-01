@@ -159,6 +159,23 @@ fn write_block_script(
     script.display().to_string()
 }
 
+/// A shell script whose leader starts a detached child in its process group,
+/// records the child's pid and exits at once.
+fn write_detached_descendant_script(dir: &Path, name: &str, pid: &Path) -> String {
+    let script = dir.join(name);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep 600 >/dev/null 2>&1 &\nprintf '%s' $! > {}\nexit 0\n",
+            shell_quote(pid),
+        ),
+    )
+    .expect("write detached descendant script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod detached descendant script");
+    script.display().to_string()
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .current_dir(dir)
@@ -553,6 +570,72 @@ fn main
 }
 
 // ── retire ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn surviving_descendant_keeps_the_worktree_until_the_stop_limit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-descendant";
+    let worktree = worktree_dir(&root, branch);
+    let pid_file = dir.path().join("descendant.pid");
+    let script = write_detached_descendant_script(dir.path(), "detached.sh", &pid_file);
+    let source = format!(
+        r#"agent worker
+  on start
+    r = command ["sh", "{script}"] timeout 30s
+    say "leader done"
+
+fn main
+  spawn worker as "w"
+      isolate worktree "{branch}"
+"#,
+        script = script
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let log = dir.path().join("git-remove.log");
+    let wrapper = write_git_wrapper(dir.path(), &log, &pid_file);
+    let mut guard = PidsGuard::new(&[&pid_file]);
+    let forge = Forge::spawn(dir.path(), Some(&wrapper));
+    let pid = wait_for_pid(&pid_file);
+    let started = Instant::now();
+    let (status, stdout, stderr) = forge.finish();
+    let elapsed = started.elapsed();
+    assert!(
+        status.success(),
+        "the run must finish\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2500),
+        "the removal must wait for the stop limit before leaving the worktree ({elapsed:?})"
+    );
+    let expected_warning = format!(
+        "warning: worktree '{}' left behind: a process is still running in it",
+        worktree.display()
+    );
+    assert!(
+        stderr.contains(&expected_warning),
+        "the surviving descendant must leave the worktree behind: {stderr}"
+    );
+    assert!(
+        pid_alive(pid),
+        "the descendant must not be killed when its leader exits"
+    );
+    assert!(
+        worktree.exists(),
+        "the worktree must stay while the descendant runs"
+    );
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !log_text.contains("alive"),
+        "the worktree must not be removed under a running descendant (log {log_text:?})"
+    );
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    wait_gone(&[pid]);
+    guard.disarm(&[pid]);
+}
 
 #[test]
 fn retire_ends_the_agent_before_its_worktree_is_removed() {

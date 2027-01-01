@@ -216,6 +216,12 @@ pub(crate) struct ProcessReservation {
     targets: Vec<Arc<WorktreeInner>>,
 }
 
+impl ProcessReservation {
+    pub(crate) fn has_targets(&self) -> bool {
+        !self.targets.is_empty()
+    }
+}
+
 impl Drop for ProcessReservation {
     fn drop(&mut self) {
         for inner in self.targets.drain(..) {
