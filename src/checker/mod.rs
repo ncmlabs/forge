@@ -20,6 +20,8 @@ pub mod webhook_checker;
 use crate::ast::Program;
 use crate::diagnostic::Diagnostic;
 
+pub use crate::ast::{for_each_stmt_body, StatementBody};
+
 pub fn check_all(program: &Program, file: &str) -> Vec<Diagnostic> {
     let mut diagnostics = vec![];
 

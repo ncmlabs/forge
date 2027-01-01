@@ -5,8 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::ast::ConfLevel;
-use crate::ast::{Expr, Pattern, PoolStrategy, Program, Spanned, Stmt, TaskBody, TopLevel};
+use crate::ast::{Expr, Pattern, PoolStrategy, Program, Spanned, Stmt, TopLevel};
 use crate::diagnostic::Diagnostic;
+
+use super::{for_each_stmt_body, StatementBody};
 
 // ── Public API ──────────────────────────────────────────────────
 
@@ -14,70 +16,78 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let pools = unknown_pools(program);
 
-    for item in &program.items {
-        match &item.node {
-            TopLevel::Task(d) => {
-                if let TaskBody::Do(stmts) = &d.body.node {
-                    check_body(
-                        stmts,
-                        &mut State::with_pools(&pools),
-                        file,
-                        &mut diagnostics,
-                    );
-                }
-                if let Some(if_fails) = &d.if_fails {
-                    check_unknown_chains(if_fails, &pools, file, &mut diagnostics);
-                }
-            }
-            TopLevel::Flow(d) => {
-                for stage in &d.stages {
-                    check_body(
-                        &stage.node.body,
-                        &mut State::with_pools(&pools),
-                        file,
-                        &mut diagnostics,
-                    );
-                }
-            }
-            TopLevel::Agent(d) => {
-                for handler in &d.handlers {
-                    check_body(
-                        &handler.node.body,
-                        &mut State::with_pools(&pools),
-                        file,
-                        &mut diagnostics,
-                    );
-                }
-            }
-            TopLevel::Endpoint(d) => check_unknown_chains(&d.body, &pools, file, &mut diagnostics),
-            TopLevel::FnMain(d) => {
+    for_each_stmt_body(program, |body| {
+        let initial = State::with_pools(&pools);
+        match body {
+            // Pure functions can't use oracle ops (caught by pure_checker).
+            StatementBody::Pure(_) | StatementBody::TaskIs(..) => {}
+            // An agent with `if stuck` is checked as a whole below, so the
+            // block runs once per handler exit state.
+            StatementBody::AgentHandler(agent, _) if agent.stuck_policy.is_some() => {}
+            StatementBody::AgentHandler(..) => {
+                let mut state = initial;
                 check_body(
-                    &d.body,
-                    &mut State::with_pools(&pools),
+                    body.stmts(),
+                    &mut state,
                     file,
                     &mut diagnostics,
+                    &mut Vec::new(),
                 );
             }
-            // Pure functions can't use oracle ops (caught by pure_checker).
-            // Other declarations have no statement bodies to check.
-            _ => {}
+            StatementBody::AgentStuck(agent, stmts) => {
+                // `if stuck` runs in the env of the one handler that gave or
+                // ended (not one that retired), so check it per handler exit.
+                let mut exits = Vec::new();
+                for handler in &agent.handlers {
+                    let mut state = initial.clone();
+                    if !check_body(
+                        &handler.node.body,
+                        &mut state,
+                        file,
+                        &mut diagnostics,
+                        &mut exits,
+                    ) {
+                        exits.push(state);
+                    }
+                }
+                if agent.handlers.is_empty() {
+                    exits.push(initial);
+                }
+                let mut checked: Vec<State> = Vec::new();
+                for mut state in exits {
+                    if checked.contains(&state) {
+                        continue;
+                    }
+                    checked.push(state.clone());
+                    let mut found = Vec::new();
+                    check_body(stmts, &mut state, file, &mut found, &mut Vec::new());
+                    for diag in found {
+                        if !diagnostics.iter().any(|d| {
+                            d.code == diag.code && d.span == diag.span && d.message == diag.message
+                        }) {
+                            diagnostics.push(diag);
+                        }
+                    }
+                }
+            }
+            StatementBody::Task(..)
+            | StatementBody::TaskIfFails(..)
+            | StatementBody::FlowStage(..)
+            | StatementBody::Endpoint(_)
+            | StatementBody::FnMain(_) => {
+                let mut state = initial;
+                check_body(
+                    body.stmts(),
+                    &mut state,
+                    file,
+                    &mut diagnostics,
+                    &mut Vec::new(),
+                );
+            }
         }
-    }
+    });
 
     diagnostics
-}
-
-/// Only `W020`, for bodies whose unhandled uncertain values (`E020`) are not
-/// checked yet (#871).
-fn check_unknown_chains(
-    stmts: &[Spanned<Stmt>],
-    pools: &BTreeSet<String>,
-    file: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let mut found = Vec::new();
-    check_body(stmts, &mut State::with_pools(pools), file, &mut found);
-    diagnostics.extend(found.into_iter().filter(|d| d.code == "W020"));
 }
 
 // ── Taint tracking ──────────────────────────────────────────────
@@ -184,6 +194,7 @@ fn check_stmt(
     state: &mut State,
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
+    exits: &mut Vec<State>,
 ) -> bool {
     match &stmt.node {
         Stmt::Bind(name, expr) => {
@@ -219,6 +230,7 @@ fn check_stmt(
             } else if let Some(name) = expr_tainted_name(expr, state) {
                 emit_unhandled_error(&name, expr, file, diagnostics);
             }
+            exits.push(state.clone());
             true
         }
         Stmt::Say(_) | Stmt::ExprStmt(_) => {
@@ -249,13 +261,19 @@ fn check_stmt(
                 let subject = &clause.node.predicate.node.subject.node;
                 running.dispatch(subject);
                 let mut branch = running.clone();
-                if !check_stmt(&clause.node.body, &mut branch, file, diagnostics) {
+                if !check_stmt(&clause.node.body, &mut branch, file, diagnostics, exits) {
                     continuations.push(branch);
                 }
             }
             if let Some(else_clause) = &when.else_body {
                 let mut branch = running.clone();
-                if !check_stmt(&else_clause.node.body, &mut branch, file, diagnostics) {
+                if !check_stmt(
+                    &else_clause.node.body,
+                    &mut branch,
+                    file,
+                    diagnostics,
+                    exits,
+                ) {
                     continuations.push(branch);
                 }
             } else {
@@ -288,7 +306,7 @@ fn check_stmt(
                     covered = true;
                 }
                 let mut branch = base.clone();
-                if !check_stmt(&arm.node.body, &mut branch, file, diagnostics) {
+                if !check_stmt(&arm.node.body, &mut branch, file, diagnostics, exits) {
                     continuations.push(branch);
                 }
             }
@@ -320,19 +338,19 @@ fn check_stmt(
             };
             gate_reads(&ie.condition, &mut running);
             let mut branch = running.clone();
-            if !check_body(&ie.then_body, &mut branch, file, diagnostics) {
+            if !check_body(&ie.then_body, &mut branch, file, diagnostics, exits) {
                 continuations.push(branch);
             }
             for (cond, body) in &ie.else_ifs {
                 gate_reads(cond, &mut running);
                 let mut branch = running.clone();
-                if !check_body(body, &mut branch, file, diagnostics) {
+                if !check_body(body, &mut branch, file, diagnostics, exits) {
                     continuations.push(branch);
                 }
             }
             if let Some(body) = &ie.else_body {
                 let mut branch = running.clone();
-                if !check_body(body, &mut branch, file, diagnostics) {
+                if !check_body(body, &mut branch, file, diagnostics, exits) {
                     continuations.push(branch);
                 }
             } else {
@@ -364,7 +382,13 @@ fn check_stmt(
             loop {
                 let mut iteration = head.clone();
                 set_loop_binding(&mut iteration, binding, binding_flags);
-                let leaves = check_body(&f.body, &mut iteration, "", &mut Vec::new());
+                let leaves = check_body(
+                    &f.body,
+                    &mut iteration,
+                    "",
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                );
                 let next_head = if leaves {
                     pre_loop.clone()
                 } else {
@@ -377,12 +401,14 @@ fn check_stmt(
             }
             let mut iteration = head.clone();
             set_loop_binding(&mut iteration, binding, binding_flags);
-            check_body(&f.body, &mut iteration, file, diagnostics);
+            check_body(&f.body, &mut iteration, file, diagnostics, exits);
             set_loop_binding(&mut head, binding, None);
             rename_name(&mut head, &hidden, binding);
             *state = head;
             false
         }
+        // A retiring handler ends without running `if stuck`.
+        Stmt::Retire(_) => true,
         // Other statements don't interact with taint tracking
         _ => false,
     }
@@ -393,9 +419,10 @@ fn check_body(
     state: &mut State,
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
+    exits: &mut Vec<State>,
 ) -> bool {
     for stmt in stmts {
-        if check_stmt(stmt, state, file, diagnostics) {
+        if check_stmt(stmt, state, file, diagnostics, exits) {
             return true;
         }
     }
@@ -764,6 +791,25 @@ mod tests {
             warns[0].help.as_deref().unwrap_or("").contains("else"),
             "{warns:?}"
         );
+    }
+
+    fn body_program(kind: &str, body: &str) -> String {
+        let pad = if kind == "endpoint" { "  " } else { "    " };
+        let indented = body
+            .lines()
+            .map(|line| format!("{pad}{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        match kind {
+            "endpoint" => format!("endpoint e(q: Text) -> Text\n{indented}\n"),
+            "if_fails" => {
+                format!("task t\n  needs q: Text\n  gives Text\n  do\n    say q\n  if fails\n{indented}\n")
+            }
+            "if_stuck" => {
+                format!("agent a\n  on start\n    say \"ok\"\n  if stuck for 3 turns\n{indented}\n")
+            }
+            other => panic!("unknown body kind {other}"),
+        }
     }
 
     fn assert_alias_refused_before_dispatch() {
@@ -2525,14 +2571,16 @@ flow f
     }
 
     #[test]
-    fn endpoint_warns_w020_without_enforcing_e020() {
-        // Endpoints were not E020-checked before #814: an undispatch give
-        // stays unchecked, only the unknown-chain warning surfaces.
+    fn endpoint_enforces_e020_and_warns_w020() {
+        // #871: endpoints follow the task E020 rule; before this, only the
+        // unknown-chain warning surfaced (changed test, not weakened).
         let undispatch = r#"endpoint answer() -> Text
   answer = reason "x"
   give answer
 "#;
-        assert!(diags(undispatch).is_empty(), "got: {:?}", diags(undispatch));
+        let all = diags(undispatch);
+        assert_eq!(all.len(), 1, "expected one E020, got: {all:?}");
+        assert_eq!(all[0].code, "E020");
 
         let chain = r#"endpoint answer() -> Text
   answer = reason "x"
@@ -2543,6 +2591,82 @@ flow f
         let all = diags(chain);
         assert_eq!(all.len(), 1, "expected only the W020, got: {all:?}");
         assert_eq!(all[0].code, "W020");
+    }
+
+    #[test]
+    fn every_statement_body_enforces_e020_with_task_rules() {
+        let cases: [(&str, &str, bool); 7] = [
+            ("raw answer", "answer = reason \"x\"\ngive answer", true),
+            (
+                "alias",
+                "answer = reason \"x\"\ncopy = answer\ngive copy",
+                true,
+            ),
+            (
+                "template binding stays untainted like a task",
+                "answer = reason \"x\"\ncopy = \"{answer}\"\ngive copy",
+                false,
+            ),
+            (
+                "nested if",
+                "answer = reason \"x\"\nif true\n  give answer",
+                true,
+            ),
+            (
+                "nested for",
+                "items = search \"x\"\nfor item in items\n  give item",
+                true,
+            ),
+            (
+                "nested match",
+                "answer = reason \"x\"\nmatch 1\n  _ -> give answer",
+                true,
+            ),
+            (
+                "dispatched",
+                "answer = reason \"x\"\nwhen answer.sure -> give answer\nelse -> give \"unknown\"",
+                false,
+            ),
+        ];
+        for kind in ["endpoint", "if_fails", "if_stuck"] {
+            for (label, body, refused) in cases {
+                let src = body_program(kind, body);
+                let msgs = uncertain_errors(&src);
+                assert_eq!(
+                    !msgs.is_empty(),
+                    refused,
+                    "{kind} / {label}: expected E020={refused}, got: {msgs:?}\n{src}"
+                );
+            }
+            let src = body_program(kind, "give reason \"x\"");
+            let ds = diags(&src);
+            assert!(
+                ds.iter().any(|d| d.code == "E021"),
+                "{kind}: inline oracle give must be E021: {ds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn if_stuck_sees_uncertainty_left_by_handler_body() {
+        let raw = "agent a\n  on start\n    draft = reason \"x\"\n    say draft\n  if stuck for 3 turns\n    give draft\n";
+        assert_eq!(
+            uncertain_errors(raw).len(),
+            1,
+            "if stuck must see an uncertain handler local"
+        );
+
+        let dispatched = "agent a\n  on start\n    draft = reason \"x\"\n    when draft.sure -> say draft\n    else -> say \"no\"\n  if stuck for 3 turns\n    give draft\n";
+        assert!(
+            uncertain_errors(dispatched).is_empty(),
+            "a dispatched handler local is clean in if stuck"
+        );
+    }
+
+    #[test]
+    fn endpoint_parameters_are_certain() {
+        let ds = diags("endpoint e(q: Text) -> Text\n  give \"answer: {q}\"\n");
+        assert!(ds.is_empty(), "endpoint params stay certain: {ds:?}");
     }
 
     #[test]

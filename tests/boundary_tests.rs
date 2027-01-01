@@ -761,3 +761,37 @@ fn main
         errs.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn boundary_check_covers_if_fails_and_if_stuck() {
+    let server = "\
+#! boundary: server
+
+task secret
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    give \"ok\"
+  if fails
+    give secret()
+
+agent worker
+  on start
+    say \"ok\"
+  if stuck for 3 turns
+    give secret()
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 2, "got: {:?}", diags);
+    assert!(errs
+        .iter()
+        .all(|d| d.code == "E058" && d.message.contains("secret")));
+}

@@ -10,6 +10,8 @@
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
 
+use super::{for_each_stmt_body, StatementBody};
+
 const RESERVED_HELP: &str =
     "the runtime publishes this event; subscribe to it, or declare another event name";
 
@@ -296,23 +298,12 @@ pub fn for_each_emit(
     program: &Program,
     mut visit: impl FnMut(&Spanned<String>, &[Spanned<CallArg>]),
 ) {
+    for_each_stmt_body(program, |body| match body {
+        StatementBody::TaskIs(_, expr) => visit_expr_emits(expr, &mut visit),
+        _ => visit_stmts_emits(body.stmts(), &mut visit),
+    });
     for item in &program.items {
         match &item.node {
-            TopLevel::Task(d) => {
-                match &d.body.node {
-                    TaskBody::Do(stmts) => visit_stmts_emits(stmts, &mut visit),
-                    TaskBody::Is(expr) => visit_expr_emits(expr, &mut visit),
-                }
-                if let Some(stmts) = &d.if_fails {
-                    visit_stmts_emits(stmts, &mut visit);
-                }
-            }
-            TopLevel::Pure(d) => visit_stmts_emits(&d.body, &mut visit),
-            TopLevel::Flow(d) => {
-                for stage in &d.stages {
-                    visit_stmts_emits(&stage.node.body, &mut visit);
-                }
-            }
             TopLevel::Agent(d) => {
                 if let Some(knowledge) = &d.knowledge {
                     visit_expr_emits(&knowledge.node.store_path, &mut visit);
@@ -334,19 +325,13 @@ pub fn for_each_emit(
                             }
                         }
                     }
-                    visit_stmts_emits(&handler.node.body, &mut visit);
                 }
                 for subscription in &d.subscriptions {
                     if let Some(filter) = &subscription.node.filter {
                         visit_expr_emits(filter, &mut visit);
                     }
                 }
-                if let Some(stuck) = &d.stuck_policy {
-                    visit_stmts_emits(&stuck.node.body, &mut visit);
-                }
             }
-            TopLevel::Endpoint(d) => visit_stmts_emits(&d.body, &mut visit),
-            TopLevel::FnMain(d) => visit_stmts_emits(&d.body, &mut visit),
             TopLevel::States(d) => {
                 for transition in &d.transitions {
                     if let Some(condition) = &transition.node.condition {
@@ -360,12 +345,7 @@ pub fn for_each_emit(
                 }
             }
             TopLevel::Import(d) => visit_expr_emits(&d.source, &mut visit),
-            TopLevel::Use(_)
-            | TopLevel::Pool(_)
-            | TopLevel::Warden(_)
-            | TopLevel::Contract(_)
-            | TopLevel::Event(_)
-            | TopLevel::TypeDef(_) => {}
+            _ => {}
         }
     }
 }

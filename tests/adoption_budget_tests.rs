@@ -1713,7 +1713,8 @@ use
 
 endpoint ask() -> Text
   answer = reason "priced serve call"
-  give answer
+  when answer.sure -> give answer
+  else -> give "unknown"
 
 endpoint ping() -> Text
   give "pong"
