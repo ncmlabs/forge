@@ -57,6 +57,17 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | GLM 5.3 Flash (local) | 0.667 | 0.767 | 0.667 | 165,912 / 16,927 |
 | Claude | not run yet | | | |
 
+2027-01-01, forge `86a3243`, three runs of the same 30 specs, mean (lowest to highest):
+
+| Model | pass@1 | pass@3-repair | correct | tokens in / out |
+|---|---|---|---|---|
+| DeepSeek V4.1 Flash (OpenAI-compatible) | 0.811 (0.733–0.867) | 0.900 (0.867–0.967) | 0.844 (0.800–0.900) | 162,948 / 5,657 |
+
+Not an improvement: October was a single run, and its numbers lie inside this
+spread. The faults that repeat are weak spots of the language, not chance:
+unknown built-in functions pass the check (#885), and a second `needs` line
+gives an error that does not name the fault (#886).
+
 ## Tracks
 
 ### Lean core — remove what is not language
