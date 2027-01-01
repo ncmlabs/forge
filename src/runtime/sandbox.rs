@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +55,8 @@ struct WorktreeInner {
     changed: watch::Sender<u64>,
     condvar: Condvar,
     owner: Mutex<Option<RunOwner>>,
+    /// The per-name file lock, held until the worktree is really removed.
+    file_lock: Mutex<Option<File>>,
 }
 
 fn lock_state(inner: &WorktreeInner) -> MutexGuard<'_, WorktreeState> {
@@ -62,6 +65,10 @@ fn lock_state(inner: &WorktreeInner) -> MutexGuard<'_, WorktreeState> {
 
 fn lock_owner(inner: &WorktreeInner) -> MutexGuard<'_, Option<RunOwner>> {
     inner.owner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_file(inner: &WorktreeInner) -> MutexGuard<'_, Option<File>> {
+    inner.file_lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn notify(inner: &WorktreeInner) {
@@ -524,6 +531,10 @@ fn finish_removal(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>, failure:
             owner.clear_worktree_abandoned(&inner.dir);
         }
     }
+    // Release the name only after the worktree is really removed, while the
+    // registry still hides the entry from a new creation.
+    let file_lock = lock_file(inner).take();
+    drop(file_lock);
     drop(registry);
     let mut state = lock_state(inner);
     state.phase = Phase::Removed;
@@ -645,6 +656,44 @@ fn creation_error(error: String, rollback_failures: Vec<String>) -> String {
     }
 }
 
+/// Held while a creation owns its `.forge-data/worktrees/<slug>` name. The
+/// lock file itself is never deleted: deleting it would let a second creator
+/// lock a new file at the same path while the first still holds the old one.
+fn acquire_worktree_lock(base: &Path, branch: &str) -> Result<File, String> {
+    let locks = base.join(".locks");
+    std::fs::create_dir_all(&locks)
+        .map_err(|e| format!("failed to create worktree lock dir: {}", e))?;
+    let path = locks.join(branch_slug(branch));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("failed to open worktree lock '{}': {}", path.display(), e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(collision_error(branch)),
+        Err(TryLockError::Error(e)) => Err(format!(
+            "failed to lock worktree '{}': {}",
+            path.display(),
+            e
+        )),
+    }
+}
+
+/// Removes the `creating` marker on every path out of a creation until it is
+/// handed over to the registered worktree.
+struct CreatingMarker {
+    dir: PathBuf,
+}
+
+impl Drop for CreatingMarker {
+    fn drop(&mut self) {
+        lock_registry().creating.remove(&self.dir);
+    }
+}
+
 /// The whole creation, run on a blocking thread: it owns the `creating`
 /// marker, rollback and registration, so a cancelled caller cannot leave a
 /// half-created worktree or a stuck marker behind. Returning the `Worktree`
@@ -660,6 +709,7 @@ fn create_worktree_blocking(
         .map_err(|e| format!("failed to resolve worktree parent dir: {}", e))?;
     let dir = base.join(branch_slug(branch));
 
+    let mut inherited_lock = None;
     loop {
         let wait_on = {
             let mut registry = lock_registry();
@@ -676,6 +726,11 @@ fn create_worktree_blocking(
                             return Err(collision_error(branch));
                         }
                         registry.worktrees.remove(&dir);
+                        if phase == Phase::LeftBehind {
+                            // A left-behind entry had no worktree to remove; the
+                            // replacement takes over its name and its lock.
+                            inherited_lock = lock_file(&existing).take();
+                        }
                         registry.creating.insert(dir.clone());
                         None
                     }
@@ -701,11 +756,15 @@ fn create_worktree_blocking(
             None => break,
         }
     }
+    let _marker = CreatingMarker { dir: dir.clone() };
+    let file_lock = match inherited_lock {
+        Some(lock) => lock,
+        None => acquire_worktree_lock(&base, branch)?,
+    };
 
     // Made here and not by git, so that a failed creation can only ever remove
     // its own directory: another FORGE process may be creating the same one.
     if let Err(e) = std::fs::create_dir(&dir) {
-        lock_registry().creating.remove(&dir);
         return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
             collision_error(branch)
         } else {
@@ -715,7 +774,6 @@ fn create_worktree_blocking(
     let branch_existed = git_branch_exists(branch);
     if let Err(error) = git_worktree_add(&dir, branch) {
         let failures = rollback_failed_creation(&dir, branch, branch_existed);
-        lock_registry().creating.remove(&dir);
         return Err(creation_error(error, failures));
     }
 
@@ -723,7 +781,6 @@ fn create_worktree_blocking(
         Ok(dir) => dir,
         Err(e) => {
             let failures = rollback_failed_creation(&dir, branch, branch_existed);
-            lock_registry().creating.remove(&dir);
             return Err(creation_error(
                 format!("failed to resolve worktree path: {}", e),
                 failures,
@@ -739,6 +796,7 @@ fn create_worktree_blocking(
         changed: watch::channel(0).0,
         condvar: Condvar::new(),
         owner: Mutex::new(owner.cloned()),
+        file_lock: Mutex::new(Some(file_lock)),
     });
     {
         let mut registry = lock_registry();
@@ -817,6 +875,7 @@ mod tests {
             changed: watch::channel(0).0,
             condvar: Condvar::new(),
             owner: Mutex::new(None),
+            file_lock: Mutex::new(None),
         });
         lock_registry()
             .worktrees
@@ -1218,6 +1277,7 @@ mod tests {
             changed: watch::channel(0).0,
             condvar: Condvar::new(),
             owner: Mutex::new(None),
+            file_lock: Mutex::new(None),
         });
         lock_registry()
             .worktrees

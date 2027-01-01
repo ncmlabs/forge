@@ -222,6 +222,20 @@ fn worktree_dir(root: &Path, branch: &str) -> PathBuf {
     root.join(".forge-data/worktrees").join(slug)
 }
 
+fn holder_program(branch: &str, script: &str) -> String {
+    format!(
+        r#"agent holder
+  on start
+    r = command ["sh", "{script}"] timeout 120s
+    say "holder-done"
+
+fn main
+  spawn holder as "h"
+      isolate worktree "{branch}"
+"#
+    )
+}
+
 struct Forge {
     child: Option<Child>,
     stdout_path: PathBuf,
@@ -230,8 +244,17 @@ struct Forge {
 
 impl Forge {
     fn spawn(dir: &Path, extra_path: Option<&Path>) -> Self {
-        let stdout_path = dir.join("forge.stdout");
-        let stderr_path = dir.join("forge.stderr");
+        Self::spawn_named(dir, extra_path, "forge.stdout", "forge.stderr")
+    }
+
+    fn spawn_named(
+        dir: &Path,
+        extra_path: Option<&Path>,
+        stdout_name: &str,
+        stderr_name: &str,
+    ) -> Self {
+        let stdout_path = dir.join(stdout_name);
+        let stderr_path = dir.join(stderr_name);
         let stdout = std::fs::File::create(&stdout_path).expect("create stdout file");
         let stderr = std::fs::File::create(&stderr_path).expect("create stderr file");
         let config = dir.join("forge.config.toml");
@@ -310,6 +333,45 @@ impl Drop for Forge {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+fn assert_forge_refused(mut forge: Forge, unwanted_marker: &Path, context: &str) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if unwanted_marker.exists() {
+            if let Some(mut child) = forge.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            panic!("{context}: the second FORGE process started a worktree");
+        }
+        if let Some(status) = forge
+            .child
+            .as_mut()
+            .expect("child running")
+            .try_wait()
+            .expect("try_wait")
+        {
+            forge.child = None;
+            let stdout = forge.stdout();
+            let stderr = forge.stderr();
+            assert!(
+                !status.success(),
+                "{context}: the second FORGE process must be refused\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            let output = format!("{stdout}{stderr}");
+            assert!(
+                output.contains("already exists"),
+                "{context}: refusal must be a collision error\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: the second FORGE process neither started nor was refused"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1391,4 +1453,152 @@ fn main
         forge::runtime::session_manager::SessionStatus::Running,
         "a session left live at program end stays running in stored state"
     );
+}
+
+// ── ownership across FORGE processes ───────────────────────────────────────
+
+#[test]
+fn worktree_name_is_owned_across_forge_processes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-owner";
+    let worktree = worktree_dir(&root, branch);
+    let a_pid = dir.path().join("a.pid");
+    let a_started = dir.path().join("a.started");
+    let a_release = dir.path().join("a.release");
+    let a_script = write_block_script(dir.path(), "a.sh", &a_pid, &a_started, &a_release);
+    let b_pid = dir.path().join("b.pid");
+    let b_started = dir.path().join("b.started");
+    let b_release = dir.path().join("b.release");
+    let b_script = write_block_script(dir.path(), "b.sh", &b_pid, &b_started, &b_release);
+
+    write_project(dir.path(), &holder_program(branch, &a_script), "");
+    init_git_repo(dir.path());
+    let mut guard = PidsGuard::new(&[&a_pid, &b_pid]);
+    let first = Forge::spawn_named(dir.path(), None, "a.stdout", "a.stderr");
+    wait_for("first worktree", || worktree.exists());
+    wait_for("first holder", || a_started.exists());
+    let first_process = wait_for_pid(&a_pid);
+
+    // While the first FORGE process holds the worktree, a second process
+    // wanting the same branch is refused.
+    let second_program = holder_program(branch, &b_script);
+    std::fs::write(dir.path().join("main.forge"), &second_program).expect("write second program");
+    let refused = Forge::spawn_named(dir.path(), None, "b1.stdout", "b1.stderr");
+    assert_forge_refused(refused, &b_started, "while the first holds the worktree");
+
+    // The same after the first's directory was deleted by hand: the file lock,
+    // not the directory, owns the name.
+    std::fs::remove_dir_all(&worktree).expect("delete first worktree directory");
+    run_git(&root, &["worktree", "prune"]);
+    let refused = Forge::spawn_named(dir.path(), None, "b2.stdout", "b2.stderr");
+    assert_forge_refused(
+        refused,
+        &b_started,
+        "after the first directory was deleted by hand",
+    );
+    assert!(
+        !worktree.exists(),
+        "the refused process must not create a directory"
+    );
+
+    // End the first process; the name is free again and the second process
+    // creates its own worktree, which the first's end does not touch.
+    std::fs::write(&a_release, "go").expect("release first holder");
+    let (status, stdout, stderr) = first.finish();
+    assert!(
+        status.success(),
+        "first run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    wait_gone(&[first_process]);
+    guard.disarm(&[first_process]);
+    wait_for("first directory absent", || !worktree.exists());
+    run_git(&root, &["worktree", "prune"]);
+
+    let second = Forge::spawn_named(dir.path(), None, "b3.stdout", "b3.stderr");
+    wait_for("second worktree after the first ended", || {
+        worktree.exists()
+    });
+    wait_for("second holder", || b_started.exists());
+    let second_process = wait_for_pid(&b_pid);
+    let second_file = worktree.join("second.txt");
+    std::fs::write(&second_file, "second").expect("write in second worktree");
+    assert!(
+        second_file.exists(),
+        "the first's end must not delete the second's worktree"
+    );
+    std::fs::write(&b_release, "go").expect("release second holder");
+    let (status, stdout, stderr) = second.finish();
+    assert!(
+        status.success(),
+        "second run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    wait_gone(&[second_process]);
+    guard.disarm(&[second_process]);
+    wait_for("second directory removed", || !worktree.exists());
+}
+
+#[test]
+fn killed_holder_releases_the_name_after_its_directory_is_removed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-killed-owner";
+    let worktree = worktree_dir(&root, branch);
+    let a_pid = dir.path().join("a.pid");
+    let a_started = dir.path().join("a.started");
+    let a_release = dir.path().join("a.release");
+    let a_script = write_block_script(dir.path(), "a.sh", &a_pid, &a_started, &a_release);
+    let b_pid = dir.path().join("b.pid");
+    let b_started = dir.path().join("b.started");
+    let b_release = dir.path().join("b.release");
+    let b_script = write_block_script(dir.path(), "b.sh", &b_pid, &b_started, &b_release);
+
+    write_project(dir.path(), &holder_program(branch, &a_script), "");
+    init_git_repo(dir.path());
+    let mut guard = PidsGuard::new(&[&a_pid, &b_pid]);
+    let first = Forge::spawn_named(dir.path(), None, "a.stdout", "a.stderr");
+    wait_for("holder worktree", || worktree.exists());
+    wait_for("holder started", || a_started.exists());
+    let first_process = wait_for_pid(&a_pid);
+
+    // Directory gone while the first process still lives: the lock still
+    // holds the name.
+    std::fs::remove_dir_all(&worktree).expect("delete holder directory");
+    run_git(&root, &["worktree", "prune"]);
+    std::fs::write(
+        dir.path().join("main.forge"),
+        holder_program(branch, &b_script),
+    )
+    .expect("write second program");
+    let refused = Forge::spawn_named(dir.path(), None, "b1.stdout", "b1.stderr");
+    assert_forge_refused(
+        refused,
+        &b_started,
+        "after the held directory was deleted by hand",
+    );
+
+    // `kill -9` releases the lock with the process; nothing is left in the
+    // way once the directory (already gone) and stale metadata are cleaned.
+    let forge_pid = first.child.as_ref().expect("child running").id() as i32;
+    assert_eq!(unsafe { libc::kill(forge_pid, libc::SIGKILL) }, 0);
+    let (status, _, _) = first.finish();
+    assert!(!status.success(), "killed first process must not succeed");
+    run_git(&root, &["worktree", "prune"]);
+
+    let second = Forge::spawn_named(dir.path(), None, "b2.stdout", "b2.stderr");
+    wait_for("worktree created after kill -9", || worktree.exists());
+    wait_for("holder started after kill -9", || b_started.exists());
+    let second_process = wait_for_pid(&b_pid);
+    std::fs::write(&a_release, "go").expect("release old holder");
+    wait_gone(&[first_process]);
+    guard.disarm(&[first_process]);
+    std::fs::write(&b_release, "go").expect("release second holder");
+    let (status, stdout, stderr) = second.finish();
+    assert!(
+        status.success(),
+        "second run must succeed after kill -9 freed the name\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    wait_gone(&[second_process]);
+    guard.disarm(&[second_process]);
+    wait_for("second directory removed", || !worktree.exists());
 }
