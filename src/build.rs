@@ -1360,8 +1360,13 @@ fn main() -> anyhow::Result<()> {{
         &vectors_path,
     )?;
 
-    let inspect_storage = match forge::runtime::storage::ForgeStorage::open(&storage_path) {{
-        Ok(storage) => {{
+    let inspect_storage = match forge::runtime::storage::ForgeStorage::open_server_from_config(
+        config.storage.as_ref(),
+        knowledge_store_path.as_deref(),
+        "store.redb",
+        "storage",
+    )? {{
+        Some(storage) => {{
             let seeded = forge::runtime::server_wiring::seed_content_pages(&storage, CONTENT);
             if seeded > 0 {{
                 eprintln!("  Seeded {{seeded}} content pages");
@@ -1370,21 +1375,18 @@ fn main() -> anyhow::Result<()> {{
             executor = executor.with_storage(shared.clone());
             Some(shared)
         }}
-        Err(e) => {{
-            eprintln!("Warning: could not open storage: {{}}", e);
-            None
-        }}
+        None => None,
     }};
     let wake_storage = if same_wake_storage {{
         inspect_storage.clone()
     }} else {{
-        match forge::runtime::storage::ForgeStorage::open(&wake_path) {{
-            Ok(storage) => Some(Arc::new(storage)),
-            Err(e) => {{
-                eprintln!("Warning: could not open wake storage: {{}}", e);
-                None
-            }}
-        }}
+        forge::runtime::storage::ForgeStorage::open_server_from_config(
+            config.storage.as_ref(),
+            None,
+            forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
+            "wake storage",
+        )?
+        .map(Arc::new)
     }};
     // Attach the first declared store as the endpoint and mastery store (#309).
     let executor = if let Some(first_store) = declared_stores.first() {{
@@ -1473,7 +1475,7 @@ mod tests {
             "if cli.reset",
             "forge::runtime::server_wiring::ServerSetup {",
             "forge::runtime::server_wiring::serve_server(",
-            "ForgeStorage::open(&storage_path)",
+            "ForgeStorage::open_server_from_config(",
         ] {
             let pos = main_rs
                 .find(marker)

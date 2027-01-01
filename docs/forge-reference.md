@@ -1706,6 +1706,18 @@ fallback. A wake refused before the agent starts is reported to its caller
 instead: a webhook returns 500, a schedule is marked failed, and a correlated
 `emit` returns the error (#615).
 
+Under `forge serve` and generated servers, the data store (`server.redb` for
+`forge serve`, `store.redb` for generated servers) and the wake-secret store
+(`store.redb`) must open when storage is configured (`FORGE_STORAGE_ROOT`,
+`[storage] root`, or for the data store of a generated server a declared
+knowledge store path) or the store file already exists, including in the
+default `./.forge-data`. A store that cannot be opened (in use, damaged, another
+format version, or no permission) stops the server before it listens: one
+`Error:` line names the root and the exit code is `1`, as in `forge run`. With
+nothing configured and no store yet, a default directory that cannot be created
+or written lets the server start without storage, printing the warning as
+before (#903).
+
 Under `forge serve` and generated servers, starting lasts until every agent the
 system starts with — supervised ones included — has taken over its stored
 state; the HTTP server does not report readiness (`Listening on ...`) before
@@ -3771,7 +3783,13 @@ Generated executables and generated agent CLIs install their signal handlers fir
 
 Servers (`forge serve` and generated server binaries) treat the first SIGINT or SIGTERM as a clean stop (`0`, last line `Server stopped.`): they stop accepting connections, end `/__forge/events` streams at once, let requests already in progress finish within 1 second, then stop endpoint and webhook work, the system, command managers and sessions together within the existing 3-second stop limit. Endpoint and webhook work refused after the stop answers `503`. A signal during setup ends before the server accepts; a bind or server error exits `1` after the same stop, and storage locks are released on every way out so the next start works. A stop that exceeds the limit or a second signal exits `130`/`143`, the second signal at once.
 
-A fatal state error while the system takes over its initial agents' stored state also stops the server's work within that stop limit, prints one `Error:` line and exits `1` without reporting readiness or accepting connections (#615); see Resuming stored agent state.
+Before listening, both open their data store and wake-secret store; a configured
+or existing store that cannot be opened stops the server with one `Error:` line
+naming the root and exits `1` without reporting readiness or accepting
+connections (#903; see Resuming stored agent state). A fatal state error while
+the system takes over its initial agents' stored state also stops the server's
+work within that stop limit, prints one `Error:` line and exits `1` without
+reporting readiness or accepting connections (#615).
 
 Sessions resumed at startup belong to the run owner created before resuming in
 `forge run` and generated executables (not generated servers), so a run that
