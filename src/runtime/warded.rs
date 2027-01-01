@@ -4310,10 +4310,26 @@ warden boss
     /// held at the registry until both are on their way.
     #[tokio::test]
     async fn two_wardens_cannot_take_the_same_free_slot() {
+        // The subscription keeps the started agent alive, and so in its slot.
+        let program = test_program(
+            r#"event Hold
+  q: Text
+
+agent worker
+  subscribe Hold
+  on Hold(q: Text)
+    say q
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+"#,
+        );
         let registry: SharedInstanceRegistry =
             Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
         let wake = || {
-            let (mut runtime, _tracer) = backoff_runtime();
+            let decl = test_warden_decl(&program);
+            let mut runtime = WardedRuntime::new(decl, &program, test_providers(), None);
             runtime.instance_registry = registry.clone();
             runtime.set_max_agents(Some(1));
             async move {

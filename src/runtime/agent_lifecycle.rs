@@ -15,9 +15,8 @@
 //   `InstanceRegistry::find_by_name(decl_name)`; if any live instance exists,
 //   it returns a handle without spawning a duplicate.
 // - Memory restoration is reused verbatim from `AgentProcess::new` (the redb
-//   key `agent:{decl_name}:memory` + `AgentMemory::restore_from_json`). To
-//   surface `memory_keys_restored` for the tracer, we peek at the stored JSON
-//   before constructing the process.
+//   key `agent:{decl_name}:memory` + `AgentMemory::restore_from_json`),
+//   which also names the keys reported as `memory_keys_restored`.
 // - The wake path does NOT publish the event here; that's WakeService's job
 //   once the handle is returned. Keeps single-responsibility.
 
