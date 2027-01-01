@@ -244,7 +244,7 @@ type_decl = {
 endpoint_decl = {
     "endpoint" ~ _s ~ ident ~ "(" ~ _s_opt ~ param_list? ~ _s_opt ~ ")" ~
     (_s_opt ~ "->" ~ _s_opt ~ output_type)? ~ nl ~
-    (i1 ~ statement ~ nl)+
+    (i1 ~ statement_i1 ~ nl)+
 }
 
 // --- flow declaration ---
@@ -512,8 +512,8 @@ statement = {
   | expr_stmt
 }
 
-// --- Statements at i1 level (fn main body) ---
-// A block in fn main continues two spaces deeper than its first line,
+// --- Statements at i1 level (fn main and endpoint bodies) ---
+// A block there continues two spaces deeper than its first line,
 // like every other body, and its bodies use `statement` (i2 level), so
 // nesting goes i1 -> i2 -> i3 -> i4. The `statement`
 // fallback keeps the old indentation (bodies at i3, else at i2) parsing

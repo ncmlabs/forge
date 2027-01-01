@@ -418,3 +418,27 @@ fn forge_build_dry_run_accepts_fn_main_block_statements() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn endpoints_follow_the_same_rule() {
+    let body = |src: &str| match &parse(src).expect("parse").items[0].node {
+        TopLevel::Endpoint(e) => e.body.clone(),
+        other => panic!("expected endpoint, got {other:?}"),
+    };
+    let head = "#! boundary: server\nendpoint e(q: Text) -> Text\n";
+    let new = body(&format!(
+        "{head}  if q == \"a\"\n    give \"x\"\n  else\n    give q\n"
+    ));
+    let old = body(&format!(
+        "{head}  if q == \"a\"\n      give \"x\"\n    else\n      give q\n"
+    ));
+    for b in [new, old] {
+        assert!(matches!(&b[0].node, Stmt::IfElse(i) if i.else_body.is_some()));
+    }
+    let whens = body(&format!(
+        "{head}  when q.sure -> give q\n  when q.unsure -> give \"b\"\n  else -> give \"c\"\n"
+    ));
+    assert!(
+        matches!(&whens[0].node, Stmt::When(w) if w.clauses.len() == 2 && w.else_body.is_some())
+    );
+}

@@ -633,7 +633,7 @@ FORGE provides four control flow constructs, each designed for specific branchin
 
 ## WHEN/ELSE — Confidence-Based Dispatch
 
-Use `WHEN/ELSE` to branch based on the confidence level of LLM-generated values. This construct is essential for handling uncertainty in language model outputs.
+Use `WHEN/ELSE` to branch based on the confidence level of LLM-generated values. This construct is essential for handling uncertainty in language model outputs. A confidence can also be **unknown**: no number was measured, so `sure`, `unsure` and `unreliable` all fail to match and `else` runs. Where the number comes from is in [Confidence from a provider](#confidence-from-a-provider).
 
 ### Syntax
 
@@ -647,9 +647,10 @@ else -> <statement>
 ### Confidence Thresholds
 
 - **sure**: confidence ≥ 0.8
-- **unsure**: confidence 0.5–0.8
+- **unsure**: 0.5 ≤ confidence < 0.8
 - **unreliable**: confidence < 0.5
-- **conflicted**: conflicting predictions from the oracle
+- **conflicted**: a pool's agreement is below 0.6
+- **unknown**: no number. `sure`, `unsure`, `unreliable` and `conflicted` do not match; `else` runs.
 
 ### Behavior
 
@@ -662,6 +663,12 @@ else -> <statement>
   whole `memory` record, and
   the "tests passed" claim built from `tests_run` and `tests_passed`. Inputs
   that are all sure produce a sure value as before.
+  Unknown stays unknown when values are combined, except that `0.0` stays
+  `0.0`. A pure function cannot turn unknown into a number.
+  A chain covering `sure`, `unsure` and `unreliable` on one value that can
+  have unknown confidence with no `else` warns as `W020`: it matches nothing
+  when the confidence is unknown. The check follows a value and its aliases,
+  not values computed from it (`json.parse(answer)`, a `pure` call).
 
 ### Custom Thresholds
 
@@ -942,7 +949,9 @@ overflow, and `proc.exit` propagate unchanged.
 
 **Syntax:** `reason <template_string> [for <phase>]`
 
-Sends a prompt to the LLM and returns a Text response with confidence metadata.
+Sends a prompt to the LLM and returns a Text response. Its confidence is
+measured from token probabilities, or unknown when the provider returns none
+(see [Confidence from a provider](#confidence-from-a-provider)).
 
 The optional `for <phase>` clause (issue #361) attaches a routing phase key
 to the call-site. When set, the runtime consults the configured `[llm.routing]`
@@ -979,6 +988,8 @@ reason "Investigate ops query: {q}" for ops_investigate
 
 Classifies the input expression into one of the provided string labels.
 Accepts the same trailing `for <phase>` clause as `reason`.
+An answer that is not one of the labels, after trimming, has confidence
+`0.0` with every provider; its text is kept.
 
 **Examples:**
 ```
@@ -1212,7 +1223,7 @@ Configuration is stored in TOML format. The default location is `forge.toml` in 
 default = provider-name
 
 [providers.name]
-type = anthropic | openai-compat | mock
+type = anthropic | openai | openai-compat | ollama | vllm | lmstudio | mock
 model = model-name
 api_key = ANTHROPIC_API_KEY
 base_url = https://api.example.com  # Required for openai-compat
@@ -1225,12 +1236,14 @@ timeout_secs = 120
 | Field | Required | Type | Description |
 |-------|----------|------|-------------|
 | `[llm] default` | Yes | String | Name of the default provider |
-| `type` | Yes | String | Provider type: `anthropic`, `openai-compat`, or `mock` |
+| `type` | Yes | String | Provider type: `anthropic`, `openai`, `openai-compat`, `ollama`, `vllm`, `lmstudio`, or `mock` |
 | `model` | Yes | String | Model identifier (e.g., `claude-3-sonnet`) |
 | `api_key` | Conditional | String | API key; supports `$VARIABLE_NAME` syntax for environment variables |
 | `base_url` | Conditional | String | API endpoint URL; **required for `openai-compat`** |
 | `fallback` | No | String | Fallback provider if primary fails |
 | `timeout_secs` | No | Number | Request timeout in seconds (default: 120) |
+| `logprobs` | No | Bool | For the `openai`/`openai-compat`/`ollama`/`vllm`/`lmstudio` family: ask for token probabilities when `true` (the default when omitted); `false` leaves the field out. `anthropic` and `mock` ignore it. |
+| `assumed_confidence` | No | Number | A number in 0..1 used for this provider's answers whose confidence is unknown. It never replaces a measured value. |
 
 #### Example Configuration
 
@@ -1255,6 +1268,49 @@ fallback = anthropic-prod
 type = mock
 model = mock-model
 ```
+
+### Confidence from a provider
+
+A `reason` or `classify` answer gets its confidence from token probabilities
+when the provider returns them: the geometric mean of the probabilities of
+the answer tokens, `exp(mean(logprob))`. Reasoning tokens, tool names and
+tool arguments do not count. If the answer tokens cannot be told apart from
+others, or the data is missing or malformed, the confidence is unknown.
+A measured number says how sure the model was of its wording, not whether
+the answer is true: a fluent wrong answer can be `sure`. Long texts say
+little: the mean covers the whole text, so one doubtful statement can hide
+in it. Long texts were not measured.
+
+Otherwise the confidence is **unknown**, a state of its own, not a number.
+`sure`, `unsure` and `unreliable` do not match and `else` runs. One line on
+stderr per provider and run says why and what to do:
+
+```
+[forge] provider 'anthropic-prod' returned an unknown confidence: Anthropic returns no token probabilities; use `else`, set assumed_confidence in [providers.anthropic-prod], or use a pool
+```
+
+The `openai`, `openai-compat`, `ollama`, `vllm` and `lmstudio` providers ask
+for probabilities unless `logprobs = false` is set. `anthropic` never returns
+them. If an endpoint refuses the request with a 4xx status other than 401,
+403 and 404, and its error text names `logprobs`, FORGE repeats the request
+once without the field and leaves the field out for that provider for the
+rest of the run. Any other refusal stays an error, with a hint to set
+`logprobs = false`. An answer without probabilities is unknown and is not
+repeated.
+
+`assumed_confidence = <0..1>` in a `[providers.<name>]` section fills in an
+unknown value for that provider. It never replaces a measured value, and
+there is no default. The trace marks such a value as set by the config.
+
+The mock provider always answers with confidence `0.85`, marked as mock.
+A `classify` answer outside its labels has confidence `0.0` with every
+provider (see `classify` above).
+
+Recordings written by `forge run --record` store the confidence and its
+origin, and replay returns the same. Version 1 recordings written before
+this rule have no stored confidence: they keep the old estimate, marked as
+`estimate`, so existing `forge test` branches do not change. Version 2
+recordings always store the confidence and its origin.
 
 #### Run Budget
 
@@ -1739,6 +1795,10 @@ provider call leaves its `llm_request` without a response. This includes
 embedding and search calls. `llm_request` records `prompt_len`, never the
 prompt text; `llm_response` records provider, model, tokens, cost, confidence
 and, for routed calls, `phase`. Prompt bodies stay out of the trace.
+For `reason`, `classify`, `skill` and `skill_tool`, `llm_response` also
+records `confidence` as a number or `null`, `confidence_origin` (`measured`,
+`unknown`, `config`, `mock`, `estimate` or `label`), and `confidence_reason`
+only when the origin is `unknown`. `embed` and `search` carry no origin.
 
 Lineage rules:
 
@@ -1796,7 +1856,8 @@ file is rewritten after each call, so a recording interrupted by a crash still
 replays what it captured.
 
 A call with no recorded response is a hard error — never a silent fallback to a
-live provider:
+live provider. Recordings store the confidence and its origin; replay returns
+the same (see [Confidence from a provider](#confidence-from-a-provider)):
 
 ```
 no recorded response for provider 'mock' (prompt starts: "…"); re-record with: forge run <program.forge> --record <fixtures.json>
@@ -2355,6 +2416,11 @@ uses the same handler time limit as a handler, `FORGE_HANDLER_TIMEOUT_SECS`
 recovery that needs longer than the limit — for example one that waits for a
 person — needs a higher `FORGE_HANDLER_TIMEOUT_SECS`.
 
+Unknown turns do not count toward the low-confidence signs: the `stuck`
+check for low confidence and the `hallucination` check need a full window of
+known values, and an unknown turn defeats both. The other signs (similar
+responses, unchanged memory) still apply.
+
 What the warden observes for each supervised recovery outcome:
 
 | Outcome | Warden observation |
@@ -2611,6 +2677,12 @@ pool <name>
 | `first(N)` | Return the first N results |
 
 When a strategy has no usable result, its error names the first worker error (a worker panic is reported as `worker panicked: ...`). `all` fails with the first worker error; with every other strategy a failed worker counts as no answer. The trace shows that a worker failed, without the error text.
+
+Pool confidence: `majority` and `quorum` return the agreement ratio, a
+number of their own, also when some workers are unknown. `fastest` returns
+early only for a `sure` result; otherwise it waits and takes the highest
+known confidence. `all` combines the workers' confidences, so an unknown
+member makes the result unknown, unless a member is `0.0`.
 
 ### Sending Work to a Pool
 
@@ -3942,6 +4014,15 @@ is not read; run `forge wake rotate` again.
 
 Typed skill capabilities may optionally declare deterministic execution metadata in `SKILL.md`. When present, the runtime expands capability arguments into a structured `argv` command and executes it directly; when absent, the existing LLM-mediated SKILL.md agentic loop remains the fallback. Deterministic skill executors do not make LLM requests and have zero token cost, but they still return skill confidence rather than deterministic confidence because they perform external side effects.
 
+Model skills (the LLM-mediated loop) get confidence as `reason` does:
+measured from token probabilities, or unknown, capped at the skill's
+`default_confidence` (0.85 when the skill sets none). After the first tool
+call, no probabilities are requested, so the result is unknown, or the
+provider's `assumed_confidence`, still capped; the mock provider still
+returns 0.85 and old version 1 recordings replay their old estimate.
+Deterministic (command) skills return their `default_confidence` number as
+before.
+
 ```yaml
 capabilities:
   - name: add_reaction
@@ -4121,6 +4202,7 @@ Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge se
 | `E001`–`E009` | parser |
 | `E010`–`E019` | resolver (capabilities, composition, arity, argument types) |
 | `E020`–`E029` | uncertain checker |
+| `W020` | uncertain checker (three-part `when` chain without `else`) |
 | `E030`–`E039` | pure checker |
 | `E040`–`E049` | states checker |
 | `E050`–`E069` | boundary checker |
