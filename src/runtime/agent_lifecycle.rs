@@ -21,13 +21,13 @@
 // - The wake path does NOT publish the event here; that's WakeService's job
 //   once the handle is returned. Keeps single-responsibility.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value as JsonValue;
-use tokio::sync::{watch, OwnedRwLockReadGuard};
+use tokio::sync::{mpsc, watch, OwnedRwLockReadGuard};
 use uuid::Uuid;
 
 use crate::runtime::agent::{declaration_has_shared_state, AgentProcess, LiveStateClaim};
@@ -38,7 +38,7 @@ use crate::runtime::instance_registry::{
 };
 use crate::runtime::storage::SharedStorage;
 use crate::runtime::task_owner::{InstanceCleanupGuard, RunOwner};
-use crate::runtime::warded::AgentBlueprint;
+use crate::runtime::warded::{AgentBlueprint, WakeError, WakeRequest};
 
 /// Result of a `rehydrate_or_spawn` call.
 #[derive(Debug, Clone)]
@@ -67,11 +67,12 @@ pub enum AgentLifecycleError {
     Spawn(String),
     #[error("agent system has terminated; wake for '{0}' rejected")]
     Terminated(String),
-    #[error(
-        "agent '{0}' is supervised by a warden and has no running instance; \
-         it cannot be woken outside its warden."
-    )]
-    Supervised(String),
+    #[error("agent '{0}' was escalated to a person and cannot be woken")]
+    Escalated(String),
+    #[error("agent '{0}' is restarting and cannot be woken yet")]
+    Restarting(String),
+    #[error("agent '{0}' is supervised by a warden whose run has stopped")]
+    RunStopped(String),
     #[error("{0}")]
     Storage(RuntimeError),
     #[error("agent '{0}' did not stop within the wake bound")]
@@ -143,9 +144,9 @@ pub struct AgentLifecycle {
     /// The owning run's owner, when this lifecycle belongs to a run (#641).
     /// A stopped owner also terminates the lifecycle.
     run_owner: Option<RunOwner>,
-    /// Declaration names supervised by a warden (#692). A supervised agent
-    /// with no live instance must not be recreated outside its warden.
-    supervised_declarations: HashSet<String>,
+    /// Wake request channels of the wardens supervising declarations (#737).
+    /// A supervised agent with no live instance is started through its warden.
+    warden_wakes: HashMap<String, mpsc::Sender<WakeRequest>>,
     /// The owning run's shared cost tracker (#602): a wake-created agent's LLM
     /// calls count against the same budget as the rest of the run.
     cost_tracker: Option<crate::llm::cost_tracker::CostTracker>,
@@ -174,7 +175,7 @@ impl AgentLifecycle {
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             terminated: Arc::new(AtomicBool::new(false)),
             run_owner: None,
-            supervised_declarations: HashSet::new(),
+            warden_wakes: HashMap::new(),
             cost_tracker: None,
             admission: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -187,9 +188,13 @@ impl AgentLifecycle {
         self
     }
 
-    /// Mark agent declaration names as supervised by a warden (#692).
-    pub fn with_supervised_declarations(mut self, names: HashSet<String>) -> Self {
-        self.supervised_declarations = names;
+    /// Give the lifecycle the wake request channel of each warden, keyed by
+    /// the declaration name it supervises (#737).
+    pub fn with_warden_wakes(
+        mut self,
+        warden_wakes: HashMap<String, mpsc::Sender<WakeRequest>>,
+    ) -> Self {
+        self.warden_wakes = warden_wakes;
         self
     }
 
@@ -305,8 +310,11 @@ impl AgentLifecycle {
             LiveLookup::Absent => {}
         }
 
-        if self.supervised_declarations.contains(agent_name) {
-            return Err(AgentLifecycleError::Supervised(agent_name.to_string()));
+        if let Some(sender) = self.warden_wakes.get(agent_name).cloned() {
+            let result = self.ask_warden(alias, agent_name, sender, deadline).await;
+            drop(admission);
+            result?;
+            return Ok(None);
         }
 
         // Enforce max_agents (mirrors SystemRuntime::spawn_unsupervised).
@@ -596,6 +604,52 @@ impl AgentLifecycle {
         }
     }
 
+    /// Ask the warden supervising `agent_name` to start the agent and wait,
+    /// still under the admission lock, until it is subscribed (#737). A closed
+    /// channel (warden ended or ending) refuses at once; the whole wake stays
+    /// bounded by `deadline`.
+    async fn ask_warden(
+        &self,
+        alias: &str,
+        agent_name: &str,
+        sender: mpsc::Sender<WakeRequest>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), AgentLifecycleError> {
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let request = WakeRequest {
+            agent_name: agent_name.to_string(),
+            reply,
+        };
+        match tokio::time::timeout(wait, sender.send(request)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(AgentLifecycleError::RunStopped(agent_name.to_string()));
+            }
+            Err(_) => {
+                return Err(AgentLifecycleError::EndingTimeout(alias.to_string()));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, answer).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => Err(Self::warden_refusal(agent_name, err)),
+            Ok(Err(_)) => Err(AgentLifecycleError::RunStopped(agent_name.to_string())),
+            Err(_) => Err(AgentLifecycleError::EndingTimeout(alias.to_string())),
+        }
+    }
+
+    fn warden_refusal(agent_name: &str, err: WakeError) -> AgentLifecycleError {
+        match err {
+            WakeError::Escalated => AgentLifecycleError::Escalated(agent_name.to_string()),
+            WakeError::Restarting => AgentLifecycleError::Restarting(agent_name.to_string()),
+            WakeError::MaxAgents(max) => AgentLifecycleError::MaxAgents(max),
+            WakeError::Stopped => AgentLifecycleError::RunStopped(agent_name.to_string()),
+            WakeError::Storage(err) => AgentLifecycleError::Storage(err),
+            WakeError::Spawn(message) => AgentLifecycleError::Spawn(message),
+        }
+    }
+
     /// Intersect the JSON keys stored at `agent:{name}:memory` with the
     /// declared `memory` field names. Returns keys that will be overwritten
     /// during `AgentMemory::restore_from_json`.
@@ -720,30 +774,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rehydrate_or_spawn_refuses_supervised_by_alias_and_declaration_name() {
+    async fn rehydrate_or_spawn_asks_warden_by_alias_and_declaration_name() {
         let decl = minimal_decl("slack_specialist");
         let mut bps = HashMap::new();
         bps.insert("specialist".to_string(), blueprint_for(decl));
         let blueprints = Arc::new(bps);
         let reg = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
         let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
-        let mut supervised = HashSet::new();
-        supervised.insert("slack_specialist".to_string());
-        let lifecycle = AgentLifecycle::new(blueprints, reg, bus, None, None)
-            .with_supervised_declarations(supervised);
+        let (tx, mut rx) = mpsc::channel::<WakeRequest>(4);
+        let mut wakes = HashMap::new();
+        wakes.insert("slack_specialist".to_string(), tx);
+        let warden = tokio::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                assert_eq!(request.agent_name, "slack_specialist");
+                let _ = request.reply.send(Err(WakeError::Escalated));
+            }
+        });
+        let lifecycle =
+            AgentLifecycle::new(blueprints, reg, bus, None, None).with_warden_wakes(wakes);
 
         for name in ["specialist", "slack_specialist"] {
             let err = lifecycle.rehydrate_or_spawn(name).await.unwrap_err();
             assert!(
-                matches!(err, AgentLifecycleError::Supervised(ref n) if n == "slack_specialist"),
+                matches!(err, AgentLifecycleError::Escalated(ref n) if n == "slack_specialist"),
                 "unexpected error for {name}: {err:?}"
             );
             assert_eq!(
                 err.to_string(),
-                "agent 'slack_specialist' is supervised by a warden and has no running \
-                 instance; it cannot be woken outside its warden."
+                "agent 'slack_specialist' was escalated to a person and cannot be woken"
             );
         }
+        drop(lifecycle);
+        warden.await.expect("warden task");
+    }
+
+    #[tokio::test]
+    async fn rehydrate_or_spawn_refuses_at_once_when_warden_channel_is_closed() {
+        let decl = minimal_decl("slack_specialist");
+        let mut bps = HashMap::new();
+        bps.insert("specialist".to_string(), blueprint_for(decl));
+        let blueprints = Arc::new(bps);
+        let reg = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut wakes = HashMap::new();
+        wakes.insert("slack_specialist".to_string(), tx);
+        let lifecycle =
+            AgentLifecycle::new(blueprints, reg, bus, None, None).with_warden_wakes(wakes);
+
+        let err = lifecycle
+            .rehydrate_or_spawn("specialist")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentLifecycleError::RunStopped(ref n) if n == "slack_specialist"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "agent 'slack_specialist' is supervised by a warden whose run has stopped"
+        );
     }
 
     #[tokio::test]
@@ -757,10 +848,11 @@ mod tests {
         let spawner = AgentLifecycle::new(blueprints.clone(), reg.clone(), bus.clone(), None, None);
         let first = spawner.rehydrate_or_spawn("probe").await.unwrap();
 
-        let mut supervised = HashSet::new();
-        supervised.insert("probe".to_string());
-        let lifecycle = AgentLifecycle::new(blueprints, reg, bus, None, None)
-            .with_supervised_declarations(supervised);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut wakes = HashMap::new();
+        wakes.insert("probe".to_string(), tx);
+        let lifecycle =
+            AgentLifecycle::new(blueprints, reg, bus, None, None).with_warden_wakes(wakes);
         let second = lifecycle.rehydrate_or_spawn("probe").await.unwrap();
         assert!(second.was_already_live);
         assert_eq!(first.instance_id, second.instance_id);
@@ -774,10 +866,11 @@ mod tests {
         let blueprints = Arc::new(bps);
         let reg = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
         let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
-        let mut supervised = HashSet::new();
-        supervised.insert("someone_else".to_string());
-        let lifecycle = AgentLifecycle::new(blueprints, reg.clone(), bus, None, None)
-            .with_supervised_declarations(supervised);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut wakes = HashMap::new();
+        wakes.insert("someone_else".to_string(), tx);
+        let lifecycle =
+            AgentLifecycle::new(blueprints, reg.clone(), bus, None, None).with_warden_wakes(wakes);
 
         let first = lifecycle.rehydrate_or_spawn("probe").await.unwrap();
         reg.write().await.unregister(&first.instance_id);
