@@ -375,7 +375,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`agent '<name>' was escalated to a person and cannot be woken`), while the
   agent waits for its restart (`agent '<name>' is restarting and cannot be
   woken yet`, including an ended instance whose end the warden has not handled
-  yet), when `max_agents` is reached, or when the run has stopped
+  yet), when `max_agents` is reached (a restart is not refused for that, as before), or when the run has stopped
   (`agent '<name>' is supervised by a warden whose run has stopped`). A
   webhook answers `503`, repeatable, for a restarting agent and the same
   response as before for the other refusals; a schedule records the reason as

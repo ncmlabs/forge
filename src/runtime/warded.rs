@@ -81,7 +81,7 @@ pub enum WakeError {
     Escalated,
     /// The agent is between stop and restart, or its end awaits the loop.
     Restarting,
-    /// The warden's `max_agents` limit is already reached.
+    /// The system's `max_agents` limit is already reached.
     MaxAgents(usize),
     /// The run has stopped or the warden is ending.
     Stopped,
@@ -161,7 +161,7 @@ pub struct WardedRuntime {
     /// Keep waiting for requests and signals after every agent ended, until
     /// the server stops (#632, #737).
     serve_lifetime: bool,
-    /// System-wide agent limit applied to every start this warden makes (#737).
+    /// System-wide agent limit, applied to the starts asked for by a wake (#737).
     max_agents: Option<usize>,
 }
 
@@ -377,7 +377,7 @@ impl WardedRuntime {
         self.serve_lifetime = serve_lifetime;
     }
 
-    /// Apply the system-wide agent limit to every spawn this warden makes (#737).
+    /// Apply the system-wide agent limit to the starts asked for by a wake (#737).
     pub(crate) fn set_max_agents(&mut self, max_agents: Option<usize>) {
         self.max_agents = max_agents;
     }
@@ -721,13 +721,6 @@ impl WardedRuntime {
         let blueprint = self.blueprints.get(name).ok_or_else(|| {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
-        if let Some(max) = self.max_agents {
-            let reached = self.instance_registry.read().await.active_count() >= max;
-            if reached {
-                return Err(RuntimeError::MaxAgents(max));
-            }
-        }
-
         // Reserve the declaration's live identity before stored state is read,
         // as `SystemRuntime::spawn_unsupervised` does (#601, #615). A restart
         // still stops and joins the old instance before this call, so the old
@@ -1385,10 +1378,17 @@ impl WardedRuntime {
             let _ = reply.send(Err(WakeError::Stopped));
             return;
         }
+        // Only here and not in `spawn_one`: a restart replaces an agent that
+        // already counted, and refusing it would end the warden.
+        if let Some(max) = self.max_agents {
+            if self.instance_registry.read().await.active_count() >= max {
+                let _ = reply.send(Err(WakeError::MaxAgents(max)));
+                return;
+            }
+        }
         self.lineage.remove(&name);
         let outcome = match self.spawn_one(&name).await {
             Ok(_) => Ok(()),
-            Err(RuntimeError::MaxAgents(max)) => Err(WakeError::MaxAgents(max)),
             Err(err) if Self::is_stop_refusal(&err) => Err(WakeError::Stopped),
             Err(err) if is_fatal_state_error(&err) => Err(WakeError::Storage(err)),
             Err(err) => Err(WakeError::Spawn(err.to_string())),
@@ -4190,6 +4190,36 @@ warden boss
 
         signals.send(AgentSignal::Shutdown).await.unwrap();
         assert!(supervisor.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_restart_is_not_refused_at_max_agents() {
+        let (mut runtime, tracer) = backoff_runtime();
+        runtime.set_max_agents(Some(1));
+        runtime
+            .instance_registry
+            .write()
+            .await
+            .register("other", None);
+        runtime
+            .restart_now(
+                WardAction {
+                    warden_name: "boss".to_string(),
+                    agent_name: "worker".to_string(),
+                    failure_type: FailureType::Crash,
+                    response: WardResponse::Restart,
+                    scope: WardScope::This,
+                    retry_count: 1,
+                },
+                Vec::new(),
+            )
+            .await
+            .expect("another agent at the limit must not end the warden");
+        yield_until(
+            || started_count(&tracer, "worker") == 1,
+            "the restarted agent did not start",
+        )
+        .await;
     }
 
     #[tokio::test]

@@ -43,9 +43,6 @@ pub enum RuntimeError {
     #[error("unknown function `{name}`")]
     UnknownFunction { name: String },
 
-    #[error("max_agents limit ({0}) reached")]
-    MaxAgents(usize),
-
     #[error("unknown method `{name}`")]
     UnknownMethod { name: String },
 
@@ -2433,7 +2430,6 @@ impl TaskExecutor {
             | RuntimeError::IndexOutOfBounds { .. }
             | RuntimeError::LLMError(_)
             | RuntimeError::Unsupported(_)
-            | RuntimeError::MaxAgents(_)
             | RuntimeError::FlowError(_)
             | RuntimeError::PoolError(_)
             | RuntimeError::RetryLimitExceeded { .. }
