@@ -347,7 +347,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking: E020 is checked in endpoints, task `if fails` and agent `if stuck`
   (#871).** An oracle result, alias, indexed or loop value that reaches `give`
   without `when`/`match` is an `unhandled uncertain` error, and inline oracle
-  `give` is E021; wrap the `give` in `when`/`match`. The boundary check (`E05x`)
+  `give` is E021; bind the result to a name, then `give` it in a `when` or
+  `match`. Code after `retire` is not checked. The boundary check (`E05x`)
   now also covers `if fails` and `if stuck`, the spawn check (`W080`) also
   covers endpoints and `if stuck`.
 - **Breaking: model answers carry a measured confidence or none at all

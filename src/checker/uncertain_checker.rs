@@ -53,7 +53,12 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
                 if agent.handlers.is_empty() {
                     exits.push(initial);
                 }
+                let mut checked: Vec<State> = Vec::new();
                 for mut state in exits {
+                    if checked.contains(&state) {
+                        continue;
+                    }
+                    checked.push(state.clone());
                     let mut found = Vec::new();
                     check_body(stmts, &mut state, file, &mut found, &mut Vec::new());
                     for diag in found {
