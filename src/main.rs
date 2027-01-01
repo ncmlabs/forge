@@ -3404,12 +3404,13 @@ async fn serve_setup(
     // Create storage for data.store/data.get/data.list/data.delete (#59)
     // Unified root via [storage] in forge.config.toml (#253).
     let mut inspect_storage: Option<forge::runtime::storage::SharedStorage> = None;
-    let executor = match forge::runtime::storage::ForgeStorage::open_from_config(
+    let executor = match forge::runtime::storage::ForgeStorage::open_server_from_config(
         config.storage.as_ref(),
         None,
         "server.redb",
-    ) {
-        Ok(storage) => {
+        "storage",
+    )? {
+        Some(storage) => {
             let content_dir = file
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
@@ -3427,21 +3428,15 @@ async fn serve_setup(
             inspect_storage = Some(shared.clone());
             executor.with_storage(shared)
         }
-        Err(e) => {
-            eprintln!("Warning: could not open storage: {e}");
-            executor
-        }
+        None => executor,
     };
-    let wake_storage = match forge::runtime::storage::ForgeStorage::open_wake_from_config(
+    let wake_storage = forge::runtime::storage::ForgeStorage::open_server_from_config(
         config.storage.as_ref(),
         None,
-    ) {
-        Ok(storage) => Some(std::sync::Arc::new(storage)),
-        Err(e) => {
-            eprintln!("Warning: could not open wake storage: {e}");
-            None
-        }
-    };
+        forge::runtime::storage::ForgeStorage::WAKE_SECRETS_DB,
+        "wake storage",
+    )?
+    .map(std::sync::Arc::new);
 
     // Attach the first declared store as the endpoint and mastery store (#309).
     let executor = if let Some(first_store) = declared_stores.first() {

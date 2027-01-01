@@ -646,6 +646,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Under `forge serve` and generated servers, a data store (`server.redb` for
+  `forge serve`, `store.redb` for generated servers) or wake-secret store
+  (`store.redb`) that is configured (`FORGE_STORAGE_ROOT`, `[storage] root`, or
+  for the data store of a generated server a declared knowledge store path) or
+  already exists and cannot be opened — in use, damaged, another file-format
+  version, or no permission — now stops the server before it listens with one
+  `Error:` line naming the root and exit code `1`, as in `forge run`. With
+  nothing configured and no store yet, a default `./.forge-data` directory that
+  cannot be created or written still lets the server start without storage and
+  print the existing warning (#903).
 - Skill calls now work in systems under `forge run`, in agents started with
   `spawn`, and in pool task workers, agent workers and fallbacks (#900): each
   path receives the caller's skill executor, including nested calls such as a

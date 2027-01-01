@@ -228,15 +228,39 @@ impl ForgeStorage {
         let root = Self::resolve_root(config, None);
         match Self::open_from_config(config, None, filename) {
             Ok(storage) => Ok(Some(storage)),
-            Err(StorageError::Open(e))
-                if matches!(e.as_ref(), redb::DatabaseError::DatabaseAlreadyOpen) =>
-            {
-                Err(StorageError::RootInUse {
-                    root: root.display().to_string(),
-                })
-            }
-            Err(e) => Err(e),
+            Err(e) => Err(map_root_in_use(&root, e)),
         }
+    }
+
+    /// Open one of a server's stores, deciding whether a failed open is fatal (#903).
+    ///
+    /// A configured store (non-empty `FORGE_STORAGE_ROOT`, `[storage] root`, or a
+    /// declared knowledge store path) or one that already exists must open; a failure
+    /// names the root and stops the server before it listens. With nothing configured
+    /// and no store yet, a default directory that cannot be used lets the server start
+    /// without storage, printing the warning as before. `what` is the warning label,
+    /// `storage` or `wake storage`.
+    pub fn open_server_from_config(
+        config: Option<&StorageConfig>,
+        knowledge_store_path: Option<&str>,
+        filename: &str,
+        what: &str,
+    ) -> Result<Option<Self>, StorageError> {
+        let root = Self::resolve_root(config, knowledge_store_path);
+        let error = match Self::open_from_config(config, knowledge_store_path, filename) {
+            Ok(storage) => return Ok(Some(storage)),
+            Err(error) => error,
+        };
+        // A directory that cannot be searched may hold a store, so it counts as one.
+        let required = Self::run_storage_configured(config)
+            || knowledge_store_path.is_some()
+            || (root.is_dir() && root.join(filename).try_exists().unwrap_or(true));
+        if required {
+            let error = map_root_in_use(&root, error);
+            return Err(server_open_error(&root, what, error));
+        }
+        eprintln!("Warning: could not open {what}: {error}");
+        Ok(None)
     }
 
     /// Open the canonical wake-secret store used by both `forge wake` and
@@ -914,6 +938,13 @@ pub enum StorageError {
     RootInUse {
         root: String,
     },
+    /// A server could not open storage it is configured to use or that already
+    /// exists (#903); the message names the root.
+    ServerOpen {
+        what: String,
+        root: String,
+        error: Box<StorageError>,
+    },
     Transaction(Box<redb::TransactionError>),
     Table(Box<redb::TableError>),
     Commit(Box<redb::CommitError>),
@@ -963,6 +994,30 @@ fn classify_open_error(path: &str, e: redb::DatabaseError) -> StorageError {
     }
 }
 
+/// Map redb's lock conflict to the actionable root-in-use error (#601, #903).
+fn map_root_in_use(root: &Path, error: StorageError) -> StorageError {
+    match error {
+        StorageError::Open(e) if matches!(e.as_ref(), redb::DatabaseError::DatabaseAlreadyOpen) => {
+            StorageError::RootInUse {
+                root: root.display().to_string(),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Name the root for a fatal server storage open failure (#903).
+fn server_open_error(root: &Path, what: &str, error: StorageError) -> StorageError {
+    if matches!(error, StorageError::RootInUse { .. }) {
+        return error;
+    }
+    StorageError::ServerOpen {
+        what: what.to_string(),
+        root: root.display().to_string(),
+        error: Box::new(error),
+    }
+}
+
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -988,6 +1043,9 @@ impl std::fmt::Display for StorageError {
                 "storage root '{root}' is in use by another forge process; use a different \
                  FORGE_STORAGE_ROOT or stop that process"
             ),
+            StorageError::ServerOpen { what, root, error } => {
+                write!(f, "failed to open {what} root '{root}': {error}")
+            }
             StorageError::Transaction(e) => write!(f, "storage transaction: {e}"),
             StorageError::Table(e) => write!(f, "storage table: {e}"),
             StorageError::Commit(e) => write!(f, "storage commit: {e}"),
