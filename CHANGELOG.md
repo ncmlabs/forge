@@ -648,18 +648,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A worktree is no longer removed while a process is still running in it
   (#904). Every child process started in a worktree reserves its resolved
-  working directory before the start and releases the reservation only after
-  the process is confirmed to have exited. Removing a worktree closes it to
-  new processes, waits for the reservations inside it up to the 3-second stop
-  limit, then removes it; a process still holding it leaves the worktree in
-  place with a warning and counts as outstanding at the stop. Foreground
-  commands, flow stages, pool workers, skills, background commands and
-  sessions are covered, and `retire "alias"` ends the target agent before its
-  worktree goes. A process of another agent that explicitly runs in the
-  worktree is waited for; processes elsewhere are not. An agent or session
+  working directory before the start and keeps the reservation until no
+  member of its process group is left on Unix (on Windows, until the leader
+  exits). Removing a worktree closes it to new processes, waits for the
+  reservations inside it up to the 3-second stop limit, then removes it; a
+  process group still holding it at the limit leaves the worktree in place
+  with a warning naming the path and counts as outstanding at the stop. A
+  removal that fails is reported the same way with its path and never counts
+  as done. Creating a worktree is one operation: starts in it are refused
+  until it is complete, a cancelled creator finishes creation and removes the
+  worktree again, and a failed creation leaves neither the folder nor the
+  branch it made itself (a folder or branch that already existed stays).
+  Foreground commands, flow stages, pool workers, skills, background commands
+  and sessions are covered. `retire "name"` asks the target first — it
+  finishes the handler it is in, delivers its events, saves its state and ends
+  like a plain `retire`; only a target that has not ended at the stop limit is
+  cut off, an agent naming itself retires normally, and a target that still
+  cannot be ended is an error that stays registered. An agent or session
   without its own `isolate` holds an inherited worktree, and the last holder
-  removes it after the owner ends (#902). A command that changes directory
-  itself (`sh -c "cd ..."`) is not recognised.
+  removes it after the owner ends (#902). A stop with sessions and owners
+  shares one limit between them. Known limits: a command that changes
+  directory itself (`sh -c "cd ..."`) is not recognised, and a process that
+  moves itself into another session or process group is not seen as holding
+  the worktree.
 - A warden's `stop_agents` keeps a budget, exit or retry-limit error of an
   agent that ended at the same moment as another agent's storage error;
   storage errors keep precedence (#904).
