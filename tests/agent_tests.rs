@@ -288,6 +288,25 @@ async fn requires_pass_executes_handler() {
 }
 
 #[tokio::test]
+async fn requires_only_handler_ends_without_value() {
+    let program =
+        forge::parser::parse("agent worker\n  on start\n    requires true on fail: crash\n")
+            .expect("requires-only handler parses");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("agent declaration");
+
+    let agent = AgentProcess::new(decl, None, mock_registry(), None, program, None, None, None);
+    let result = agent.dispatch("start", HashMap::new()).await.unwrap();
+    assert!(result.is_none());
+}
+
+#[tokio::test]
 async fn requires_fail_silent_skips() {
     let handler = spanned(OnHandler {
         event: spanned("action".into()),

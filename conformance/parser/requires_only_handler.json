@@ -1,0 +1,9 @@
+{
+  "name": "requires_only_handler",
+  "category": "parser",
+  "description": "A handler may consist of requires clauses only",
+  "input": "agent worker\n  on start\n    requires true on fail: crash\n",
+  "expected": {
+    "outcome": "parse_ok"
+  }
+}
