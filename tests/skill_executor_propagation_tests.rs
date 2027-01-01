@@ -37,18 +37,18 @@ Return the model fixture result.
 
 const PLACE_SKILL: &str = r#"---
 name: place
-description: deterministic pwd fixture skill
+description: deterministic fixture skill that reads where.txt
 timeout: 30
 capabilities:
-  - name: pwd
+  - name: read
     inputs: []
     output: Text
     executor:
       kind: command
-      argv: [pwd, "-P"]
+      argv: [cat, where.txt]
 ---
 
-Deterministic pwd fixture skill body.
+Deterministic fixture skill body.
 "#;
 
 const SHELL_BODY: &str = "Run the requested command and return its output.";
@@ -130,6 +130,15 @@ fn init_git_repo(dir: &Path) {
     run_git(dir, &["commit", "-q", "-m", "seed"]);
 }
 
+/// `where.txt` says where it was read: a new worktree has the committed
+/// `worktree`, the main checkout the uncommitted `main`. Paths are not
+/// compared, because a shell on Windows spells them differently.
+fn init_git_repo_with_places(dir: &Path) {
+    std::fs::write(dir.join("where.txt"), "worktree").expect("write where.txt");
+    init_git_repo(dir);
+    std::fs::write(dir.join("where.txt"), "main").expect("write where.txt");
+}
+
 fn run_forge_test(dir: &Path) -> Output {
     let config = dir.join("forge.config.toml");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
@@ -169,21 +178,20 @@ fn fixture_key(provider: &str, system: &str, prompt: &str) -> String {
     forge::portability::sha256_hex(&buf)
 }
 
-/// Recordings for one `shell.invoke("bash-pwd")` agentic loop: turn 1 asks
-/// for `bash_exec` (`touch skill-marker.txt && pwd -P`), turn 2 answers.
-/// The second key only matches when `pwd -P` printed `expected_pwd`, so a
+/// Recordings for one `shell.invoke("bash-where")` agentic loop: turn 1 asks
+/// for `bash_exec` (`touch skill-marker.txt && cat where.txt`), turn 2
+/// answers. The second key only matches when `cat` printed `worktree`, so a
 /// skill running in the wrong directory misses the replay.
-fn write_shell_fixture(dir: &Path, expected_pwd: &str) {
+fn write_shell_fixture(dir: &Path) {
     let system = format!(
         "You are executing a skill. Follow these instructions exactly.\n\n{}\n\n\
          Respond with the final result as plain text when done. \
          Do not wrap the result in markdown code blocks.",
         SHELL_BODY
     );
-    let first_prompt = "Execute: invoke\nArguments:\n  _0: bash-pwd";
-    let second_prompt = format!(
-        "{first_prompt}\n\nTool results from turn 1:\nTool 'bash_exec' result: {expected_pwd}\n"
-    );
+    let first_prompt = "Execute: invoke\nArguments:\n  _0: bash-where";
+    let second_prompt =
+        format!("{first_prompt}\n\nTool results from turn 1:\nTool 'bash_exec' result: worktree");
     let response = |content: &str, tool_calls: serde_json::Value| {
         serde_json::json!({
             "content": content,
@@ -205,7 +213,7 @@ fn write_shell_fixture(dir: &Path, expected_pwd: &str) {
                 "response": response("", serde_json::json!([{
                     "id": "call_1",
                     "name": "bash_exec",
-                    "arguments": { "command": "touch skill-marker.txt && pwd -P" }
+                    "arguments": { "command": "touch skill-marker.txt && cat where.txt" }
                 }])),
             },
             {
@@ -614,35 +622,30 @@ fn isolated_child_program(isolate: bool) -> String {
         "fn main\n  spawn child as \"c\"\n"
     };
     format!(
-        "use\n  skill.place.pwd\n  skill.shell\n\n\
-         agent child\n  on start\n    p = skill.place.pwd()\n    m = skill.shell.invoke(\"bash-pwd\")\n    say \"child:{{p}}:{{m}}\"\n\n{spawn}"
+        "use\n  skill.place.read\n  skill.shell\n\n\
+         agent child\n  on start\n    p = skill.place.read()\n    m = skill.shell.invoke(\"bash-where\")\n    say \"child:{{p}}:{{m}}\"\n\n{spawn}"
     )
 }
 
 #[test]
 fn isolated_child_skills_run_in_the_worktree() {
     let dir = write_project(&isolated_child_program(true));
-    init_git_repo(dir.path());
+    init_git_repo_with_places(dir.path());
     // `forge test` is a single-file command: it loads skills from the config's
     // `skill_dirs` scan, not from the manifest `forge run --manifest` uses.
     let mut config =
         std::fs::read_to_string(dir.path().join("forge.config.toml")).expect("read config");
     config.push_str("\n[skills]\nskill_dirs = [\"./skills\"]\n");
     std::fs::write(dir.path().join("forge.config.toml"), config).expect("write config");
-    let main_dir = std::fs::canonicalize(dir.path()).expect("canonicalize main checkout");
-    let worktree = main_dir
-        .join(".forge-data/worktrees/900-skill-worktree")
-        .to_string_lossy()
-        .into_owned();
-    write_shell_fixture(dir.path(), &worktree);
+    write_shell_fixture(dir.path());
 
     let doc = assert_success(&run_forge_test(dir.path()));
     let lines = output_lines(&doc);
     assert!(
         lines
             .iter()
-            .any(|line| line.contains(&format!("child:{worktree}:shell-done"))),
-        "deterministic and bash_exec skill results must name the worktree: {lines:?}: {doc}"
+            .any(|line| line.contains("child:worktree:shell-done")),
+        "deterministic and bash_exec skill results must come from the worktree: {lines:?}: {doc}"
     );
     assert!(
         !dir.path().join("skill-marker.txt").exists(),
@@ -653,14 +656,14 @@ fn isolated_child_skills_run_in_the_worktree() {
 #[test]
 fn child_without_isolate_runs_skills_in_the_main_checkout() {
     let dir = write_project(&isolated_child_program(false));
-    let main_dir = std::fs::canonicalize(dir.path()).expect("canonicalize main checkout");
+    init_git_repo_with_places(dir.path());
     let output = run_forge(dir.path(), false);
     let doc = assert_success(&output);
     let lines = output_lines(&doc);
     assert!(
         lines
             .iter()
-            .any(|line| line.contains(&format!("child:{}:mock response", main_dir.display()))),
+            .any(|line| line.contains("child:main:mock response")),
         "without isolate the deterministic skill must run in the main checkout: {lines:?}: {doc}"
     );
 }
@@ -668,11 +671,11 @@ fn child_without_isolate_runs_skills_in_the_main_checkout() {
 #[test]
 fn pool_task_started_by_isolated_agent_runs_skills_in_the_worktree() {
     let program = r#"use
-  skill.place.pwd
+  skill.place.read
 
 task pool_task
   do
-    p = skill.place.pwd()
+    p = skill.place.read()
     say "pool-task:{p}"
     give "pool-done"
 
@@ -690,19 +693,12 @@ fn main
       isolate worktree "900-skill-pool-worktree"
 "#;
     let dir = write_project(program);
-    init_git_repo(dir.path());
-    let main_dir = std::fs::canonicalize(dir.path()).expect("canonicalize main checkout");
-    let worktree = main_dir
-        .join(".forge-data/worktrees/900-skill-pool-worktree")
-        .to_string_lossy()
-        .into_owned();
+    init_git_repo_with_places(dir.path());
 
     let doc = assert_success(&run_forge(dir.path(), false));
     let lines = output_lines(&doc);
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains(&format!("pool-task:{worktree}"))),
+        lines.iter().any(|line| line.contains("pool-task:worktree")),
         "pool task skill must run in the worktree: {lines:?}: {doc}"
     );
     assert!(
