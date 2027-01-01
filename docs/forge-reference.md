@@ -4237,6 +4237,8 @@ When an example intentionally exercises a checker limitation, document the limit
 
 Every diagnostic emitted by `forge check`, `forge run`, `forge build`, `forge serve`, `forge send`, `forge agent` and `forge cost` carries a stable code (`Exxx` for errors, `Wxxx` for warnings). The full registry lives in `src/diagnostic_codes.rs`.
 
+Diagnostics have a fixed order: by file in the order given, then by source position, then by code, then by message. Human and JSON output use the same order. Lists inside a message have a fixed order too.
+
 | Range | Source |
 |-------|--------|
 | `E001`–`E009` | parser |

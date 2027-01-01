@@ -54,12 +54,13 @@ impl ResolveError {
                 span_end,
             } => {
                 let namespace = name.split('.').next().unwrap_or("");
-                let available: Vec<&str> = registry
+                let mut available: Vec<&str> = registry
                     .capabilities
                     .keys()
                     .filter(|k| k.starts_with(namespace))
                     .map(|k| k.as_str())
                     .collect();
+                available.sort_unstable();
                 let help = if name == "config.load_clone_dev" {
                     // #505 — the clone-dev config loader left core in v0.3; a
                     // stale call site gets a pointer instead of a dead end.
@@ -911,6 +912,23 @@ mod tests {
             let help = diag.help.expect("E010 carries a help line");
             assert!(help.contains("CHANGELOG, #485"), "{name}: {help}");
         }
+    }
+
+    #[test]
+    fn unknown_capability_help_lists_available_capabilities_sorted() {
+        let err = ResolveError::UnknownCapability {
+            name: "data.nope".into(),
+            span_start: 0,
+            span_end: 1,
+        };
+        let diag = err.to_diagnostic("<test>", &CapabilityRegistry::builtin());
+        let help = diag.help.expect("E010 carries a help line");
+        let prefix = "available data capabilities: ";
+        let listed = help.strip_prefix(prefix).expect("namespace list");
+        let names: Vec<&str> = listed.split(", ").collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "{help}");
     }
 
     #[test]

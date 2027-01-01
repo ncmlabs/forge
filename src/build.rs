@@ -118,28 +118,26 @@ impl BuildPipeline {
             )
         })?;
 
-        // Step 5: Validate the composed program. The resolver runs on the merge
-        // (named by its first source); the checkers run composed, each diagnostic
-        // naming the source file its span belongs to (#516, #519).
-        let merged_fname = source_files
-            .first()
-            .map(|sf| sf.path.clone())
-            .ok_or_else(|| anyhow::anyhow!("no source files to check"))?;
-        let ctx = crate::resolver::CheckContext::new(&merged_fname);
-        if let Err(errors) = ctx.check(&composed.program) {
-            let registry = crate::resolver::CapabilityRegistry::builtin();
-            diagnostics.extend(
-                errors
-                    .iter()
-                    .filter(|e| {
-                        !matches!(
-                            e,
-                            crate::resolver::ResolveError::UnknownCapability { name, .. }
-                                if name == "skill" || name.starts_with("skill.")
-                        )
-                    })
-                    .map(|e| e.to_diagnostic(&merged_fname, &registry)),
-            );
+        // Step 5: Validate. The resolver runs per source file; the checkers run
+        // composed, each diagnostic naming the source file its span belongs to
+        // (#516, #519).
+        let registry = crate::resolver::CapabilityRegistry::builtin();
+        for sf in &source_files {
+            let ctx = crate::resolver::CheckContext::new(&sf.path);
+            if let Err(errors) = ctx.check(&sf.program) {
+                diagnostics.extend(
+                    errors
+                        .iter()
+                        .filter(|e| {
+                            !matches!(
+                                e,
+                                crate::resolver::ResolveError::UnknownCapability { name, .. }
+                                    if name == "skill" || name.starts_with("skill.")
+                            )
+                        })
+                        .map(|e| e.to_diagnostic(&sf.path, &registry)),
+                );
+            }
         }
         diagnostics.extend(
             crate::compose::check_composed(&source_files).map_err(|errs| {
@@ -152,6 +150,8 @@ impl BuildPipeline {
                 )
             })?,
         );
+        let file_order: Vec<&str> = source_files.iter().map(|sf| sf.path.as_str()).collect();
+        crate::diagnostic::sort_diagnostics(&mut diagnostics, &file_order);
 
         // Render all diagnostics, but only fail on errors
         if !diagnostics.is_empty() {

@@ -631,6 +631,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Diagnostics have a fixed order (#890): by file in the order given, then
+  position, then code, then message, in both human and JSON output. Lists
+  inside messages have a fixed order too, so repeating `check`, `cost`,
+  `parse`, `schema`, `run --dry-run` or `build --dry-run` changes only the run
+  times. `forge build` names the file an unknown capability is in, not the
+  first source.
 - Under `forge serve` and in built servers, a system's result consumer now
   lives until the server stops (#632): webhook, schedule and correlation wakes
   after every agent has ended are consumed and tracked like wakes while agents

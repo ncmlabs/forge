@@ -2207,6 +2207,7 @@ fn check_single_program(
     let mut diagnostics = resolve_diagnostics(program, file, skill_sigs);
     diagnostics.extend(forge::checker::check_all(program, file));
     diagnostics.extend(forge::checker::boundary_checker::check(&[(program, file)]));
+    forge::diagnostic::sort_diagnostics(&mut diagnostics, &[file]);
     diagnostics
 }
 
@@ -2342,6 +2343,8 @@ fn check_source_files(
     }
     diagnostics.extend(forge::compose::check_composed(source_files)?);
     diagnostics.extend(boundary_diagnostics(source_files));
+    let file_order: Vec<&str> = source_files.iter().map(|sf| sf.path.as_str()).collect();
+    forge::diagnostic::sort_diagnostics(&mut diagnostics, &file_order);
     Ok(diagnostics)
 }
 
@@ -2359,6 +2362,8 @@ fn check_files_individually(
         diagnostics.extend(forge::checker::check_all(&sf.program, &sf.path));
     }
     diagnostics.extend(boundary_diagnostics(source_files));
+    let file_order: Vec<&str> = source_files.iter().map(|sf| sf.path.as_str()).collect();
+    forge::diagnostic::sort_diagnostics(&mut diagnostics, &file_order);
     diagnostics
 }
 
@@ -3181,6 +3186,8 @@ fn try_build_executor_multi(
     diagnostics.extend(
         forge::compose::check_composed(&source_files).map_err(|errs| compose_failure(&errs))?,
     );
+    let file_order: Vec<&str> = source_files.iter().map(|sf| sf.path.as_str()).collect();
+    forge::diagnostic::sort_diagnostics(&mut diagnostics, &file_order);
 
     // Render all diagnostics, but only fail on errors (not warnings)
     if !diagnostics.is_empty() {
