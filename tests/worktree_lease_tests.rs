@@ -222,6 +222,19 @@ fn worktree_dir(root: &Path, branch: &str) -> PathBuf {
     root.join(".forge-data/worktrees").join(slug)
 }
 
+fn branch_exists(dir: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .current_dir(dir)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 fn holder_program(branch: &str, script: &str) -> String {
     format!(
         r#"agent holder
@@ -1659,5 +1672,134 @@ fn main
     assert!(
         std::fs::read_to_string(worktree.join("keep.txt")).is_ok_and(|text| text == "keep"),
         "a directory recreated after git reported success must not be deleted\nstderr: {stderr}"
+    );
+}
+
+// ── branch rollback owns only its own branch ────────────────────────────────
+
+#[test]
+fn failed_creation_keeps_a_branch_created_while_the_add_ran() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-external-branch";
+    let worktree = worktree_dir(&root, branch);
+    let source = format!(
+        r#"agent child
+  on start
+    say "ok"
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+
+    let env_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&env_bin).expect("create wrapper dir");
+    let marker = dir.path().join("branch-created");
+    let real = real_git();
+    let script = env_bin.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"worktree\" ] && [ \"$2\" = \"add\" ] && [ ! -e {marker} ]; then\n\
+               : > {marker}\n\
+               {git} branch {branch}\n\
+               exit 1\n\
+             fi\n\
+             exec {git} \"$@\"\n",
+            marker = shell_quote(&marker),
+            git = shell_quote(Path::new(&real)),
+            branch = shell_quote(Path::new(branch)),
+        ),
+    )
+    .expect("write git wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod git wrapper");
+
+    let forge = Forge::spawn(dir.path(), Some(&env_bin));
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        !status.success(),
+        "the failed creation must be reported\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        branch_exists(&root, branch),
+        "a branch created while the add ran belongs to someone else\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !worktree.exists(),
+        "the failed creation must not keep its directory\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
+fn failed_creation_keeps_and_names_a_branch_with_a_commit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-committed-branch";
+    let worktree = worktree_dir(&root, branch);
+    let source = format!(
+        r#"agent child
+  on start
+    say "ok"
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+
+    let env_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&env_bin).expect("create wrapper dir");
+    let real = real_git();
+    let script = env_bin.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"worktree\" ] && [ \"$2\" = \"add\" ]; then\n\
+               {git} \"$@\"\n\
+               status=$?\n\
+               if [ $status -eq 0 ]; then\n\
+                 printf committed > {file}\n\
+                 {git} -C {worktree} add committed.txt\n\
+                 {git} -C {worktree} commit -q -m \"made in attempt\"\n\
+               fi\n\
+               exit 1\n\
+             fi\n\
+             exec {git} \"$@\"\n",
+            git = shell_quote(Path::new(&real)),
+            file = shell_quote(&worktree.join("committed.txt")),
+            worktree = shell_quote(&worktree),
+        ),
+    )
+    .expect("write git wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod git wrapper");
+
+    let forge = Forge::spawn(dir.path(), Some(&env_bin));
+    let (status, stdout, stderr) = forge.finish();
+    let output = format!("{stdout}\n{stderr}");
+    assert!(
+        !status.success(),
+        "the failed creation must be reported\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        branch_exists(&root, branch),
+        "a branch with commits made during the failed attempt must stay\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        output.contains(&format!("failed to remove branch '{branch}'")),
+        "the creation error must name the kept branch and why\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !worktree.exists(),
+        "the failed creation must not keep its directory\nstdout: {stdout}\nstderr: {stderr}"
     );
 }

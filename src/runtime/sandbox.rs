@@ -623,7 +623,10 @@ fn remove_git_worktree(dir: &Path) -> Result<(), String> {
     git_worktree_remove(&git_path(dir).to_string_lossy())
 }
 
-fn git_worktree_add(dir: &Path, branch: &str) -> Result<(), String> {
+/// Adds the worktree for `branch`. A missing branch is created in its own
+/// `git branch` step first, so `created_branch` is only set when this attempt
+/// made it and may roll it back.
+fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Result<(), String> {
     let wt_str = git_path(dir).to_string_lossy().to_string();
     let output = Command::new("git")
         .args(["worktree", "add", &wt_str, branch])
@@ -632,48 +635,53 @@ fn git_worktree_add(dir: &Path, branch: &str) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
-    let output2 = Command::new("git")
-        .args(["worktree", "add", "-b", branch, &wt_str])
+    let branch_output = Command::new("git")
+        .args(["branch", branch])
         .output()
-        .map_err(|e| format!("failed to run git worktree add -b: {}", e))?;
-    if output2.status.success() {
+        .map_err(|e| format!("failed to run git branch: {}", e))?;
+    if !branch_output.status.success() {
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&branch_output.stderr).trim()
+        ));
+    }
+    *created_branch = true;
+    let retry = Command::new("git")
+        .args(["worktree", "add", &wt_str, branch])
+        .output()
+        .map_err(|e| format!("failed to run git worktree add: {}", e))?;
+    if retry.status.success() {
         return Ok(());
     }
     Err(format!(
         "git worktree add failed: {}",
-        String::from_utf8_lossy(&output2.stderr).trim()
+        String::from_utf8_lossy(&retry.stderr).trim()
     ))
 }
 
-fn git_branch_exists(branch: &str) -> bool {
-    Command::new("git")
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
 /// Undo what a failed `git worktree add` left behind: the directory, which is
-/// this attempt's own, and the branch unless it existed before. Removals that fail
-/// are reported so the creation error names what was left behind (#904).
-fn rollback_failed_creation(dir: &Path, branch: &str, branch_existed: bool) -> Vec<String> {
+/// this attempt's own, and the branch only when this attempt made it. The
+/// non-force delete refuses a branch with commits, so those commits stay.
+/// Removals that fail are reported so the creation error names what was left
+/// behind (#904).
+fn rollback_failed_creation(dir: &Path, branch: &str, created_branch: bool) -> Vec<String> {
     let mut failures = Vec::new();
     if let Err(error) = remove_git_worktree(dir) {
         failures.push(error);
     }
-    if !branch_existed && git_branch_exists(branch) {
-        let output = Command::new("git").args(["branch", "-D", branch]).output();
-        if git_branch_exists(branch) {
-            let detail = output
-                .ok()
-                .map(|out| String::from_utf8_lossy(&out.stderr).trim().to_string())
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| "branch still exists".to_string());
-            failures.push(format!("failed to remove branch '{}': {}", branch, detail));
+    if created_branch {
+        match Command::new("git").args(["branch", "-d", branch]).output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if detail.is_empty() {
+                    "git branch -d failed".to_string()
+                } else {
+                    detail
+                };
+                failures.push(format!("failed to remove branch '{}': {}", branch, detail));
+            }
+            Err(error) => failures.push(format!("failed to remove branch '{}': {}", branch, error)),
         }
     }
     failures
@@ -806,16 +814,16 @@ fn create_worktree_blocking(
             format!("failed to create worktree '{}': {}", dir.display(), e)
         });
     }
-    let branch_existed = git_branch_exists(branch);
-    if let Err(error) = git_worktree_add(&dir, branch) {
-        let failures = rollback_failed_creation(&dir, branch, branch_existed);
+    let mut created_branch = false;
+    if let Err(error) = git_worktree_add(&dir, branch, &mut created_branch) {
+        let failures = rollback_failed_creation(&dir, branch, created_branch);
         return Err(creation_error(error, failures));
     }
 
     let dir = match std::fs::canonicalize(&dir) {
         Ok(dir) => dir,
         Err(e) => {
-            let failures = rollback_failed_creation(&dir, branch, branch_existed);
+            let failures = rollback_failed_creation(&dir, branch, created_branch);
             return Err(creation_error(
                 format!("failed to resolve worktree path: {}", e),
                 failures,
