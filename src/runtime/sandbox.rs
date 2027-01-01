@@ -611,26 +611,13 @@ fn git_branch_exists(branch: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Undo what a failed `git worktree add` left behind, but only the directory
-/// and branch this attempt created; pre-existing ones stay. Removals that fail
+/// Undo what a failed `git worktree add` left behind: the directory, which is
+/// this attempt's own, and the branch unless it existed before. Removals that fail
 /// are reported so the creation error names what was left behind (#904).
-fn rollback_failed_creation(
-    dir: &Path,
-    branch: &str,
-    dir_existed: bool,
-    branch_existed: bool,
-) -> Vec<String> {
+fn rollback_failed_creation(dir: &Path, branch: &str, branch_existed: bool) -> Vec<String> {
     let mut failures = Vec::new();
-    if !dir_existed {
-        match worktree_exists(dir) {
-            Ok(true) => {
-                if let Err(error) = remove_git_worktree(dir) {
-                    failures.push(error);
-                }
-            }
-            Ok(false) => {}
-            Err(error) => failures.push(error),
-        }
+    if let Err(error) = remove_git_worktree(dir) {
+        failures.push(error);
     }
     if !branch_existed && git_branch_exists(branch) {
         let output = Command::new("git").args(["branch", "-D", branch]).output();
@@ -715,10 +702,19 @@ fn create_worktree_blocking(
         }
     }
 
-    let dir_existed = worktree_exists(&dir)?;
+    // Made here and not by git, so that a failed creation can only ever remove
+    // its own directory: another FORGE process may be creating the same one.
+    if let Err(e) = std::fs::create_dir(&dir) {
+        lock_registry().creating.remove(&dir);
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            collision_error(branch)
+        } else {
+            format!("failed to create worktree '{}': {}", dir.display(), e)
+        });
+    }
     let branch_existed = git_branch_exists(branch);
     if let Err(error) = git_worktree_add(&dir, branch) {
-        let failures = rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
+        let failures = rollback_failed_creation(&dir, branch, branch_existed);
         lock_registry().creating.remove(&dir);
         return Err(creation_error(error, failures));
     }
@@ -726,7 +722,7 @@ fn create_worktree_blocking(
     let dir = match std::fs::canonicalize(&dir) {
         Ok(dir) => dir,
         Err(e) => {
-            let failures = rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
+            let failures = rollback_failed_creation(&dir, branch, branch_existed);
             lock_registry().creating.remove(&dir);
             return Err(creation_error(
                 format!("failed to resolve worktree path: {}", e),

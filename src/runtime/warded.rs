@@ -26,7 +26,7 @@ use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{is_fatal_state_error, RunRecord, RuntimeError};
 use crate::runtime::instance_registry::{
-    detached_terminal, InstanceRegistry, SharedInstanceRegistry,
+    detached_terminal, InstanceRegistry, ProcessState, SharedInstanceRegistry,
 };
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
@@ -69,6 +69,9 @@ pub struct ManagedAgent {
     pub blueprint: AgentBlueprint,
     pub handle: JoinHandle<Result<(), RuntimeError>>,
     pub instance_id: Uuid,
+    /// Number of nudges this instance has received, matched against the
+    /// `nudges` count a self-signal carries when it was sent.
+    nudges: u64,
     /// The instance has ended and `handle` only carries its result to the loop.
     ended: bool,
 }
@@ -658,7 +661,7 @@ impl WardedRuntime {
     ///
     /// The first instance of a managed name is attempt 1; every later spawn is
     /// a replacement of the last identity this warden built for that name
-    /// (#680) — a Restart/Replace/Nudge/Downgrade subject and each scope
+    /// (#680) — a Restart/Replace/Downgrade subject and each scope
     /// sibling advance their own lineage independently of `RetryTracker`,
     /// which counts failures per type.
     async fn spawn_one(&mut self, name: &str) -> Result<AgentIdentity, RuntimeError> {
@@ -784,6 +787,7 @@ impl WardedRuntime {
                     blueprint: blueprint.clone(),
                     handle,
                     instance_id,
+                    nudges: 0,
                     ended: false,
                 },
             );
@@ -820,6 +824,7 @@ impl WardedRuntime {
                 blueprint: blueprint.clone(),
                 handle,
                 instance_id,
+                nudges: 0,
                 ended: false,
             },
         );
@@ -1316,7 +1321,12 @@ impl WardedRuntime {
     /// no subject (shutdown, a nested wrapper) is dropped. Every drop is
     /// traced, so a signal that never reached a policy is visible (#679).
     fn origin_checked(&self, signal: AgentSignal) -> Option<AgentSignal> {
-        let AgentSignal::From { origin, signal } = signal else {
+        let AgentSignal::From {
+            origin,
+            nudges,
+            signal,
+        } = signal
+        else {
             return Some(signal);
         };
         let agent_name = signal.agent_name();
@@ -1327,7 +1337,15 @@ impl WardedRuntime {
         } else {
             None
         };
-        if current.is_some_and(|instance| instance.instance_id == origin) {
+        // A nudge answers what the instance reported about its turns; every
+        // other failure sent before it still counts.
+        let reports_turns = matches!(
+            *signal,
+            AgentSignal::Stuck { .. } | AgentSignal::Hallucination { .. }
+        );
+        if current.is_some_and(|instance| {
+            instance.instance_id == origin && (nudges >= instance.nudges || !reports_turns)
+        }) {
             return Some(*signal);
         }
         if let Some(tracer) = self.warden.tracer() {
@@ -1470,8 +1488,9 @@ impl WardedRuntime {
         Err(merge_stopped_error(base, stopped))
     }
 
-    /// Execute a WardAction: nudge/restart/replace/escalate + scope.
-    /// A restart-like response stops the agent at once; when its backoff
+    /// Execute a WardAction: nudge/restart/replace/escalate + scope. A
+    /// `Nudge` on a running instance only hints it; every other response
+    /// restarts. A restart-like response stops the agent at once; when its backoff
     /// pause is non-zero the respawn (and its scope) waits in
     /// `pending_restarts` for the `run` loop, so stops, other agents and
     /// signals are still handled during the pause (#880).
@@ -1479,31 +1498,29 @@ impl WardedRuntime {
         let agent_name = action.agent_name.clone();
 
         match action.response {
-            WardResponse::Nudge
-            | WardResponse::Downgrade
-            | WardResponse::Restart
-            | WardResponse::Replace => {
-                // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
-                let delay = self.backoff_delay(&agent_name);
-                if let Some(err) = self.stop_agent(&agent_name).await {
-                    self.pending_restarts.remove(&agent_name);
-                    return self.terminal_error(err).await;
+            WardResponse::Nudge => {
+                // A hint, not a restart: the instance stays, with its memory
+                // and attempt number. Only an ended instance (or one whose
+                // exit is being handled) has nothing to send a hint to, so
+                // only then does a nudge restart, with the usual pause.
+                let running = self
+                    .agents
+                    .get(&agent_name)
+                    .filter(|agent| !agent.ended && !agent.handle.is_finished())
+                    .map(|agent| agent.instance_id);
+                if let Some(instance_id) = running {
+                    if self.nudge_instance(&agent_name, instance_id).await {
+                        let targets = self.scope_targets(&agent_name, action.scope);
+                        for (name, instance_id) in targets {
+                            let _ = self.nudge_instance(&name, instance_id).await;
+                        }
+                        return Ok(());
+                    }
                 }
-                let scope_targets = self.scope_targets(&agent_name, action.scope);
-                if delay.is_zero() {
-                    self.restart_now(action, scope_targets).await
-                } else {
-                    self.pending_restarts.insert(
-                        agent_name,
-                        PendingRestart {
-                            action,
-                            due: tokio::time::Instant::now() + delay,
-                            scope_targets,
-                        },
-                    );
-                    self.update_shared_snapshot().await;
-                    Ok(())
-                }
+                self.restart_like(action).await
+            }
+            WardResponse::Downgrade | WardResponse::Restart | WardResponse::Replace => {
+                self.restart_like(action).await
             }
             WardResponse::Escalate => {
                 self.pending_restarts.remove(&agent_name);
@@ -1526,6 +1543,65 @@ impl WardedRuntime {
                 self.trace_supervision_tree();
                 Ok(()) // Continue running — do not crash the runtime
             }
+        }
+    }
+
+    /// Deliver a `nudge` hint to one running instance through its shared
+    /// context: flag its next `reason` prompt and clear its turn history.
+    /// Raises the context's and the managed instance's nudge count together
+    /// under the context lock, so a signal sent before the nudge carries an
+    /// older count and is dropped.
+    /// `false` when no live, running instance with a context is registered
+    /// under `instance_id`, so the caller restarts instead.
+    async fn nudge_instance(&mut self, name: &str, instance_id: Uuid) -> bool {
+        let context = {
+            let registry = self.instance_registry.read().await;
+            registry
+                .find_by_name(name)
+                .into_iter()
+                .find(|instance| instance.instance_id == instance_id)
+                .filter(|instance| instance.process_state() == ProcessState::Running)
+                .and_then(|instance| instance.context)
+        };
+        let Some(context) = context else {
+            return false;
+        };
+        let Some(agent) = self.agents.get_mut(name) else {
+            return false;
+        };
+        if agent.instance_id != instance_id {
+            return false;
+        }
+        let mut ctx = context.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.nudge();
+        agent.nudges = ctx.nudges;
+        true
+    }
+
+    /// Stop the failing agent and respawn it (with its scope) now, or after
+    /// the backoff pause. `Downgrade`, `Restart` and `Replace` always take
+    /// this path; a `Nudge` takes it only when the instance has ended.
+    async fn restart_like(&mut self, action: WardAction) -> Result<(), RuntimeError> {
+        let agent_name = action.agent_name.clone();
+        let delay = self.backoff_delay(&agent_name);
+        if let Some(err) = self.stop_agent(&agent_name).await {
+            self.pending_restarts.remove(&agent_name);
+            return self.terminal_error(err).await;
+        }
+        let scope_targets = self.scope_targets(&agent_name, action.scope);
+        if delay.is_zero() {
+            self.restart_now(action, scope_targets).await
+        } else {
+            self.pending_restarts.insert(
+                agent_name,
+                PendingRestart {
+                    action,
+                    due: tokio::time::Instant::now() + delay,
+                    scope_targets,
+                },
+            );
+            self.update_shared_snapshot().await;
+            Ok(())
         }
     }
 
@@ -2360,6 +2436,7 @@ agent worker
                 blueprint,
                 handle,
                 instance_id: Uuid::new_v4(),
+                nudges: 0,
                 ended: false,
             },
         );
@@ -3754,6 +3831,37 @@ warden boss
             Some(b),
             "the scope restart dropped the sibling's crash"
         );
+    }
+
+    #[tokio::test]
+    async fn a_nudge_outdates_only_older_reports_about_turns() {
+        let (mut runtime, _tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        let worker = runtime.agents.get_mut("worker").unwrap();
+        worker.nudges = 1;
+        let origin = worker.instance_id;
+        let agent_name = || "worker".to_string();
+        let accepted = |nudges, signal| {
+            let signal = Box::new(signal);
+            runtime
+                .origin_checked(AgentSignal::From {
+                    origin,
+                    nudges,
+                    signal,
+                })
+                .is_some()
+        };
+        let stuck = || AgentSignal::Stuck {
+            agent_name: agent_name(),
+        };
+        assert!(!accepted(0, stuck()));
+        assert!(accepted(1, stuck()));
+        assert!(accepted(
+            0,
+            AgentSignal::Timeout {
+                agent_name: agent_name(),
+            }
+        ));
     }
 
     /// `poll_agents` holds a clean end back while signals are queued. The

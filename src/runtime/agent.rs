@@ -2,7 +2,7 @@
 // Stateful agents with memory, handler dispatch, stuck detection,
 // state machines, timers, events, and requires guards.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -182,9 +182,14 @@ pub enum AgentSignal {
     /// A signal a process sent about itself, tagged with the instance that
     /// sent it (#679). The warden drops it once that instance is no longer
     /// the current one under the inner signal's name; an unwrapped signal is
-    /// an external injection and targets the current instance.
+    /// an external injection and targets the current instance. `nudges` is
+    /// the number of nudges the sender's context had when a `Stuck` or
+    /// `Hallucination` report arose: after the warden nudges the instance, one
+    /// with an older number belongs to the previous episode and is dropped.
+    /// The other signals do not use it.
     From {
         origin: Uuid,
+        nudges: u64,
         signal: Box<AgentSignal>,
     },
 }
@@ -220,12 +225,55 @@ impl AgentSignal {
 
 // ── Stuck Detector ───────────────────────────────────────────────────────────
 
+/// The fixed line a warden `nudge` prefixes to the agent's next `reason`
+/// prompt. See `docs/forge-reference.md` (Responses).
+pub const NUDGE_LINE: &str =
+    "[nudge] Your recent turns repeated the same input and answer; try a different way.";
+
 #[derive(Debug, Clone)]
 pub struct TurnRecord {
     pub response_text: String,
     /// `None` is unknown and does not count for the confidence checks.
     pub confidence: Option<f32>,
     pub memory_hash: u64,
+    /// Hash of the event name and field values the turn handled.
+    pub input_hash: u64,
+}
+
+/// Hash of what a dispatch handled: the event name and its field values, in
+/// sorted-key order as serialised, without confidence at any depth. FNV-1a, so
+/// the same input hashes the same within a run without process-random state.
+/// A timer or schedule handler with no field values therefore hashes as the
+/// same input on every tick of that timer.
+pub fn input_hash(event: &str, params: &HashMap<String, ConfidentValue>) -> u64 {
+    fn bare(value: &ConfidentValue) -> ConfidentValue {
+        ConfidentValue::deterministic(match &value.value {
+            Value::List(items) => Value::List(items.iter().map(bare).collect()),
+            Value::Array(items) => Value::Array(items.iter().map(bare).collect()),
+            Value::Record(fields) => {
+                Value::Record(fields.iter().map(|(k, v)| (k.clone(), bare(v))).collect())
+            }
+            other => other.clone(),
+        })
+    }
+    let values: BTreeMap<&str, ConfidentValue> = params
+        .iter()
+        .map(|(key, value)| (key.as_str(), bare(value)))
+        .collect();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    mix(event.as_bytes());
+    mix(serde_json::to_string(&values)
+        .expect("serialised parameter values are valid JSON")
+        .as_bytes());
+    hash
 }
 
 /// Tracks last N turns to detect stuck loops.
@@ -252,17 +300,25 @@ impl StuckDetector {
     }
 
     /// Returns true if the agent appears stuck.
-    /// Stuck = last N turns have high similarity OR low confidence OR unchanged memory.
+    /// Stuck = last N turns have high similarity OR low confidence OR unchanged
+    /// memory. Similarity and unchanged memory count only when every turn in
+    /// the window handled the same input (same event, same field values);
+    /// different events with alike answers are work, not a loop. The
+    /// confidence checks do not depend on the input.
     pub fn is_stuck(&self) -> bool {
         if self.history.len() < self.threshold {
             return false;
         }
         let recent = &self.history[self.history.len() - self.threshold..];
+        let same_input = recent
+            .windows(2)
+            .all(|pair| pair[0].input_hash == pair[1].input_hash);
 
         // Check 1: all responses highly similar (Jaccard > 0.8)
-        let all_similar = recent
-            .windows(2)
-            .all(|pair| jaccard_similarity(&pair[0].response_text, &pair[1].response_text) > 0.8);
+        let all_similar = same_input
+            && recent.windows(2).all(|pair| {
+                jaccard_similarity(&pair[0].response_text, &pair[1].response_text) > 0.8
+            });
 
         // Check 2: average confidence below 0.5 — only over a full window
         // of known values; unknown turns do not count (#814).
@@ -272,9 +328,10 @@ impl StuckDetector {
             !recent.is_empty() && recent.iter().all(|t| t.confidence.is_some()) && avg_conf < 0.5;
 
         // Check 3: memory unchanged across all recent turns
-        let memory_unchanged = recent
-            .windows(2)
-            .all(|pair| pair[0].memory_hash == pair[1].memory_hash);
+        let memory_unchanged = same_input
+            && recent
+                .windows(2)
+                .all(|pair| pair[0].memory_hash == pair[1].memory_hash);
 
         all_similar || low_confidence || (memory_unchanged && self.history.len() >= self.threshold)
     }
@@ -326,6 +383,13 @@ pub struct AgentContext {
     pub timer_manager: TimerManager,
     pub event_sink: EventSink,
     pub stuck_detector: StuckDetector,
+    /// A warden `nudge` is waiting for the next `reason` prompt. A flag, not
+    /// a queue: repeated nudges do not pile up, and an unconsumed hint does
+    /// no harm.
+    pub pending_nudge: bool,
+    /// Number of nudges this instance has received. Signals sent before a
+    /// nudge carry the older number and are dropped after it.
+    pub nudges: u64,
 }
 
 impl AgentContext {
@@ -343,7 +407,23 @@ impl AgentContext {
             timer_manager,
             event_sink: EventSink::new(),
             stuck_detector: StuckDetector::new(stuck_threshold),
+            pending_nudge: false,
+            nudges: 0,
         }
+    }
+
+    /// Record a warden `nudge`: the next `reason` prompt carries the hint,
+    /// and the turn history starts from zero so the next report needs a
+    /// full window again.
+    pub fn nudge(&mut self) {
+        self.pending_nudge = true;
+        self.nudges += 1;
+        self.stuck_detector.clear();
+    }
+
+    /// Take a waiting hint, leaving none behind.
+    pub fn take_nudge(&mut self) -> bool {
+        std::mem::take(&mut self.pending_nudge)
     }
 }
 
@@ -861,10 +941,12 @@ impl AgentProcess {
     }
 
     /// Tag a signal this process sends about itself with its own instance, so
-    /// the warden can drop it once this instance has been replaced (#679).
-    fn self_signal(&self, signal: AgentSignal) -> AgentSignal {
+    /// the warden can drop it once this instance has been replaced (#679),
+    /// and with the number of nudges its context had when the report arose.
+    fn self_signal(&self, nudges: u64, signal: AgentSignal) -> AgentSignal {
         AgentSignal::From {
             origin: self.identity.instance_id,
+            nudges,
             signal: Box::new(signal),
         }
     }
@@ -872,20 +954,26 @@ impl AgentProcess {
     /// Send the warden this dispatch's stuck signals, `Hallucination` before
     /// `Stuck` (#679). A supervised recovery calls this only after its body
     /// succeeds (#692).
-    fn send_stuck_signals(&self, is_stuck: bool, is_hallucinating: bool, event: &str) {
+    fn send_stuck_signals(&self, nudges: u64, is_stuck: bool, is_hallucinating: bool, event: &str) {
         let Some(ref tx) = self.warden_tx else {
             return;
         };
         if is_hallucinating {
-            let _ = tx.try_send(self.self_signal(AgentSignal::Hallucination {
-                agent_name: self.decl.name.node.clone(),
-                detail: format!("repeated low confidence responses in handler '{}'", event),
-            }));
+            let _ = tx.try_send(self.self_signal(
+                nudges,
+                AgentSignal::Hallucination {
+                    agent_name: self.decl.name.node.clone(),
+                    detail: format!("repeated low confidence responses in handler '{}'", event),
+                },
+            ));
         }
         if is_stuck {
-            let _ = tx.try_send(self.self_signal(AgentSignal::Stuck {
-                agent_name: self.decl.name.node.clone(),
-            }));
+            let _ = tx.try_send(self.self_signal(
+                nudges,
+                AgentSignal::Stuck {
+                    agent_name: self.decl.name.node.clone(),
+                },
+            ));
         }
     }
 
@@ -1224,9 +1312,14 @@ impl AgentProcess {
             Err(_elapsed) => {
                 // Handler timed out — signal warden
                 if let Some(ref tx) = self.warden_tx {
-                    let _ = tx.try_send(self.self_signal(AgentSignal::Timeout {
-                        agent_name: self.decl.name.node.clone(),
-                    }));
+                    // Before the signal: the warden must not nudge it now.
+                    self.process_state.mark_stopping();
+                    let _ = tx.try_send(self.self_signal(
+                        0,
+                        AgentSignal::Timeout {
+                            agent_name: self.decl.name.node.clone(),
+                        },
+                    ));
                 }
                 if let Some(t) = self.executor.tracer() {
                     t.handler_completed(
@@ -1275,6 +1368,7 @@ impl AgentProcess {
                 response_text,
                 confidence,
                 memory_hash,
+                input_hash: input_hash(event, &params),
             });
         }
 
@@ -1288,9 +1382,12 @@ impl AgentProcess {
         // the local recovery body runs first and the warden is told only after
         // it succeeds (#692): the supervisor's origin check can then drop the
         // second signal if the first replaced the instance (#679).
-        let (is_stuck, is_hallucinating) = {
+        // The nudges are read with the history they belong to: one that comes
+        // during the recovery answers this report.
+        let (nudges, is_stuck, is_hallucinating) = {
             let ctx = self.context.lock().unwrap();
             (
+                ctx.nudges,
                 ctx.stuck_detector.is_stuck(),
                 ctx.stuck_detector.is_hallucinating(),
             )
@@ -1298,7 +1395,7 @@ impl AgentProcess {
         let recovery_first =
             is_stuck && self.warden_tx.is_some() && self.decl.stuck_policy.is_some();
         if !recovery_first {
-            self.send_stuck_signals(is_stuck, is_hallucinating, event);
+            self.send_stuck_signals(nudges, is_stuck, is_hallucinating, event);
         }
         if is_stuck {
             if let Some(ref policy) = self.decl.stuck_policy {
@@ -1364,7 +1461,7 @@ impl AgentProcess {
                             }
                         }
                     }
-                    self.send_stuck_signals(is_stuck, is_hallucinating, event);
+                    self.send_stuck_signals(nudges, is_stuck, is_hallucinating, event);
                 }
                 if let Some(val) = give {
                     return Ok(Some(val));
@@ -2545,11 +2642,13 @@ agent exiter
             response_text: "hi".into(),
             confidence: Some(0.9),
             memory_hash: 1,
+            input_hash: 1,
         });
         sd.record_turn(TurnRecord {
             response_text: "hi".into(),
             confidence: Some(0.9),
             memory_hash: 1,
+            input_hash: 1,
         });
         assert!(!sd.is_stuck());
     }
@@ -2562,6 +2661,7 @@ agent exiter
                 response_text: "I cannot help with that request".into(),
                 confidence: Some(0.9),
                 memory_hash: 42,
+                input_hash: 42,
             });
         }
         assert!(sd.is_stuck());
@@ -2575,6 +2675,7 @@ agent exiter
                 response_text: format!("response {}", rand_text()),
                 confidence: Some(0.3),
                 memory_hash: 42,
+                input_hash: 42,
             });
         }
         assert!(sd.is_stuck());
@@ -2588,6 +2689,7 @@ agent exiter
                 response_text: format!("different response {i}"),
                 confidence: None,
                 memory_hash: i,
+                input_hash: i,
             });
         }
         assert!(!sd.is_stuck());
@@ -2599,6 +2701,7 @@ agent exiter
                 response_text: format!("different response {i}"),
                 confidence,
                 memory_hash: i as u64,
+                input_hash: i as u64,
             });
         }
         assert!(!sd.is_stuck());
@@ -2622,18 +2725,223 @@ agent exiter
             response_text: "hello there friend".into(),
             confidence: Some(0.9),
             memory_hash: 1,
+            input_hash: 1,
         });
         sd.record_turn(TurnRecord {
             response_text: "goodbye world now".into(),
             confidence: Some(0.9),
             memory_hash: 2,
+            input_hash: 2,
         });
         sd.record_turn(TurnRecord {
             response_text: "something completely different here".into(),
             confidence: Some(0.9),
             memory_hash: 3,
+            input_hash: 3,
         });
         assert!(!sd.is_stuck());
+    }
+
+    /// Different events, alike answers, unchanged memory: work, not a loop.
+    #[test]
+    fn not_stuck_same_answer_different_events() {
+        let mut sd = StuckDetector::new(3);
+        for event in ["Alpha", "Beta", "Gamma"] {
+            sd.record_turn(TurnRecord {
+                response_text: "I cannot help with that request".into(),
+                confidence: Some(0.9),
+                memory_hash: 42,
+                input_hash: input_hash(event, &HashMap::new()),
+            });
+        }
+        assert!(!sd.is_stuck());
+    }
+
+    /// Same event, different field values: not the same input.
+    #[test]
+    fn not_stuck_same_event_different_values() {
+        let mut sd = StuckDetector::new(3);
+        for n in 0..3u64 {
+            sd.record_turn(TurnRecord {
+                response_text: "I cannot help with that request".into(),
+                confidence: Some(0.9),
+                memory_hash: 42,
+                input_hash: input_hash(
+                    "Ping",
+                    &HashMap::from([(
+                        "n".to_string(),
+                        ConfidentValue::deterministic(Value::Number(n as f64)),
+                    )]),
+                ),
+            });
+        }
+        assert!(!sd.is_stuck());
+    }
+
+    /// Same event and same field values, alike answers, unchanged memory:
+    /// still stuck.
+    #[test]
+    fn stuck_same_event_same_values() {
+        let mut sd = StuckDetector::new(3);
+        for _ in 0..3 {
+            sd.record_turn(TurnRecord {
+                response_text: "I cannot help with that request".into(),
+                confidence: Some(0.9),
+                memory_hash: 42,
+                input_hash: input_hash(
+                    "Ping",
+                    &HashMap::from([(
+                        "n".to_string(),
+                        ConfidentValue::deterministic(Value::Number(1.0)),
+                    )]),
+                ),
+            });
+        }
+        assert!(sd.is_stuck());
+    }
+
+    /// A timer handler with no field values is the same input on every tick,
+    /// so alike answers on every tick are still stuck, as before.
+    #[test]
+    fn stuck_timer_tick_same_input() {
+        let mut sd = StuckDetector::new(3);
+        for _ in 0..3 {
+            sd.record_turn(TurnRecord {
+                response_text: "tick".into(),
+                confidence: Some(0.9),
+                memory_hash: 42,
+                input_hash: input_hash("idle.expired", &HashMap::new()),
+            });
+        }
+        assert!(sd.is_stuck());
+    }
+
+    /// Low confidence is not gated on the input: different inputs with a
+    /// full low-confidence window are still stuck.
+    #[test]
+    fn stuck_low_confidence_across_different_inputs() {
+        let mut sd = StuckDetector::new(3);
+        for (i, event) in ["Alpha", "Beta", "Gamma"].into_iter().enumerate() {
+            sd.record_turn(TurnRecord {
+                response_text: format!("different answer {i}"),
+                confidence: Some(0.3),
+                memory_hash: i as u64,
+                input_hash: input_hash(event, &HashMap::new()),
+            });
+        }
+        assert!(sd.is_stuck());
+    }
+
+    /// `input_hash` does not depend on the field iteration order.
+    #[test]
+    fn input_hash_is_order_independent() {
+        let mut a = HashMap::new();
+        a.insert(
+            "x".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        a.insert(
+            "y".to_string(),
+            ConfidentValue::deterministic(Value::Text("hi".into())),
+        );
+        let mut b = HashMap::new();
+        b.insert(
+            "y".to_string(),
+            ConfidentValue::deterministic(Value::Text("hi".into())),
+        );
+        b.insert(
+            "x".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        assert_eq!(input_hash("Ping", &a), input_hash("Ping", &b));
+        assert_ne!(
+            input_hash("Ping", &a),
+            input_hash("Pong", &a),
+            "the event name is part of the input"
+        );
+    }
+
+    /// The serialised values keep their types and record field names: `[1]`
+    /// is not `["1"]`, and a record's value depends on its field names.
+    #[test]
+    fn input_hash_distinguishes_list_element_types_and_record_field_names() {
+        let num = ConfidentValue::deterministic(Value::List(vec![ConfidentValue::deterministic(
+            Value::Number(1.0),
+        )]));
+        let text = ConfidentValue::deterministic(Value::List(vec![ConfidentValue::deterministic(
+            Value::Text("1".into()),
+        )]));
+        assert_ne!(
+            input_hash("Ping", &HashMap::from([("v".to_string(), num)])),
+            input_hash("Ping", &HashMap::from([("v".to_string(), text)])),
+            "[1] and [\"1\"] are different inputs"
+        );
+        let field_a = ConfidentValue::deterministic(Value::Record(HashMap::from([(
+            "a".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        )])));
+        let field_b = ConfidentValue::deterministic(Value::Record(HashMap::from([(
+            "b".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        )])));
+        assert_ne!(
+            input_hash("Ping", &HashMap::from([("r".to_string(), field_a)])),
+            input_hash("Ping", &HashMap::from([("r".to_string(), field_b)])),
+            "records with different field names are different inputs"
+        );
+        let custom = |name: &str| {
+            let text = ConfidentValue::deterministic(Value::Text(name.into()));
+            let value = ConfidentValue::deterministic(Value::Record(HashMap::from([(
+                "_0".to_string(),
+                ConfidentValue::deterministic(Value::Number(1.0)),
+            )])));
+            ConfidentValue::deterministic(Value::Record(HashMap::from([
+                ("_type".to_string(), text),
+                ("_value".to_string(), value),
+            ])))
+        };
+        assert_ne!(
+            input_hash("Ping", &HashMap::from([("v".to_string(), custom("Foo"))])),
+            input_hash("Ping", &HashMap::from([("v".to_string(), custom("Bar"))])),
+            "the name of a custom type is part of the input"
+        );
+        let list = |confidence| {
+            let item = ConfidentValue {
+                confidence: Some(confidence),
+                ..ConfidentValue::deterministic(Value::Number(1.0))
+            };
+            ConfidentValue::deterministic(Value::List(vec![item]))
+        };
+        assert_eq!(
+            input_hash("Ping", &HashMap::from([("v".to_string(), list(0.9))])),
+            input_hash("Ping", &HashMap::from([("v".to_string(), list(0.8))])),
+            "the confidence of an element is not part of the input"
+        );
+        let mut first_fields = HashMap::new();
+        first_fields.insert(
+            "a".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        first_fields.insert(
+            "b".to_string(),
+            ConfidentValue::deterministic(Value::Text("two".into())),
+        );
+        let mut second_fields = HashMap::new();
+        second_fields.insert(
+            "b".to_string(),
+            ConfidentValue::deterministic(Value::Text("two".into())),
+        );
+        second_fields.insert(
+            "a".to_string(),
+            ConfidentValue::deterministic(Value::Number(1.0)),
+        );
+        let first = ConfidentValue::deterministic(Value::Record(first_fields));
+        let second = ConfidentValue::deterministic(Value::Record(second_fields));
+        assert_eq!(
+            input_hash("Ping", &HashMap::from([("r".to_string(), first)])),
+            input_hash("Ping", &HashMap::from([("r".to_string(), second)])),
+            "record field insertion order must not change the input hash"
+        );
     }
 
     // ── Jaccard similarity tests ─────────────────────────────────

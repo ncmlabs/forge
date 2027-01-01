@@ -15,7 +15,7 @@ use forge::llm::{
 };
 use forge::runtime::agent::{AgentProcess, AgentSignal, TurnRecord};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::instance_registry::{InstanceRegistry, ProcessState};
 use forge::runtime::task_owner::RunOwner;
 use forge::runtime::warded::{AgentBlueprint, WardedRuntime};
 use forge::runtime::warden::*;
@@ -1892,6 +1892,7 @@ async fn stale_origin_signal_does_not_restart_the_replacement() {
     signals
         .send(AgentSignal::From {
             origin: replaced,
+            nudges: 0,
             signal: Box::new(AgentSignal::Crash {
                 agent_name: "worker".to_string(),
             }),
@@ -1960,6 +1961,7 @@ async fn current_origin_signal_restarts_its_instance() {
     signals
         .send(AgentSignal::From {
             origin: current,
+            nudges: 0,
             signal: Box::new(AgentSignal::Crash {
                 agent_name: "worker".to_string(),
             }),
@@ -2055,6 +2057,7 @@ async fn wrapped_timeout_signal_from_the_live_instance_produces_its_ward_action(
     signals
         .send(AgentSignal::From {
             origin: current,
+            nudges: 0,
             signal: Box::new(AgentSignal::Timeout {
                 agent_name: "worker".to_string(),
             }),
@@ -2152,7 +2155,7 @@ async fn handler_timeout_signal_carries_its_origin_instance() {
         .try_recv()
         .expect("the timed-out handler never signalled")
     {
-        AgentSignal::From { origin, signal } => {
+        AgentSignal::From { origin, signal, .. } => {
             assert_eq!(
                 origin, identity.instance_id,
                 "the timeout signal names another instance as its origin"
@@ -2164,6 +2167,84 @@ async fn handler_timeout_signal_carries_its_origin_instance() {
         }
         other => panic!("the timeout signal was not wrapped with its origin: {other:?}"),
     }
+}
+
+/// A timed-out handler marks its instance stopping before it signals the
+/// warden, so a warden on another thread cannot nudge an instance that is
+/// already ending and count the failure twice.
+#[tokio::test(start_paused = true)]
+async fn handler_timeout_marks_the_instance_stopping_before_it_signals() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut registry = ProviderRegistry::new("pending");
+    registry.register(
+        "pending",
+        Arc::new(PendingOnceProvider {
+            inner: MockProvider::new("pending"),
+            calls: Mutex::new(0),
+            entered,
+        }),
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let identity = AgentIdentity::new("worker");
+    let decl = blocking_on_start_agent("worker");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let agent = AgentProcess::new_with_identity(
+        identity,
+        decl.clone(),
+        None,
+        Arc::new(registry),
+        Some(tracer),
+        make_program(vec![TopLevel::Agent(Box::new(decl))]),
+        None,
+        None,
+        None,
+    )
+    .with_warden_signal(tx);
+    let state = agent.process_state();
+
+    let err = agent
+        .dispatch("start", HashMap::new())
+        .await
+        .expect_err("a timed-out handler must fail dispatch");
+    assert!(
+        matches!(err, RuntimeError::HandlerTimeout { .. }),
+        "expected HandlerTimeout, got {err:?}"
+    );
+    assert_eq!(
+        state.get(),
+        ProcessState::Stopping,
+        "the instance must be stopping before its timeout signal is handled"
+    );
+    assert!(
+        rx.try_recv().is_ok(),
+        "the timed-out handler must signal its warden"
+    );
+}
+
+/// Nobody ends an unsupervised agent after a handler timeout: `forge agent`
+/// goes on with the next event, so it is not stopping.
+#[tokio::test(start_paused = true)]
+async fn an_unsupervised_agent_keeps_running_after_a_handler_timeout() {
+    let mut registry = ProviderRegistry::new("pending");
+    registry.register(
+        "pending",
+        Arc::new(PendingOnceProvider {
+            inner: MockProvider::new("pending"),
+            calls: Mutex::new(0),
+            entered: Arc::new(AtomicBool::new(false)),
+        }),
+    );
+    let decl = blocking_on_start_agent("worker");
+    let program = make_program(vec![TopLevel::Agent(Box::new(decl.clone()))]);
+    let registry = Arc::new(registry);
+    let agent = AgentProcess::new(decl, None, registry, None, program, None, None, None);
+
+    let result = agent.dispatch("start", HashMap::new()).await;
+    assert!(
+        matches!(result, Err(RuntimeError::HandlerTimeout { .. })),
+        "expected HandlerTimeout, got {result:?}"
+    );
+    assert_eq!(agent.process_state().get(), ProcessState::Running);
 }
 
 /// What one round of the handler-timeout scenario produced.
@@ -2390,6 +2471,7 @@ async fn detector_dispatch_scenario(
                 response_text: "the same answer".to_string(),
                 confidence: Some(confidence),
                 memory_hash: 7,
+                input_hash: 7,
             });
     }
 
@@ -3152,6 +3234,7 @@ fn seed_stuck_context(context: &Arc<Mutex<AgentContext>>, confidence: f32) {
             response_text: "the same answer".to_string(),
             confidence: Some(confidence),
             memory_hash: 7,
+            input_hash: 7,
         });
     }
 }
@@ -3395,6 +3478,36 @@ async fn supervised_recovery_sends_signals_only_after_the_body_and_not_on_failur
         rx.try_recv().is_err(),
         "a failed recovery body still queued a warden signal"
     );
+}
+
+/// A nudge that arrives while the recovery runs answers the report the
+/// recovery belongs to: the report carries the number from before it.
+#[tokio::test]
+async fn a_nudge_during_the_recovery_outdates_its_report() {
+    let program = parse_program(RECOVERY_REASON_SOURCE);
+    let decl = agent_decl(&program, "worker");
+    let (registry, entered_rx, open_tx) = gated_setup(GateOutcome::Reply);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let agent = AgentProcess::new(decl, None, registry, None, program, None, None, None)
+        .with_warden_signal(tx);
+    let context = agent.context().clone();
+    seed_stuck_context(&context, 0.9);
+    let dispatch = tokio::spawn(async move { agent.dispatch("Trigger", HashMap::new()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("body never reached the gate")
+        .unwrap();
+    context.lock().unwrap().nudge();
+    open_tx.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), dispatch)
+        .await
+        .expect("dispatch did not finish")
+        .expect("dispatch task panicked")
+        .expect("dispatch failed");
+    match rx.try_recv().expect("the recovery sent no report") {
+        AgentSignal::From { nudges, .. } => assert_eq!(nudges, 0),
+        other => panic!("expected a tagged report, got {other:?}"),
+    }
 }
 
 /// Unsupervised: a recovery body longer than the handler limit is not cut off
@@ -4383,6 +4496,7 @@ warden boss
 fn wrapped(origin: uuid::Uuid, signal: AgentSignal) -> AgentSignal {
     AgentSignal::From {
         origin,
+        nudges: 0,
         signal: Box::new(signal),
     }
 }

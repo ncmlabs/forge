@@ -213,5 +213,22 @@ fn creating_worktree_blocks_starts_cancelled_creation_cleans_up_and_failed_add_r
             "the branch made by the failed creation must be removed"
         );
         std::fs::remove_file(&fail_after_add).expect("disable fail-after-add");
+
+        // 5. A directory that is already there belongs to someone else: the
+        // creation is refused, its content stays, and no marker stays behind.
+        let foreign = root.join(".forge-data/worktrees/904-foreign");
+        std::fs::create_dir(&foreign).expect("create foreign dir");
+        std::fs::write(foreign.join("keep.txt"), "keep").expect("write foreign file");
+        assert!(
+            sandbox::create_worktree("904-foreign").await.is_err(),
+            "an existing directory must refuse the creation"
+        );
+        assert!(foreign.join("keep.txt").exists());
+        assert!(!branch_exists(&root, "904-foreign"));
+        std::fs::remove_dir_all(&foreign).expect("remove foreign dir");
+        let handle = sandbox::create_worktree("904-foreign")
+            .await
+            .expect("the refused creation must leave no marker behind");
+        drop(handle);
     });
 }
