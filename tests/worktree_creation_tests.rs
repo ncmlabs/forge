@@ -26,6 +26,14 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
+struct ReleaseOnDrop(std::path::PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "go");
+    }
+}
+
 fn real_git() -> String {
     let path = std::env::var_os("PATH").expect("PATH must be set");
     for dir in std::env::split_paths(&path) {
@@ -133,6 +141,7 @@ fn creating_worktree_blocks_starts_cancelled_creation_cleans_up_and_failed_add_r
         .build()
         .expect("runtime");
     runtime.block_on(async {
+        let _release_on_drop = ReleaseOnDrop(release.clone());
         let branch = "904-create";
         let worktree = root.join(".forge-data/worktrees").join(branch);
 
