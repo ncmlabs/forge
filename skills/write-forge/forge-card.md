@@ -292,7 +292,6 @@ task load_host
 - `file.read() is not allowed in shared boundary` — add `#! boundary: server` as line 1 (`search`, `data.*`, and `endpoint` are server-only too).
 
 Run `forge explain <code>` for any error code (see #474).
-
 ## 7. Where to go next
 
 - `docs/forge-reference.md` — the full language reference.
