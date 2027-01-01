@@ -13,7 +13,7 @@ use crate::builtins;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::{AnswerConfidence, CompletionRequest};
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
-use crate::runtime::command_manager::{run_foreground_in, ForegroundError, SharedCommandManager};
+use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
 use crate::runtime::confidence::{combine_confidence, min_confidence, ConfidentValue, Value};
 use crate::runtime::instance_registry::{
     detached_terminal, InstanceInfo, InstanceRegistry, InstanceStatus, ProcessState,
@@ -4981,13 +4981,11 @@ impl TaskExecutor {
                     // before the run can stop.
                     let mut cmd = tokio::process::Command::new("sh");
                     cmd.arg("-c").arg(&cmd_str);
-                    let working_dir = self
-                        .working_dir
-                        .as_ref()
-                        .map(|dir| dir.path().to_path_buf());
-                    let result = run_foreground_in(
+                    if let Some(dir) = self.working_dir.as_ref() {
+                        cmd.current_dir(dir.path());
+                    }
+                    let result = run_foreground(
                         cmd,
-                        working_dir.as_deref(),
                         Some(std::time::Duration::from_secs(30)),
                         self.run_owner(),
                     )
@@ -5067,6 +5065,9 @@ impl TaskExecutor {
                                 .as_ref()
                                 .map(|dir| dir.path().to_path_buf())
                         };
+                    if let Some(dir) = working_dir.as_deref() {
+                        process.current_dir(dir);
+                    }
 
                     // 4. Apply environment variables
                     if let Some(ref entries) = cmd_expr.env {
@@ -5100,12 +5101,11 @@ impl TaskExecutor {
                         let handle_id = mgr
                             .lock()
                             .unwrap()
-                            .spawn_background_in(
+                            .spawn_background(
                                 process,
                                 cmd_display.clone(),
                                 Some(timeout_dur),
                                 self.tracer.clone(),
-                                working_dir.clone(),
                             )
                             .map_err(RuntimeError::FlowError)?;
 
@@ -5126,13 +5126,7 @@ impl TaskExecutor {
                     // #639: a foreground command runs under the run owner, which
                     // refuses it once the run is stopping, kills it on timeout
                     // and waits for its exit before the run can finish.
-                    let result = run_foreground_in(
-                        process,
-                        working_dir.as_deref(),
-                        Some(timeout_dur),
-                        self.run_owner(),
-                    )
-                    .await;
+                    let result = run_foreground(process, Some(timeout_dur), self.run_owner()).await;
                     let elapsed = start.elapsed();
 
                     // 8. Build structured result

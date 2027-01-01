@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::llm::cost_tracker::CostTracker;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::{CompletionRequest, ToolDefinition};
-use crate::runtime::command_manager::{run_foreground_in, ForegroundError};
+use crate::runtime::command_manager::{run_foreground, ForegroundError};
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::skill::{
     LoadedSkill, SkillCapabilityExecutor, SkillError, SkillExecutorKind, SkillExecutorResult,
@@ -284,9 +284,11 @@ impl SkillExecutor {
 
                 let mut cmd = tokio::process::Command::new(program);
                 cmd.args(program_args);
-                let output = run_foreground_in(
+                if let Some(dir) = working_dir {
+                    cmd.current_dir(dir);
+                }
+                let output = run_foreground(
                     cmd,
-                    working_dir,
                     Some(Duration::from_secs(skill.manifest.timeout_secs)),
                     owner,
                 )
@@ -480,9 +482,11 @@ impl SkillExecutor {
 
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.arg("-c").arg(command);
-                let output = run_foreground_in(cmd, working_dir, None, owner)
-                    .await
-                    .map_err(|e| SkillError::ExecutionFailed {
+                if let Some(dir) = working_dir {
+                    cmd.current_dir(dir);
+                }
+                let output = run_foreground(cmd, None, owner).await.map_err(|e| {
+                    SkillError::ExecutionFailed {
                         name: "bash_exec".to_string(),
                         reason: match e {
                             ForegroundError::Spawn(err) | ForegroundError::Wait(err) => {
@@ -491,7 +495,8 @@ impl SkillExecutor {
                             ForegroundError::Timeout => "command timed out".to_string(),
                             ForegroundError::Stopped => "run stopped".to_string(),
                         },
-                    })?;
+                    }
+                })?;
 
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();

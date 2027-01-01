@@ -174,7 +174,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
         let record = long_record.clone();
         long_tasks.push(tokio::spawn(async move {
             let mut cmd = long_group_command(&record);
-            let group = process_group::start(&mut cmd, None).expect("start long command");
+            let group = process_group::start(&mut cmd).expect("start long command");
             wait_group(group).await
         }));
     }
@@ -191,7 +191,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
             let mut refusals = 0usize;
             loop {
                 let mut cmd = short_command(&record);
-                match process_group::start(&mut cmd, None) {
+                match process_group::start(&mut cmd) {
                     Ok(mut group) => {
                         notify.notify_one();
                         let status = group.wait().await.expect("wait short command");
@@ -254,7 +254,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
     let handle = tokio::runtime::Handle::current();
     let delayed_start = tokio::task::spawn_blocking(move || {
         let _entered = handle.enter();
-        process_group::start(&mut delayed, None)
+        process_group::start(&mut delayed)
     });
     let started_wait = Instant::now();
     while !delayed_marker.exists() {
@@ -301,7 +301,7 @@ async fn registry_covers_parallel_stops_second_signal_and_leaves_no_foreign_hit(
 
     let mut refused = TokioCommand::new("sh");
     refused.arg("-c").arg("true");
-    match process_group::start(&mut refused, None) {
+    match process_group::start(&mut refused) {
         Err(err) => assert!(
             err.to_string().contains("closed"),
             "unexpected refusal: {err}"

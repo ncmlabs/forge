@@ -756,8 +756,10 @@ impl ConfigDrivenDriver {
 
         // Apply sandbox working directory (issue #194) — the process group
         // reserves the resolved directory before the spawn (#904).
-        let working_dir = cmd.working_dir.as_deref().map(std::path::Path::new);
-        let mut process = crate::runtime::process_group::start(&mut command, working_dir)
+        if let Some(dir) = cmd.working_dir.as_deref() {
+            command.current_dir(dir);
+        }
+        let mut process = crate::runtime::process_group::start(&mut command)
             .map_err(|e| format!("failed to spawn '{}': {}", cmd.program, e))?;
         let stdin = process.take_stdin();
         let stdout = process.take_stdout().ok_or("failed to capture stdout")?;

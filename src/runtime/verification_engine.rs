@@ -537,14 +537,10 @@ impl Validator for ExecutionValidator {
         // when a worktree goes is reserved in it (#904).
         let mut command = tokio::process::Command::new(cmd);
         command.args(&args);
+        command.current_dir(working_dir);
         let result = tokio::time::timeout(
             self.timeout,
-            crate::runtime::command_manager::run_foreground_in(
-                command,
-                Some(working_dir),
-                None,
-                None,
-            ),
+            crate::runtime::command_manager::run_foreground(command, None, None),
         )
         .await;
 

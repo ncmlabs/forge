@@ -1,12 +1,14 @@
 //! One owner and one process-wide registry for process groups (#643).
 //!
-//! Every child process starts through [`start`], which reserves its resolved
-//! working directory in the worktree registry before the spawn (#904) and
-//! releases the reservation only after the process is confirmed to have
-//! exited.
+//! Every child process starts through [`start`], which reserves the resolved
+//! working directory of the command in the worktree registry before the spawn
+//! (#904) and releases the reservation only after the process is confirmed to
+//! have exited. The directory comes from the command itself
+//! (`Command::current_dir`); a relative directory is made absolute, and the
+//! path the caller gave is kept as the process's working directory. The
+//! canonical path is used only for the reservation comparison.
 
 use std::io;
-use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 
@@ -101,24 +103,36 @@ impl ProcessGroup {
     }
 }
 
-/// Resolve the process's directory: relative to the parent's current
-/// directory, with symlinks resolved (#904).
-fn resolve_working_dir(working_dir: Option<&Path>) -> io::Result<PathBuf> {
-    let path = match working_dir {
-        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
-        Some(dir) => std::env::current_dir()?.join(dir),
-        None => std::env::current_dir()?,
+/// Read the directory the command will run in, make a relative one absolute
+/// on the command, and reserve its canonical directory in the worktree
+/// registry (#904). A command that names no directory reserves FORGE's own
+/// canonical current directory; if that cannot be resolved, the process still
+/// starts, without a reservation.
+fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>> {
+    let Some(dir) = command.as_std().get_current_dir() else {
+        return match std::env::current_dir().and_then(|cwd| std::fs::canonicalize(cwd)) {
+            Ok(dir) => Ok(Some(reserve_process_dir(&dir)?)),
+            Err(_) => Ok(None),
+        };
     };
-    std::fs::canonicalize(&path).map_err(|e| {
+    let dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        let abs = std::env::current_dir()?.join(dir);
+        command.current_dir(&abs);
+        abs
+    };
+    let canonical = std::fs::canonicalize(&dir).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!(
                 "failed to resolve working directory '{}': {}",
-                path.display(),
+                dir.display(),
                 e
             ),
         )
-    })
+    })?;
+    Ok(Some(reserve_process_dir(&canonical)?))
 }
 
 #[cfg(unix)]
@@ -196,9 +210,7 @@ impl Drop for ProcessGroup {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let Some(reservation) = self.reservation.take() else {
-            return;
-        };
+        let reservation = self.reservation.take();
         // Kill the leader if it is still running, then reap it on a thread so
         // the reservation is released only after the process really exited,
         // not when this handle was dropped.
@@ -216,12 +228,8 @@ impl Drop for ProcessGroup {
 }
 
 #[cfg(unix)]
-pub fn start(command: &mut Command, working_dir: Option<&Path>) -> io::Result<ProcessGroup> {
-    let dir = resolve_working_dir(working_dir)?;
-    if working_dir.is_some() {
-        command.current_dir(&dir);
-    }
-    let reservation = reserve_process_dir(&dir)?;
+pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+    let reservation = prepare_start(command)?;
     command.kill_on_drop(true);
     // SAFETY: between fork and exec only async-signal-safe calls are made.
     unsafe {
@@ -249,21 +257,17 @@ pub fn start(command: &mut Command, working_dir: Option<&Path>) -> io::Result<Pr
     Ok(ProcessGroup {
         child: Some(child),
         pid,
-        reservation: Some(reservation),
+        reservation,
     })
 }
 #[cfg(not(unix))]
-pub fn start(command: &mut Command, working_dir: Option<&Path>) -> io::Result<ProcessGroup> {
-    let dir = resolve_working_dir(working_dir)?;
-    if working_dir.is_some() {
-        command.current_dir(&dir);
-    }
-    let reservation = reserve_process_dir(&dir)?;
+pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+    let reservation = prepare_start(command)?;
     command.kill_on_drop(true);
     let child = command.spawn()?;
     Ok(ProcessGroup {
         child: Some(child),
-        reservation: Some(reservation),
+        reservation,
     })
 }
 pub fn kill_all_groups() {

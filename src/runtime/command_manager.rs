@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -239,22 +238,10 @@ impl CommandManager {
     /// watcher task collects exit status.
     pub fn spawn_background(
         &mut self,
-        command: Command,
-        cmd_display: String,
-        timeout: Option<Duration>,
-        tracer: Option<Tracer>,
-    ) -> Result<HandleId, String> {
-        self.spawn_background_in(command, cmd_display, timeout, tracer, None)
-    }
-
-    /// [`spawn_background`], starting the process in `working_dir` (#904).
-    pub fn spawn_background_in(
-        &mut self,
         mut command: Command,
         cmd_display: String,
         timeout: Option<Duration>,
         tracer: Option<Tracer>,
-        working_dir: Option<PathBuf>,
     ) -> Result<HandleId, String> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err("background command requires a Tokio runtime".to_string());
@@ -263,9 +250,8 @@ impl CommandManager {
             return Err("run stopped".to_string());
         }
 
-        let mut process =
-            crate::runtime::process_group::start(&mut command, working_dir.as_deref())
-                .map_err(|e| format!("background command failed to spawn: {}", e))?;
+        let mut process = crate::runtime::process_group::start(&mut command)
+            .map_err(|e| format!("background command failed to spawn: {}", e))?;
 
         let handle_id = Uuid::new_v4().to_string();
 
@@ -550,17 +536,7 @@ impl Drop for ChildGuard {
 /// before the leader is reaped, so its group is never signalled after reaping.
 /// On timeout or cancellation the group is killed before the exit is awaited.
 pub async fn run_foreground(
-    cmd: tokio::process::Command,
-    timeout: Option<Duration>,
-    owner: Option<&RunOwner>,
-) -> Result<std::process::Output, ForegroundError> {
-    run_foreground_in(cmd, None, timeout, owner).await
-}
-
-/// [`run_foreground`], starting the process in `working_dir` (#904).
-pub async fn run_foreground_in(
     mut cmd: tokio::process::Command,
-    working_dir: Option<&Path>,
     timeout: Option<Duration>,
     owner: Option<&RunOwner>,
 ) -> Result<std::process::Output, ForegroundError> {
@@ -570,8 +546,8 @@ pub async fn run_foreground_in(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut process = crate::runtime::process_group::start(&mut cmd, working_dir)
-        .map_err(ForegroundError::Spawn)?;
+    let mut process =
+        crate::runtime::process_group::start(&mut cmd).map_err(ForegroundError::Spawn)?;
     let stdout = process.take_stdout().expect("piped stdout");
     let stderr = process.take_stderr().expect("piped stderr");
     let mut guard = ChildGuard {

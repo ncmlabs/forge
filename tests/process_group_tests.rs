@@ -941,7 +941,7 @@ async fn process_group_owner_takes_streams_and_wait_is_repeatable() {
         .arg("printf 'hello\\n'; exit 7")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut group = process_group::start(&mut command, None).expect("start process group");
+    let mut group = process_group::start(&mut command).expect("start process group");
     let mut stdout = group.take_stdout().expect("piped stdout");
     let mut output = String::new();
     stdout
@@ -962,7 +962,7 @@ async fn interrupt_after_leader_exit_without_reap_is_ok() {
 
     let mut command = tokio::process::Command::new("sh");
     command.arg("-c").arg("exit 0");
-    let mut group = process_group::start(&mut command, None).expect("start process group");
+    let mut group = process_group::start(&mut command).expect("start process group");
     let pid = group.id().expect("child pid") as libc::pid_t;
     let start = Instant::now();
     loop {

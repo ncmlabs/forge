@@ -807,7 +807,20 @@ mod tests {
             .arg(&release)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut group = crate::runtime::process_group::start(&mut command, Some(&link.join("sub")))
+        let cwd = std::env::current_dir().expect("current dir");
+        let target = link.join("sub");
+        let from: Vec<_> = cwd.components().collect();
+        let to: Vec<_> = target.components().collect();
+        let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        let mut relative = PathBuf::new();
+        for _ in &from[common..] {
+            relative.push("..");
+        }
+        for part in &to[common..] {
+            relative.push(part.as_os_str());
+        }
+        command.current_dir(&relative);
+        let mut group = crate::runtime::process_group::start(&mut command)
             .expect("start in symlinked worktree directory");
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -820,6 +833,11 @@ mod tests {
         }
         let pwd = std::fs::read_to_string(&started).expect("read started marker");
         assert_eq!(pwd.trim(), real.join("sub").display().to_string());
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(cwd.join(&relative).as_path()),
+            "a relative directory is made absolute without canonicalizing it"
+        );
         assert_eq!(
             lock_state(&inner).reservations.len(),
             1,
@@ -851,7 +869,8 @@ mod tests {
             .args(["-c", "printf ran > ran"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let err = match crate::runtime::process_group::start(&mut command, Some(&dir)) {
+        command.current_dir(&dir);
+        let err = match crate::runtime::process_group::start(&mut command) {
             Ok(_) => panic!("a process must not start in a closed worktree"),
             Err(err) => err,
         };
