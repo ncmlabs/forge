@@ -3730,11 +3730,15 @@ Supported modifiers:
 | `on complete -> emit Event(...)` | Emits completion events |
 | `isolate worktree "branch-name"` | Runs the session in an isolated git worktree |
 
-An isolated worktree is created before the session starts and removed once both
-the session has ended and the session expression, including its hooks, is done;
-whichever ends second removes it. A failed hook or a dropped expression
-therefore waits for the session, and a failed kill keeps the worktree. The
-worktree of a session that is still live when the program ends stays.
+An isolated worktree is created before the session starts. The session holds
+it until it ends and the session expression, including its hooks, is done; the
+last holder closes it, waits for processes started in it up to the stop limit
+and removes it (see Spawn and Find for the worktree lifecycle). A failed hook
+or a dropped expression therefore waits for the session. A session without its
+own `isolate` holds the caller's worktree instead, and the last holder removes
+that worktree too. The worktree of a session that is still live when the
+program ends stays, and so does one that a process still holds at the stop
+limit.
 
 Without `gives AgentResult`, a `session` expression is `Text`: its text is the
 result's `plan` field, or `patch_summary` when `plan` is missing or empty; when
@@ -4043,13 +4047,32 @@ starts a process runs in that worktree: `file.read`, `file.write`,
 `command` (a relative `in "dir"` is relative to the worktree), skills, and
 background commands. Absolute paths stay as written, and error messages show
 the path as the program wrote it. Pools, tasks, sessions and spawned agents
-started without their own `isolate` inherit the caller's worktree; a session
-or child that inherits it does not remove it. A nested `isolate worktree`
-still creates its worktree under the main checkout's `.forge-data/worktrees/`.
-FORGE's own storage (`data`, memory, knowledge stores, traces and
-`.forge-data`) stays where the program was started, not in the worktree. So does
-the file of `retire with knowledge export`, because the worktree is removed with
-the agent.
+started without their own `isolate` inherit the caller's worktree as another
+holder. A nested `isolate worktree` still creates its worktree under the main
+checkout's `.forge-data/worktrees/`. FORGE's own storage (`data`, memory,
+knowledge stores, traces and `.forge-data`) stays where the program was
+started, not in the worktree. So does the file of `retire with knowledge
+export`, because the worktree is removed with the agent.
+
+Worktree lifecycle: every child process started in a worktree reserves its
+resolved working directory (relative to the parent's directory, symlinks
+resolved) before it starts; the reservation ends only after the process is
+confirmed to have exited. Removing a worktree first closes it for new
+processes, then waits for the reservations inside it, compared by path
+components, and only then removes it. All removals use this one path: the end
+of an agent (with or without a runtime), the rollback of a failed start, the
+end of a session, and `retire`, which ends the target agent before its worktree
+goes. A process still holding the worktree at the stop limit (3 seconds) keeps
+it: the worktree stays, a warning names the path, and the stop reports it as
+outstanding; nothing is removed under a running process, and new processes in
+a closed worktree are refused. A process of another agent that explicitly runs
+in this worktree (`in "<worktree>"`) is waited for too; processes elsewhere are
+not. The last holder removes an inherited worktree: the end of the owner does
+not wait for an inheriting child or session and does not remove the worktree
+while one lives; at the end of the run all holders are stopped first and then
+the worktree is removed. Known limit: a command that changes into the
+directory by itself (`sh -c "cd ..."`) is not recognised; the reservation is
+the directory the process was started in.
 
 The category in `with knowledge where category == <expr>` is any Text expression — a literal, an interpolation or a variable — evaluated when the agent is spawned; a non-Text value is a runtime type error.
 

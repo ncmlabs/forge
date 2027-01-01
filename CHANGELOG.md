@@ -646,15 +646,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A worktree is no longer removed while a process is still running in it
+  (#904). Every child process started in a worktree reserves its resolved
+  working directory before the start and releases the reservation only after
+  the process is confirmed to have exited. Removing a worktree closes it to
+  new processes, waits for the reservations inside it up to the 3-second stop
+  limit, then removes it; a process still holding it leaves the worktree in
+  place with a warning and counts as outstanding at the stop. Foreground
+  commands, flow stages, pool workers, skills, background commands and
+  sessions are covered, and `retire "alias"` ends the target agent before its
+  worktree goes. A process of another agent that explicitly runs in the
+  worktree is waited for; processes elsewhere are not. An agent or session
+  without its own `isolate` holds an inherited worktree, and the last holder
+  removes it after the owner ends (#902). A command that changes directory
+  itself (`sh -c "cd ..."`) is not recognised.
+- A warden's `stop_agents` keeps a budget, exit or retry-limit error of an
+  agent that ended at the same moment as another agent's storage error;
+  storage errors keep precedence (#904).
 - An isolated agent's worktree now covers all of its relative file and process
   operations (#902): `file.read`, `file.write`, `learn from document`, `exec`,
   `command` (in the foreground and background, including a relative `in "dir"`) and skills run in the worktree, while absolute paths
   stay as written and error messages keep showing the path the program wrote.
   Pools, tasks, sessions and spawned agents started without their own
   `isolate` inherit the caller's worktree; a session or child that inherits it
-  does not remove it. FORGE's own storage (`data`, memory, knowledge stores,
-  traces and `.forge-data`) and the file of `retire with knowledge export` stay
-  where the program was started.
+  holds the worktree, and the last holder removes it (#904). FORGE's own
+  storage (`data`, memory, knowledge stores, traces and `.forge-data`) and the
+  file of `retire with knowledge export` stay where the program was started.
 - Under `forge serve` and generated servers, a data store (`server.redb` for
   `forge serve`, `store.redb` for generated servers) or wake-secret store
   (`store.redb`) that is configured (`FORGE_STORAGE_ROOT`, `[storage] root`, or
