@@ -19,7 +19,8 @@ use forge::llm::{
 };
 use forge::runtime::agent::AgentProcess;
 use forge::runtime::event_bus::EventBus;
-use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::executor::TaskExecutor;
+use forge::runtime::instance_registry::{InstanceRegistry, ProcessState};
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::task_owner::RunOwner;
 use forge::tracer::Tracer;
@@ -991,3 +992,127 @@ async fn agent_run_on_current_thread_awaits_worktree_removal_with_background_com
 
     drop(repo);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_during_finish_run_preserves_the_exit_result() {
+    let repo = TempRepo::new();
+    let branch = format!("feature/finish-{}", std::process::id());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    let worktree_path = worktree.path().to_path_buf();
+
+    // A process in the worktree holds a reservation so finish_run's worktree
+    // release cannot finish until the test lets it.
+    let mut holder_command = tokio::process::Command::new("sh");
+    holder_command
+        .args(["-c", "sleep 60"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    holder_command.current_dir(&worktree_path);
+    let mut holder =
+        forge::runtime::process_group::start(&mut holder_command).expect("start holder");
+
+    let program = forge::parser::parse(
+        r#"agent exiter
+  on start
+    proc.exit(7)
+"#,
+    )
+    .expect("parse");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("exiter declaration");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    )
+    .with_working_dir(worktree)
+    .with_event_bus(bus.clone())
+    .await;
+    let state = agent.process_state();
+    let id = agent.identity().instance_id;
+    registry
+        .write()
+        .await
+        .register_with_id_with_state(id, "exiter", Some("x"), state.clone());
+
+    // Hold the bus write guard so shutdown suspends draining events while
+    // finish_run is in progress; the retire's stop limit cancels it there.
+    let guard = bus.write().await;
+    let target = tokio::spawn(async move { agent.run().await });
+    let start = Instant::now();
+    while state.get() != ProcessState::Stopping {
+        assert!(
+            start.elapsed() < StdDuration::from_secs(10),
+            "exiter did not begin shutdown"
+        );
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+
+    let killer = tokio::spawn(async move {
+        TaskExecutor::new(
+            forge::parser::parse("fn main\n  retire \"x\"\n").expect("parse"),
+            mock_registry(),
+            None,
+        )
+        .with_stdout_echo(false)
+        .with_instance_registry(registry)
+        .run()
+        .await
+    });
+
+    // Retire waits the stop limit before cutting the target off; release the
+    // bus just after that so a decided result can still settle.
+    tokio::time::sleep(forge::cli_signal::STOP_LIMIT + StdDuration::from_millis(300)).await;
+    drop(guard);
+
+    let killer_result = tokio::time::timeout(StdDuration::from_secs(15), killer)
+        .await
+        .expect("retire run did not finish")
+        .expect("retire task panicked");
+    assert!(
+        killer_result.is_ok(),
+        "retire run must succeed: {killer_result:?}"
+    );
+    assert!(
+        !target.is_finished(),
+        "the target must still be finishing its worktree cleanup"
+    );
+
+    holder.kill();
+    let _ = holder.wait().await.expect("reap the holder");
+    let target_result = tokio::time::timeout(StdDuration::from_secs(15), target)
+        .await
+        .expect("target did not finish after the holder exited")
+        .expect("target task panicked");
+    assert!(
+        matches!(
+            target_result,
+            Err(forge::runtime::executor::RuntimeError::Exit(7))
+        ),
+        "cancellation during finish_run must preserve Exit(7), got {target_result:?}"
+    );
+    assert!(
+        !worktree_path.exists(),
+        "the worktree must be removed before the target returns"
+    );
+
+    drop(repo);
+}
+

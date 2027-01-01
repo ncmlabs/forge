@@ -4,6 +4,7 @@
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -55,9 +56,12 @@ pub enum ProcessState {
 #[derive(Debug, Clone)]
 pub struct SharedProcessState {
     state: Arc<Mutex<ProcessState>>,
-    /// Flipped once `mark_ended` runs, so an alias retire can wait for the
-    /// target agent to actually finish before removing its worktree (#904).
-    ended: watch::Sender<bool>,
+    /// Set once the result is decided and the process is finishing; a
+    /// cancellation must not cut off that ending (#904).
+    finalizing: Arc<AtomicBool>,
+    /// Signals when the result stands and emitted events are delivered,
+    /// before resource and worktree cleanup finishes (#904).
+    settled: watch::Sender<bool>,
     /// `retire "<name>"` asks the target to finish gracefully (#904).
     retire: watch::Sender<bool>,
     /// Wakes a run that did not end at the stop limit so it can be cut off
@@ -67,12 +71,13 @@ pub struct SharedProcessState {
 
 impl SharedProcessState {
     pub fn running() -> Self {
-        let (ended, _) = watch::channel(false);
+        let (settled, _) = watch::channel(false);
         let (retire, _) = watch::channel(false);
         let (cancel, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(ProcessState::Running)),
-            ended,
+            finalizing: Arc::new(AtomicBool::new(false)),
+            settled,
             retire,
             cancel,
         }
@@ -93,16 +98,31 @@ impl SharedProcessState {
     /// Mark the process as ended.
     pub fn mark_ended(&self) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ProcessState::Ended;
-        self.ended.send_replace(true);
+        self.mark_settled();
     }
 
-    /// Wait until the process has ended.
-    pub(crate) async fn wait_ended(&self) {
-        if *self.ended.borrow() {
+    /// Disable cancellation once the process has begun finishing its result.
+    pub(crate) fn begin_settling(&self) {
+        self.finalizing.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_finalizing(&self) -> bool {
+        self.finalizing.load(Ordering::SeqCst)
+    }
+
+    /// The result stands and emitted events were delivered.
+    pub(crate) fn mark_settled(&self) {
+        self.settled.send_replace(true);
+    }
+
+    /// Wait until the result stands and emitted events were delivered, not
+    /// waiting for resource or worktree cleanup (#904).
+    pub(crate) async fn wait_settled(&self) {
+        if *self.settled.borrow() {
             return;
         }
-        let mut rx = self.ended.subscribe();
-        let _ = rx.wait_for(|ended| *ended).await;
+        let mut rx = self.settled.subscribe();
+        let _ = rx.wait_for(|settled| *settled).await;
     }
 
     /// Ask the process to end like a plain `retire` after its current handler
@@ -149,9 +169,9 @@ impl InstanceInfo {
         self.process_state.get()
     }
 
-    /// Wait until the process reports it has ended.
-    pub(crate) async fn wait_ended(&self) {
-        self.process_state.wait_ended().await;
+    /// Wait until the process result stands and events are delivered.
+    pub(crate) async fn wait_settled(&self) {
+        self.process_state.wait_settled().await;
     }
 
     /// Lightweight JSON summary (no context lock required).

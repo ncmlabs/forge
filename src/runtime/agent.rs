@@ -1529,6 +1529,7 @@ impl AgentProcess {
     /// Stop resources, then release the worktree lease, awaiting its removal
     /// when this agent holds the last lease (#904).
     async fn release_resources(&mut self) {
+        self.process_state.begin_settling();
         self.stop_resources();
         self.executor.release_working_dir().await;
     }
@@ -1546,10 +1547,21 @@ impl AgentProcess {
     /// Stop resources, shut down (draining emitted events), then await the
     /// worktree release (#904).
     async fn finish_run(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
+        self.process_state.begin_settling();
         self.stop_resources();
         let shutdown = self.shutdown(reason).await;
+        self.process_state.mark_settled();
         self.executor.release_working_dir().await;
         shutdown
+    }
+
+    /// End a startup rejection: its result stands once the resources are
+    /// released and the error exit is traced (#904).
+    async fn fail_before_run(&mut self, err: RuntimeError) -> Result<(), RuntimeError> {
+        self.release_resources().await;
+        self.trace_error_exit();
+        self.process_state.mark_settled();
+        Err(err)
     }
 
     /// Dispatch positional arguments to a handler: each argument binds to
@@ -1580,13 +1592,26 @@ impl AgentProcess {
     /// limit ran out after `retire "<name>"` asked it to finish (#904).
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
         self.arm_for_run();
-        let mut cancel = self.process_state.cancel_receiver();
-        tokio::select! {
-            biased;
-            _ = cancel.wait_for(|requested| *requested) => {}
-            result = self.run_inner() => return result,
+        let process_state = self.process_state.clone();
+        let aborted = {
+            let mut cancel = process_state.cancel_receiver();
+            let mut inner = Box::pin(self.run_inner());
+            tokio::select! {
+                biased;
+                _ = async { let _ = cancel.wait_for(|requested| *requested).await; } => {
+                    // A decided result is not cut off: finish_run and
+                    // release_resources are bounded and return it (#904).
+                    if process_state.is_finalizing() {
+                        return inner.as_mut().await;
+                    }
+                    true
+                }
+                result = &mut inner => return result,
+            }
+        };
+        if aborted {
+            self.abort_run();
         }
-        self.abort_run();
         Ok(())
     }
 
@@ -1610,9 +1635,7 @@ impl AgentProcess {
     async fn run_inner(&mut self) -> Result<(), RuntimeError> {
         let mut retire = self.process_state.retire_receiver();
         if let Some(err) = self.startup_error.take() {
-            self.release_resources().await;
-            self.trace_error_exit();
-            return Err(err);
+            return self.fail_before_run(err).await;
         }
         // Reserve the declaration's live identity before any handler can write
         // shared state (#601).
@@ -1621,20 +1644,18 @@ impl AgentProcess {
                 let has_shared_state = match declaration_has_shared_state(storage, &self.decl) {
                     Ok(has) => has,
                     Err(err) => {
-                        self.release_resources().await;
-                        self.trace_error_exit();
-                        return Err(err);
+                        return self.fail_before_run(err).await;
                     }
                 };
                 if has_shared_state {
                     match LiveStateClaim::acquire(storage.clone(), &self.decl.name.node) {
                         Some(claim) => self.live_claim = Some(claim),
                         None => {
-                            self.release_resources().await;
-                            self.trace_error_exit();
-                            return Err(RuntimeError::DuplicateAgentState {
-                                agent: self.decl.name.node.clone(),
-                            });
+                            return self
+                                .fail_before_run(RuntimeError::DuplicateAgentState {
+                                    agent: self.decl.name.node.clone(),
+                                })
+                                .await;
                         }
                     }
                 }
@@ -1647,9 +1668,7 @@ impl AgentProcess {
         // dropped before opening the gate refuses the agent: no `on start`.
         if let Some(gate) = self.start_gate.as_mut() {
             if gate.wait_for(|open| *open).await.is_err() {
-                self.release_resources().await;
-                self.trace_error_exit();
-                return Err(spawn_refused());
+                return self.fail_before_run(spawn_refused()).await;
             }
         }
         // Partial-startup teardown seals the owner while the gate is still
@@ -1659,9 +1678,7 @@ impl AgentProcess {
             .as_ref()
             .is_some_and(|owner| owner.is_stopped())
         {
-            self.release_resources().await;
-            self.trace_error_exit();
-            return Err(spawn_refused());
+            return self.fail_before_run(spawn_refused()).await;
         }
 
         if !self.restored_memory_keys.is_empty() || self.restored_lifecycle.is_some() {
@@ -2375,6 +2392,65 @@ agent exiter
         let shutdowns = shutdown_events(&log);
         assert_eq!(shutdowns.len(), 1, "{log:?}");
         assert_eq!(shutdowns[0]["reason"], "error");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_while_finish_run_waits_for_the_bus_keeps_the_storage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+        storage.set_fail_writes(true);
+        let program = crate::parser::parse(
+            r#"agent exiter
+  on start
+    proc.exit(7)
+"#,
+        )
+        .expect("parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+                _ => None,
+            })
+            .expect("agent declaration");
+        let tracer = Tracer::with_capture();
+        let bus = EventBus::new_shared(Some(tracer.clone()));
+        let mut agent = AgentProcess::new(
+            decl,
+            None,
+            mock_registry(),
+            Some(tracer.clone()),
+            program,
+            Some(storage),
+            None,
+            None,
+        )
+        .with_event_bus(bus.clone())
+        .await;
+        let state = agent.process_state();
+        // Hold the bus write guard so shutdown suspends draining events after
+        // the result is decided but before it settles.
+        let guard = bus.write().await;
+        let handle = tokio::spawn(async move { agent.run().await });
+        let start = std::time::Instant::now();
+        while state.get() != crate::runtime::instance_registry::ProcessState::Stopping {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the agent did not begin shutdown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        state.request_cancel();
+        drop(guard);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("the cancelled run did not finish after the bus was released")
+            .expect("agent task panicked");
+        assert!(
+            matches!(result, Err(RuntimeError::Storage { .. })),
+            "cancellation during finish_run must not discard the storage error, got {result:?}"
+        );
     }
 
     // ── StateMachine tests ───────────────────────────────────────

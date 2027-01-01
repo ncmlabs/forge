@@ -3839,7 +3839,7 @@ impl TaskExecutor {
                                     info.process_state.request_retire();
                                     let ended = tokio::time::timeout(
                                         crate::cli_signal::STOP_LIMIT,
-                                        info.wait_ended(),
+                                        info.wait_settled(),
                                     )
                                     .await
                                     .is_ok();
@@ -3847,7 +3847,7 @@ impl TaskExecutor {
                                         info.process_state.request_cancel();
                                         let cut_off = tokio::time::timeout(
                                             crate::cli_signal::STOP_LIMIT,
-                                            info.wait_ended(),
+                                            info.wait_settled(),
                                         )
                                         .await
                                         .is_ok();
