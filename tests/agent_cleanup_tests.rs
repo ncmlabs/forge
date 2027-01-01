@@ -994,7 +994,7 @@ async fn agent_run_on_current_thread_awaits_worktree_removal_with_background_com
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn cancellation_during_finish_run_preserves_the_exit_result() {
     let repo = TempRepo::new();
     let branch = format!("feature/finish-{}", std::process::id());
@@ -1065,6 +1065,11 @@ async fn cancellation_during_finish_run_preserves_the_exit_result() {
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
 
+    // Paused virtual time orders the retire timeout before the test's release
+    // without a wall-clock margin: the retire timeout is registered at the
+    // frozen instant, the test's sleep ends one millisecond later, and the
+    // runtime advances to the retire timeout first.
+    tokio::time::pause();
     let killer = tokio::spawn(async move {
         TaskExecutor::new(
             forge::parser::parse("fn main\n  retire \"x\"\n").expect("parse"),
@@ -1076,11 +1081,9 @@ async fn cancellation_during_finish_run_preserves_the_exit_result() {
         .run()
         .await
     });
-
-    // Retire waits the stop limit before cutting the target off; release the
-    // bus just after that so a decided result can still settle.
-    tokio::time::sleep(forge::cli_signal::STOP_LIMIT + StdDuration::from_millis(300)).await;
+    tokio::time::sleep(forge::cli_signal::STOP_LIMIT + StdDuration::from_millis(1)).await;
     drop(guard);
+    tokio::time::resume();
 
     let killer_result = tokio::time::timeout(StdDuration::from_secs(15), killer)
         .await
