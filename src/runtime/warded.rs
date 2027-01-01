@@ -4357,7 +4357,7 @@ warden boss
             .unwrap();
         // Requests are taken in order, so the answer for `a` means the dropped
         // request for `b` was taken up first and started nothing.
-        assert!(matches!(ask_wake(&wake_tx, "a").await, Ok(_)));
+        assert!(ask_wake(&wake_tx, "a").await.is_ok());
         yield_until(
             || started_count(&tracer, "a") == 1,
             "the request behind the dropped one did not start its agent",
@@ -4384,7 +4384,7 @@ warden boss
         let signals = runtime.signal_sender();
         let supervisor = tokio::spawn(async move { runtime.run().await });
 
-        assert!(matches!(ask_wake(&wake_tx, "worker").await, Ok(_)));
+        assert!(ask_wake(&wake_tx, "worker").await.is_ok());
         yield_until(
             || started_count(&tracer, "worker") == 1,
             "the woken agent did not start",
