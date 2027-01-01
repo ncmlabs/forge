@@ -726,9 +726,9 @@ impl WardedRuntime {
             let handle = match owner.try_spawn(async move { process.run().await }) {
                 Some(handle) => handle,
                 None => {
-                    owner.forget_instance(&instance_id);
                     registry.unregister(&instance_id);
                     bus_guard.unsubscribe_instance(&instance_id);
+                    owner.forget_instance(&instance_id);
                     return Err(spawn_refused());
                 }
             };

@@ -380,6 +380,130 @@ impl RunOwner {
     }
 }
 
+/// Cleans up one owned agent instance on every task exit, including panics
+/// and cancellation. The id stays owned until the cleanup has run, so
+/// [`RunOwner::stop`] cannot miss an instance whose end is in flight.
+pub(crate) struct InstanceCleanupGuard {
+    registry: Option<SharedInstanceRegistry>,
+    bus: Option<SharedEventBus>,
+    instance_id: Uuid,
+    owner: Option<RunOwner>,
+    disarmed: bool,
+}
+
+impl InstanceCleanupGuard {
+    pub(crate) fn new(
+        registry: Option<SharedInstanceRegistry>,
+        bus: Option<SharedEventBus>,
+        owner: Option<RunOwner>,
+        instance_id: Uuid,
+    ) -> Self {
+        Self {
+            registry,
+            bus,
+            instance_id,
+            owner,
+            disarmed: false,
+        }
+    }
+
+    fn forget_if_running(&self) {
+        if let Some(owner) = &self.owner {
+            if !owner.is_stopped() {
+                owner.forget_instance(&self.instance_id);
+            }
+        }
+    }
+
+    fn cleanup_sync(&self) -> bool {
+        let mut cleaned = true;
+        if let Some(registry) = &self.registry {
+            match registry.try_write() {
+                Ok(mut guard) => guard.unregister(&self.instance_id),
+                Err(_) => cleaned = false,
+            }
+        }
+        if let Some(bus) = &self.bus {
+            match bus.try_write() {
+                Ok(mut guard) => guard.unsubscribe_instance(&self.instance_id),
+                Err(_) => cleaned = false,
+            }
+        }
+        cleaned
+    }
+
+    /// Unregister, unsubscribe and forget now. If this future is cancelled
+    /// mid-way, `Drop` finishes the cleanup with the guard still armed.
+    pub(crate) async fn finish(mut self) {
+        if let Some(registry) = &self.registry {
+            registry.write().await.unregister(&self.instance_id);
+        }
+        if let Some(bus) = &self.bus {
+            bus.write().await.unsubscribe_instance(&self.instance_id);
+        }
+        self.forget_if_running();
+        self.disarmed = true;
+    }
+}
+
+impl Drop for InstanceCleanupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if self.cleanup_sync() {
+            self.forget_if_running();
+            return;
+        }
+        match &self.owner {
+            Some(owner) => {
+                // Once the owner is stopped its own stop unregisters and
+                // unsubscribes what it owns, so starting a cleanup task here
+                // would outlive the stop (#641).
+                if owner.is_stopped() {
+                    return;
+                }
+                let registry = self.registry.clone();
+                let bus = self.bus.clone();
+                let instance_id = self.instance_id;
+                let owner_for_task = owner.clone();
+                // If the cleanup task cannot be admitted, leave the id owned
+                // for the stop to unregister and unsubscribe.
+                let _ = owner.spawn_cleanup(async move {
+                    if let Some(registry) = registry {
+                        registry.write().await.unregister(&instance_id);
+                    }
+                    if let Some(bus) = bus {
+                        bus.write().await.unsubscribe_instance(&instance_id);
+                    }
+                    if !owner_for_task.is_stopped() {
+                        owner_for_task.forget_instance(&instance_id);
+                    }
+                });
+            }
+            None => {
+                if self.registry.is_none() && self.bus.is_none() {
+                    return;
+                }
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                let registry = self.registry.clone();
+                let bus = self.bus.clone();
+                let instance_id = self.instance_id;
+                handle.spawn(async move {
+                    if let Some(registry) = registry {
+                        registry.write().await.unregister(&instance_id);
+                    }
+                    if let Some(bus) = bus {
+                        bus.write().await.unsubscribe_instance(&instance_id);
+                    }
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

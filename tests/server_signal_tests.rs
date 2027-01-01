@@ -115,6 +115,14 @@ mod signal_tests {
         assert_eq!(rc, 0, "kill({pid}, {sig}) failed");
     }
 
+    fn hmac_hex(secret: &str, body: &[u8]) -> String {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        let mut mac: Hmac<Sha256> = Hmac::new_from_slice(secret.as_bytes()).expect("hmac key");
+        mac.update(body);
+        hex::encode(mac.finalize().into_bytes())
+    }
+
     fn free_port() -> u16 {
         let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind probe");
         listener.local_addr().unwrap().port()
@@ -730,6 +738,164 @@ endpoint health() -> Text
             );
             process_gone(bg);
             process_gone(fg);
+        }
+    }
+
+    #[test]
+    fn idle_system_after_agents_ended_sigint_and_sigterm_stop_cleanly() {
+        const SOURCE: &str = r#"#! boundary: server
+
+event Init
+  n: Number
+
+event Beat
+  n: Number
+
+agent worker
+  schedule beat
+    when: every 1h
+    mode: wake
+    emit: Beat
+  subscribe Init
+  on Init(n: Number)
+    retire
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+system idle_sys
+  use
+    w: worker
+    s: starter
+
+endpoint health() -> Text
+  give "ok"
+"#;
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            write_program(dir.path(), SOURCE);
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+            let stderr_lines = take_stderr_lines(&mut server);
+            let mut stderr = String::new();
+            wait_channel_line(&stderr_lines, "all agents exited", &mut stderr);
+
+            let start = Instant::now();
+            server.signal(sig);
+            let (status, stdout, _) = server.collect_within(LIMIT);
+            drain_channel_lines(&stderr_lines, &mut stderr);
+            assert!(
+                start.elapsed() < STOP_LIMIT,
+                "idle system stop took {:?}",
+                start.elapsed()
+            );
+            assert_clean_stop(status, &stdout, &stderr);
+            assert!(
+                !stderr.contains("still outstanding"),
+                "idle system stop left work outstanding: {stderr}"
+            );
+            assert!(
+                !stderr.contains("System runtime error"),
+                "idle system stop reported an error: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn woken_agent_after_idle_sigint_and_sigterm_stop_cleanly() {
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path());
+            let pid_file = dir.path().join("wake.pid");
+            let source = format!(
+                r#"#! boundary: server
+
+event Init
+  n: Number
+
+event Flip
+  n: Number
+
+agent worker
+  webhook flip
+    mode: wake
+    emit: Flip
+  subscribe Init
+  on Init(n: Number)
+    retire
+  on Flip(n: Number)
+    out = command "echo $$ > {pid}; exec sleep 60" timeout 120s
+    say out
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+system wake_stop_sys
+  use
+    w: worker
+    s: starter
+
+endpoint health() -> Text
+  give "ok"
+"#,
+                pid = pid_file.display()
+            );
+            write_program(dir.path(), &source);
+            std::fs::create_dir_all(dir.path().join("storage")).unwrap();
+            {
+                let storage = forge::runtime::storage::ForgeStorage::open(
+                    &dir.path().join("storage").join("store.redb"),
+                )
+                .expect("open wake storage");
+                storage
+                    .upsert_wake_secret("worker", "flip", "test-secret")
+                    .expect("seed wake secret");
+            }
+            let port = free_port();
+            let mut server = ServeProcess::spawn(dir.path(), port);
+            wait_ready(&mut server, port);
+            let stderr_lines = take_stderr_lines(&mut server);
+            let mut stderr = String::new();
+            wait_channel_line(&stderr_lines, "all agents exited", &mut stderr);
+
+            let body = br#"{"n":1}"#;
+            let request = format!(
+                "POST /wake/worker/flip HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Hub-Signature-256: sha256={}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                hmac_hex("test-secret", body),
+                body.len(),
+                String::from_utf8_lossy(body)
+            );
+            let response = raw_request(port, request.as_bytes()).expect("send signed wake webhook");
+            let response = String::from_utf8_lossy(&response);
+            assert!(
+                response.starts_with("HTTP/1.1 202"),
+                "webhook wake was not accepted: {response}"
+            );
+            let command_pid = wait_pid_file(&pid_file);
+
+            let start = Instant::now();
+            server.signal(sig);
+            let (status, stdout, _) = server.collect_within(LIMIT);
+            drain_channel_lines(&stderr_lines, &mut stderr);
+            assert!(
+                start.elapsed() < STOP_LIMIT,
+                "woken-agent stop took {:?}",
+                start.elapsed()
+            );
+            assert_clean_stop(status, &stdout, &stderr);
+            assert!(
+                !stderr.contains("still outstanding"),
+                "woken-agent stop left work outstanding: {stderr}"
+            );
+            assert!(
+                !stderr.contains("System runtime error"),
+                "woken-agent stop reported an error: {stderr}"
+            );
+            process_gone(command_pid);
         }
     }
 

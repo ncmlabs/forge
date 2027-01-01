@@ -117,7 +117,8 @@ pub async fn wire_server(
         Ok(Some(sr)) => {
             let mut sr = sr
                 .with_shared_infrastructure(event_bus.clone(), instance_registry.clone())
-                .with_shared_warden_snapshots(warden_snapshots.clone());
+                .with_shared_warden_snapshots(warden_snapshots.clone())
+                .with_serve_lifetime();
             if let Some(ref storage) = inspect_storage {
                 sr = sr.with_shared_storage(storage.clone());
             }

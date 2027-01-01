@@ -37,7 +37,7 @@ use crate::runtime::instance_registry::{
     detached_terminal, InstanceInfo, InstanceRegistry, ProcessState, SharedInstanceRegistry,
 };
 use crate::runtime::storage::SharedStorage;
-use crate::runtime::task_owner::RunOwner;
+use crate::runtime::task_owner::{InstanceCleanupGuard, RunOwner};
 use crate::runtime::warded::AgentBlueprint;
 
 /// Result of a `rehydrate_or_spawn` call.
@@ -155,78 +155,6 @@ pub struct AgentLifecycle {
     /// No path holds an awaited registry or bus guard while taking this mutex,
     /// and nothing called under it re-enters this lifecycle.
     admission: Arc<tokio::sync::Mutex<()>>,
-}
-
-/// Removes a wake-created instance from the registry on every task exit,
-/// including panics and cancellation (#624 follow-up).
-struct InstanceCleanupGuard {
-    registry: SharedInstanceRegistry,
-    instance_id: Uuid,
-    owner: Option<RunOwner>,
-    disarmed: bool,
-}
-
-impl InstanceCleanupGuard {
-    fn new(registry: SharedInstanceRegistry, instance_id: Uuid, owner: Option<RunOwner>) -> Self {
-        Self {
-            registry,
-            instance_id,
-            owner,
-            disarmed: false,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.disarmed = true;
-    }
-}
-
-impl Drop for InstanceCleanupGuard {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        if let Ok(mut registry) = self.registry.try_write() {
-            registry.unregister(&self.instance_id);
-            if let Some(owner) = &self.owner {
-                if !owner.is_stopped() {
-                    owner.forget_instance(&self.instance_id);
-                }
-            }
-            return;
-        }
-        match &self.owner {
-            Some(owner) => {
-                // Once the owner is stopped its own stop unregisters what it
-                // owns, so starting a cleanup task here would outlive the
-                // stop (#641).
-                if owner.is_stopped() {
-                    return;
-                }
-                let registry = self.registry.clone();
-                let instance_id = self.instance_id;
-                let owner_for_task = owner.clone();
-                // If the cleanup task cannot be admitted, leave the id owned
-                // for the stop to unregister.
-                let _ = owner.spawn_cleanup(async move {
-                    registry.write().await.unregister(&instance_id);
-                    if !owner_for_task.is_stopped() {
-                        owner_for_task.forget_instance(&instance_id);
-                    }
-                });
-            }
-            None => {
-                let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    return;
-                };
-                let registry = self.registry.clone();
-                let instance_id = self.instance_id;
-                handle.spawn(async move {
-                    registry.write().await.unregister(&instance_id);
-                });
-            }
-        }
-    }
 }
 
 impl AgentLifecycle {
@@ -517,10 +445,14 @@ impl AgentLifecycle {
                 return Err(AgentLifecycleError::Terminated(alias.to_string()));
             }
             process.arm_for_run();
-            let cleanup =
-                InstanceCleanupGuard::new(task_registry, instance_id, Some(owner.clone()));
+            let cleanup = InstanceCleanupGuard::new(
+                Some(task_registry),
+                Some(self.event_bus.clone()),
+                Some(owner.clone()),
+                instance_id,
+            );
             let handle = match owner.try_spawn(async move {
-                let mut cleanup = cleanup;
+                let cleanup = cleanup;
                 let result = process.run().await;
                 drop(process);
                 if let Err(ref err) = result {
@@ -528,24 +460,14 @@ impl AgentLifecycle {
                         lifecycle.terminate();
                     }
                 }
-                cleanup
-                    .registry
-                    .write()
-                    .await
-                    .unregister(&cleanup.instance_id);
-                cleanup.disarm();
-                if let Some(owner) = cleanup.owner.as_ref() {
-                    if !owner.is_stopped() {
-                        owner.forget_instance(&cleanup.instance_id);
-                    }
-                }
+                cleanup.finish().await;
                 result
             }) {
                 Some(handle) => handle,
                 None => {
-                    owner.forget_instance(&instance_id);
                     registry.unregister(&instance_id);
                     bus_guard.unsubscribe_instance(&instance_id);
+                    owner.forget_instance(&instance_id);
                     return Err(AgentLifecycleError::Terminated(alias.to_string()));
                 }
             };
@@ -567,9 +489,14 @@ impl AgentLifecycle {
         // Spawn-to-registry handoff (#624 decisions 5, 6, 7, 8): hold the
         // registry write guard across the terminated check, spawn and
         // track_detached, so no suspension point can drop the handle.
-        let cleanup = InstanceCleanupGuard::new(task_registry, instance_id, None);
+        let cleanup = InstanceCleanupGuard::new(
+            Some(task_registry),
+            Some(self.event_bus.clone()),
+            None,
+            instance_id,
+        );
         let handle = tokio::spawn(async move {
-            let mut cleanup = cleanup;
+            let cleanup = cleanup;
             let result = process.run().await;
             drop(process);
             if let Err(ref err) = result {
@@ -577,12 +504,7 @@ impl AgentLifecycle {
                     lifecycle.terminate();
                 }
             }
-            cleanup
-                .registry
-                .write()
-                .await
-                .unregister(&cleanup.instance_id);
-            cleanup.disarm();
+            cleanup.finish().await;
             result
         });
         registry.track_detached(handle);

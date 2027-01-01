@@ -22,7 +22,7 @@ use crate::runtime::session_manager::{
     SessionRunError, SessionStop, SharedSessionManager, SESSION_MANAGER_STOPPING,
 };
 use crate::runtime::system::SystemShutdownHandle;
-use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
+use crate::runtime::task_owner::{spawn_refused, InstanceCleanupGuard, RunOwner, SPAWN_REFUSED};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{AgentIdentity, LLMResponseInfo, Tracer};
@@ -3676,10 +3676,6 @@ impl TaskExecutor {
                             }
                             return Err(spawn_refused());
                         }
-                        // ponytail: owned ids of finished children are kept
-                        // until the run ends; forget them on exit if a
-                        // long-lived run spawns unboundedly.
-                        //
                         // f. Start it. From an agent handler the child runs as
                         // a background task the owner tracks, so the run can
                         // stop it and the `fn main` monitor still reads its
@@ -3689,22 +3685,36 @@ impl TaskExecutor {
                         // return, as before.
                         child_process.arm_for_run();
                         if self.agent_context.is_some() {
+                            let cleanup = InstanceCleanupGuard::new(
+                                None,
+                                self.event_bus.clone(),
+                                Some(owner.clone()),
+                                instance_id,
+                            );
+                            let terminal_registry = self.instance_registry.clone();
                             let handle = match owner.try_spawn(async move {
+                                let cleanup = cleanup;
                                 let mut child_process = child_process;
-                                child_process.run().await
+                                let result = child_process.run().await;
+                                drop(child_process);
+                                if result.as_ref().is_err_and(detached_terminal) {
+                                    if let Some(registry) = terminal_registry {
+                                        registry.write().await.unregister(&instance_id);
+                                    }
+                                }
+                                cleanup.finish().await;
+                                result
                             }) {
                                 Some(handle) => handle,
                                 None => {
                                     // A refused spawn keeps no claim on the id.
-                                    if let Some(owner) = self.run_owner() {
-                                        owner.forget_instance(&instance_id);
-                                    }
                                     if let Some(ref mut reg) = reg {
                                         reg.unregister(&instance_id);
                                     }
                                     if let Some(ref mut guard) = bus_guard {
                                         guard.unsubscribe_instance(&instance_id);
                                     }
+                                    owner.forget_instance(&instance_id);
                                     return Err(spawn_refused());
                                 }
                             };

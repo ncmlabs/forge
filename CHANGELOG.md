@@ -631,6 +631,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Under `forge serve` and in built servers, a system's result consumer now
+  lives until the server stops (#632): webhook, schedule and correlation wakes
+  after every agent has ended are consumed and tracked like wakes while agents
+  were running. A woken agent's terminal error (budget, retry limit, inbox
+  overflow, `proc.exit`, fatal state) stops the system and is reported on
+  stderr while the server stays up; an ordinary woken error is logged and the
+  server continues. `forge run` still ends when its agents end.
 - `forge cost` and `forge run --dry-run` now count model calls and effects in
   handler `requires` conditions, `on fail: give` expressions, agent
   `if stuck` bodies and `subscribe ... where` filters, with locations naming
