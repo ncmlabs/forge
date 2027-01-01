@@ -252,6 +252,14 @@ fn lock_registry() -> MutexGuard<'static, Registry> {
 /// when a containing worktree is closed for new processes.
 pub(crate) fn reserve_process_dir(dir: &Path) -> std::io::Result<ProcessReservation> {
     let registry = lock_registry();
+    for creating in &registry.creating {
+        if dir.starts_with(creating) {
+            return Err(std::io::Error::other(format!(
+                "worktree '{}' is being created; cannot start a process in it",
+                creating.display()
+            )));
+        }
+    }
     let mut targets = Vec::new();
     for inner in registry.worktrees.values() {
         if !dir.starts_with(&inner.dir) {
@@ -476,10 +484,38 @@ fn git_worktree_add(dir: &Path, branch: &str) -> Result<(), String> {
     ))
 }
 
-/// Create (or reuse after its last holder removed it) the worktree for
-/// `branch`. The returned handle is the lease: drop it to close, drain and
-/// remove the worktree.
-pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
+fn git_branch_exists(branch: &str) -> bool {
+    Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Undo what a failed `git worktree add` left behind, but only the directory
+/// and branch this attempt created; pre-existing ones stay.
+fn rollback_failed_creation(dir: &Path, branch: &str, dir_existed: bool, branch_existed: bool) {
+    if !dir_existed && dir.exists() {
+        let _ = remove_git_worktree(dir);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = Command::new("git").args(["worktree", "prune"]).output();
+    }
+    if !branch_existed && git_branch_exists(branch) {
+        let _ = Command::new("git").args(["branch", "-D", branch]).output();
+    }
+}
+
+/// The whole creation, run on a blocking thread: it owns the `creating`
+/// marker, rollback and registration, so a cancelled caller cannot leave a
+/// half-created worktree or a stuck marker behind. Returning the `Worktree`
+/// handle means a dropped result removes the worktree through its `Drop`.
+fn create_worktree_blocking(branch: &str) -> Result<Arc<Worktree>, String> {
     let base = Path::new(".forge-data").join("worktrees");
     std::fs::create_dir_all(&base)
         .map_err(|e| format!("failed to create worktree parent dir: {}", e))?;
@@ -488,16 +524,16 @@ pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
     let dir = base.join(branch_slug(branch));
 
     loop {
-        let wait = {
+        let wait_on = {
             let mut registry = lock_registry();
             if registry.creating.contains(&dir) {
                 return Err(collision_error(branch));
             }
             if let Some(existing) = registry.worktrees.get(&dir).cloned() {
-                let rx = existing.changed.subscribe();
-                match lock_state(&existing).phase {
+                let phase = lock_state(&existing).phase;
+                match phase {
                     Phase::Open => return Err(collision_error(branch)),
-                    Phase::Removing => Some(rx),
+                    Phase::Removing => Some(existing),
                     Phase::Removed | Phase::LeftBehind => {
                         if existing.dir.exists() || dir.exists() {
                             return Err(collision_error(branch));
@@ -514,28 +550,25 @@ pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
                 None
             }
         };
-        match wait {
-            Some(mut rx) => {
-                if rx.changed().await.is_err() {
-                    return Err(collision_error(branch));
+        match wait_on {
+            Some(existing) => {
+                let mut state = lock_state(&existing);
+                while state.phase == Phase::Removing {
+                    let (guard, _) = existing
+                        .condvar
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
                 }
             }
             None => break,
         }
     }
 
-    let git_dir = dir.clone();
-    let git_branch = branch.to_string();
-    let added = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn_blocking(move || git_worktree_add(&git_dir, &git_branch))
-            .await
-            .map_err(|e| format!("worktree creation task failed: {}", e))
-            .and_then(|r| r),
-        Err(_) => git_worktree_add(&dir, branch),
-    };
-
-    if let Err(error) = added {
+    let dir_existed = dir.exists();
+    let branch_existed = git_branch_exists(branch);
+    if let Err(error) = git_worktree_add(&dir, branch) {
+        rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
         lock_registry().creating.remove(&dir);
         return Err(error);
     }
@@ -543,6 +576,7 @@ pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
     let dir = match std::fs::canonicalize(&dir) {
         Ok(dir) => dir,
         Err(e) => {
+            rollback_failed_creation(&dir, branch, dir_existed, branch_existed);
             lock_registry().creating.remove(&dir);
             return Err(format!("failed to resolve worktree path: {}", e));
         }
@@ -567,6 +601,22 @@ pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
         inner,
         owner: Mutex::new(None),
     }))
+}
+
+/// Create (or reuse after its last holder removed it) the worktree for
+/// `branch`. The returned handle is the lease: drop it to close, drain and
+/// remove the worktree.
+pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let branch = branch.to_string();
+            handle
+                .spawn_blocking(move || create_worktree_blocking(&branch))
+                .await
+                .map_err(|e| format!("worktree creation task failed: {}", e))?
+        }
+        Err(_) => create_worktree_blocking(branch),
+    }
 }
 
 #[cfg(test)]
