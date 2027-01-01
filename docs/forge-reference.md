@@ -30,6 +30,7 @@ task process_order
 ## 2. Comments
 
 Line comments are denoted with the `#` symbol. Everything after `#` on that line is ignored.
+A comment on its own line behaves like a blank line: it may appear between any two lines and does not end a body.
 
 ```forge
 # This is a comment
@@ -164,23 +165,16 @@ task multi_step
     say "Step three"
 ```
 
-## 11. No Blank Lines Within Blocks
+## 11. Blank Lines and Comment Lines
 
-Blank lines are not permitted within `fn` or `do` blocks. All statements must be consecutive without empty lines.
+Blank lines and comment lines may appear between any two lines of a program and mean nothing. A body still ends where the indentation ends, and the indentation of a comment line does not matter.
 
 ```forge
-fn valid_function
-  do
-    say "First statement"
-    say "Second statement"
-    say "Third statement"
+fn main
+  say "First statement"
 
-# Incorrect - blank line not allowed:
-# fn invalid_function
-#   do
-#     say "First"
-#
-#     say "Second"
+  # A comment line between statements.
+  say "Second statement"
 ```
 
 ---

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Blank lines and comment lines between any two lines of a program (#868):
+  they mean nothing, a body still ends where the indentation ends, and a
+  comment line's indentation does not matter.
 - Block statements in `fn main` and endpoints at normal indentation (#863): `when … else`,
   `if … else if … else`, `for` and `match` are indented as in a task. The
   indentation needed before (bodies at 6 spaces, `else` at 4) still works.
