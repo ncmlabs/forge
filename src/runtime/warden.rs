@@ -299,10 +299,9 @@ impl Warden {
         }
     }
 
-    /// Remove an agent name from the manages list and clear its retry state.
-    pub fn release(&mut self, agent_name: &str) {
-        self.decl.manages.retain(|m| m.node != agent_name);
-        // Clear all retry tracker state for the released agent
+    /// Clear all retry tracker state for one agent without removing it from
+    /// the manages list (#737).
+    pub fn forget_agent_failures(&mut self, agent_name: &str) {
         for ft in [
             FailureType::Stuck,
             FailureType::Crash,
@@ -313,6 +312,12 @@ impl Warden {
         ] {
             self.retry_tracker.reset_agent(agent_name, ft);
         }
+    }
+
+    /// Remove an agent name from the manages list and clear its retry state.
+    pub fn release(&mut self, agent_name: &str) {
+        self.decl.manages.retain(|m| m.node != agent_name);
+        self.forget_agent_failures(agent_name);
     }
 }
 

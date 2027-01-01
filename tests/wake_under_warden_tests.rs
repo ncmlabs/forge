@@ -399,6 +399,56 @@ endpoint health() -> Text
   give "ok"
 "#;
 
+const CRASH_RESTART_RETIRE_WAKE_SOURCE: &str = r#"#! boundary: server
+
+event Wake
+  n: Number
+
+event Crash
+  n: Number
+
+event Retire
+  n: Number
+
+agent worker
+  webhook flip
+    mode: wake
+    emit: Wake
+  subscribe Crash
+  subscribe Retire
+  on Wake(n: Number)
+    say "handled"
+  on Crash(n: Number)
+    requires n < 0 on fail: crash
+    say "alive"
+  on Retire(n: Number)
+    retire
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+    after 2: escalate
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system wake_after_crash
+  use
+    w: worker
+
+endpoint crash() -> Text
+  emit Crash(n: 1)
+  give "ok"
+
+endpoint retire_worker() -> Text
+  emit Retire(n: 1)
+  give "ok"
+
+endpoint health() -> Text
+  give "ok"
+"#;
+
 fn seed_note_memory(storage: &SharedStorage, agent: &str, text: &str) {
     let blob = serde_json::json!({
         "note": {
@@ -900,6 +950,84 @@ async fn schedule_reports_restored_keys_for_a_supervised_wake() {
         },
     )
     .await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_starts_with_a_clean_retry_count_after_crash_restart_retire() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Arc::new(ForgeStorage::open(&dir.path().join("clean-retry.redb")).expect("open storage"));
+    storage
+        .upsert_wake_secret("worker", "flip", "secret")
+        .expect("seed wake secret");
+    let server = start_server(CRASH_RESTART_RETIRE_WAKE_SOURCE, storage).await;
+    wait_for("the initial supervised worker to start", || async {
+        agent_starts(&server.tracer, "worker").len() == 1
+    })
+    .await;
+    let initial_id = agent_starts(&server.tracer, "worker")[0].0.clone();
+
+    let crash = server.get("/crash").await;
+    assert_eq!(crash.status().as_u16(), 200);
+    wait_for("the crashed worker to restart as attempt 2", || async {
+        agent_starts(&server.tracer, "worker")
+            .last()
+            .is_some_and(|start| start.1 == 2 && start.2.as_deref() == Some(initial_id.as_str()))
+    })
+    .await;
+
+    let retire = server.get("/retire_worker").await;
+    assert_eq!(retire.status().as_u16(), 200);
+    wait_for("the retired worker to leave supervision", || async {
+        let registry = server.registry.read().await;
+        let snapshots = server.snapshots.read().await;
+        registry.find_by_name("worker").is_empty()
+            && snapshots
+                .iter()
+                .any(|snapshot| snapshot.name == "boss" && snapshot.managed_agents.is_empty())
+    })
+    .await;
+
+    let response = server
+        .post_wake("worker", "flip", "secret", br#"{"n":1}"#)
+        .await;
+    assert_eq!(response.status().as_u16(), 202);
+    wait_for("the wake to start a fresh attempt 1", || async {
+        agent_starts(&server.tracer, "worker")
+            .last()
+            .is_some_and(|start| start.1 == 1 && start.2.is_none())
+    })
+    .await;
+    let woken = agent_starts(&server.tracer, "worker")
+        .last()
+        .expect("woken instance")
+        .clone();
+    let starts_before_crash = agent_starts(&server.tracer, "worker").len();
+
+    let crash = server.get("/crash").await;
+    assert_eq!(crash.status().as_u16(), 200);
+    wait_for(
+        "the woken work's crash to restart instead of escalating",
+        || async {
+            agent_starts(&server.tracer, "worker").len() > starts_before_crash
+                && agent_starts(&server.tracer, "worker")
+                    .last()
+                    .is_some_and(|start| {
+                        start.1 == 2 && start.2.as_deref() == Some(woken.0.as_str())
+                    })
+        },
+    )
+    .await;
+    assert!(
+        server
+            .snapshots
+            .read()
+            .await
+            .iter()
+            .all(|snapshot| snapshot.degraded_agents.is_empty()),
+        "the woken work's first crash must restart, not escalate"
+    );
     server.stop().await;
 }
 

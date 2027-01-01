@@ -1436,6 +1436,7 @@ impl WardedRuntime {
             }
         }
         self.lineage.remove(&name);
+        self.forget_agent_history(&name);
         let spawned = match self.spawn_one(&name).await {
             Ok(spawned) => spawned,
             Err(err) if Self::is_stop_refusal(&err) => {
@@ -1851,7 +1852,14 @@ impl WardedRuntime {
         // a released name can be adopted again later, and a replacement must
         // name an instance that actually preceded it.
         self.lineage.remove(name);
-        // Releasing cancels a restart still waiting out its pause (#880).
+        self.forget_agent_history(name);
+    }
+
+    /// Forget one agent's failure counts and backoff streak, as `release`
+    /// does (#737). The warden-wide `max_retries` window is kept.
+    fn forget_agent_history(&mut self, name: &str) {
+        self.warden.forget_agent_failures(name);
+        // A restart still waiting out its pause is cancelled (#880).
         self.pending_restarts.remove(name);
         self.consecutive_failures.remove(name);
         self.running_since.remove(name);
@@ -4392,5 +4400,77 @@ warden boss
 
         signals.send(AgentSignal::Shutdown).await.unwrap();
         assert!(supervisor.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn wake_forgets_only_this_agents_failure_history() {
+        let program = test_program(
+            r#"agent worker
+  on start
+    retire
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  max_retries 5 per 1h then escalate
+"#,
+        );
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer),
+        );
+        let now = runtime.timestamp_ms();
+        runtime
+            .warden
+            .retry_tracker
+            .record("worker", FailureType::Crash, now);
+        runtime
+            .warden
+            .retry_tracker
+            .record("other", FailureType::Crash, now);
+        runtime.consecutive_failures.insert("worker".to_string(), 1);
+
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        runtime
+            .answer_wake_request(WakeRequest {
+                agent_name: "worker".to_string(),
+                reply,
+            })
+            .await;
+        let reply = answer.await.expect("reply channel").expect("wake started");
+        assert!(matches!(reply, WakeReply::Started(..)));
+        drop(reply);
+
+        assert_eq!(
+            runtime
+                .warden
+                .retry_tracker
+                .count("worker", FailureType::Crash),
+            0,
+            "a wake start forgets this agent's retry count"
+        );
+        assert_eq!(
+            runtime
+                .warden
+                .retry_tracker
+                .count("other", FailureType::Crash),
+            1
+        );
+        assert_eq!(
+            runtime
+                .warden
+                .retry_tracker
+                .group_count_in_window(now, 3_600_000),
+            2,
+            "the warden-wide max_retries window is kept"
+        );
+        assert!(
+            !runtime.consecutive_failures.contains_key("worker"),
+            "a wake start forgets this agent's backoff streak"
+        );
+        let _ = runtime.stop_agents(&["worker".to_string()]).await;
     }
 }
