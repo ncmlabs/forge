@@ -303,7 +303,7 @@ one-page card, machine-readable commands, and a published benchmark. See the
 | [`docs/forge-reference.md`](docs/forge-reference.md) | The complete language reference |
 | [`docs/forge-card.md`](docs/forge-card.md) | The language on one page |
 | [`examples/`](examples/) | Small programs, checked in CI |
-| [`ncmlabs/forge-examples`](https://github.com/ncmlabs/forge-examples) | Larger showcases, currently pinned to v0.2.0 |
+| [`ncmlabs/forge-examples`](https://github.com/ncmlabs/forge-examples) | Larger showcases, checked and run with every `development` build |
 | [`conformance/`](conformance/) | Test cases that define the language's behavior |
 
 ## Contributing
