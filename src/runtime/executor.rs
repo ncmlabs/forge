@@ -1918,10 +1918,6 @@ impl TaskExecutor {
             self.tracer.clone(),
             self.run_owner.clone(),
         );
-        let context = match self.agent_context.clone() {
-            Some(agent_context) => context.with_owner_context(agent_context),
-            None => context,
-        };
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)

@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
 use crate::llm::cost_tracker::{BudgetError, CostTracker};
-use crate::runtime::agent::{AgentContext, AgentSignal};
+use crate::runtime::agent::AgentSignal;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventPayload, SharedEventBus};
 use crate::runtime::task_owner::RunOwner;
@@ -50,9 +50,6 @@ impl From<String> for SessionRunError {
 #[derive(Clone, Default)]
 pub struct SessionRunContext {
     pub owner: Option<AgentIdentity>,
-    /// The owning agent's context, when the session was started inside one:
-    /// a contradiction signal carries that context's nudge count.
-    pub owner_context: Option<Arc<Mutex<AgentContext>>>,
     pub tracker: Option<CostTracker>,
     pub tracer: Option<Tracer>,
     pub run_owner: Option<RunOwner>,
@@ -67,16 +64,10 @@ impl SessionRunContext {
     ) -> Self {
         Self {
             owner,
-            owner_context: None,
             tracker,
             tracer,
             run_owner,
         }
-    }
-
-    pub fn with_owner_context(mut self, context: Arc<Mutex<AgentContext>>) -> Self {
-        self.owner_context = Some(context);
-        self
     }
 
     pub fn with_owner(owner: Option<AgentIdentity>) -> Self {
@@ -1929,13 +1920,12 @@ impl SessionManager {
                 entry.state.updated_at = Utc::now();
                 let notify = entry.notify.clone();
                 let owner = entry.context.owner.clone();
-                let owner_context = entry.context.owner_context.clone();
                 entry.live = None;
-                Ok((entry.state.clone(), notify, owner, owner_context))
+                Ok((entry.state.clone(), notify, owner))
             }
         };
 
-        let (snapshot, notify, owner, owner_context) = match done {
+        let (snapshot, notify, owner) = match done {
             Ok(done) => done,
             Err((failed, snapshot, notify)) => {
                 self.emit_without_output(session_id, failed, snapshot, notify);
@@ -1970,16 +1960,9 @@ impl SessionManager {
             // session and carries its instance, so a replaced origin cannot
             // act on the instance that inherited the name. Without one, the
             // adapter name still targets the current instance.
-            let (agent_name, origin, nudges) = match &owner {
-                Some(owner) => (
-                    owner.agent.clone(),
-                    Some(owner.instance_id),
-                    owner_context
-                        .as_ref()
-                        .map(|ctx| ctx.lock().unwrap_or_else(|e| e.into_inner()).nudges)
-                        .unwrap_or(0),
-                ),
-                None => (snapshot.config.agent.clone(), None, 0),
+            let (agent_name, origin) = match &owner {
+                Some(owner) => (owner.agent.clone(), Some(owner.instance_id)),
+                None => (snapshot.config.agent.clone(), None),
             };
             let signal = AgentSignal::Contradiction {
                 agent_name,
@@ -1992,7 +1975,7 @@ impl SessionManager {
             self.send_warden_signal(match origin {
                 Some(origin) => AgentSignal::From {
                     origin,
-                    nudges,
+                    nudges: 0,
                     signal: Box::new(signal),
                 },
                 None => signal,

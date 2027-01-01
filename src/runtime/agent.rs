@@ -14,6 +14,7 @@ use crate::llm::registry::ProviderRegistry;
 use crate::runtime::confidence::{min_confidence, ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{Env, ProgramStop, RuntimeError, SourceFiles, TaskExecutor};
+use crate::runtime::http_server::value_to_json;
 use crate::runtime::instance_registry::{InstanceRegistry, SharedProcessState};
 use crate::runtime::knowledge_store::{resolve_store_config, KnowledgeStore, SharedKnowledgeStore};
 use crate::runtime::memory::AgentMemory;
@@ -184,8 +185,9 @@ pub enum AgentSignal {
     /// the current one under the inner signal's name; an unwrapped signal is
     /// an external injection and targets the current instance. `nudges` is
     /// the number of nudges the sender's context had when the signal was
-    /// sent: after the warden nudges the instance, signals with an older
-    /// number belong to the previous episode and are dropped.
+    /// sent: after the warden nudges the instance, a `Stuck` or
+    /// `Hallucination` with an older number belongs to the previous episode
+    /// and is dropped.
     From {
         origin: Uuid,
         nudges: u64,
@@ -240,17 +242,15 @@ pub struct TurnRecord {
 }
 
 /// Hash of what a dispatch handled: the event name and its field values, in
-/// sorted-key order, serialised through the values' own `serde_json`
-/// representation with only the value (no confidence or source). FNV-1a, so
+/// sorted-key order as plain JSON, without confidence at any depth. FNV-1a, so
 /// the same input hashes the same within a run without process-random state.
 /// A timer or schedule handler with no field values therefore hashes as the
 /// same input on every tick of that timer.
 pub fn input_hash(event: &str, params: &HashMap<String, ConfidentValue>) -> u64 {
-    let values: BTreeMap<&str, &Value> = params
+    let values: BTreeMap<&str, serde_json::Value> = params
         .iter()
-        .map(|(key, value)| (key.as_str(), &value.value))
+        .map(|(key, value)| (key.as_str(), value_to_json(value)))
         .collect();
-    let json = serde_json::to_value(&values).expect("parameter values serialize");
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -261,7 +261,7 @@ pub fn input_hash(event: &str, params: &HashMap<String, ConfidentValue>) -> u64 
         hash = hash.wrapping_mul(0x100000001b3);
     };
     mix(event.as_bytes());
-    mix(serde_json::to_string(&json)
+    mix(serde_json::to_string(&values)
         .expect("serialised parameter values are valid JSON")
         .as_bytes());
     hash
@@ -2784,6 +2784,18 @@ agent exiter
             input_hash("Ping", &HashMap::from([("r".to_string(), field_a)])),
             input_hash("Ping", &HashMap::from([("r".to_string(), field_b)])),
             "records with different field names are different inputs"
+        );
+        let list = |confidence| {
+            let item = ConfidentValue {
+                confidence: Some(confidence),
+                ..ConfidentValue::deterministic(Value::Number(1.0))
+            };
+            ConfidentValue::deterministic(Value::List(vec![item]))
+        };
+        assert_eq!(
+            input_hash("Ping", &HashMap::from([("v".to_string(), list(0.9))])),
+            input_hash("Ping", &HashMap::from([("v".to_string(), list(0.8))])),
+            "the confidence of an element is not part of the input"
         );
         let mut first_fields = HashMap::new();
         first_fields.insert(

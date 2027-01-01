@@ -373,8 +373,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instance is now a hint, not a restart: the instance keeps its memory and
   attempt number, its turn history restarts, and its next `reason` prompt
   (including in a task or flow stage it calls; a pool worker does not take
-  it) starts with one fixed line telling it to try a different way. Signals
-  sent before the nudge are dropped, so one episode produces one
+  it) starts with one fixed line telling it to try a different way. Stuck
+  and low-confidence reports sent before the nudge are dropped, so one episode produces one
   intervention while a new report after the nudge counts as the next. Scope
   `downstream`/`all` hints the running siblings too, `after N` and
   `max_retries` still count as before, and a `nudge` on an ended instance

@@ -1299,9 +1299,15 @@ impl WardedRuntime {
         } else {
             None
         };
-        if current
-            .is_some_and(|instance| instance.instance_id == origin && nudges >= instance.nudges)
-        {
+        // A nudge answers what the instance reported about its turns; every
+        // other failure sent before it still counts.
+        let reports_turns = matches!(
+            *signal,
+            AgentSignal::Stuck { .. } | AgentSignal::Hallucination { .. }
+        );
+        if current.is_some_and(|instance| {
+            instance.instance_id == origin && (nudges >= instance.nudges || !reports_turns)
+        }) {
             return Some(*signal);
         }
         if let Some(tracer) = self.warden.tracer() {
@@ -3611,6 +3617,37 @@ warden boss
             Some(b),
             "the scope restart dropped the sibling's crash"
         );
+    }
+
+    #[tokio::test]
+    async fn a_nudge_outdates_only_older_reports_about_turns() {
+        let (mut runtime, _tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        let worker = runtime.agents.get_mut("worker").unwrap();
+        worker.nudges = 1;
+        let origin = worker.instance_id;
+        let agent_name = || "worker".to_string();
+        let accepted = |nudges, signal| {
+            let signal = Box::new(signal);
+            runtime
+                .origin_checked(AgentSignal::From {
+                    origin,
+                    nudges,
+                    signal,
+                })
+                .is_some()
+        };
+        let stuck = || AgentSignal::Stuck {
+            agent_name: agent_name(),
+        };
+        assert!(!accepted(0, stuck()));
+        assert!(accepted(1, stuck()));
+        assert!(accepted(
+            0,
+            AgentSignal::Timeout {
+                agent_name: agent_name(),
+            }
+        ));
     }
 
     /// `poll_agents` holds a clean end back while signals are queued. The
