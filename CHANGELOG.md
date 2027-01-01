@@ -646,6 +646,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Skill calls now work in systems under `forge run`, in agents started with
+  `spawn`, and in pool task workers, agent workers and fallbacks (#900): each
+  path receives the caller's skill executor, including nested calls such as a
+  pool task started by a spawned agent. A model skill's call is billed once
+  toward the run total and budget, and only its model request and response
+  events carry the calling agent's identity. Skills called by an isolated
+  agent run in its worktree, like its `command` calls.
 - Stopping a run no longer leaves work behind (#665): a flow wave under a
   stopped owner ends within its existing bound — a stop landing while the
   wave is joining arms the bound from the join wait itself — a terminal
