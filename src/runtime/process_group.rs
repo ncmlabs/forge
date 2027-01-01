@@ -99,7 +99,7 @@ mod unix {
         }
         std::thread::spawn(move || {
             while !group_is_empty(pid) {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(20));
             }
             drop(reservation);
         });
@@ -200,9 +200,9 @@ impl ProcessGroup {
             .child
             .as_mut()
             .ok_or_else(|| io::Error::other("process group has no child"))?;
-        let reservation = self.reservation.take();
         let status = child.wait().await?;
-        if let Some(reservation) = reservation {
+        // Taken only now: a wait cancelled before leaves it to `Drop`.
+        if let Some(reservation) = self.reservation.take() {
             unix::release_when_group_empty(self.pid, reservation);
         }
         Ok(status)
@@ -242,7 +242,10 @@ impl Drop for ProcessGroup {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let reservation = self.reservation.take();
+        // Without a worktree to hold, `kill_on_drop` does the rest.
+        let Some(reservation) = self.reservation.take().filter(|r| r.has_targets()) else {
+            return;
+        };
         // Kill the leader if it is still running, then reap it on a thread so
         // the reservation is released only after the process really exited,
         // not when this handle was dropped.
@@ -255,9 +258,7 @@ impl Drop for ProcessGroup {
                 }
             }
             #[cfg(unix)]
-            if let Some(reservation) = reservation {
-                unix::release_when_group_empty(pid, reservation);
-            }
+            unix::release_when_group_empty(pid, reservation);
             #[cfg(not(unix))]
             drop(reservation);
         });

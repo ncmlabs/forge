@@ -255,8 +255,13 @@ impl Drop for ProcessReservation {
             let retry = {
                 let mut state = lock_state(&inner);
                 state.reservations = state.reservations.saturating_sub(1);
+                let retry = state.reservations == 0 && state.phase == Phase::LeftBehind;
+                if retry {
+                    // A new creation waits for this removal instead of racing it.
+                    state.phase = Phase::Removing;
+                }
                 notify(&inner);
-                state.reservations == 0 && state.phase == Phase::LeftBehind
+                retry
             };
             if retry {
                 let owner = lock_owner(&inner).clone();
@@ -361,8 +366,7 @@ fn schedule_removal(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
 }
 
 async fn remove_async(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
-    if !wait_drained_async(&inner, REMOVE_LIMIT).await {
-        leave_behind(&inner, owner.as_ref());
+    if !wait_drained_async(&inner, REMOVE_LIMIT).await && leave_behind(&inner, owner.as_ref()) {
         return;
     }
     let dir = inner.dir.clone();
@@ -373,8 +377,7 @@ async fn remove_async(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
 }
 
 fn remove_sync(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
-    if !wait_drained_sync(inner, REMOVE_LIMIT) {
-        leave_behind(inner, owner);
+    if !wait_drained_sync(inner, REMOVE_LIMIT) && leave_behind(inner, owner) {
         return;
     }
     let removed = remove_git_worktree(&inner.dir);
@@ -423,36 +426,43 @@ fn wait_drained_sync(inner: &WorktreeInner, limit: Duration) -> bool {
     }
 }
 
-fn leave_behind(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
-    abandon(inner, owner);
+/// Leave a worktree that is still held at the limit. `false` when the last
+/// reservation ended just now, so the caller removes it after all.
+fn leave_behind(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) -> bool {
+    if !abandon(inner, owner, true) {
+        return false;
+    }
     eprintln!(
         "warning: worktree '{}' left behind: a process is still running in it",
         inner.dir.display()
     );
+    true
 }
 
 /// Mark a worktree closed and left behind, and count it as outstanding on the
-/// owner. Its registry entry stays so it is still refused and reported.
-fn abandon(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
-    let registry = lock_registry();
-    if registry
-        .worktrees
-        .get(&inner.dir)
-        .is_some_and(|entry| Arc::ptr_eq(entry, inner))
-    {
-        let mut state = lock_state(inner);
-        state.phase = Phase::LeftBehind;
-        notify(inner);
-    }
-    drop(registry);
+/// owner. Its registry entry stays so it is still refused and reported. With
+/// `only_if_held`, nothing changes once no reservation is left.
+fn abandon(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>, only_if_held: bool) -> bool {
+    // Counted before the phase changes: from then on a retry may clear it.
     if let Some(owner) = owner {
         owner.mark_worktree_abandoned(inner.dir.clone());
     }
+    let mut state = lock_state(inner);
+    if only_if_held && state.reservations == 0 {
+        drop(state);
+        if let Some(owner) = owner {
+            owner.clear_worktree_abandoned(&inner.dir);
+        }
+        return false;
+    }
+    state.phase = Phase::LeftBehind;
+    notify(inner);
+    true
 }
 
 fn finish_removal(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>, failure: Option<String>) {
     if let Some(error) = failure {
-        abandon(inner, owner);
+        abandon(inner, owner, false);
         eprintln!(
             "warning: worktree '{}' left behind: {}",
             inner.dir.display(),
@@ -843,6 +853,40 @@ mod tests {
             drop(reservation);
             assert!(waiter.join().expect("drain thread"), "drain must succeed");
         });
+        unregister_synthetic(&dir);
+    }
+
+    #[test]
+    fn a_reservation_that_ends_at_the_limit_does_not_leave_the_worktree_behind() {
+        let (_tmp, root) = canonical_temp_root("limit-race");
+        let dir = root.join("raced");
+        let inner = register_synthetic(&dir);
+        let owner = RunOwner::new();
+        let reservation = reserve_process_dir(&dir).expect("reserve");
+        begin_close(&inner);
+        assert!(!wait_drained_sync(&inner, Duration::ZERO));
+        drop(reservation);
+
+        assert!(!leave_behind(&inner, Some(&owner)));
+        assert_eq!(lock_state(&inner).phase, Phase::Removing);
+        unregister_synthetic(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_removal_counts_as_running() {
+        let (_tmp, root) = canonical_temp_root("late");
+        let dir = root.join("late");
+        let inner = register_synthetic(&dir);
+        let owner = RunOwner::new();
+        *lock_owner(&inner) = Some(owner.clone());
+        let reservation = reserve_process_dir(&dir).expect("reserve");
+        begin_close(&inner);
+        assert!(leave_behind(&inner, Some(&owner)));
+
+        // The removal task cannot run before the next await, so a creation in
+        // between has to see that one is under way.
+        drop(reservation);
+        assert_eq!(lock_state(&inner).phase, Phase::Removing);
         unregister_synthetic(&dir);
     }
 
