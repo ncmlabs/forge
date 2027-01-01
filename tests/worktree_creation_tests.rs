@@ -249,6 +249,12 @@ fn creating_worktree_blocks_starts_cancelled_creation_cleans_up_and_failed_add_r
         );
         std::fs::remove_file(&fail_after_add).expect("disable fail-after-add");
 
+        // A name that starts with a dash is a name, not an option.
+        let error = sandbox::create_worktree("--list")
+            .await
+            .expect_err("git does not allow such a branch name");
+        assert!(error.contains("not a valid branch name"), "{error}");
+
         // 5. A directory that is already there belongs to someone else: the
         // creation is refused, its content stays, and no marker stays behind.
         let foreign = root.join(".forge-data/worktrees/904-foreign");

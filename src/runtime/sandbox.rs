@@ -644,18 +644,19 @@ fn remove_git_worktree(dir: &Path) -> Result<(), String> {
 
 /// Adds the worktree for `branch`. A missing branch is created in its own
 /// `git branch` step first, so `created_branch` is only set when this attempt
-/// made it and may roll it back.
+/// made it and may roll it back. `--`: a program computes the name, and git
+/// must not read one that starts with a dash as an option.
 fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Result<(), String> {
     let wt_str = git_path(dir).to_string_lossy().to_string();
     let output = Command::new("git")
-        .args(["worktree", "add", &wt_str, branch])
+        .args(["worktree", "add", "--", &wt_str, branch])
         .output()
         .map_err(|e| format!("failed to run git worktree add: {}", e))?;
     if output.status.success() {
         return Ok(());
     }
     let branch_output = Command::new("git")
-        .args(["branch", branch])
+        .args(["branch", "--", branch])
         .output()
         .map_err(|e| format!("failed to run git branch: {}", e))?;
     if !branch_output.status.success() {
@@ -666,7 +667,7 @@ fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Resu
     }
     *created_branch = true;
     let retry = Command::new("git")
-        .args(["worktree", "add", &wt_str, branch])
+        .args(["worktree", "add", "--", &wt_str, branch])
         .output()
         .map_err(|e| format!("failed to run git worktree add: {}", e))?;
     if retry.status.success() {
@@ -689,7 +690,10 @@ fn rollback_failed_creation(dir: &Path, branch: &str, created_branch: bool) -> V
         failures.push(error);
     }
     if created_branch {
-        match Command::new("git").args(["branch", "-d", branch]).output() {
+        match Command::new("git")
+            .args(["branch", "-d", "--", branch])
+            .output()
+        {
             Ok(output) if output.status.success() => {}
             Ok(output) => {
                 let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
