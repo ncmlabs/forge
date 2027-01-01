@@ -162,11 +162,7 @@ fn e020_snippets_report_their_code_and_right_passes_check() {
 
     let program =
         parse(&wrong).unwrap_or_else(|e| panic!("E020 Wrong snippet does not parse: {e}\n{wrong}"));
-    let mut diags = check_all(&program, "wrong.forge");
-    diags.extend(forge::checker::boundary_checker::check(&[(
-        &program,
-        "wrong.forge",
-    )]));
+    let diags = check_like_forge_check(&program, "wrong.forge");
     let codes: Vec<&str> = diags
         .iter()
         .filter(|d| matches!(d.kind, DiagnosticKind::Error))
@@ -180,13 +176,28 @@ fn e020_snippets_report_their_code_and_right_passes_check() {
 
     let program =
         parse(&right).unwrap_or_else(|e| panic!("E020 Right snippet does not parse: {e}\n{right}"));
-    let mut diags = check_all(&program, "right.forge");
-    diags.extend(forge::checker::boundary_checker::check(&[(
-        &program,
-        "right.forge",
-    )]));
+    let diags = check_like_forge_check(&program, "right.forge");
     assert!(
         diags.is_empty(),
         "E020 Right must pass forge check, got: {diags:#?}"
     );
+}
+
+fn check_like_forge_check(
+    program: &forge::ast::Program,
+    file: &str,
+) -> Vec<forge::diagnostic::Diagnostic> {
+    let mut diags = match forge::resolver::CheckContext::new(file).check(program) {
+        Ok(()) => Vec::new(),
+        Err(errors) => {
+            let registry = forge::resolver::CapabilityRegistry::builtin();
+            errors
+                .iter()
+                .map(|e| e.to_diagnostic(file, &registry))
+                .collect()
+        }
+    };
+    diags.extend(check_all(program, file));
+    diags.extend(forge::checker::boundary_checker::check(&[(program, file)]));
+    diags
 }
