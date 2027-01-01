@@ -13,7 +13,7 @@ Authoring loop: `forge check app.forge` (parse + resolve + check — fix every e
 - **Exact 2-space indentation.** Levels are 2 / 4 / 6 / 8 spaces (i1–i4) and nesting stops at i4; 3 spaces or a tab is a parse error. A block continues two spaces deeper than its first line everywhere, including in `fn main`: a `for` / `if` / `match` at i1 puts its body at i2 and `else` at i1, and consecutive `when` lines at one level are one block (first match runs). The old `fn main` indentation (bodies at i3, `else` at i2) still parses.
 - **No braces, no semicolons, no parentheses around conditions.** Newlines separate statements.
 - **Blank lines and comment lines mean nothing.** They may appear between any two lines of a program; a body still ends where the indentation ends, and a comment line's indentation does not matter.
-- **`needs` / `gives` / `do`.** Only one `needs` line, parameters separated by commas: `needs tags: Text[], target: Text` (each type is required). One `gives` line: `gives Type`; body inside `do` at i1 → i2. `fn main` has none of them: its body sits at i1.
+- **`needs` / `gives` / `do`.** Only one `needs` line, parameters separated by commas: `needs city: Text, days: Number` (each type is required). One `gives` line: `gives Type`; body inside `do` at i1 → i2. `fn main` has none of them: its body sits at i1.
 - **Template strings.** `"{x}"` interpolates at parse time; `\{` and `\}` are literal braces; `\n`, `\t`, `\"`, `\\` are the other escapes.
 - **`when` takes an arrow, not a block.** `when x.sure -> give x` is one line, with `else -> ...` as a sibling; only `if`, `for`, and `match` take an indented body.
 
