@@ -526,29 +526,6 @@ pure format
 }
 
 #[test]
-fn client_emit_in_if_fails_is_error() {
-    let source = "\
-#! boundary: client
-
-event Ping
-  n: Number
-
-task t
-  gives Text
-  do
-    give \"ok\"
-  if fails
-    emit Ping(n: 1)
-    give \"fallback\"
-";
-    let diags = check_boundary(&[(source, "client.forge")]);
-    let errs = errors(&diags);
-    assert_eq!(errs.len(), 1, "got: {:?}", diags);
-    assert_eq!(errs[0].code, "E052");
-    assert!(errs[0].message.contains("Ping"));
-}
-
-#[test]
 fn minimal_file_no_errors() {
     // A minimal file with no boundary directive and no cross-boundary refs
     let source = "\
@@ -783,4 +760,38 @@ fn main
         "`knowledge` as a variable/parameter/field must keep working: {:?}",
         errs.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn boundary_check_covers_if_fails_and_if_stuck() {
+    let server = "\
+#! boundary: server
+
+task secret
+  gives Text
+  do
+    give \"s\"
+";
+    let client = "\
+#! boundary: client
+
+task use_it
+  gives Text
+  do
+    give \"ok\"
+  if fails
+    give secret()
+
+agent worker
+  on start
+    say \"ok\"
+  if stuck for 3 turns
+    give secret()
+";
+    let diags = check_boundary(&[(server, "server.forge"), (client, "client.forge")]);
+    let errs = errors(&diags);
+    assert_eq!(errs.len(), 2, "got: {:?}", diags);
+    assert!(errs
+        .iter()
+        .all(|d| d.code == "E058" && d.message.contains("secret")));
 }

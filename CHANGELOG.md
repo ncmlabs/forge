@@ -344,6 +344,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
+- **Breaking: E020 is checked in endpoints, task `if fails` and agent `if stuck`
+  (#871).** An oracle result, alias, indexed or loop value that reaches `give`
+  without `when`/`match` is an `unhandled uncertain` error, and inline oracle
+  `give` is E021; bind the result to a name, then `give` it in a `when` or
+  `match`. Code after `retire` is not checked. The boundary check (`E05x`)
+  now also covers `if fails` and `if stuck`, the spawn check (`W080`) also
+  covers endpoints and `if stuck`.
 - **Breaking: model answers carry a measured confidence or none at all
   (#814).** The wording-based estimate (0.85, less for hedging) is gone.
   `reason` and `classify` use the geometric mean of answer-token

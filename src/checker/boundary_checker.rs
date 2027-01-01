@@ -5,9 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BoundaryKind, Expr, FieldDef, FindKind, LearnSource, Program, Spanned, SpawnOption, Stmt,
-    TaskBody, TemplatePart, TopLevel, TypeName,
+    TemplatePart, TopLevel, TypeName,
 };
 use crate::diagnostic::Diagnostic;
+
+use super::{for_each_stmt_body, StatementBody};
 
 /// Built-in capability namespaces that are always valid and should not be
 /// treated as undefined variables or cross-boundary references.
@@ -251,56 +253,21 @@ fn check_cross_boundary_refs(
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    for_each_stmt_body(program, |body| match body {
+        StatementBody::TaskIs(_, expr) => {
+            check_refs_in_expr(expr, boundary, registry, file, diagnostics);
+        }
+        _ => {
+            check_refs_in_stmts(body.stmts(), boundary, registry, file, diagnostics);
+        }
+    });
     for item in &program.items {
-        match &item.node {
-            TopLevel::Task(d) => {
-                match &d.body.node {
-                    TaskBody::Do(stmts) => {
-                        check_refs_in_stmts(stmts, boundary, registry, file, diagnostics);
-                    }
-                    TaskBody::Is(expr) => {
-                        check_refs_in_expr(expr, boundary, registry, file, diagnostics);
-                    }
-                }
-                if let Some(if_fails) = &d.if_fails {
-                    check_refs_in_stmts(if_fails, boundary, registry, file, diagnostics);
+        if let TopLevel::States(d) = &item.node {
+            for transition in &d.transitions {
+                if let Some(condition) = &transition.node.condition {
+                    check_refs_in_expr(condition, boundary, registry, file, diagnostics);
                 }
             }
-            TopLevel::Pure(d) => {
-                check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
-            }
-            TopLevel::Flow(d) => {
-                for stage in &d.stages {
-                    check_refs_in_stmts(&stage.node.body, boundary, registry, file, diagnostics);
-                }
-            }
-            TopLevel::Agent(d) => {
-                for handler in &d.handlers {
-                    check_refs_in_stmts(&handler.node.body, boundary, registry, file, diagnostics);
-                }
-            }
-            TopLevel::Endpoint(d) => {
-                check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
-            }
-            TopLevel::FnMain(d) => {
-                check_refs_in_stmts(&d.body, boundary, registry, file, diagnostics);
-            }
-            TopLevel::States(d) => {
-                for transition in &d.transitions {
-                    if let Some(condition) = &transition.node.condition {
-                        check_refs_in_expr(condition, boundary, registry, file, diagnostics);
-                    }
-                }
-            }
-            // No walkable bodies for these declarations
-            TopLevel::Use(_)
-            | TopLevel::Pool(_)
-            | TopLevel::Warden(_)
-            | TopLevel::Event(_)
-            | TopLevel::TypeDef(_)
-            | TopLevel::Contract(_)
-            | TopLevel::System(_)
-            | TopLevel::Import(_) => {}
         }
     }
 }

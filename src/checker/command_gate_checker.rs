@@ -6,10 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BinOp, CallArg, Expr, FailPolicy, FindKind, ForLoop, IfElseBlock, LearnSource, MatchBlock,
-    Param, Pattern, Program, Span, Spanned, SpawnOption, SpawnStmt, Stmt, TaskBody, TemplatePart,
-    TopLevel, UnaryOp, WhenBlock,
+    Param, Pattern, Program, Span, Spanned, SpawnOption, SpawnStmt, Stmt, TemplatePart, UnaryOp,
+    WhenBlock,
 };
 use crate::diagnostic::Diagnostic;
+
+use super::{for_each_stmt_body, StatementBody};
 
 type Site = (usize, usize);
 
@@ -128,75 +130,50 @@ fn check_with_source(program: &Program, file: &str, source: Option<&str>) -> Vec
         loop_cache: HashMap::new(),
     };
 
-    for item in &program.items {
-        match &item.node {
-            TopLevel::Task(d) => {
-                let params = param_names(&d.needs);
-                match &d.body.node {
-                    TaskBody::Do(stmts) => {
-                        checker.check_root_body(stmts, &params);
-                    }
-                    TaskBody::Is(expr) => {
-                        let mut state = initial_state(&params);
-                        let value = checker.eval_expr(expr, &mut state);
+    for_each_stmt_body(program, |body| match body {
+        StatementBody::Task(d, stmts) | StatementBody::TaskIfFails(d, stmts) => {
+            checker.check_root_body(stmts, &param_names(&d.needs));
+        }
+        StatementBody::TaskIs(d, expr) => {
+            let mut state = initial_state(&param_names(&d.needs));
+            let value = checker.eval_expr(expr, &mut state);
+            checker.emit_sink_value(&value, expr.span);
+        }
+        StatementBody::Pure(d) => checker.check_root_body(&d.body, &param_names(&d.needs)),
+        StatementBody::FlowStage(d, stage) => {
+            let params = param_names(&d.needs);
+            let stage_span = stage.span;
+            let export_names = collect_stage_export_names(&stage.node.body);
+            let state = initial_state(&params);
+            let old_flow = checker.active_flow_stage.replace(FlowStageExports {
+                span: stage_span,
+                names: export_names.clone(),
+            });
+            let normal = checker.check_stmts(&stage.node.body, state);
+            checker.active_flow_stage = old_flow;
+            if let Some(state) = normal {
+                checker.emit_stage_exports(&state, stage_span, &export_names);
+            }
+        }
+        StatementBody::AgentHandler(_, handler) => {
+            let params = param_names(&handler.node.params);
+            let mut state = initial_state(&params);
+            for req in &handler.node.requires {
+                let _ = checker.eval_expr(&req.node.condition, &mut state);
+                if let Some(policy) = &req.node.on_fail {
+                    if let FailPolicy::Give(expr) = &policy.node {
+                        let mut fail_state = state.clone();
+                        let value = checker.eval_expr(expr, &mut fail_state);
                         checker.emit_sink_value(&value, expr.span);
                     }
                 }
-                if let Some(stmts) = &d.if_fails {
-                    checker.check_root_body(stmts, &params);
-                }
             }
-            TopLevel::Pure(d) => checker.check_root_body(&d.body, &param_names(&d.needs)),
-            TopLevel::Flow(d) => {
-                let params = param_names(&d.needs);
-                for stage in &d.stages {
-                    let stage_span = stage.span;
-                    let export_names = collect_stage_export_names(&stage.node.body);
-                    let state = initial_state(&params);
-                    let old_flow = checker.active_flow_stage.replace(FlowStageExports {
-                        span: stage_span,
-                        names: export_names.clone(),
-                    });
-                    let normal = checker.check_stmts(&stage.node.body, state);
-                    checker.active_flow_stage = old_flow;
-                    if let Some(state) = normal {
-                        checker.emit_stage_exports(&state, stage_span, &export_names);
-                    }
-                }
-            }
-            TopLevel::Agent(d) => {
-                for handler in &d.handlers {
-                    let params = param_names(&handler.node.params);
-                    let mut state = initial_state(&params);
-                    for req in &handler.node.requires {
-                        let _ = checker.eval_expr(&req.node.condition, &mut state);
-                        if let Some(policy) = &req.node.on_fail {
-                            if let FailPolicy::Give(expr) = &policy.node {
-                                let mut fail_state = state.clone();
-                                let value = checker.eval_expr(expr, &mut fail_state);
-                                checker.emit_sink_value(&value, expr.span);
-                            }
-                        }
-                    }
-                    let _ = checker.check_stmts(&handler.node.body, state);
-                }
-                if let Some(stuck) = &d.stuck_policy {
-                    checker.check_root_body(&stuck.node.body, &[]);
-                }
-            }
-            TopLevel::Endpoint(d) => checker.check_root_body(&d.body, &param_names(&d.params)),
-            TopLevel::FnMain(d) => checker.check_root_body(&d.body, &[]),
-            TopLevel::Use(_)
-            | TopLevel::Pool(_)
-            | TopLevel::Warden(_)
-            | TopLevel::Contract(_)
-            | TopLevel::System(_)
-            | TopLevel::Event(_)
-            | TopLevel::States(_)
-            | TopLevel::TypeDef(_)
-            | TopLevel::Import(_) => {}
+            let _ = checker.check_stmts(&handler.node.body, state);
         }
-    }
+        StatementBody::AgentStuck(_, stmts) => checker.check_root_body(stmts, &[]),
+        StatementBody::Endpoint(d) => checker.check_root_body(&d.body, &param_names(&d.params)),
+        StatementBody::FnMain(d) => checker.check_root_body(&d.body, &[]),
+    });
 
     checker.diagnostics
 }
