@@ -18,6 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or call) with the program's other diagnostics before `cargo` runs. The error
   names the skill, its location and `forge run` / `forge serve`; a declared
   skill gives `E172` instead of `E010`. Built programs do not contain skills.
+- Checker (`E173`, #885): `forge check` now rejects an unknown member of a
+  built-in namespace (`text.length(t)`, `knowledge.nonsense("a")`) and an
+  unknown method or property of a value (`t.nonsense()`, `t.to_lower()`,
+  `t.length()`), naming the whole call and, in the help, the closest member
+  and the value form (``use `t.length` ``, ``use `t.lower()` ``). A value of
+  a known type only accepts that type's members; a value of unknown type is
+  not rejected when the name exists on some type. A local value or parameter named like a namespace does not hide
+  an existing namespace member: `needs text: Text` with
+  `text.to_number(text, 0)` calls the built-in function. Only a name the
+  namespace does not have uses the local value (`text.lower()` on a local
+  `text`); if neither exists it is `E173`. Runtime errors name the whole call
+  too (`unknown function` / `unknown method` plus the call); checker and
+  runtime read one table (`src/builtins.rs`), guarded by a comparison test.
+  `E172` still refuses skill uses in `forge build`. The reference and
+  `docs/forge-card.md` list the namespaces, members, methods and properties.
 - Trace event `StateTransition` (#838): each `transition to` of an agent writes
   its old and new state and whether it was `changed` or `refused`, with the
   reason. It contains no memory content.

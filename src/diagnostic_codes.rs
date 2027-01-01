@@ -27,6 +27,7 @@
 //! | E170        | duplicate checker     |
 //! | E171        | resolution checker    |
 //! | E172        | build                 |
+//! | E173        | resolution checker    |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -2009,6 +2010,23 @@ agent worker
 Right:
 fn main
   say "no skill""#,
+    },
+    CodeInfo {
+        code: "E173",
+        title: "unknown built-in function or method",
+        explain: r#"A call or member of a built-in namespace, or a method or property of a value, that does not exist is E173. Built-in namespaces are `text`, `data`, `knowledge`, `file`, `json`, `toml`, `web`, `proc`, `command`, `session`, `env`, `llm` (language forms `reason` and `classify`) and `skill` (methods resolved from the project manifest). The error names the whole call: `unknown function` for a namespace member such as `text.length`, `unknown method` for a value method such as `t.to_lower()`. The help names the closest member and, when the name exists as a method or property of the value, its correct form: `use` followed by `t.length` or `t.lower()`.
+
+A method or property that no built-in type, record field, event field, pool, agent, skill or memory can have is E173 too. A value of a known type only accepts that type's members; a value whose type is unknown is not rejected when the name exists on some type. A namespace member wins over a local value with the same name: `text.to_number(text, 0)` with a local `text` is the built-in. Only a name the namespace does not have uses the local value: `text.lower()` on a local `text` calls the value method. If neither exists it is E173. `skill` calls are dynamic and are not checked against a fixed member list.
+
+Wrong:
+fn main
+  t = "Ab"
+  say text.length(t)
+
+Right:
+fn main
+  t = "Ab"
+  say t.length"#,
     },
 ];
 

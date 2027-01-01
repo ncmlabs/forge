@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod build;
+pub mod builtins;
 pub mod checker;
 pub mod cli_output;
 pub mod cli_schema;
