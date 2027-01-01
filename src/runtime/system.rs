@@ -23,7 +23,9 @@ use crate::runtime::agent_lifecycle::AgentLifecycle;
 use crate::runtime::clock::{Clock, SharedClock, SystemClock};
 use crate::runtime::event_bus::{EventBus, SharedEventBus};
 use crate::runtime::executor::{RunRecord, RuntimeError};
-use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+use crate::runtime::instance_registry::{
+    detached_terminal, InstanceRegistry, SharedInstanceRegistry,
+};
 use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::wake_service::{
     BudgetQuery, ScheduleRegistration, WakeService, WakeServiceConfig,
@@ -110,6 +112,7 @@ impl RunState {
 async fn record_detached_results<'a>(
     registry: &'a SharedInstanceRegistry,
     state: &mut RunState,
+    log_ordinary_for: Option<&str>,
 ) -> Option<tokio::sync::RwLockWriteGuard<'a, InstanceRegistry>> {
     while let Some(handle) = state.detached_finished.front_mut() {
         let result = (&mut *handle).await;
@@ -118,6 +121,13 @@ async fn record_detached_results<'a>(
     }
     let mut registry = registry.try_write().ok()?;
     while let Some(result) = state.detached_results.pop_front() {
+        if let Some(system) = log_ordinary_for {
+            if let Ok(Err(ref e)) = result {
+                if !detached_terminal(e) {
+                    eprintln!("system '{system}': detached agent failed: {e}");
+                }
+            }
+        }
         registry.record_detached_result(result);
     }
     Some(registry)
@@ -193,6 +203,8 @@ pub struct SystemRuntime {
     run_owner: RunOwner,
     /// External stop request (#643).
     shutdown: SystemShutdownHandle,
+    /// Keep consuming results for the lifetime of an HTTP server (#632).
+    serve_lifetime: bool,
 }
 
 impl SystemRuntime {
@@ -378,6 +390,7 @@ impl SystemRuntime {
             agent_lifecycle: None,
             run_owner: RunOwner::new(),
             shutdown: SystemShutdownHandle::new(),
+            serve_lifetime: false,
         })
     }
 
@@ -388,6 +401,13 @@ impl SystemRuntime {
 
     pub fn with_shutdown_handle(mut self, handle: SystemShutdownHandle) -> Self {
         self.shutdown = handle;
+        self
+    }
+
+    /// Stay alive after every agent exits so wakes under `forge serve` keep a
+    /// result consumer until the server stops (#632). Call before `.start()`.
+    pub fn with_serve_lifetime(mut self) -> Self {
+        self.serve_lifetime = true;
         self
     }
 
@@ -789,8 +809,10 @@ impl SystemRuntime {
     }
 
     /// Start the system: spawn all agents, set up routing, and monitor until completion.
-    /// Only the terminal runtime-error path rejects later wakes through the
-    /// shared lifecycle; normal completion leaves it open.
+    /// Under a server (`serve_lifetime`) the monitor stays until a stop request;
+    /// otherwise it ends when the agents end. Only the terminal runtime-error
+    /// path rejects later wakes through the shared lifecycle; normal completion
+    /// leaves it open.
     pub async fn start(mut self) -> Result<(), RuntimeError> {
         let lifecycle = self.ensure_lifecycle();
         self.start_runtime(lifecycle).await
@@ -897,6 +919,7 @@ impl SystemRuntime {
 
         // Monitor until all agents have exited
         let mut cleanup_deadline: Option<tokio::time::Instant> = None;
+        let mut serve_idle_logged = false;
         loop {
             let overflow = overflow_rx.borrow().clone();
             if let Some(e) = overflow {
@@ -996,8 +1019,9 @@ impl SystemRuntime {
                     // loses no handle or result (#643). Never wait for the lock
                     // here: whoever holds it would hide a terminal warden error
                     // from this loop.
+                    let log_ordinary = self.serve_lifetime.then_some(self.name.as_str());
                     let Some(mut registry) =
-                        record_detached_results(&self.instance_registry, state).await
+                        record_detached_results(&self.instance_registry, state, log_ordinary).await
                     else {
                         break 'check (None, false);
                     };
@@ -1013,6 +1037,7 @@ impl SystemRuntime {
                     // behind for it.
                     if !others_idle {
                         cleanup_deadline = None;
+                        serve_idle_logged = false;
                     }
                     // Normal completion bounds the wait for the owner's cleanup
                     // tasks (#655): one deadline once every other part of the
@@ -1025,20 +1050,29 @@ impl SystemRuntime {
                                 >= *cleanup_deadline.get_or_insert_with(|| {
                                     tokio::time::Instant::now() + SHUTDOWN_JOIN_LIMIT
                                 }));
-                    if others_idle && cleanup_running > 0 && cleanup_done {
+                    if others_idle
+                        && cleanup_running > 0
+                        && cleanup_done
+                        && !(self.serve_lifetime && serve_idle_logged)
+                    {
                         eprintln!(
                             "system '{}': completed with {} cleanup task(s) still running",
                             self.name, cleanup_running
                         );
                     }
                     let done = others_idle && cleanup_done;
-                    if done {
+                    if done && self.serve_lifetime && !serve_idle_logged {
+                        serve_idle_logged = true;
+                        eprintln!("system '{}': all agents exited", self.name);
+                    }
+                    let system_done = done && !self.serve_lifetime;
+                    if system_done {
                         // Close under the same write guard as the final
                         // check (#624 decision 9): a wake tracking after this
                         // runs unobserved; one tracked before was consumed.
                         registry.close_detached();
                     }
-                    (error, done)
+                    (error, system_done)
                 }
                 Err(_) => (None, false),
             };
@@ -1361,7 +1395,7 @@ mod tests {
         let guard = registry.read().await;
         let queued = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            record_detached_results(&registry, &mut state),
+            record_detached_results(&registry, &mut state, None),
         )
         .await;
         assert!(
@@ -1373,7 +1407,7 @@ mod tests {
         assert_eq!(state.detached_results.len(), 2);
         drop(guard);
 
-        let mut registry = record_detached_results(&registry, &mut state)
+        let mut registry = record_detached_results(&registry, &mut state, None)
             .await
             .expect("the released lock records the queued results");
         assert!(state.detached_results.is_empty());
