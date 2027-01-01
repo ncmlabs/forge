@@ -155,7 +155,9 @@ pub struct AgentLifecycle {
     /// (#615, #650): it is held across process construction and the registry/bus
     /// lock loop, so a second wake waits and then returns the live handle.
     /// No path holds an awaited registry or bus guard while taking this mutex,
-    /// and nothing called under it re-enters this lifecycle.
+    /// and nothing called under it re-enters this lifecycle. A wake that goes
+    /// through a warden gives it up before asking: the warden's loop serialises
+    /// its own starts (#737).
     admission: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -316,14 +318,6 @@ impl AgentLifecycle {
             return self.ask_warden(alias, agent_name, sender, deadline).await;
         }
 
-        // Enforce max_agents (mirrors SystemRuntime::spawn_unsupervised).
-        if let Some(max) = self.max_agents {
-            let current = self.instance_registry.read().await.active_count();
-            if current >= max {
-                return Err(AgentLifecycleError::MaxAgents(max));
-            }
-        }
-
         // Take the live-state claim before reading stored state and building
         // the process (#615), as SystemRuntime::spawn_unsupervised does. If the
         // claim is held, another path may have registered the declaration
@@ -429,6 +423,13 @@ impl AgentLifecycle {
                 drop(registry);
                 drop(admission);
                 return Ok(None);
+            }
+        }
+        // Under the guard that registers: a warden may take the last free slot
+        // at the same time (#737).
+        if let Some(max) = self.max_agents {
+            if registry.active_count() >= max {
+                return Err(AgentLifecycleError::MaxAgents(max));
             }
         }
 
@@ -601,7 +602,7 @@ impl AgentLifecycle {
     }
 
     /// Ask the warden supervising `agent_name` to start the agent and wait,
-    /// still under the admission lock, until it is subscribed (#737). A closed
+    /// without the admission lock, until it is subscribed (#737). A closed
     /// channel (warden ended or ending) refuses at once; the whole wake stays
     /// bounded by `deadline`.
     async fn ask_warden(
@@ -649,25 +650,6 @@ impl AgentLifecycle {
             WakeError::Spawn(message) => AgentLifecycleError::Spawn(message),
         }
     }
-
-    /// Intersect the JSON keys stored at `agent:{name}:memory` with the
-    /// declared `memory` field names. Returns keys that will be overwritten
-    /// during `AgentMemory::restore_from_json`.
-    #[cfg(test)]
-    fn peek_restored_keys(
-        &self,
-        agent_name: &str,
-        declared: &[crate::ast::Spanned<crate::ast::FieldDef>],
-    ) -> Vec<String> {
-        let Some(store) = self.storage.as_ref() else {
-            return Vec::new();
-        };
-        let key = format!("agent:{}:memory", agent_name);
-        let Ok(Some(json)) = store.get(&key) else {
-            return Vec::new();
-        };
-        crate::runtime::agent::restored_memory_keys(&json, declared)
-    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -679,7 +661,6 @@ mod tests {
     use crate::llm::registry::ProviderRegistry;
     use crate::runtime::event_bus::EventBus;
     use crate::runtime::instance_registry::InstanceRegistry;
-    use crate::runtime::storage::ForgeStorage;
 
     fn sp<T>(node: T) -> Spanned<T> {
         Spanned {
@@ -725,12 +706,6 @@ mod tests {
             skill_executor: None,
             source: None,
         }
-    }
-
-    fn temp_storage() -> (tempfile::TempDir, SharedStorage) {
-        let dir = tempfile::tempdir().unwrap();
-        let s = ForgeStorage::open(&dir.path().join("t.redb")).unwrap();
-        (dir, Arc::new(s))
     }
 
     #[tokio::test]
@@ -1195,18 +1170,14 @@ warden boss
     }
 
     #[tokio::test]
-    async fn peek_restored_keys_returns_intersection_with_declared_fields() {
+    async fn restored_keys_are_the_intersection_with_declared_fields() {
         use crate::ast::{FieldDef, TypeName};
-        let (_guard, storage) = temp_storage();
         // Write a JSON blob with two known fields and one unknown.
         let stored = serde_json::json!({
             "known_a": { "value": { "Text": "hello" }, "confidence": 1.0, "provenance": [] },
             "known_b": { "value": { "Number": 3.0 }, "confidence": 1.0, "provenance": [] },
             "not_declared": { "value": { "Text": "noise" }, "confidence": 1.0, "provenance": [] },
         });
-        storage
-            .store("agent:probe:memory", &stored.to_string())
-            .unwrap();
 
         let declared = vec![
             sp(FieldDef {
@@ -1223,12 +1194,7 @@ warden boss
             }),
         ];
 
-        let blueprints = Arc::new(HashMap::new());
-        let reg = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
-        let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
-        let lifecycle = AgentLifecycle::new(blueprints, reg, bus, Some(storage), None);
-
-        let keys = lifecycle.peek_restored_keys("probe", &declared);
+        let keys = crate::runtime::agent::restored_memory_keys(&stored.to_string(), &declared);
         assert_eq!(keys, vec!["known_a".to_string(), "known_b".to_string()]);
     }
 }

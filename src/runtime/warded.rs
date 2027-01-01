@@ -750,6 +750,17 @@ impl WardedRuntime {
     /// sibling advance their own lineage independently of `RetryTracker`,
     /// which counts failures per type.
     async fn spawn_one(&mut self, name: &str) -> Result<SpawnedAgent, RuntimeError> {
+        self.spawn_within(name, None).await
+    }
+
+    /// `spawn_one`, refused if `max_agents` instances are active. Checked under
+    /// the registry guard that registers the instance, so that two wardens
+    /// cannot take the same free slot (#737).
+    async fn spawn_within(
+        &mut self,
+        name: &str,
+        max_agents: Option<usize>,
+    ) -> Result<SpawnedAgent, RuntimeError> {
         let blueprint = self.blueprints.get(name).cloned().ok_or_else(|| {
             RuntimeError::Unsupported(format!("no blueprint for agent '{}'", name))
         })?;
@@ -842,6 +853,9 @@ impl WardedRuntime {
             if owner.is_stopped() {
                 return Err(spawn_refused());
             }
+            if let Some(max) = max_agents.filter(|max| registry.active_count() >= *max) {
+                return Err(RuntimeError::MaxAgents(max));
+            }
             let mut bus_guard = self.event_bus.clone().write_owned().await;
             if owner.is_stopped() {
                 return Err(spawn_refused());
@@ -896,6 +910,9 @@ impl WardedRuntime {
         // so no observer sees a live instance before it is on the bus (#575).
         process = process.with_identity_token();
         let mut registry = self.instance_registry.write().await;
+        if let Some(max) = max_agents.filter(|max| registry.active_count() >= *max) {
+            return Err(RuntimeError::MaxAgents(max));
+        }
         let mut bus_guard = self.event_bus.clone().write_owned().await;
         process = process.subscribe_with_guard(&self.event_bus, &mut bus_guard);
         registry.register_with_id_with_context_and_state(
@@ -1427,35 +1444,31 @@ impl WardedRuntime {
             let _ = reply.send(Err(WakeError::Stopped));
             return;
         }
-        // Only here and not in `spawn_one`: a restart replaces an agent that
-        // already counted, and refusing it would end the warden.
-        if let Some(max) = self.max_agents {
-            if self.instance_registry.read().await.active_count() >= max {
-                let _ = reply.send(Err(WakeError::MaxAgents(max)));
-                return;
-            }
-        }
-        self.lineage.remove(&name);
-        self.forget_agent_history(&name);
-        let spawned = match self.spawn_one(&name).await {
-            Ok(spawned) => spawned,
-            Err(err) if Self::is_stop_refusal(&err) => {
-                let _ = reply.send(Err(WakeError::Stopped));
-                return;
-            }
-            Err(err) if is_fatal_state_error(&err) => {
-                let _ = reply.send(Err(WakeError::Storage(err)));
-                return;
+        let previous = self.lineage.remove(&name);
+        // Only a wake is limited: a restart replaces an agent that already
+        // counted, and refusing it would end the warden.
+        let outcome = match self.spawn_within(&name, self.max_agents).await {
+            Ok(SpawnedAgent {
+                handle, bus_guard, ..
+            }) => {
+                self.warden.forget_agent_failures(&name);
+                self.consecutive_failures.remove(&name);
+                Ok(WakeReply::Started(handle, bus_guard))
             }
             Err(err) => {
-                let _ = reply.send(Err(WakeError::Spawn(err.to_string())));
-                return;
+                // Nothing started, so nothing is forgotten.
+                if let Some(previous) = previous {
+                    self.lineage.insert(name, previous);
+                }
+                Err(match err {
+                    RuntimeError::MaxAgents(max) => WakeError::MaxAgents(max),
+                    err if Self::is_stop_refusal(&err) => WakeError::Stopped,
+                    err if is_fatal_state_error(&err) => WakeError::Storage(err),
+                    err => WakeError::Spawn(err.to_string()),
+                })
             }
         };
-        let SpawnedAgent {
-            handle, bus_guard, ..
-        } = spawned;
-        let _ = reply.send(Ok(WakeReply::Started(handle, bus_guard)));
+        let _ = reply.send(outcome);
     }
 
     /// A refused spawn is the stop, not a failure, even with an open owner
@@ -1852,14 +1865,7 @@ impl WardedRuntime {
         // a released name can be adopted again later, and a replacement must
         // name an instance that actually preceded it.
         self.lineage.remove(name);
-        self.forget_agent_history(name);
-    }
-
-    /// Forget one agent's failure counts and backoff streak, as `release`
-    /// does (#737). The warden-wide `max_retries` window is kept.
-    fn forget_agent_history(&mut self, name: &str) {
-        self.warden.forget_agent_failures(name);
-        // A restart still waiting out its pause is cancelled (#880).
+        // Releasing cancels a restart still waiting out its pause (#880).
         self.pending_restarts.remove(name);
         self.consecutive_failures.remove(name);
         self.running_since.remove(name);
@@ -4262,6 +4268,73 @@ warden boss
 
         signals.send(AgentSignal::Shutdown).await.unwrap();
         assert!(supervisor.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refused_wake_keeps_the_failure_history() {
+        let (mut runtime, _tracer) = backoff_runtime();
+        runtime.set_max_agents(Some(1));
+        runtime
+            .instance_registry
+            .write()
+            .await
+            .register("other", None);
+        let now = runtime.timestamp_ms();
+        runtime
+            .warden
+            .retry_tracker
+            .record("worker", FailureType::Crash, now);
+        runtime.consecutive_failures.insert("worker".to_string(), 1);
+        runtime
+            .lineage
+            .insert("worker".to_string(), AgentIdentity::new("worker"));
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        runtime
+            .answer_wake_request(WakeRequest {
+                agent_name: "worker".to_string(),
+                reply,
+            })
+            .await;
+        let answer = answer.await.expect("reply channel");
+        assert!(matches!(answer, Err(WakeError::MaxAgents(1))), "{answer:?}");
+        let crashes = runtime
+            .warden
+            .retry_tracker
+            .count("worker", FailureType::Crash);
+        assert_eq!(crashes, 1);
+        assert!(runtime.consecutive_failures.contains_key("worker"));
+        assert!(runtime.lineage.contains_key("worker"));
+    }
+
+    /// Two wardens wake an agent each while one slot is free. Both starts are
+    /// held at the registry until both are on their way.
+    #[tokio::test]
+    async fn two_wardens_cannot_take_the_same_free_slot() {
+        let registry: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let wake = || {
+            let (mut runtime, _tracer) = backoff_runtime();
+            runtime.instance_registry = registry.clone();
+            runtime.set_max_agents(Some(1));
+            async move {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let agent_name = "worker".to_string();
+                runtime
+                    .answer_wake_request(WakeRequest { agent_name, reply })
+                    .await;
+                let started = answer.await.expect("reply channel").is_ok();
+                (runtime, started)
+            }
+        };
+        let held = registry.read().await;
+        let (a, b, ()) = tokio::join!(wake(), wake(), async {
+            tokio::task::yield_now().await;
+            drop(held);
+        });
+        assert_eq!([a.1, b.1].iter().filter(|started| **started).count(), 1);
+        for mut runtime in [a.0, b.0] {
+            let _ = runtime.stop_agents(&["worker".to_string()]).await;
+        }
     }
 
     #[tokio::test]
