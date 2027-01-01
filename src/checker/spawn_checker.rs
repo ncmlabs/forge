@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
 
+use super::{for_each_stmt_body, StatementBody};
+
 /// Run spawn checks on a single program.
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
@@ -21,33 +23,12 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
         })
         .collect();
 
-    // Walk all statement-bearing bodies in the program
-    for item in &program.items {
-        match &item.node {
-            TopLevel::Task(t) => {
-                if let TaskBody::Do(stmts) = &t.body.node {
-                    check_stmts(stmts, &agents, file, &mut diagnostics);
-                }
-                if let Some(ref fail_stmts) = t.if_fails {
-                    check_stmts(fail_stmts, &agents, file, &mut diagnostics);
-                }
-            }
-            TopLevel::Agent(a) => {
-                for handler in &a.handlers {
-                    check_stmts(&handler.node.body, &agents, file, &mut diagnostics);
-                }
-            }
-            TopLevel::Flow(f) => {
-                for stage in &f.stages {
-                    check_stmts(&stage.node.body, &agents, file, &mut diagnostics);
-                }
-            }
-            TopLevel::FnMain(main) => {
-                check_stmts(&main.body, &agents, file, &mut diagnostics);
-            }
-            _ => {}
+    for_each_stmt_body(program, |body| {
+        if matches!(body, StatementBody::TaskIs(..) | StatementBody::Pure(_)) {
+            return;
         }
-    }
+        check_stmts(body.stmts(), &agents, file, &mut diagnostics);
+    });
 
     diagnostics
 }

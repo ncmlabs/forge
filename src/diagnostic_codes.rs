@@ -165,24 +165,18 @@ task ok
     CodeInfo {
         code: "E020",
         title: "unhandled uncertain value",
-        explain: r#"A value produced by an oracle (`recall`, `reason`, `classify`, ...) may be uncertain and must be dispatched with `when` or `match` before it is used.
+        explain: r#"A value produced by an oracle (`recall`, `reason`, `classify`, ...) may be uncertain and must be dispatched with `when` or `match` before it is used. The rule is the same in every body: task `do` and `if fails`, flow stages, agent handlers and `if stuck`, endpoints, and `fn main`.
 
 Wrong:
-task bad
-  needs q: Text
-  gives Text
-  do
-    prior = recall "{q}"
-    give prior
+endpoint ask(q: Text) -> Text
+  answer = reason "answer {q}"
+  give answer
 
 Right:
-task good
-  needs q: Text
-  gives Text
-  do
-    prior = recall "{q}"
-    when prior.sure -> give prior
-    else -> give "unknown""#,
+endpoint ask(q: Text) -> Text
+  answer = reason "answer {q}"
+  when answer.sure -> give answer
+  else -> give "unknown""#,
     },
     CodeInfo {
         code: "E021",
