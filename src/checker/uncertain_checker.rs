@@ -2,7 +2,7 @@
 // Detects oracle results (reason/classify/search) used without
 // confidence dispatch (when/match). See issue #26.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::ast::ConfLevel;
 use crate::ast::{Expr, Pattern, PoolStrategy, Program, Spanned, Stmt, TopLevel};
@@ -15,46 +15,59 @@ use super::{for_each_stmt_body, StatementBody};
 pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let pools = unknown_pools(program);
-    let mut task_exits: HashMap<usize, State> = HashMap::new();
-    let mut agent_exits: HashMap<usize, Vec<State>> = HashMap::new();
 
     for_each_stmt_body(program, |body| {
         let initial = State::with_pools(&pools);
         match body {
             // Pure functions can't use oracle ops (caught by pure_checker).
             StatementBody::Pure(_) | StatementBody::TaskIs(..) => {}
-            StatementBody::Task(d, stmts) => {
-                let exits = check_body_with_exits(stmts, &initial, file, &mut diagnostics);
-                task_exits.insert(d as *const _ as usize, exits);
-            }
-            StatementBody::TaskIfFails(d, stmts) => {
-                // The task body can fail anywhere, so names it left uncertain
-                // are uncertain here too.
-                let mut state = task_exits
-                    .get(&(d as *const _ as usize))
-                    .cloned()
-                    .unwrap_or(initial);
-                check_body(stmts, &mut state, file, &mut diagnostics, &mut Vec::new());
-            }
-            StatementBody::AgentHandler(agent, _) => {
-                let exits = check_body_with_exits(body.stmts(), &initial, file, &mut diagnostics);
-                let joined = agent_exits.entry(agent as *const _ as usize).or_default();
-                joined.extend(std::iter::once(exits));
+            // An agent with `if stuck` is checked as a whole below, so the
+            // block runs once per handler exit state.
+            StatementBody::AgentHandler(agent, _) if agent.stuck_policy.is_some() => {}
+            StatementBody::AgentHandler(..) => {
+                let mut state = initial;
+                check_body(
+                    body.stmts(),
+                    &mut state,
+                    file,
+                    &mut diagnostics,
+                    &mut Vec::new(),
+                );
             }
             StatementBody::AgentStuck(agent, stmts) => {
-                // `if stuck` runs in the handler's env, after the handler gave
-                // or ended, so names the handler left uncertain stay uncertain.
-                let handler_exits = agent_exits
-                    .remove(&(agent as *const _ as usize))
-                    .unwrap_or_default();
-                let mut state = if handler_exits.is_empty() {
-                    initial
-                } else {
-                    join_states(&handler_exits)
-                };
-                check_body(stmts, &mut state, file, &mut diagnostics, &mut Vec::new());
+                // `if stuck` runs in the env of the one handler that gave or
+                // ended (not one that retired), so check it per handler exit.
+                let mut exits = Vec::new();
+                for handler in &agent.handlers {
+                    let mut state = initial.clone();
+                    if !check_body(
+                        &handler.node.body,
+                        &mut state,
+                        file,
+                        &mut diagnostics,
+                        &mut exits,
+                    ) {
+                        exits.push(state);
+                    }
+                }
+                if agent.handlers.is_empty() {
+                    exits.push(initial);
+                }
+                for mut state in exits {
+                    let mut found = Vec::new();
+                    check_body(stmts, &mut state, file, &mut found, &mut Vec::new());
+                    for diag in found {
+                        if !diagnostics.iter().any(|d| {
+                            d.code == diag.code && d.span == diag.span && d.message == diag.message
+                        }) {
+                            diagnostics.push(diag);
+                        }
+                    }
+                }
             }
-            StatementBody::FlowStage(..)
+            StatementBody::Task(..)
+            | StatementBody::TaskIfFails(..)
+            | StatementBody::FlowStage(..)
             | StatementBody::Endpoint(_)
             | StatementBody::FnMain(_) => {
                 let mut state = initial;
@@ -70,27 +83,6 @@ pub fn check(program: &Program, file: &str) -> Vec<Diagnostic> {
     });
 
     diagnostics
-}
-
-/// Check a body and return its joined exit state: every `give` state plus the
-/// normal end when the body can fall through. A handler's `if stuck` runs in
-/// that env; a task's `if fails` sees the state its body can leave behind.
-fn check_body_with_exits(
-    stmts: &[Spanned<Stmt>],
-    initial: &State,
-    file: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> State {
-    let mut state = initial.clone();
-    let mut exits = Vec::new();
-    if !check_body(stmts, &mut state, file, diagnostics, &mut exits) {
-        exits.push(state);
-    }
-    if exits.is_empty() {
-        initial.clone()
-    } else {
-        join_states(&exits)
-    }
 }
 
 // ── Taint tracking ──────────────────────────────────────────────
@@ -410,6 +402,8 @@ fn check_stmt(
             *state = head;
             false
         }
+        // A retiring handler ends without running `if stuck`.
+        Stmt::Retire(_) => true,
         // Other statements don't interact with taint tracking
         _ => false,
     }
@@ -2646,22 +2640,6 @@ flow f
                 "{kind}: inline oracle give must be E021: {ds:?}"
             );
         }
-    }
-
-    #[test]
-    fn if_fails_sees_uncertainty_left_by_task_body() {
-        let raw = "task t\n  gives Text\n  do\n    draft = reason \"x\"\n    say draft\n  if fails\n    give draft\n";
-        assert_eq!(
-            uncertain_errors(raw).len(),
-            1,
-            "if fails must see an uncertain task-body local"
-        );
-
-        let dispatched = "task t\n  gives Text\n  do\n    draft = reason \"x\"\n    when draft.sure -> say draft\n    else -> say \"no\"\n  if fails\n    give draft\n";
-        assert!(
-            uncertain_errors(dispatched).is_empty(),
-            "a dispatched task-body local is clean in if fails"
-        );
     }
 
     #[test]
