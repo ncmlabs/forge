@@ -1,0 +1,13 @@
+{
+  "name": "second_needs_line",
+  "category": "parser",
+  "description": "A second needs line names the fault and the combined line",
+  "input": "pure has_tag\n  needs tags: Text[]\n  needs target: Text\n  gives Text\n  do\n    give \"x\"\n",
+  "expected": {
+    "outcome": "parse_error",
+    "error_code": "E001",
+    "error_contains": [
+      "only one `needs` line: write `needs tags: Text[], target: Text`"
+    ]
+  }
+}

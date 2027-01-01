@@ -3099,6 +3099,77 @@ fn rule_name(rule: &Rule) -> String {
     name.replace('_', " ")
 }
 
+/// Name a misplaced `needs`/`gives` header clause (#886) instead of reporting
+/// the body that could not start after it.
+fn header_clause_error(source: &str, error_start: usize) -> Option<(String, usize)> {
+    let error_start = error_start.min(source.len());
+    let line_start = source[..error_start].rfind('\n').map_or(0, |i| i + 1);
+    let indent_len = source[line_start..]
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    let clause_start = line_start + indent_len;
+    if error_start != line_start && error_start != clause_start {
+        return None;
+    }
+    let indent = &source[line_start..clause_start];
+    let lines: Vec<&str> = source.lines().collect();
+    let here = source[..line_start].matches('\n').count();
+    let skip = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
+    let clause = |line: &str| -> Option<(bool, String)> {
+        let rest = line.strip_prefix(indent)?;
+        let needs = rest.starts_with("needs");
+        let rest = rest.strip_prefix(if needs { "needs" } else { "gives" })?;
+        rest.starts_with([' ', '\t']).then(|| {
+            (
+                needs,
+                rest.split('#').next().unwrap_or("").trim().to_string(),
+            )
+        })
+    };
+    let (needs_error, _) = clause(lines.get(here).copied()?)?;
+    let mut first = here;
+    while first > 0 && (skip(lines[first - 1]) || clause(lines[first - 1]).is_some()) {
+        first -= 1;
+    }
+    let mut end = here + 1;
+    while end < lines.len() && (skip(lines[end]) || clause(lines[end]).is_some()) {
+        end += 1;
+    }
+    let mut lists: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    let mut before = [0usize; 2];
+    for (i, &line) in lines.iter().enumerate().take(end).skip(first) {
+        if skip(line) {
+            continue;
+        }
+        let (needs, text) = clause(line)?;
+        let kind = usize::from(!needs);
+        before[kind] += usize::from(i < here);
+        if !lists[kind].contains(&text) {
+            lists[kind].push(text);
+        }
+    }
+    let needs = lists[0].join(", ");
+    let gives = lists[1].join(" or ");
+    // Only a line the grammar accepts is a help; else the original error stays.
+    let is =
+        |rule, text: &str| ForgeParser::parse(rule, text).is_ok_and(|pairs| pairs.as_str() == text);
+    let needs_ok = is(Rule::param_list, &needs) || is(Rule::needs_ref_list, &needs);
+    let gives_ok = is(Rule::output_type, &gives);
+    if (needs_error && !needs_ok) || ((!needs_error || before[0] == 0) && !gives_ok) {
+        return None;
+    }
+    let message = match (needs_error, before) {
+        (true, [n, _]) if n > 0 => format!("only one `needs` line: write `needs {needs}`"),
+        (true, [_, g]) if g > 0 => format!(
+            "`needs` and `gives` are in the wrong order: write `needs {needs}` then `gives {gives}`"
+        ),
+        (false, [_, g]) if g > 0 => format!("only one `gives` line: write `gives {gives}`"),
+        _ => return None,
+    };
+    Some((message, clause_start))
+}
+
 fn parse_source(source: &str) -> Result<Program, ParseError> {
     check_nesting_depth(source)?;
     let pairs = ForgeParser::parse(Rule::program, source).map_err(|e| {
@@ -3128,6 +3199,10 @@ fn parse_source(source: &str) -> Result<Program, ParseError> {
                 }
             }
             pest::error::ErrorVariant::CustomError { message } => message.clone(),
+        };
+        let (message, start, end) = match header_clause_error(source, start) {
+            Some((message, offset)) => (message, offset, offset + "needs".len()),
+            None => (message, start, end),
         };
         ParseError::Syntax {
             message,
