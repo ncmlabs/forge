@@ -1618,6 +1618,7 @@ impl AgentProcess {
     /// Cut the run off after the stop limit: stop its resources and report the
     /// process ended without draining what the unfinished handler emitted.
     fn abort_run(&mut self) {
+        drop(self.event_inbox.take());
         self.cleanup_resources();
         if self.armed_for_run && !self.shutdown_traced {
             if let Some(t) = self.executor.tracer() {
@@ -1626,6 +1627,9 @@ impl AgentProcess {
             self.shutdown_traced = true;
         }
         self.live_claim = None;
+        if let Some(owner) = self.run_owner.as_ref() {
+            owner.forget_instance(&self.identity.instance_id);
+        }
         self.process_state.mark_ended();
     }
 

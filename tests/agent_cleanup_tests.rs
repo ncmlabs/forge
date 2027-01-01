@@ -18,7 +18,7 @@ use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
 use forge::runtime::agent::AgentProcess;
-use forge::runtime::event_bus::EventBus;
+use forge::runtime::event_bus::{EventBus, EventPayload};
 use forge::runtime::executor::TaskExecutor;
 use forge::runtime::instance_registry::{InstanceRegistry, ProcessState};
 use forge::runtime::storage::ForgeStorage;
@@ -1116,3 +1116,124 @@ async fn cancellation_during_finish_run_preserves_the_exit_result() {
     drop(repo);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_run_closes_the_inbox_and_forgets_the_owned_instance() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let started = dir.path().join("handler.started");
+    let release = dir.path().join("handler.release");
+    let source = format!(
+        r#"event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on start
+    r = command ["sh", "-c", "printf started > '{started}'; while [ ! -e '{release}' ]; do sleep 0.02; done"] timeout 30s
+    say "done"
+"#,
+        started = started.display(),
+        release = release.display(),
+    );
+    let program = forge::parser::parse(&source).expect("parse");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("worker declaration");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    )
+    .with_identity_token()
+    .with_event_bus(bus.clone())
+    .await;
+    let owner = RunOwner::new();
+    let id = agent.identity().instance_id;
+    let state = agent.process_state();
+    assert!(owner.own_instance(id), "owner must admit the instance");
+    let mut agent = agent.with_run_owner(owner.clone());
+    registry
+        .write()
+        .await
+        .register_with_id_with_state(id, "worker", Some("w"), state.clone());
+    bus.read().await.publish(&EventPayload {
+        event_name: "Ping".to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+
+    let started_path = started.clone();
+    let killer = tokio::spawn(async move {
+        let start = Instant::now();
+        while !started_path.exists() {
+            assert!(
+                start.elapsed() < StdDuration::from_secs(10),
+                "the target handler did not start"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        TaskExecutor::new(
+            forge::parser::parse("fn main\n  retire \"w\"\n").expect("parse"),
+            mock_registry(),
+            None,
+        )
+        .with_stdout_echo(false)
+        .with_instance_registry(registry)
+        .run()
+        .await
+    });
+
+    let target_future = agent.run();
+    let (target_result, killer_join) = tokio::time::timeout(StdDuration::from_secs(20), async {
+        tokio::join!(target_future, killer)
+    })
+    .await
+    .expect("the target or the retire did not finish");
+    let killer_result = killer_join.expect("retire task panicked");
+    assert!(
+        target_result.is_ok(),
+        "the aborted target run must end without an error: {target_result:?}"
+    );
+    assert!(
+        killer_result.is_ok(),
+        "retire run must succeed: {killer_result:?}"
+    );
+
+    let log = tracer.captured_log();
+    let undelivered: Vec<_> = log
+        .iter()
+        .filter(|(name, value)| {
+            name == "event_delivery_failed"
+                && value["event_name"] == "Ping"
+                && value["target_agent"] == "worker"
+        })
+        .collect();
+    assert!(
+        !undelivered.is_empty(),
+        "aborting the agent must close its inbox and trace the undelivered event: {log:?}"
+    );
+    assert!(
+        undelivered
+            .iter()
+            .all(|(_, value)| value["reason"] == "agent ended"),
+        "the delivery failure must come from the closed inbox: {undelivered:?}"
+    );
+    assert!(
+        !owner.owned_instances().contains(&id),
+        "aborting the agent must forget its owned instance"
+    );
+}
