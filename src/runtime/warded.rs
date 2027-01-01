@@ -584,7 +584,8 @@ impl WardedRuntime {
             match self.spawn_one(&name).await {
                 Ok(_) => started.push(name),
                 Err(err) => {
-                    let err = self.stop_agents(&started).await.unwrap_or(err);
+                    let stopped = self.stop_agents(&started).await;
+                    let err = merge_stopped_error(err, stopped);
                     self.update_shared_snapshot().await;
                     return Err(err);
                 }
@@ -809,17 +810,7 @@ impl WardedRuntime {
         for (_, handle) in stopped {
             match tokio::time::timeout_at(deadline, handle).await {
                 Ok(Ok(Err(err))) => {
-                    if detached_terminal(&err) {
-                        let replace = match terminal.as_ref() {
-                            None => true,
-                            Some(existing) => {
-                                !is_fatal_state_error(existing) && is_fatal_state_error(&err)
-                            }
-                        };
-                        if replace {
-                            terminal = Some(err);
-                        }
-                    }
+                    terminal = keep_terminal_error(terminal, err);
                 }
                 Ok(_) => {}
                 Err(_) => {
@@ -877,26 +868,46 @@ impl WardedRuntime {
     /// sealed and the agents are aborted and dropped from supervision without
     /// waiting: the system's single bounded wait and registry/bus sweep cover
     /// them (#640 decision 16). A standalone warden keeps its bounded
-    /// `STOP_JOIN_LIMIT` wait.
-    async fn stop_agents_terminal(&mut self, names: &[String], label: &str) {
+    /// `STOP_JOIN_LIMIT` wait. Returns the terminal error of any stopped agent
+    /// that ended, merged with the same precedence as [`Self::stop_agents`]
+    /// (#904).
+    async fn stop_agents_terminal(
+        &mut self,
+        names: &[String],
+        label: &str,
+    ) -> Option<RuntimeError> {
         if let Some(owner) = self.run_owner.clone() {
             // `seal` aborts every task the owner tracks. `WardedRuntime` is
             // public and `spawn_all` may run before `set_run_owner`, so an
             // agent that is not an owner task is aborted per handle (#655).
             owner.seal();
+            let mut terminal = None;
             for name in names {
-                if let Some(agent) = self.agents.remove(name) {
-                    agent.handle.abort();
+                if let Some(mut agent) = self.agents.remove(name) {
+                    // A handle that already finished can be read without
+                    // waiting; the rest are aborted and left to the system's
+                    // single bounded wait (#640).
+                    if agent.handle.is_finished() {
+                        if let Ok(Err(err)) = (&mut agent.handle).await {
+                            terminal = keep_terminal_error(terminal, err);
+                        }
+                    } else {
+                        agent.handle.abort();
+                    }
                 }
             }
-        } else if tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(names))
-            .await
-            .is_err()
-        {
-            eprintln!(
-                "[warden] {}: stop did not finish within {:?}; continuing to return the {} error",
-                self.warden.decl.name.node, STOP_JOIN_LIMIT, label,
-            );
+            terminal
+        } else {
+            match tokio::time::timeout(STOP_JOIN_LIMIT, self.stop_agents(names)).await {
+                Ok(terminal) => terminal,
+                Err(_) => {
+                    eprintln!(
+                        "[warden] {}: stop did not finish within {:?}; continuing to return the {} error",
+                        self.warden.decl.name.node, STOP_JOIN_LIMIT, label,
+                    );
+                    None
+                }
+            }
         }
     }
 
@@ -906,7 +917,7 @@ impl WardedRuntime {
     /// `set_run_owner` — instead of detaching them with the return.
     async fn return_stopped(&mut self) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        self.stop_agents_terminal(&names, "stop").await;
+        let _ = self.stop_agents_terminal(&names, "stop").await;
         Ok(())
     }
 
@@ -926,9 +937,9 @@ impl WardedRuntime {
 
     async fn stop_for_overflow(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        self.stop_agents_terminal(&names, "inbox-overflow").await;
+        let stopped = self.stop_agents_terminal(&names, "inbox-overflow").await;
         self.update_shared_snapshot().await;
-        Err(error)
+        Err(merge_stopped_error(error, stopped))
     }
 
     /// Terminal path for a terminal error (#615, #904): stop every agent in
@@ -943,9 +954,9 @@ impl WardedRuntime {
             _ => "storage",
         };
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        self.stop_agents_terminal(&names, label).await;
+        let stopped = self.stop_agents_terminal(&names, label).await;
         self.update_shared_snapshot().await;
-        Err(error)
+        Err(merge_stopped_error(error, stopped))
     }
 
     /// The main monitoring loop.
@@ -991,18 +1002,20 @@ impl WardedRuntime {
                             self.forget_finished_instance(&instance_id).await;
                             if matches!(&runtime_err, RuntimeError::InboxOverflow { .. }) {
                                 let names: Vec<String> = self.agents.keys().cloned().collect();
-                                self.stop_agents_terminal(&names, "inbox-overflow").await;
+                                let stopped = self
+                                    .stop_agents_terminal(&names, "inbox-overflow")
+                                    .await;
                                 self.update_shared_snapshot().await;
-                                return Err(runtime_err);
+                                return Err(merge_stopped_error(runtime_err, stopped));
                             }
                             // An exit stops the group and ends supervision
                             // without a warden signal, restart or escalation
                             // (#747).
                             if matches!(&runtime_err, RuntimeError::Exit(_)) {
                                 let names: Vec<String> = self.agents.keys().cloned().collect();
-                                self.stop_agents_terminal(&names, "exit").await;
+                                let stopped = self.stop_agents_terminal(&names, "exit").await;
                                 self.update_shared_snapshot().await;
-                                return Err(runtime_err);
+                                return Err(merge_stopped_error(runtime_err, stopped));
                             }
                             if Self::is_stop_refusal(&runtime_err) {
                                 // A refused spawn can happen with an open
@@ -1032,7 +1045,11 @@ impl WardedRuntime {
                                     failure_type: FailureType::Budget,
                                     detail: runtime_err.to_string(),
                                 };
-                                let _ = self.handle_signal(fs).await;
+                                if let Err(err) = self.handle_signal(fs).await {
+                                    if is_fatal_state_error(&err) {
+                                        return Err(err);
+                                    }
+                                }
                                 return Err(runtime_err);
                             }
                             // A refused spawn under a stopped owner is the stop,
@@ -1288,7 +1305,7 @@ impl WardedRuntime {
         self.publish_terminal_escalation(&action, identity.as_ref())
             .await;
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        self.stop_agents_terminal(&names, "budget").await;
+        let stopped = self.stop_agents_terminal(&names, "budget").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
@@ -1301,20 +1318,24 @@ impl WardedRuntime {
             .as_ref()
             .and_then(|record| record.cost_tracker.as_ref())
         else {
-            return Err(RuntimeError::BudgetExceeded {
-                spent: 0.0,
-                budget: 0.0,
-            });
+            return Err(merge_stopped_error(
+                RuntimeError::BudgetExceeded {
+                    spent: 0.0,
+                    budget: 0.0,
+                },
+                stopped,
+            ));
         };
-        match tracker.check_exhausted() {
+        let base = match tracker.check_exhausted() {
             Err(crate::llm::cost_tracker::BudgetError::Exceeded { spent, budget }) => {
-                Err(RuntimeError::BudgetExceeded { spent, budget })
+                RuntimeError::BudgetExceeded { spent, budget }
             }
-            Ok(()) => Err(RuntimeError::BudgetExceeded {
+            Ok(()) => RuntimeError::BudgetExceeded {
                 spent: tracker.summary().total_cost_usd,
                 budget: tracker.summary().budget_usd.unwrap_or(0.0),
-            }),
-        }
+            },
+        };
+        Err(merge_stopped_error(base, stopped))
     }
 
     /// Terminal `max_retries ... then escalate`: stop the whole supervision
@@ -1334,7 +1355,7 @@ impl WardedRuntime {
         self.publish_terminal_escalation(&action, identity.as_ref())
             .await;
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        self.stop_agents_terminal(&names, "retry-limit").await;
+        let stopped = self.stop_agents_terminal(&names, "retry-limit").await;
         for name in names {
             self.degraded_agents.insert(name);
         }
@@ -1353,12 +1374,13 @@ impl WardedRuntime {
             }
             None => (0, String::new()),
         };
-        Err(RuntimeError::RetryLimitExceeded {
+        let base = RuntimeError::RetryLimitExceeded {
             warden: self.warden.decl.name.node.clone(),
             agent: agent_name,
             retries,
             window,
-        })
+        };
+        Err(merge_stopped_error(base, stopped))
     }
 
     /// Execute a WardAction: nudge/restart/replace/escalate + scope.
@@ -1538,6 +1560,32 @@ async fn poll_agents(
 /// call (`file.read` on stalled storage) cannot be cancelled, and the warden
 /// must not stop supervising every other agent for it.
 const STOP_JOIN_LIMIT: Duration = Duration::from_secs(2);
+
+/// Keep the terminal error that must end the run: a fatal state error wins
+/// over budget, exit, retry-limit and inbox-overflow; otherwise the first
+/// error in stop order stays (#904).
+fn keep_terminal_error(current: Option<RuntimeError>, next: RuntimeError) -> Option<RuntimeError> {
+    if !detached_terminal(&next) {
+        return current;
+    }
+    match current {
+        Some(existing) if is_fatal_state_error(&existing) || !is_fatal_state_error(&next) => {
+            Some(existing)
+        }
+        _ => Some(next),
+    }
+}
+
+/// Merge the terminal errors of stopped agents into the triggering error with
+/// the same precedence as [`keep_terminal_error`] (#904).
+fn merge_stopped_error(trigger: RuntimeError, stopped: Option<RuntimeError>) -> RuntimeError {
+    match stopped {
+        Some(stopped) if !is_fatal_state_error(&trigger) && is_fatal_state_error(&stopped) => {
+            stopped
+        }
+        _ => trigger,
+    }
+}
 
 /// A bus guard is only held across synchronous code, but the terminal stop must
 /// never depend on it.
@@ -1765,7 +1813,7 @@ agent worker
         // exists, which would make this look like a stop that never aborted.
         polled_rx.await.expect("the agent task must be polled");
 
-        runtime
+        let _ = runtime
             .stop_agents_terminal(&["worker".to_string()], "test")
             .await;
 
@@ -2979,6 +3027,68 @@ warden boss
                 ),
                 "storage error must win for order {order:?}, got {got:?}"
             );
+        }
+    }
+
+    /// #904: a terminal stop keeps a fatal state error from an agent it stops
+    /// over the triggering exit, with and without a system owner; a
+    /// non-fatal stopped error does not replace the trigger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_stop_merges_stopped_agent_error_with_trigger() {
+        let program = test_program(
+            r#"agent trigger
+  on start
+    say "trigger"
+agent other
+  on start
+    say "other"
+
+warden boss
+  manages [trigger, other]
+"#,
+        );
+        let storage_error = || RuntimeError::Storage {
+            key: "agent:other:memory".to_string(),
+            message: "disk unavailable".to_string(),
+        };
+        for with_owner in [false, true] {
+            for (trigger, stopped, expected) in [
+                (RuntimeError::Exit(1), storage_error(), "storage"),
+                (storage_error(), RuntimeError::Exit(1), "storage"),
+                (
+                    RuntimeError::Exit(1),
+                    RuntimeError::BudgetExceeded {
+                        spent: 2.0,
+                        budget: 1.0,
+                    },
+                    "exit",
+                ),
+            ] {
+                let mut runtime = WardedRuntime::new(
+                    test_warden_decl(&program),
+                    &program,
+                    test_providers(),
+                    None,
+                );
+                if with_owner {
+                    runtime.set_run_owner(RunOwner::new());
+                }
+                let other = finished(Err::<(), RuntimeError>(stopped)).await;
+                insert_custom_agent(&mut runtime, "other", other);
+                let err = runtime
+                    .terminal_error(trigger)
+                    .await
+                    .expect_err("a terminal stop must return an error");
+                let actual = match &err {
+                    RuntimeError::Storage { .. } => "storage",
+                    RuntimeError::Exit(_) => "exit",
+                    _ => "other",
+                };
+                assert_eq!(
+                    actual, expected,
+                    "with_owner={with_owner}: expected {expected}, got {err:?}"
+                );
+            }
         }
     }
 
