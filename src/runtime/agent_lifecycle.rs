@@ -76,6 +76,8 @@ pub enum AgentLifecycleError {
     Storage(RuntimeError),
     #[error("agent '{0}' did not stop within the wake bound")]
     EndingTimeout(String),
+    #[error("agent '{0}' did not get an answer from its warden within the wake bound")]
+    WardenTimeout(String),
 }
 
 /// How long a wake waits for an ending instance to leave the registry before
@@ -310,9 +312,8 @@ impl AgentLifecycle {
         }
 
         if let Some(sender) = self.warden_wakes.get(agent_name).cloned() {
-            let result = self.ask_warden(alias, agent_name, sender, deadline).await;
             drop(admission);
-            return result;
+            return self.ask_warden(alias, agent_name, sender, deadline).await;
         }
 
         // Enforce max_agents (mirrors SystemRuntime::spawn_unsupervised).
@@ -622,7 +623,7 @@ impl AgentLifecycle {
                 return Err(AgentLifecycleError::RunStopped(agent_name.to_string()));
             }
             Err(_) => {
-                return Err(AgentLifecycleError::EndingTimeout(alias.to_string()));
+                return Err(AgentLifecycleError::WardenTimeout(alias.to_string()));
             }
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -634,7 +635,7 @@ impl AgentLifecycle {
             Ok(Ok(Ok(WakeReply::AlreadyLive))) => Ok(None),
             Ok(Ok(Err(err))) => Err(Self::warden_refusal(agent_name, err)),
             Ok(Err(_)) => Err(AgentLifecycleError::RunStopped(agent_name.to_string())),
-            Err(_) => Err(AgentLifecycleError::EndingTimeout(alias.to_string())),
+            Err(_) => Err(AgentLifecycleError::WardenTimeout(alias.to_string())),
         }
     }
 
@@ -956,6 +957,98 @@ mod tests {
 
         let bus_guard = bus.read().await;
         assert_eq!(bus_guard.subscriber_count("heartbeat.tick"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_late_warden_does_not_block_a_wake_of_another_warden() {
+        let mut bps = HashMap::new();
+        bps.insert("slow".to_string(), blueprint_for(minimal_decl("slow")));
+        bps.insert("fast".to_string(), blueprint_for(minimal_decl("fast")));
+        let reg = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
+
+        let (slow_tx, mut slow_rx) = mpsc::channel::<WakeRequest>(1);
+        let (slow_seen_tx, slow_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_slow_tx, release_slow_rx) = tokio::sync::oneshot::channel();
+        let slow_warden = tokio::spawn(async move {
+            let request = slow_rx.recv().await.expect("slow wake request");
+            let _ = slow_seen_tx.send(());
+            let _ = release_slow_rx.await;
+            let _ = request.reply.send(Err(WakeError::Escalated));
+        });
+
+        let (fast_tx, mut fast_rx) = mpsc::channel::<WakeRequest>(1);
+        let fast_bus = bus.clone();
+        let fast_warden = tokio::spawn(async move {
+            let request = fast_rx.recv().await.expect("fast wake request");
+            let guard = fast_bus.read_owned().await;
+            let handle = AgentHandle {
+                alias: "fast".to_string(),
+                agent_name: "fast".to_string(),
+                instance_id: Uuid::new_v4(),
+                memory_keys_restored: vec!["note".to_string()],
+                was_already_live: false,
+            };
+            let _ = request.reply.send(Ok(WakeReply::Started(handle, guard)));
+        });
+
+        let mut wakes = HashMap::new();
+        wakes.insert("slow".to_string(), slow_tx);
+        wakes.insert("fast".to_string(), fast_tx);
+        let lifecycle =
+            AgentLifecycle::new(Arc::new(bps), reg, bus, None, None).with_warden_wakes(wakes);
+
+        let slow_lifecycle = lifecycle.clone();
+        let slow_wake =
+            tokio::spawn(async move { slow_lifecycle.rehydrate_or_spawn("slow").await });
+        slow_seen_rx
+            .await
+            .expect("slow warden received its request");
+
+        let fast_wake =
+            tokio::time::timeout(Duration::from_secs(2), lifecycle.rehydrate_or_spawn("fast"))
+                .await
+                .expect("a slow warden must not hold up another agent's wake")
+                .expect("the fast wake succeeds");
+        assert_eq!(fast_wake.alias, "fast");
+        assert_eq!(fast_wake.memory_keys_restored, vec!["note".to_string()]);
+        assert!(!fast_wake.was_already_live);
+
+        release_slow_tx.send(()).expect("release the slow warden");
+        let slow_err = slow_wake.await.expect("slow wake join").unwrap_err();
+        assert!(matches!(slow_err, AgentLifecycleError::Escalated(_)));
+        slow_warden.await.expect("slow warden task");
+        fast_warden.await.expect("fast warden task");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warden_timeout_has_its_own_text() {
+        let mut bps = HashMap::new();
+        bps.insert("probe".to_string(), blueprint_for(minimal_decl("probe")));
+        let reg = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let bus = Arc::new(tokio::sync::RwLock::new(EventBus::new(None)));
+        let (tx, _rx) = mpsc::channel::<WakeRequest>(1);
+        let mut wakes = HashMap::new();
+        wakes.insert("probe".to_string(), tx);
+        let lifecycle =
+            AgentLifecycle::new(Arc::new(bps), reg, bus, None, None).with_warden_wakes(wakes);
+
+        let err = lifecycle
+            .rehydrate_or_spawn("probe")
+            .await
+            .expect_err("an unanswered warden wake must time out");
+        assert!(
+            matches!(err, AgentLifecycleError::WardenTimeout(ref name) if name == "probe"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "agent 'probe' did not get an answer from its warden within the wake bound"
+        );
+        assert_ne!(
+            err.to_string(),
+            AgentLifecycleError::EndingTimeout("probe".to_string()).to_string()
+        );
     }
 
     #[tokio::test]

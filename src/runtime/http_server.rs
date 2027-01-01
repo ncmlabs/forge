@@ -1520,7 +1520,10 @@ async fn handle_wake_webhook_inner(
                     );
                     return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
                 }
-                Err(e @ crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(_)) => {
+                Err(
+                    e @ (crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(_)
+                    | crate::runtime::agent_lifecycle::AgentLifecycleError::WardenTimeout(_)),
+                ) => {
                     let message = e.to_string();
                     emit_wake_event(
                         &state,

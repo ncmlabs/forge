@@ -1677,6 +1677,9 @@ impl TaskExecutor {
                                     ) => return Err(err),
                                     crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(
                                         _,
+                                    )
+                                    | crate::runtime::agent_lifecycle::AgentLifecycleError::WardenTimeout(
+                                        _,
                                     ) => {
                                         return Err(RuntimeError::FlowError(format!(
                                             "correlation wake for '{}' failed: {message}",
