@@ -1535,8 +1535,10 @@ of an agent from the start, reported on stderr (`System runtime error: ...` or
 wake answers `503`. An ordinary woken error is logged (`system '<name>':
 detached agent failed: ...`) or follows the warden policy as before, and the
 server continues. A warden-supervised agent woken without a live instance is
-still refused (#737). `forge run` is unchanged: its system ends when its
-agents have ended.
+still refused (#737). A fatal state error while the system is still taking
+over its initial agents' stored state ends the server itself with exit code
+`1` before it listens, as described under Resuming stored agent state (#615).
+`forge run` is unchanged: its system ends when its agents have ended.
 
 #### System Settings
 
@@ -1696,6 +1698,18 @@ pool call returns such an error instead of using another worker's answer or the
 fallback. A wake refused before the agent starts is reported to its caller
 instead: a webhook returns 500, a schedule is marked failed, and a correlated
 `emit` returns the error (#615).
+
+Under `forge serve` and generated servers, starting lasts until every agent the
+system starts with — supervised ones included — has taken over its stored
+state; the HTTP server does not report readiness (`Listening on ...`) before
+then. A fatal state error in that time — a corrupt or unreadable stored value
+or a second live instance of a stateful declaration — stops the server's work
+within the 3-second stop limit, prints one `Error:` line on stderr naming the key
+or agent, and exits `1` without listening. Other start errors (an ordinary
+agent error, budget, `proc.exit`) behave as before: the error is reported and
+the HTTP server stays up. After start, a fatal state error stops the system, is
+reported on stderr, leaves the HTTP server up and later wakes answer `503`, as
+described above (#615).
 
 `forge send`, `forge agent` and generated agent commands refuse saved state
 they cannot read (#854): a damaged memory value, a stored lifecycle state the
@@ -3749,6 +3763,8 @@ When a program run ends through an exit — every `forge` command and generated 
 Generated executables and generated agent CLIs install their signal handlers first and use the same stop on every way out — normal end, `retire`, `exit(code)`, runtime error, failed setup and signal — within the 3-second limit; a signal during setup, including while default sessions are resumed, ends the program before its work starts. On a signal they print one line on stderr, `interrupted by SIGINT: <name> stopped` (or `SIGTERM`), and exit `130` or `143`; writing to a closed stdout or stderr does not panic on that path. A generated agent command with `--server` exits `130`/`143` on a signal with nothing to stop. The generated agent REPL reads input on its own thread so a signal ends it while waiting for input; `quit`, end of input, `retire` and `exit(code)` keep their exit codes.
 
 Servers (`forge serve` and generated server binaries) treat the first SIGINT or SIGTERM as a clean stop (`0`, last line `Server stopped.`): they stop accepting connections, end `/__forge/events` streams at once, let requests already in progress finish within 1 second, then stop endpoint and webhook work, the system, command managers and sessions together within the existing 3-second stop limit. Endpoint and webhook work refused after the stop answers `503`. A signal during setup ends before the server accepts; a bind or server error exits `1` after the same stop, and storage locks are released on every way out so the next start works. A stop that exceeds the limit or a second signal exits `130`/`143`, the second signal at once.
+
+A fatal state error while the system takes over its initial agents' stored state also stops the server's work within that stop limit, prints one `Error:` line and exits `1` without reporting readiness or accepting connections (#615); see Resuming stored agent state.
 
 Sessions resumed at startup belong to the run owner created before resuming in
 `forge run` and generated executables (not generated servers), so a run that

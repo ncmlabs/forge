@@ -23,7 +23,7 @@ use crate::runtime::http_server::ForgeServer;
 use crate::runtime::instance_registry::SharedInstanceRegistry;
 use crate::runtime::knowledge_store::SharedKnowledgeStore;
 use crate::runtime::storage::{ForgeStorage, SharedStorage};
-use crate::runtime::system::SystemRuntime;
+use crate::runtime::system::{SystemRuntime, SystemStart};
 use crate::runtime::task_history_aggregator::TaskHistoryAggregator;
 use crate::runtime::task_owner::RunOwner;
 use crate::runtime::warded::SharedWardenSnapshots;
@@ -33,6 +33,7 @@ pub struct WiredServer {
     pub server: ForgeServer,
     pub stop: ProgramStop,
     pub system_run: Option<tokio::task::JoinHandle<()>>,
+    start_status: Option<tokio::sync::watch::Receiver<SystemStart>>,
     system_panicked: Arc<AtomicBool>,
 }
 
@@ -136,6 +137,7 @@ pub async fn wire_server(
     };
     let system_handle = system_runtime.as_ref().map(|sr| sr.shutdown_handle());
     let system_owner = system_runtime.as_ref().map(|sr| sr.run_owner().clone());
+    let start_status = system_runtime.as_ref().map(|sr| sr.start_status());
 
     // Correlation + webhook routing (issues #334, #335): when agents declare
     // `correlate on Event.field` or `webhook TRIGGER`, share one lifecycle
@@ -260,8 +262,14 @@ pub async fn wire_server(
 
     // Spawn system runtime as background task (#140)
     let system_run = system_runtime.map(|sr| {
+        let task_start_status = sr.start_status();
         tokio::spawn(async move {
             if let Err(e) = sr.start().await {
+                // A fatal state error before start completed is returned by
+                // `serve_server`, which prints it once (#615).
+                if matches!(&*task_start_status.borrow(), SystemStart::Failed(_)) {
+                    return;
+                }
                 match e {
                     crate::runtime::executor::RuntimeError::Exit(code) => {
                         eprintln!("system ended with proc.exit({code})");
@@ -276,7 +284,42 @@ pub async fn wire_server(
         server,
         stop,
         system_run,
+        start_status,
         system_panicked: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+enum StartWait {
+    Ready,
+    Signal,
+    Failed(crate::runtime::executor::RuntimeError),
+}
+
+/// Wait until the system has taken over every initial agent's stored state, a
+/// fatal state error ends the start, or a stop signal arrives (#615). A
+/// declared system that ends before reporting (for example a panic) keeps the
+/// old behaviour: the server runs and the stop reports the panic.
+async fn wait_for_system_start(
+    status: &mut Option<tokio::sync::watch::Receiver<SystemStart>>,
+) -> StartWait {
+    let Some(rx) = status.as_mut() else {
+        return StartWait::Ready;
+    };
+    loop {
+        match &*rx.borrow() {
+            SystemStart::Starting => {}
+            SystemStart::Ready => return StartWait::Ready,
+            SystemStart::Failed(error) => return StartWait::Failed(error.clone()),
+        }
+        tokio::select! {
+            biased;
+            _ = crate::cli_signal::wait_first() => return StartWait::Signal,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return StartWait::Ready;
+                }
+            }
+        }
     }
 }
 
@@ -298,13 +341,13 @@ pub async fn serve_server(setup: ServerSetup) -> anyhow::Result<()> {
         declared_stores,
     } = setup;
 
-    let (stop, mut system_run, system_panicked, result) =
+    let (stop, mut system_run, system_panicked, start_status, result) =
         if crate::cli_signal::recorded_signal().is_some() {
             let stop = ProgramStop {
                 sessions: true,
                 ..Default::default()
             };
-            (stop, None, Arc::default(), Ok(()))
+            (stop, None, Arc::default(), None, Ok(()))
         } else {
             let mut wired = wire_server(
                 executor,
@@ -321,17 +364,24 @@ pub async fn serve_server(setup: ServerSetup) -> anyhow::Result<()> {
             .await;
             let panicked = wired.system_panicked.clone();
             let system_run = wired.system_run_future();
+            let mut start_status = wired.start_status.take();
             let result = if crate::cli_signal::recorded_signal().is_some() {
                 Ok(())
             } else {
-                wired
-                    .server
-                    .run(async {
-                        let _ = crate::cli_signal::wait_first().await;
-                    })
-                    .await
+                match wait_for_system_start(&mut start_status).await {
+                    StartWait::Failed(error) => Err(anyhow::Error::new(error)),
+                    StartWait::Signal => Ok(()),
+                    StartWait::Ready => {
+                        wired
+                            .server
+                            .run(async {
+                                let _ = crate::cli_signal::wait_first().await;
+                            })
+                            .await
+                    }
+                }
             };
-            (wired.stop, system_run, panicked, result)
+            (wired.stop, system_run, panicked, start_status, result)
         };
     let clean = crate::runtime::executor::stop_program_work(
         &stop,
@@ -341,6 +391,20 @@ pub async fn serve_server(setup: ServerSetup) -> anyhow::Result<()> {
     .await;
     let panicked = system_panicked.load(Ordering::SeqCst);
     drop(declared_stores);
+    let mut result = result;
+    if result.is_ok() {
+        // A signal that raced the stop can win the start wait; a fatal start
+        // error recorded meanwhile still ends with exit code 1 (#615).
+        if let Some(error) = start_status
+            .as_ref()
+            .and_then(|status| match &*status.borrow() {
+                SystemStart::Failed(error) => Some(error.clone()),
+                _ => None,
+            })
+        {
+            result = Err(anyhow::Error::new(error));
+        }
+    }
     match result {
         Ok(()) if panicked => Err(anyhow::anyhow!("system task panicked")),
         Ok(()) if clean => {

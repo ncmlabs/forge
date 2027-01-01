@@ -657,6 +657,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `parse`, `schema`, `run --dry-run` or `build --dry-run` changes only the run
   times. `forge build` names the file an unknown capability is in, not the
   first source.
+- A fatal stored-state error while `forge serve` or a generated server's system
+  takes over its initial agents' stored state — a corrupt or unreadable stored
+  value or a second live instance of a stateful declaration, supervised agents
+  included — now stops the server's work within the stop limit, prints one
+  `Error:` line naming the key or agent, and exits `1` without reporting readiness
+  (`Listening on`) before start completes (#615). After start, a fatal state
+  error still stops the system and is reported on stderr while the HTTP server
+  stays up, and later wakes answer `503`; other start errors are unchanged.
 - Pool agent-worker positional arguments stand for one list of names: a
   declared event's fields in declaration order, also when the handler
   declares parameters; otherwise the handler's parameters in order
