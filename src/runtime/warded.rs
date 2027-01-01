@@ -67,6 +67,8 @@ pub struct ManagedAgent {
     pub blueprint: AgentBlueprint,
     pub handle: JoinHandle<Result<(), RuntimeError>>,
     pub instance_id: Uuid,
+    /// The instance has ended and `handle` only carries its result to the loop.
+    ended: bool,
 }
 
 /// One admitted replacement to announce once the action's spawns are done (#703).
@@ -118,6 +120,30 @@ pub struct WardedRuntime {
     /// Overflow watch receiver taken by `SystemRuntime` before the start gate
     /// opens (#607); `None` reads the bus at the start of `run`.
     overflow_rx: Option<tokio::sync::watch::Receiver<Option<RuntimeError>>>,
+    /// Restarts waiting out their backoff pause (#880): the failing agent is
+    /// already stopped, and the loop respawns it (with its scope) at `due`.
+    pending_restarts: HashMap<String, PendingRestart>,
+    /// Consecutive failures per agent, for the restart backoff (#880).
+    consecutive_failures: HashMap<String, u64>,
+    /// When the current instance of each agent was spawned (#880): an agent
+    /// that runs for `BACKOFF_RESET_AFTER` without a failure restarts its
+    /// streak from the beginning.
+    running_since: HashMap<String, tokio::time::Instant>,
+}
+
+/// One deferred restart (#880): `action` is the resolved response, kept
+/// until `due` so `after N` / `max_retries` counts, already made at the
+/// failure, are not re-made when the restart finally happens.
+/// `scope_targets` captures each sibling's name and current instance id at
+/// the failure. When the restart is due, only a sibling whose current
+/// `ManagedAgent` is still that instance and is still running is restarted
+/// with the failing agent: one escalated, released and adopted as a new
+/// instance, restarted by its own policy, or already finished during the
+/// pause is left alone.
+struct PendingRestart {
+    action: WardAction,
+    due: tokio::time::Instant,
+    scope_targets: Vec<(String, Uuid)>,
 }
 
 impl WardedRuntime {
@@ -197,6 +223,9 @@ impl WardedRuntime {
             run_owner: None,
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             overflow_rx: None,
+            pending_restarts: HashMap::new(),
+            consecutive_failures: HashMap::new(),
+            running_since: HashMap::new(),
         }
     }
 
@@ -273,6 +302,9 @@ impl WardedRuntime {
             run_owner: None,
             inbox_capacity: crate::runtime::event_bus::DEFAULT_CHANNEL_CAPACITY,
             overflow_rx: None,
+            pending_restarts: HashMap::new(),
+            consecutive_failures: HashMap::new(),
+            running_since: HashMap::new(),
         }
     }
 
@@ -366,14 +398,20 @@ impl WardedRuntime {
             .iter()
             .map(|((agent, ft), count)| (format!("{}:{:?}", agent, ft), *count))
             .collect();
+        let managed_agents = self
+            .agents
+            .keys()
+            .chain(
+                self.pending_restarts
+                    .keys()
+                    .filter(|name| !self.agents.contains_key(*name)),
+            )
+            .filter(|name| self.blueprints.contains_key(*name))
+            .cloned()
+            .collect();
         WardenSnapshot {
             name: self.warden.decl.name.node.clone(),
-            managed_agents: self
-                .agents
-                .keys()
-                .filter(|name| self.blueprints.contains_key(*name))
-                .cloned()
-                .collect(),
+            managed_agents,
             degraded_agents: self
                 .degraded_agents
                 .iter()
@@ -735,12 +773,15 @@ impl WardedRuntime {
             drop(bus_guard);
             drop(registry);
             self.lineage.insert(name.to_string(), identity.clone());
+            self.running_since
+                .insert(name.to_string(), tokio::time::Instant::now());
             self.agents.insert(
                 name.to_string(),
                 ManagedAgent {
                     blueprint: blueprint.clone(),
                     handle,
                     instance_id,
+                    ended: false,
                 },
             );
             return Ok(identity);
@@ -768,12 +809,15 @@ impl WardedRuntime {
         let handle = tokio::spawn(async move { process.run().await });
 
         self.lineage.insert(name.to_string(), identity.clone());
+        self.running_since
+            .insert(name.to_string(), tokio::time::Instant::now());
         self.agents.insert(
             name.to_string(),
             ManagedAgent {
                 blueprint: blueprint.clone(),
                 handle,
                 instance_id,
+                ended: false,
             },
         );
 
@@ -866,6 +910,8 @@ impl WardedRuntime {
     /// them (#640 decision 16). A standalone warden keeps its bounded
     /// `STOP_JOIN_LIMIT` wait.
     async fn stop_agents_terminal(&mut self, names: &[String], label: &str) {
+        // A terminal stop drops every restart still waiting out its pause.
+        self.pending_restarts.clear();
         if let Some(owner) = self.run_owner.clone() {
             // `seal` aborts every task the owner tracks. `WardedRuntime` is
             // public and `spawn_all` may run before `set_run_owner`, so an
@@ -935,15 +981,28 @@ impl WardedRuntime {
             Some(rx) => rx,
             None => self.event_bus.read().await.overflow_watch(),
         };
+        let mut after_signal = false;
         loop {
             let overflow = overflow_rx.borrow().clone();
             if let Some(err) = overflow {
                 return self.stop_for_overflow(err).await;
             }
-            // If no agents left, we're done
-            if self.agents.is_empty() {
+            // Done only when no agent runs and no restart is waiting out
+            // its pause (#880).
+            if self.agents.is_empty() && self.pending_restarts.is_empty() {
                 break;
             }
+            // The loop waits for the earliest restart due (#880); the other
+            // branches still fire during the pause.
+            let earliest_due = self
+                .pending_restarts
+                .values()
+                .map(|pending| pending.due)
+                .min();
+            // A signal goes before a due restart, so that a queued `Shutdown`
+            // wins, but only one: a stream of signals must not hold it back.
+            let restart_first =
+                after_signal && earliest_due.is_some_and(|due| due <= tokio::time::Instant::now());
 
             tokio::select! {
                 biased;
@@ -1072,7 +1131,8 @@ impl WardedRuntime {
                     }
                 }
                 // Check for agent signals (stuck, timeout, hallucination, budget)
-                signal = self.signal_rx.recv() => {
+                signal = self.signal_rx.recv(), if !restart_first => {
+                    after_signal = true;
                     // A stop sealed elsewhere is not a supervision failure, and
                     // a signal that was queued before it is stale: stop acting
                     // and return cleanly without handling it (#655).
@@ -1145,6 +1205,7 @@ impl WardedRuntime {
                             self.handle_signal(fs).await?;
                         }
                         AgentSignal::Shutdown => {
+                            self.pending_restarts.clear();
                             let names: Vec<String> = self.agents.keys().cloned().collect();
                             if let Some(err) = self.stop_agents(&names).await {
                                 return self.terminal_storage_error(err).await;
@@ -1154,6 +1215,32 @@ impl WardedRuntime {
                         }
                         // Nested wrappers never unwrap again (#679).
                         AgentSignal::From { .. } => {}
+                    }
+                }
+                _ = async {
+                    match earliest_due {
+                        Some(due) => tokio::time::sleep_until(due).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    after_signal = false;
+                    if self
+                        .run_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.is_stopped())
+                    {
+                        return self.return_stopped().await;
+                    }
+                    let now = tokio::time::Instant::now();
+                    let mut due_names: Vec<String> = self
+                        .pending_restarts
+                        .iter()
+                        .filter(|(_, pending)| pending.due <= now)
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    due_names.sort();
+                    for name in due_names {
+                        self.execute_due_restart(&name).await?;
                     }
                 }
             }
@@ -1341,6 +1428,10 @@ impl WardedRuntime {
     }
 
     /// Execute a WardAction: nudge/restart/replace/escalate + scope.
+    /// A restart-like response stops the agent at once; when its backoff
+    /// pause is non-zero the respawn (and its scope) waits in
+    /// `pending_restarts` for the `run` loop, so stops, other agents and
+    /// signals are still handled during the pause (#880).
     async fn execute_action(&mut self, action: WardAction) -> Result<(), RuntimeError> {
         let agent_name = action.agent_name.clone();
 
@@ -1350,37 +1441,29 @@ impl WardedRuntime {
             | WardResponse::Restart
             | WardResponse::Replace => {
                 // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
-                let mut restarts = Vec::new();
+                let delay = self.backoff_delay(&agent_name);
                 if let Some(err) = self.stop_agent(&agent_name).await {
+                    self.pending_restarts.remove(&agent_name);
                     return self.terminal_storage_error(err).await;
                 }
-                if self.blueprints.contains_key(&agent_name) {
-                    match self.spawn_one(&agent_name).await {
-                        Ok(identity) => restarts.push(RestartRecord {
-                            agent_name: agent_name.clone(),
-                            identity,
-                            cause: action.failure_type.as_str(),
-                            retry_count: action.retry_count,
-                        }),
-                        Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
-                        Err(err) if is_fatal_state_error(&err) => {
-                            return self.terminal_storage_error(err).await;
-                        }
-                        Err(err) => return Err(err),
-                    }
+                let scope_targets = self.scope_targets(&agent_name, action.scope);
+                if delay.is_zero() {
+                    self.restart_now(action, scope_targets).await
+                } else {
+                    self.pending_restarts.insert(
+                        agent_name,
+                        PendingRestart {
+                            action,
+                            due: tokio::time::Instant::now() + delay,
+                            scope_targets,
+                        },
+                    );
+                    self.update_shared_snapshot().await;
+                    Ok(())
                 }
-                if let Err(err) = self
-                    .apply_scope(action.scope, &agent_name, &mut restarts)
-                    .await
-                {
-                    if !is_fatal_state_error(&err) {
-                        self.publish_restarts(&restarts).await;
-                    }
-                    return Err(err);
-                }
-                self.publish_restarts(&restarts).await;
             }
             WardResponse::Escalate => {
+                self.pending_restarts.remove(&agent_name);
                 // Graceful degradation: stop the agent but continue running.
                 // The wiki serves deterministic endpoints while the agent is degraded.
                 let identity = self.lineage.get(&agent_name).cloned();
@@ -1398,11 +1481,98 @@ impl WardedRuntime {
                 self.publish_escalation(&action, identity.as_ref(), false)
                     .await;
                 self.trace_supervision_tree();
-                return Ok(()); // Continue running — do not crash the runtime
+                Ok(()) // Continue running — do not crash the runtime
             }
         }
+    }
 
+    /// Respawn the failing agent and its scope, then announce the restarts.
+    /// The failing agent has already been stopped (at the failure for a
+    /// deferred restart, just now for an immediate one); `WardenRestarted`
+    /// is published here, when the restart happens, not when it is decided.
+    async fn restart_now(
+        &mut self,
+        action: WardAction,
+        scope_targets: Vec<(String, Uuid)>,
+    ) -> Result<(), RuntimeError> {
+        let agent_name = action.agent_name.clone();
+        let mut restarts = Vec::new();
+        if self.blueprints.contains_key(&agent_name) {
+            match self.spawn_one(&agent_name).await {
+                Ok(identity) => restarts.push(RestartRecord {
+                    agent_name: agent_name.clone(),
+                    identity,
+                    cause: action.failure_type.as_str(),
+                    retry_count: action.retry_count,
+                }),
+                Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
+                Err(err) if is_fatal_state_error(&err) => {
+                    return self.terminal_storage_error(err).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Err(err) = self.apply_scope(scope_targets, &mut restarts).await {
+            if !is_fatal_state_error(&err) {
+                self.publish_restarts(&restarts).await;
+            }
+            return Err(err);
+        }
+        self.publish_restarts(&restarts).await;
         Ok(())
+    }
+
+    /// Run a restart whose backoff pause has expired, if it is still pending
+    /// and the agent is still supervised.
+    async fn execute_due_restart(&mut self, name: &str) -> Result<(), RuntimeError> {
+        let Some(pending) = self.pending_restarts.remove(name) else {
+            return Ok(());
+        };
+        if !self.blueprints.contains_key(name) {
+            return Ok(());
+        }
+        self.restart_now(pending.action, pending.scope_targets)
+            .await
+    }
+
+    /// The supervised agents a scope restart covers, other than the failing
+    /// agent, as their current instance ids in deterministic order. `This`
+    /// covers none.
+    fn scope_targets(&self, failing_agent: &str, scope: WardScope) -> Vec<(String, Uuid)> {
+        match scope {
+            WardScope::This => Vec::new(),
+            WardScope::Downstream | WardScope::All => {
+                // v1: downstream treated as all
+                let mut targets: Vec<(String, Uuid)> = self
+                    .agents
+                    .iter()
+                    .filter(|(name, _)| {
+                        name.as_str() != failing_agent && self.blueprints.contains_key(*name)
+                    })
+                    .map(|(name, agent)| (name.clone(), agent.instance_id))
+                    .collect();
+                targets.sort_by(|a, b| a.0.cmp(&b.0));
+                targets
+            }
+        }
+    }
+
+    /// The backoff pause for the next restart of `agent_name`: the first
+    /// consecutive failure is immediate, then 100 ms doubling up to
+    /// `BACKOFF_MAX`. A current instance that ran for `BACKOFF_RESET_AFTER`
+    /// without a failure restarts the streak from the beginning.
+    fn backoff_delay(&mut self, agent_name: &str) -> Duration {
+        if let Some(since) = self.running_since.get(agent_name) {
+            if since.elapsed() >= BACKOFF_RESET_AFTER {
+                self.consecutive_failures.remove(agent_name);
+            }
+        }
+        let count = self
+            .consecutive_failures
+            .entry(agent_name.to_string())
+            .or_insert(0);
+        *count += 1;
+        backoff_for(*count)
     }
 
     /// Adopt a running agent into warden supervision.
@@ -1419,44 +1589,70 @@ impl WardedRuntime {
         // a released name can be adopted again later, and a replacement must
         // name an instance that actually preceded it.
         self.lineage.remove(name);
+        // Releasing cancels a restart still waiting out its pause (#880).
+        self.pending_restarts.remove(name);
+        self.consecutive_failures.remove(name);
+        self.running_since.remove(name);
     }
 
-    /// Apply scope: restart affected agents beyond the failing one.
+    /// Restart the scope targets captured at the failure, as far as the
+    /// captured instance is still running. Any other sibling is left alone:
+    /// one that has ended is the `run` loop's to reap, which applies the
+    /// sibling's own policy if it crashed. Only its fatal state error counts
+    /// here already, so that nothing restarts after it.
     async fn apply_scope(
         &mut self,
-        scope: WardScope,
-        failing_agent: &str,
+        other_targets: Vec<(String, Uuid)>,
         restarts: &mut Vec<RestartRecord>,
     ) -> Result<(), RuntimeError> {
-        match scope {
-            WardScope::This => { /* already handled the failing agent */ }
-            WardScope::Downstream | WardScope::All => {
-                // v1: downstream treated as all
-                let mut other_names: Vec<String> = self
-                    .agents
-                    .keys()
-                    .filter(|n| n.as_str() != failing_agent && self.blueprints.contains_key(*n))
-                    .cloned()
-                    .collect();
-                other_names.sort();
-                if let Some(err) = self.stop_agents(&other_names).await {
+        let mut other_names = Vec::new();
+        for (name, instance_id) in other_targets {
+            // Released siblings keep running without a blueprint.
+            if !self.blueprints.contains_key(&name) {
+                continue;
+            }
+            let Some(agent) = self.agents.get_mut(&name) else {
+                continue;
+            };
+            if agent.instance_id != instance_id {
+                continue;
+            }
+            if !agent.ended && !agent.handle.is_finished() {
+                other_names.push(name);
+                continue;
+            }
+            let result = (&mut agent.handle)
+                .await
+                .unwrap_or_else(|e| Err(RuntimeError::FlowError(format!("panic: {e}"))));
+            match result {
+                Err(err) if is_fatal_state_error(&err) => {
+                    self.agents.remove(&name);
+                    self.forget_finished_instance(&instance_id).await;
                     return self.terminal_storage_error(err).await;
                 }
-                for name in other_names {
-                    match self.spawn_one(&name).await {
-                        Ok(identity) => restarts.push(RestartRecord {
-                            agent_name: name,
-                            identity,
-                            cause: "scope",
-                            retry_count: 0,
-                        }),
-                        Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
-                        Err(err) if is_fatal_state_error(&err) => {
-                            return self.terminal_storage_error(err).await;
-                        }
-                        Err(err) => return Err(err),
-                    }
+                // A fresh handle with the same result for the loop.
+                result => {
+                    agent.handle = tokio::spawn(async move { result });
+                    agent.ended = true;
                 }
+            }
+        }
+        if let Some(err) = self.stop_agents(&other_names).await {
+            return self.terminal_storage_error(err).await;
+        }
+        for name in other_names {
+            match self.spawn_one(&name).await {
+                Ok(identity) => restarts.push(RestartRecord {
+                    agent_name: name,
+                    identity,
+                    cause: "scope",
+                    retry_count: 0,
+                }),
+                Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
+                Err(err) if is_fatal_state_error(&err) => {
+                    return self.terminal_storage_error(err).await;
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -1491,6 +1687,7 @@ async fn poll_agents(
             }
             // The result was read: a fresh handle keeps it for the next poll.
             agent.handle = tokio::spawn(async { Ok::<(), RuntimeError>(()) });
+            agent.ended = true;
             if ended.is_none() {
                 if signal_tx.capacity() == signal_tx.max_capacity() {
                     ended = Some((name.clone(), result));
@@ -1510,6 +1707,24 @@ async fn poll_agents(
         Poll::Ready((name, agent.instance_id, result))
     })
     .await
+}
+
+/// Restart backoff (#880): the first restart is immediate, then the pause
+/// doubles from 100 ms up to this cap.
+const BACKOFF_MAX: Duration = Duration::from_secs(10);
+/// An instance that runs this long without a failure restarts its backoff
+/// streak from the beginning.
+const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(10);
+
+/// Backoff pause for the `consecutive`-th consecutive failure of one agent.
+fn backoff_for(consecutive: u64) -> Duration {
+    if consecutive <= 1 {
+        return Duration::ZERO;
+    }
+    let shift = consecutive.saturating_sub(2).min(7);
+    Duration::from_millis(100)
+        .saturating_mul(1u32 << shift)
+        .min(BACKOFF_MAX)
 }
 
 /// How long `stop_agent` waits for an aborted run loop to end. `abort()` only
@@ -2076,6 +2291,7 @@ agent worker
                 blueprint,
                 handle,
                 instance_id: Uuid::new_v4(),
+                ended: false,
             },
         );
     }
@@ -2102,6 +2318,14 @@ agent worker
             .captured_log()
             .iter()
             .filter(|(name, value)| name == "say" && value["text"].as_str() == Some(text))
+            .count()
+    }
+
+    fn started_count(tracer: &Tracer, agent: &str) -> usize {
+        tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, value)| name == "AgentStarted" && value["agent"] == agent)
             .count()
     }
 
@@ -2935,5 +3159,700 @@ warden boss
             }
             other => panic!("expected call depth error, got: {other:?}"),
         }
+    }
+
+    // ── #880 restart backoff ────────────────────────────────────────────────
+
+    fn crash_signal(agent: &str) -> FailureSignal {
+        FailureSignal {
+            agent_name: agent.to_string(),
+            failure_type: FailureType::Crash,
+            detail: "crash".to_string(),
+        }
+    }
+
+    fn pending_handle() -> JoinHandle<Result<(), RuntimeError>> {
+        tokio::spawn(async { std::future::pending::<Result<(), RuntimeError>>().await })
+    }
+
+    /// Paused time does not move on its own, so poll a bounded number of
+    /// times instead of waiting on a wall-clock deadline.
+    async fn yield_until_paused(mut condition: impl FnMut() -> bool, message: &str) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{message}");
+    }
+
+    const BACKOFF_SOURCE: &str = r#"agent worker
+  on start
+    say "worker"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+"#;
+
+    fn backoff_runtime() -> (WardedRuntime, Tracer) {
+        let program = test_program(BACKOFF_SOURCE);
+        let tracer = Tracer::with_capture();
+        let runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        (runtime, tracer)
+    }
+
+    #[test]
+    fn backoff_for_doubles_from_100ms_to_a_10s_cap() {
+        assert_eq!(backoff_for(1), Duration::ZERO);
+        assert_eq!(backoff_for(2), Duration::from_millis(100));
+        assert_eq!(backoff_for(3), Duration::from_millis(200));
+        assert_eq!(backoff_for(4), Duration::from_millis(400));
+        assert_eq!(backoff_for(8), Duration::from_millis(6400));
+        assert_eq!(backoff_for(9), Duration::from_secs(10));
+        assert_eq!(backoff_for(50), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_consecutive_failure_defers_restart_until_due() {
+        let (mut runtime, tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+
+        // First failure: immediate restart.
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        yield_until_paused(
+            || said_count(&tracer, "worker") == 1,
+            "first restart did not run",
+        )
+        .await;
+        assert!(runtime.agents.contains_key("worker"));
+        assert!(runtime.pending_restarts.is_empty());
+
+        // Second consecutive failure: stopped at once, respawn deferred 100 ms.
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert!(!runtime.agents.contains_key("worker"));
+        assert_eq!(runtime.pending_restarts.len(), 1);
+        assert_eq!(
+            runtime.pending_restarts["worker"].due - tokio::time::Instant::now(),
+            Duration::from_millis(100)
+        );
+
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            said_count(&tracer, "worker"),
+            1,
+            "restart ran before its pause expired"
+        );
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        yield_until_paused(
+            || said_count(&tracer, "worker") == 2,
+            "deferred restart did not run",
+        )
+        .await;
+        yield_until_paused(
+            || supervisor.is_finished(),
+            "run did not end after the restart",
+        )
+        .await;
+        assert!(supervisor.await.expect("supervisor join").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_after_ten_seconds_running_resets_the_streak() {
+        let (mut runtime, tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        yield_until_paused(
+            || said_count(&tracer, "worker") == 1,
+            "first restart did not run",
+        )
+        .await;
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        // The instance ran for 10 s, so this failure is a first failure again.
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert!(runtime.agents.contains_key("worker"));
+        assert!(runtime.pending_restarts.is_empty());
+        yield_until_paused(
+            || said_count(&tracer, "worker") == 2,
+            "reset restart did not run",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_the_pause_ends_the_run_at_once() {
+        let (mut runtime, tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        yield_until_paused(
+            || said_count(&tracer, "worker") == 1,
+            "first restart did not run",
+        )
+        .await;
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert_eq!(runtime.pending_restarts.len(), 1);
+
+        let signal_tx = runtime.signal_sender();
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        signal_tx
+            .send(AgentSignal::Shutdown)
+            .await
+            .expect("queue shutdown");
+        yield_until_paused(|| supervisor.is_finished(), "shutdown waited for the pause").await;
+        let result = supervisor.await.expect("supervisor join");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(said_count(&tracer, "worker"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_cancels_a_pending_restart() {
+        let (mut runtime, tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        yield_until_paused(
+            || said_count(&tracer, "worker") == 1,
+            "first restart did not run",
+        )
+        .await;
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert_eq!(runtime.pending_restarts.len(), 1);
+
+        runtime.release("worker");
+        assert!(runtime.pending_restarts.is_empty());
+
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        yield_until_paused(|| supervisor.is_finished(), "released run did not end").await;
+        assert!(supervisor.await.expect("supervisor join").is_ok());
+        assert_eq!(said_count(&tracer, "worker"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_n_counts_at_the_failure_not_at_the_delayed_restart() {
+        let program = test_program(
+            r#"agent worker
+  on start
+    say "worker"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+    after 2: escalate
+"#,
+        );
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        yield_until_paused(
+            || said_count(&tracer, "worker") == 1,
+            "first restart did not run",
+        )
+        .await;
+        // Second failure hits `after 2` at once, with no backoff pause.
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert!(runtime.degraded_agents.contains("worker"));
+        assert!(runtime.pending_restarts.is_empty());
+        assert!(runtime.agents.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scope_siblings_restart_together_after_the_pauses() {
+        let program = test_program(
+            r#"event Hold
+  n: Number
+
+agent a
+  on start
+    say "a"
+agent b
+  subscribe Hold
+  on start
+    say "b"
+  on Hold(n: Number)
+    say "b"
+
+warden boss
+  manages [a, b]
+  on crash: restart, all
+"#,
+        );
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(&mut runtime, "b", pending_handle());
+
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+        yield_until_paused(
+            || said_count(&tracer, "a") == 1 && said_count(&tracer, "b") == 1,
+            "first scope restart did not run",
+        )
+        .await;
+
+        // Second failure of `a`: `b` is not stopped until the pause ends.
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+        assert_eq!(runtime.pending_restarts.len(), 1);
+        assert!(!runtime.agents.contains_key("a"));
+        assert!(runtime.agents.contains_key("b"));
+
+        let _supervisor = tokio::spawn(async move { runtime.run().await });
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(said_count(&tracer, "a"), 1);
+        assert_eq!(said_count(&tracer, "b"), 1);
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        yield_until_paused(
+            || said_count(&tracer, "a") == 2 && said_count(&tracer, "b") == 2,
+            "scope restart did not run after the pause",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn max_retries_counts_at_the_failure_not_at_the_delayed_restart() {
+        let program = test_program(
+            r#"agent worker
+  on start
+    say "worker"
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  max_retries 2 per 1h then escalate
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        let err = runtime
+            .handle_signal(crash_signal("worker"))
+            .await
+            .expect_err("second failure trips max_retries at once");
+        assert!(
+            matches!(err, RuntimeError::RetryLimitExceeded { .. }),
+            "{err:?}"
+        );
+        assert!(runtime.pending_restarts.is_empty());
+    }
+
+    const SCOPE_ALL_SOURCE: &str = r#"agent a
+  on start
+    say "a"
+
+agent b
+  on start
+    say "b"
+
+warden boss
+  manages [a, b]
+  on crash: restart, all
+  on stuck: escalate, self
+"#;
+
+    fn captured_runtime(source: &str) -> (WardedRuntime, Tracer) {
+        let program = test_program(source);
+        let tracer = Tracer::with_capture();
+        let runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        (runtime, tracer)
+    }
+
+    fn stuck_signal(agent: &str) -> FailureSignal {
+        FailureSignal {
+            agent_name: agent.to_string(),
+            failure_type: FailureType::Stuck,
+            detail: "stuck".to_string(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn escalated_sibling_stays_out_of_a_deferred_scope_restart() {
+        let (mut runtime, tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(&mut runtime, "b", pending_handle());
+        runtime.consecutive_failures.insert("a".to_string(), 1);
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+        runtime.handle_signal(stuck_signal("b")).await.unwrap();
+        assert!(runtime.degraded_agents.contains("b"));
+        assert!(!runtime.agents.contains_key("b"));
+
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        tokio::time::advance(Duration::from_millis(101)).await;
+        yield_until_paused(|| supervisor.is_finished(), "run did not finish").await;
+        let result = supervisor.await.expect("supervisor join");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(started_count(&tracer, "a"), 1);
+        assert_eq!(
+            started_count(&tracer, "b"),
+            0,
+            "the escalated sibling was restarted by the scope"
+        );
+    }
+
+    /// A sibling that crashed but is not reaped yet keeps its handle, so the
+    /// loop still sees the crash.
+    #[tokio::test(start_paused = true)]
+    async fn scope_restart_leaves_a_crashed_sibling_to_the_loop() {
+        let (mut runtime, _tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(
+            &mut runtime,
+            "b",
+            tokio::spawn(async { Err(RuntimeError::FlowError("crashed".to_string())) }),
+        );
+        let b = runtime.agents["b"].instance_id;
+        yield_until_paused(|| runtime.agents["b"].handle.is_finished(), "b did not end").await;
+
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+        assert!(runtime.agents.contains_key("a"));
+        assert_eq!(
+            runtime.agents.get("b").map(|agent| agent.instance_id),
+            Some(b),
+            "the scope restart dropped the sibling's crash"
+        );
+    }
+
+    /// `poll_agents` holds a clean end back while signals are queued. The
+    /// sibling counts as ended although its new handle is not finished yet.
+    #[tokio::test(start_paused = true)]
+    async fn scope_restart_leaves_a_sibling_whose_clean_end_is_held_back() {
+        let (mut runtime, _tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "b", tokio::spawn(async { Ok(()) }));
+        let b = runtime.agents["b"].instance_id;
+        yield_until_paused(|| runtime.agents["b"].handle.is_finished(), "b did not end").await;
+        runtime
+            .signal_sender()
+            .try_send(AgentSignal::Stuck {
+                agent_name: "a".to_string(),
+            })
+            .expect("queue signal");
+        let (waker, _) = counting_waker();
+        {
+            let mut poll = std::pin::pin!(poll_agents(&mut runtime.agents, &runtime.signal_tx));
+            assert!(poll_once(poll.as_mut(), &waker).is_pending());
+        }
+        assert!(!runtime.agents["b"].handle.is_finished());
+
+        let mut restarts = Vec::new();
+        runtime
+            .apply_scope(vec![("b".to_string(), b)], &mut restarts)
+            .await
+            .unwrap();
+        assert!(restarts.is_empty());
+        assert_eq!(runtime.agents["b"].instance_id, b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sibling_released_in_the_pause_keeps_running() {
+        let (mut runtime, _tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(&mut runtime, "b", pending_handle());
+        let b = runtime.agents["b"].instance_id;
+        runtime.consecutive_failures.insert("a".to_string(), 1);
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+        runtime.release("b");
+
+        runtime.execute_due_restart("a").await.unwrap();
+        assert!(runtime.agents.contains_key("a"));
+        assert_eq!(runtime.agents["b"].instance_id, b);
+        assert!(!runtime.agents["b"].handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_signals_hold_a_due_restart_back_only_once() {
+        let (mut runtime, _tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        let bus = runtime.event_bus().clone();
+        let mut restarted_rx =
+            bus.write()
+                .await
+                .subscribe("WardenRestarted", "signal-stream-test", None);
+        let signal_tx = runtime.signal_sender();
+        for _ in 0..2 {
+            signal_tx
+                .try_send(AgentSignal::Stuck {
+                    agent_name: "ghost".to_string(),
+                })
+                .expect("queue signal");
+        }
+        signal_tx
+            .try_send(AgentSignal::Shutdown)
+            .expect("queue shutdown");
+        tokio::time::advance(Duration::from_millis(101)).await;
+
+        runtime.run().await.unwrap();
+        assert!(
+            restarted_rx.try_recv().is_ok(),
+            "the signals held the due restart back"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn released_and_adopted_sibling_is_untouched_by_a_deferred_scope_restart() {
+        let (mut runtime, tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        let blueprint = runtime.blueprints["b"].clone();
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(&mut runtime, "b", pending_handle());
+        runtime.consecutive_failures.insert("a".to_string(), 1);
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+
+        // Release and adopt again as a new instance while `a` waits.
+        runtime.release("b");
+        runtime.stop_agent("b").await;
+        runtime.adopt("b", blueprint);
+        runtime.spawn_one("b").await.unwrap();
+        yield_until_paused(
+            || started_count(&tracer, "b") == 1,
+            "the adopted sibling did not start",
+        )
+        .await;
+
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        tokio::time::advance(Duration::from_millis(101)).await;
+        yield_until_paused(|| supervisor.is_finished(), "run did not finish").await;
+        let result = supervisor.await.expect("supervisor join");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(started_count(&tracer, "a"), 1);
+        assert_eq!(
+            started_count(&tracer, "b"),
+            1,
+            "the deferred scope restarted the released and adopted sibling"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sibling_that_restarted_itself_is_not_restarted_again() {
+        let (mut runtime, tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(&mut runtime, "b", pending_handle());
+        runtime.consecutive_failures.insert("a".to_string(), 1);
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+
+        // `b` fails on its own during the pause and restarts immediately.
+        runtime.handle_signal(crash_signal("b")).await.unwrap();
+        yield_until_paused(
+            || started_count(&tracer, "b") == 1,
+            "the sibling did not restart itself",
+        )
+        .await;
+
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        tokio::time::advance(Duration::from_millis(101)).await;
+        yield_until_paused(|| supervisor.is_finished(), "run did not finish").await;
+        let result = supervisor.await.expect("supervisor join");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(started_count(&tracer, "a"), 1);
+        assert_eq!(
+            started_count(&tracer, "b"),
+            1,
+            "the sibling that restarted itself was restarted again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_scope_all_restarts_due_in_the_same_tick_give_one_new_instance_each() {
+        let (mut runtime, tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(&mut runtime, "b", pending_handle());
+        runtime.consecutive_failures.insert("a".to_string(), 1);
+        runtime.consecutive_failures.insert("b".to_string(), 1);
+
+        // `b` fails first and captures `a`'s running instance; `a` fails next.
+        runtime.handle_signal(crash_signal("b")).await.unwrap();
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+        assert_eq!(runtime.pending_restarts.len(), 2);
+        let due: Vec<_> = runtime
+            .pending_restarts
+            .values()
+            .map(|pending| pending.due)
+            .collect();
+        assert!(due[0] == due[1], "the two restarts are not due together");
+        tokio::time::advance(Duration::from_millis(101)).await;
+
+        // Same sorted order as the run loop.
+        runtime.execute_due_restart("a").await.unwrap();
+        yield_until_paused(
+            || started_count(&tracer, "a") == 1,
+            "a did not start at its due time",
+        )
+        .await;
+        runtime.execute_due_restart("b").await.unwrap();
+        yield_until_paused(
+            || started_count(&tracer, "b") == 1,
+            "b did not start at its due time",
+        )
+        .await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            started_count(&tracer, "a"),
+            1,
+            "the second due restart stopped the instance the first had just started"
+        );
+        assert_eq!(started_count(&tracer, "b"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sibling_that_ended_in_the_pause_is_not_started_again() {
+        let (mut runtime, tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+        let ending_b = tokio::spawn(async move {
+            let _ = end_rx.await;
+            Ok::<(), RuntimeError>(())
+        });
+        insert_custom_agent(&mut runtime, "b", ending_b);
+        runtime.consecutive_failures.insert("a".to_string(), 1);
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+
+        end_tx.send(()).unwrap();
+        yield_until_paused(
+            || {
+                runtime
+                    .agents
+                    .get("b")
+                    .is_some_and(|agent| agent.handle.is_finished())
+            },
+            "the sibling did not end during the pause",
+        )
+        .await;
+
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        tokio::time::advance(Duration::from_millis(101)).await;
+        yield_until_paused(|| supervisor.is_finished(), "run did not finish").await;
+        let result = supervisor.await.expect("supervisor join");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(started_count(&tracer, "a"), 1);
+        assert_eq!(
+            started_count(&tracer, "b"),
+            0,
+            "the sibling that ended during the pause was started again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_lists_an_agent_waiting_out_its_restart_pause() {
+        let (mut runtime, _tracer) = backoff_runtime();
+        let snapshots = Arc::new(RwLock::new(Vec::new()));
+        runtime = runtime.with_shared_snapshots(snapshots.clone());
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert_eq!(runtime.pending_restarts.len(), 1);
+
+        assert!(
+            runtime
+                .snapshot()
+                .managed_agents
+                .contains(&"worker".to_string()),
+            "the snapshot dropped the agent waiting for its restart"
+        );
+        let shared = snapshots.read().await;
+        assert!(
+            shared
+                .iter()
+                .any(|snapshot| snapshot.managed_agents.contains(&"worker".to_string())),
+            "the shared snapshot dropped the agent waiting for its restart: {shared:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_shutdown_beats_a_due_restart() {
+        let (mut runtime, _tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert_eq!(runtime.pending_restarts.len(), 1);
+
+        let bus = runtime.event_bus().clone();
+        let mut restarted_rx =
+            bus.write()
+                .await
+                .subscribe("WardenRestarted", "queued-shutdown-test", None);
+        let signal_tx = runtime.signal_sender();
+        signal_tx
+            .send(AgentSignal::Shutdown)
+            .await
+            .expect("queue shutdown");
+        tokio::time::advance(Duration::from_millis(101)).await;
+
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        yield_until_paused(
+            || supervisor.is_finished(),
+            "shutdown did not beat the due restart",
+        )
+        .await;
+        let result = supervisor.await.expect("supervisor join");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            restarted_rx.try_recv().is_err(),
+            "the due restart ran before the queued shutdown"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warden_max_retries_covers_an_agent_override() {
+        let program = test_program(
+            r#"agent worker
+  warden_override
+    on crash: restart, self
+  on start
+    say "worker"
+
+warden boss
+  manages [worker]
+  on crash: escalate, self
+  max_retries 2 per 1h then escalate
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        assert!(
+            !runtime.degraded_agents.contains("worker"),
+            "the override policy did not restart the agent"
+        );
+        let err = runtime
+            .handle_signal(crash_signal("worker"))
+            .await
+            .expect_err("max_retries must cover the agent override too");
+        assert!(
+            matches!(err, RuntimeError::RetryLimitExceeded { .. }),
+            "{err:?}"
+        );
     }
 }

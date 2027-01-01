@@ -54,9 +54,11 @@ warden foreman
     after 2: escalate
   on stuck: nudge, self
   on hallucination: replace, downstream
+    after 2: escalate
   on contradiction: escalate, self
   on budget: downgrade, self
   on timeout: restart, self
+    after 2: escalate
 
 system ladder
   use
