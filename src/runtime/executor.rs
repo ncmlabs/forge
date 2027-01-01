@@ -855,7 +855,8 @@ impl TaskExecutor {
         let (result, pure) = match (ns, method) {
             ("file", "read") => {
                 let path_s = builtin_text_arg(&arg_vals, 0);
-                match std::fs::read_to_string(path_s.as_ref()) {
+                let path = self.resolve_path(std::path::Path::new(path_s.as_ref()));
+                match std::fs::read_to_string(&path) {
                     Ok(content) => (ConfidentValue::deterministic(Value::Text(content)), false),
                     Err(e) => (
                         ConfidentValue::from_io_error(format!("file.read('{path_s}'): {e}")),
@@ -881,7 +882,7 @@ impl TaskExecutor {
                         false,
                     )
                 } else {
-                    let path = std::path::Path::new(path_s.as_ref());
+                    let path = self.resolve_path(std::path::Path::new(path_s.as_ref()));
                     let result = match path
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
@@ -890,7 +891,7 @@ impl TaskExecutor {
                         Some(Err(e)) => ConfidentValue::from_io_error(format!(
                             "file.write('{path_s}'): cannot create parent dir: {e}"
                         )),
-                        _ => match std::fs::write(path, content.as_bytes()) {
+                        _ => match std::fs::write(&path, content.as_bytes()) {
                             Ok(()) => ConfidentValue::deterministic(Value::Text("ok".to_string())),
                             Err(e) => ConfidentValue::from_io_error(format!(
                                 "file.write('{path_s}'): {e}"
@@ -1056,6 +1057,15 @@ impl TaskExecutor {
     pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.working_dir = Some(dir);
         self
+    }
+
+    /// Resolve a path the program wrote against this agent's worktree (#902).
+    /// Absolute paths are unchanged.
+    fn resolve_path(&self, path: &std::path::Path) -> std::path::PathBuf {
+        match self.working_dir.as_deref() {
+            Some(dir) if path.is_relative() => dir.join(path),
+            _ => path.to_path_buf(),
+        }
     }
 
     /// Attach the source text used to turn a runtime span into line/column.
@@ -1917,6 +1927,8 @@ impl TaskExecutor {
                 working_dir,
                 manager: manager.clone(),
             });
+        } else if let Some(ref dir) = self.working_dir {
+            config.working_dir = Some(dir.to_string_lossy().to_string());
         }
         let worktree = worktree_guard.as_ref().map(|guard| guard.worktree.clone());
 
@@ -3339,12 +3351,9 @@ impl TaskExecutor {
                             LearnSource::FromDocument(expr) => {
                                 let val = self.eval_expr(expr, env).await?;
                                 let path = format!("{}", val.value);
+                                let file = self.resolve_path(std::path::Path::new(&path));
                                 let mut ks = ks_arc.lock().unwrap();
-                                if let Some(ref cat) = category {
-                                    ks.learn_from_document_categorized(&path, cat)?;
-                                } else {
-                                    ks.learn_from_document(&path)?;
-                                }
+                                ks.learn_from_document_at(&file, &path, category.clone())?;
                             }
                         }
                     } else {
@@ -3558,6 +3567,8 @@ impl TaskExecutor {
                     // removes it on drop (#639).
                     if let Some(dir) = isolate_dir {
                         child_process = child_process.with_working_dir(dir);
+                    } else if let Some(ref dir) = self.working_dir {
+                        child_process = child_process.with_working_dir(dir.clone());
                     }
                     if let Some(ref branch) = isolate_branch {
                         child_process = child_process.with_worktree_branch(branch.clone());
@@ -3859,6 +3870,8 @@ impl TaskExecutor {
                                     ))
                                 })?;
 
+                                // Not resolved against the worktree, which goes
+                                // with the agent: the export has to outlive it.
                                 std::fs::write(&export_path, json).map_err(|e| {
                                     RuntimeError::FlowError(format!(
                                         "retire: failed to write {}: {}",
@@ -5060,6 +5073,9 @@ impl TaskExecutor {
                     // before the run can stop.
                     let mut cmd = tokio::process::Command::new("sh");
                     cmd.arg("-c").arg(&cmd_str);
+                    if let Some(ref dir) = self.working_dir {
+                        cmd.current_dir(dir);
+                    }
                     let result = run_foreground(
                         cmd,
                         Some(std::time::Duration::from_secs(30)),
@@ -5133,7 +5149,8 @@ impl TaskExecutor {
                     // 3. Apply working directory (explicit `in` overrides agent-level sandbox dir)
                     if let Some(ref wd_expr) = cmd_expr.working_dir {
                         let wd = self.eval_expr(wd_expr, env).await?;
-                        process.current_dir(format!("{}", wd.value));
+                        let dir = format!("{}", wd.value);
+                        process.current_dir(self.resolve_path(std::path::Path::new(&dir)));
                     } else if let Some(ref default_wd) = self.working_dir {
                         process.current_dir(default_wd);
                     }

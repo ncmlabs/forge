@@ -517,7 +517,7 @@ impl KnowledgeStore {
     }
 
     pub fn learn_from_document(&mut self, path: &str) -> Result<usize, RuntimeError> {
-        self.learn_from_document_impl(path, None)
+        self.learn_from_document_at(Path::new(path), path, None)
     }
 
     pub fn learn_from_document_categorized(
@@ -525,15 +525,18 @@ impl KnowledgeStore {
         path: &str,
         category: &str,
     ) -> Result<usize, RuntimeError> {
-        self.learn_from_document_impl(path, Some(category.to_string()))
+        self.learn_from_document_at(Path::new(path), path, Some(category.to_string()))
     }
 
-    fn learn_from_document_impl(
+    /// Learn the content of `file`; entries and errors name it `path`, as the
+    /// program wrote it (#902).
+    pub(crate) fn learn_from_document_at(
         &mut self,
+        file: &Path,
         path: &str,
         category: Option<String>,
     ) -> Result<usize, RuntimeError> {
-        let content = fs::read_to_string(path).map_err(|e| {
+        let content = fs::read_to_string(file).map_err(|e| {
             RuntimeError::Unsupported(format!("failed to read document '{}': {}", path, e))
         })?;
 
