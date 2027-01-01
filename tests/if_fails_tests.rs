@@ -79,6 +79,38 @@ fn failing_registry() -> Arc<ProviderRegistry> {
     Arc::new(registry)
 }
 
+struct SealOnCompleteProvider {
+    name: String,
+    caps: ProviderCapabilities,
+    owner: RunOwner,
+}
+
+#[async_trait]
+impl LLMProvider for SealOnCompleteProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.caps
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.owner.seal();
+        Ok(CompletionResponse {
+            content: "sealed".to_string(),
+            tool_calls: Vec::new(),
+            tokens_in: 1,
+            tokens_out: 1,
+            latency_ms: 1,
+            model_used: "mock-model".to_string(),
+            provider_name: self.name.clone(),
+            cost_usd: 0.0,
+            confidence: forge::llm::AnswerConfidence::measured(0.85),
+        })
+    }
+}
+
 async fn run_with(
     src: &str,
     providers: Arc<ProviderRegistry>,
@@ -726,6 +758,141 @@ endpoint probe() -> Text
         "{result:?}"
     );
     assert_eq!(executor.outputs(), vec!["caught-ok"]);
+}
+
+#[tokio::test]
+async fn overflow_during_if_fails_block_fails_task_unhandled() {
+    let src = r#"event Item
+  n: Number
+
+task risky
+  gives Text
+  do
+    x = 1 / 0
+    give "no"
+  if fails
+    say "block-ran"
+    emit Item(n: 1)
+    give "recovered"
+
+fn main
+  say risky()
+"#;
+    let program = forge::parser::parse(src).expect("parse");
+    let bus = EventBus::new_shared(None);
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    bus.write()
+        .await
+        .subscribe_into("Item", "full", None, tx.clone());
+    tx.try_send(EventPayload {
+        event_name: "Item".to_string(),
+        args: Vec::new(),
+        source_agent: "sender".to_string(),
+        fields: HashMap::new(),
+    })
+    .unwrap();
+    let tracer = Tracer::with_capture();
+    let executor = TaskExecutor::new(program, mock_registry(), Some(tracer.clone()))
+        .with_event_bus(bus)
+        .with_stdout_echo(false);
+    let result = executor.run().await;
+    assert!(
+        matches!(result, Err(RuntimeError::InboxOverflow { .. })),
+        "{result:?}"
+    );
+    assert_eq!(executor.outputs(), vec!["block-ran"]);
+    let log = tracer.captured_log();
+    assert!(
+        log.iter().any(|(name, frame)| name == "task_return"
+            && frame["task"] == "risky"
+            && frame["success"] == false
+            && frame.get("handled_by").is_none()),
+        "a block that fails must not mark the task handled: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|(_, frame)| frame["handled_by"] == "if_fails"),
+        "a block that fails must not emit a handled frame: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_during_if_fails_block_fails_task_unhandled() {
+    let if_fails_src = r#"use
+  llm.reason
+
+task risky
+  gives Text
+  do
+    x = 1 / 0
+    give "no"
+  if fails
+    say "block-ran"
+    r = reason "seal probe"
+    c = exec "echo hi"
+    give c
+
+fn main
+  say risky()
+"#;
+    let try_src = r#"use
+  llm.reason
+
+task risky
+  gives Text
+  do
+    x = 1 / 0
+    give "no"
+
+task fallback
+  gives Text
+  do
+    say "block-ran"
+    r = reason "seal probe"
+    c = exec "echo hi"
+    give c
+
+fn main
+  say try risky() or fallback()
+"#;
+    for (with_if_fails, src) in [(true, if_fails_src), (false, try_src)] {
+        let owner = RunOwner::new();
+        let mut registry = ProviderRegistry::new("mock");
+        registry.register(
+            "mock",
+            Arc::new(SealOnCompleteProvider {
+                name: "mock".to_string(),
+                caps: ProviderCapabilities::default(),
+                owner: owner.clone(),
+            }),
+        );
+        let tracer = Tracer::with_capture();
+        let program = forge::parser::parse(src).expect("parse");
+        let executor = TaskExecutor::new(program, Arc::new(registry), Some(tracer.clone()))
+            .with_stdout_echo(false)
+            .with_run_owner(owner);
+        let result = executor.run().await;
+        assert!(
+            matches!(result, Err(RuntimeError::FlowError(ref message)) if message == "exec refused: the run is stopping"),
+            "if_fails={with_if_fails}: {result:?}"
+        );
+        assert_eq!(executor.outputs(), vec!["block-ran"]);
+        if with_if_fails {
+            let log = tracer.captured_log();
+            assert!(
+                log.iter().any(|(name, frame)| name == "task_return"
+                    && frame["task"] == "risky"
+                    && frame["success"] == false
+                    && frame.get("handled_by").is_none()),
+                "a block that fails on a stopped run must not mark the task handled: {log:?}"
+            );
+            assert!(
+                !log.iter()
+                    .any(|(_, frame)| frame["handled_by"] == "if_fails"),
+                "a block that fails on a stopped run must not emit a handled frame: {log:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

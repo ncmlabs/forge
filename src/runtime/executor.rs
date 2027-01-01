@@ -2329,8 +2329,20 @@ impl TaskExecutor {
         self.run_stopped() || Self::is_uncatchable_runtime_error(error)
     }
 
-    /// Non-sensitive category for a handled failure's trace frame. The error
-    /// message itself stays out: it can carry prompts, output or secrets.
+    /// The error a failed `try` or task body raises instead of being caught:
+    /// a latched overflow wins, then an uncatchable error passes through.
+    /// `None` means the error may be caught.
+    fn uncatchable_error(&self, error: &RuntimeError) -> Option<RuntimeError> {
+        if let Some(overflow) = self.emit_overflow.get() {
+            return Some(overflow.clone());
+        }
+        self.is_uncatchable(error).then(|| error.clone())
+    }
+
+    /// Non-sensitive category for a handled failure's trace frame. Only a
+    /// catchable failure reaches here (`uncatchable_error` filters control
+    /// signals, budget, overflow and refusals); the error message itself
+    /// stays out: it can carry prompts, output or secrets.
     fn trace_error_kind(error: &RuntimeError) -> &'static str {
         match error {
             RuntimeError::UndefinedVariable { .. } => "undefined_variable",
@@ -2345,15 +2357,11 @@ impl TaskExecutor {
             RuntimeError::FlowError(_) => "flow_error",
             RuntimeError::PoolError(_) => "pool_error",
             RuntimeError::RetryLimitExceeded { .. } => "retry_limit_exceeded",
-            RuntimeError::BudgetExceeded { .. } => "budget_exceeded",
-            RuntimeError::InboxOverflow { .. } => "inbox_overflow",
             RuntimeError::Storage { .. } => "storage_error",
             RuntimeError::DuplicateAgentState { .. } => "duplicate_agent_state",
             RuntimeError::HandlerTimeout { .. } => "handler_timeout",
             RuntimeError::StuckRecoveryFailed { .. } => "stuck_recovery_failed",
-            RuntimeError::GiveSignal(..) => "give",
-            RuntimeError::RetireSignal => "retire",
-            RuntimeError::Exit(_) => "exit",
+            _ => "error",
         }
     }
 
@@ -5505,9 +5513,8 @@ impl TaskExecutor {
                 // ── Composition ───────────────────────────────────────────────
                 Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
                     Ok(val) => Ok(val),
-                    Err(e) => match self.emit_overflow.get() {
-                        Some(overflow) => Err(overflow.clone()),
-                        None if self.is_uncatchable(&e) => Err(e),
+                    Err(e) => match self.uncatchable_error(&e) {
+                        Some(error) => Err(error),
                         None => self.eval_expr(fallback, env).await,
                     },
                 },
@@ -5592,10 +5599,12 @@ impl TaskExecutor {
 
         let failure = match body_result {
             Ok(val) => return self.finish_task_call(&decl.name.node, Ok(val), None),
-            Err(error) if self.is_uncatchable(&error) => {
-                return self.finish_task_call(&decl.name.node, Err(error), None);
+            Err(error) => {
+                if let Some(error) = self.uncatchable_error(&error) {
+                    return self.finish_task_call(&decl.name.node, Err(error), None);
+                }
+                error
             }
-            Err(error) => error,
         };
 
         let Some(if_fails) = &decl.if_fails else {
