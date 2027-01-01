@@ -284,6 +284,9 @@ struct Ctx<'a> {
     /// The enclosing declaration's declared `gives`, when it has one.
     expected: Option<Vec<ForgeType>>,
     names: HashSet<String>,
+    /// Names bound in a task's `do` body: visible in the body, but not in its
+    /// `if fails` block because the body may fail before binding them.
+    if_fails_body_names: HashSet<String>,
     reported: HashSet<String>,
     check_names: bool,
     event_args: bool,
@@ -307,6 +310,7 @@ impl<'a> Ctx<'a> {
             types: HashMap::new(),
             expected: None,
             names,
+            if_fails_body_names: HashSet::new(),
             reported: HashSet::new(),
             check_names,
             event_args,
@@ -327,6 +331,7 @@ impl<'a> Ctx<'a> {
             types: HashMap::new(),
             expected: None,
             names: HashSet::new(),
+            if_fails_body_names: HashSet::new(),
             reported: HashSet::new(),
             check_names: false,
             event_args: false,
@@ -346,6 +351,7 @@ impl<'a> Ctx<'a> {
             types: self.types.clone(),
             expected: self.expected.clone(),
             names: self.names.clone(),
+            if_fails_body_names: self.if_fails_body_names.clone(),
             reported: self.reported.clone(),
             check_names: self.check_names,
             event_args: self.event_args,
@@ -397,36 +403,45 @@ fn check_mode(program: &Program, file: &str, build_skills: bool) -> Vec<Diagnost
     for item in &program.items {
         match &item.node {
             TopLevel::Task(d) => {
-                let mut ctx = Ctx::new(
-                    param_names(&d.needs),
-                    true,
-                    false,
-                    false,
-                    file,
-                    &mut diagnostics,
-                );
-                ctx.types = param_types(&d.needs, &index.types);
-                ctx.expected = index.gives.get(&d.name.node).cloned();
-                match &d.body.node {
-                    TaskBody::Do(stmts) => index.stmts_with(stmts, &mut ctx),
-                    TaskBody::Is(expr) => {
-                        index.expr_with(expr, &mut ctx);
-                        index.check_return(expr, &mut ctx);
+                {
+                    let mut ctx = Ctx::new(
+                        param_names(&d.needs),
+                        true,
+                        false,
+                        false,
+                        file,
+                        &mut diagnostics,
+                    );
+                    ctx.types = param_types(&d.needs, &index.types);
+                    ctx.expected = index.gives.get(&d.name.node).cloned();
+                    match &d.body.node {
+                        TaskBody::Do(stmts) => index.stmts_with(stmts, &mut ctx),
+                        TaskBody::Is(expr) => {
+                            index.expr_with(expr, &mut ctx);
+                            index.check_return(expr, &mut ctx);
+                        }
                     }
                 }
                 if let Some(if_fails) = &d.if_fails {
-                    // The body can fail anywhere; assigned names are unknown.
+                    let mut body_names = HashSet::new();
                     if let TaskBody::Do(stmts) = &d.body.node {
-                        let mut assigned = HashSet::new();
-                        collect_bound_names_in_stmts(stmts, &mut assigned);
-                        for name in assigned {
-                            ctx.types.remove(&name);
-                        }
+                        collect_bound_names_in_stmts(stmts, &mut body_names);
                     }
-                    // `if fails` is a separate body for E168/E161 reporting.
-                    ctx.reported.clear();
-                    ctx.bindings.clear();
-                    index.stmts_with(if_fails, &mut ctx);
+                    // The body may fail before binding its names: the block
+                    // starts fresh with the task's parameters (original values)
+                    // and checks its `give`s against `gives` like the body.
+                    let mut fail_ctx = Ctx::new(
+                        param_names(&d.needs),
+                        true,
+                        false,
+                        false,
+                        file,
+                        &mut diagnostics,
+                    );
+                    fail_ctx.types = param_types(&d.needs, &index.types);
+                    fail_ctx.expected = index.gives.get(&d.name.node).cloned();
+                    fail_ctx.if_fails_body_names = body_names;
+                    index.stmts_with(if_fails, &mut fail_ctx);
                 }
             }
             TopLevel::Pure(d) => {
@@ -979,6 +994,23 @@ impl Index {
             return;
         }
         if !ctx.reported.insert(name.to_string()) {
+            return;
+        }
+        if ctx.if_fails_body_names.contains(name) {
+            ctx.diagnostics.push(
+                Diagnostic::error(
+                    "E168",
+                    ctx.file,
+                    format!(
+                        "`{name}` is bound in the body of the task, which may fail before it is assigned"
+                    ),
+                    span.start..span.end,
+                    "not available in `if fails`",
+                )
+                .with_help(
+                    "use a parameter or bind the name again inside `if fails`",
+                ),
+            );
             return;
         }
         let diag = undefined_name(name, span, &ctx.names, self.composed, ctx.file);
@@ -3720,14 +3752,23 @@ fn main
     }
 
     #[test]
-    fn e171_if_fails_only_keeps_names_never_assigned_in_the_body() {
-        // The body can fail anywhere, so a name assigned in it is unknown in
-        // `if fails`, even when the end of the body has a certain type.
-        assert_no_e171(
-            "task f\n  gives Number\n  do\n    x = 1\n    r = exec \"false\"\n    x = \"late\"\n  if fails\n    give x\n",
+    fn e168_if_fails_does_not_see_names_bound_in_the_body() {
+        let src = "task f\n  gives Number\n  do\n    x = 1\n    r = exec \"false\"\n    x = \"late\"\n  if fails\n    give x\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E168"], "{ds:?}");
+        assert!(
+            ds[0]
+                .message
+                .contains("bound in the body of the task, which may fail before"),
+            "{ds:?}"
         );
-        assert_no_e171("task f\n  gives Number\n  do\n    x = 1\n  if fails\n    give x\n");
-        // Names never assigned in the body keep their parameter type.
+        let simple = "task f\n  gives Number\n  do\n    x = 1\n  if fails\n    say x\n";
+        assert_eq!(codes(simple), vec!["E168"], "{:?}", diags(simple));
+    }
+
+    #[test]
+    fn e171_if_fails_checks_give_against_gives_with_original_parameters() {
+        // A parameter the body reassigns keeps its declared type in the block.
         assert_no_e171(
             "task f\n  needs n: Number\n  gives Number\n  do\n    say \"work\"\n  if fails\n    give n\n",
         );
@@ -3737,6 +3778,10 @@ fn main
         assert_no_e171(
             "task f\n  needs n: Number\n  gives Number\n  do\n    n = \"late\"\n  if fails\n    give n\n",
         );
+        assert_e171(
+            "task f\n  needs n: Number\n  gives Text\n  do\n    n = \"late\"\n  if fails\n    give n\n",
+        );
+        assert_e171("task f\n  gives Text\n  do\n    say \"work\"\n  if fails\n    give 42\n");
     }
 
     #[test]

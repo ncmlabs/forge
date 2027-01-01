@@ -935,7 +935,33 @@ try external_service(request) or use_cached_result(request_id)
 ```
 
 Uncatchable errors never run the fallback: run budget exhaustion, inbox
-overflow, and `proc.exit` propagate unchanged.
+overflow, `proc.exit`, `retire`, and refusals caused by a stopped run or a
+closed flow-stage gate propagate unchanged.
+
+### Task failure: `if fails`
+
+A task's `if fails` block runs when its `do` body or `is` expression ends with
+an error that `try ... or` also catches; uncatchable errors and control signals
+(`give`, `retire`, `proc.exit`, budget and run stops) do not run it. It starts
+with the task's parameters at their original values and sees no name bound in
+the body (using one is `E168`). `give` in the block is the task result and is
+checked against `gives` like the body's `give` (`E171`); a block without `give`
+returns unit. An error in the block is the task's error, not caught again.
+Unlike `try ... or`, which wraps one expression at a call site and returns its
+fallback value, `if fails` recovers the whole task for every call, keeps its
+`gives` type and confidence, and leaves the effects the body already made in
+place.
+
+```forge
+task risky
+  needs n: Number
+  gives Number
+  do
+    x = 1 / n
+    give x
+  if fails
+    give 0
+```
 
 ## 8. LLM OPERATIONS
 
@@ -3405,7 +3431,7 @@ Dispatching on a name that cannot exist is the same silent-failure class: the co
 | `E162` | The same, but the pattern differs from a known tag only in case — emitted instead of `E161` |
 | `E163` | Raw interpolation `{!expr}`, removed in v0.3 with the `Html` type (see "Templates"). Checked in every expression slot, including declaration-level ones such as `schedule` prompts, `knowledge store`, `subscribe ... where` and `requires` |
 | `E164` | The `Html` type name, removed in v0.3 with the `Html` type. `Html` parses as a custom type name, so it is rejected by name in every type slot of a declaration — `needs`/`gives` (including `flow`), params, payloads, fields, contract returns and arrays |
-| `E168` | A plain name read where no parameter, binding, loop variable, pattern binding, `_pipe`, memory/lifecycle/state name, known event field, pool or runtime namespace can have bound it on any path first. Reported once per name per body, with the closest in-scope name or runtime namespace within edit distance 2 as a suggestion |
+| `E168` | A plain name read where no parameter, binding, loop variable, pattern binding, `_pipe`, memory/lifecycle/state name, known event field, pool or runtime namespace can have bound it on any path first. In a task's `if fails` block only the task's parameters and names bound inside the block are in scope; a name bound in the body is reported with a help saying the body may fail before binding it. Reported once per name per body, with the closest in-scope name or runtime namespace within edit distance 2 as a suggestion |
 
 The scrutinee's value set is known in exactly three cases: it is bound from `classify ... into [labels]` (the value set is the labels), it is bound from a call to a `pure`/`task` whose every `give` is a Text literal, or it is bound from a call to a declared type name (the value set is that record's `_type`). Anything else — a parameter, an oracle result, a field — is not flagged, so legitimate tag matching keeps working.
 
@@ -3465,13 +3491,13 @@ The rules `compose::merge_programs` applies across files also hold inside one fi
 for example literals, templates, comparisons, arithmetic, array literals,
 record constructors, `needs` parameters, calls with a declared type, and
 names certain on every path. Anything else is not reported, including
-unknown values, loop-assigned names, `if fails` names assigned in the body,
-stage `needs`, `_pipe`, `winning_lines`, type-dot access, fan-out, glob
-access and division. In a flow only the last stages' `give`s are checked;
-names used as values (`Draw`), undeclared type names and declarations with a
-built-in type that has no value of its own are not reported. The runtime
-never checks `give`; a declaration without a return type and agent handlers
-are not checked.
+unknown values, loop-assigned names, stage `needs`, `_pipe`, `winning_lines`,
+type-dot access, fan-out, glob access and division. A task's `if fails` block
+is checked against `gives` like its body. In a flow only the last stages'
+`give`s are checked; names used as values (`Draw`), undeclared type names and
+declarations with a built-in type that has no value of its own are not
+reported. The runtime never checks `give`; a declaration without a return
+type and agent handlers are not checked.
 
 | Code | Rule |
 |------|------|

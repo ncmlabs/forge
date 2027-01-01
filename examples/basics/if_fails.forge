@@ -1,0 +1,14 @@
+# A task recovers its own failure with `if fails`.
+task risky
+  gives Text
+  do
+    say "trying"
+    x = 1 / 0
+    give "value {x}"
+  if fails
+    say "recovering"
+    give "recovered"
+
+fn main
+  r = risky()
+  say "result: {r}"

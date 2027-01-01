@@ -634,6 +634,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overflow, `proc.exit`, fatal state) stops the system and is reported on
   stderr while the server stays up; an ordinary woken error is logged and the
   server continues. `forge run` still ends when its agents end.
+- Tasks run their `if fails` block when the task body returns a catchable
+  error (#875); the block sees only the task's parameters (a body-bound name
+  is `E168`) and its `give` is checked against `gives` (`E171`). Control
+  signals, budget exhaustion, inbox overflow and stopped-run or closed-stage
+  refusals are not caught. **Breaking:** a body-bound name is no longer
+  visible in `if fails`, and `retire` is no longer caught by `try ... or`.
 - `learn` keeps the confidence of what it stores (#849): `learn x` stores the confidence of `x` (a number or unknown); `learn from interaction(question, answer)` stores the confidence of `answer` (a third `Number` argument is stored as stated, limited to 0..1; any other value is a runtime type error); `learn from document` stays `1.0`.
   `knowledge.supersede` stores the confidence of `content`, and learning, importing or superseding with a text that another current entry already has keeps the more certain confidence (a number replaces unknown or lower; otherwise nothing changes).
   A text that only another project's entry has is stored for the own project; before, `learn` dropped it.
