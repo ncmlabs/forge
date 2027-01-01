@@ -525,15 +525,7 @@ fn main
 
 #[tokio::test]
 async fn stop_refusals_pass_through_if_fails() {
-    let src = r#"task caught
-  gives Text
-  do
-    x = 1 / 0
-    give "no"
-  if fails
-    give "caught-ok"
-
-task runner
+    let src = r#"task runner
   gives Text
   do
     c = exec "echo hi"
@@ -556,7 +548,6 @@ agent helper
     say "helper"
 
 fn main
-  say caught()
   say runner()
 "#;
     let owner = RunOwner::new();
@@ -570,7 +561,7 @@ fn main
         matches!(result, Err(RuntimeError::FlowError(ref message)) if message == "exec refused: the run is stopping"),
         "{result:?}"
     );
-    assert_eq!(executor.outputs(), vec!["caught-ok"]);
+    assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());
 
     let spawn_src = src.replace("say runner()", "say spawner()");
     let owner = RunOwner::new();
@@ -584,20 +575,12 @@ fn main
         matches!(result, Err(RuntimeError::FlowError(ref message)) if message == "spawn refused: the run is stopping"),
         "{result:?}"
     );
-    assert_eq!(executor.outputs(), vec!["caught-ok"]);
+    assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());
 }
 
 #[tokio::test]
 async fn background_command_stop_refusal_passes_through_try_and_if_fails() {
-    let if_fails_src = r#"task caught
-  gives Text
-  do
-    x = 1 / 0
-    give "no"
-  if fails
-    give "caught-ok"
-
-task backgrounder
+    let if_fails_src = r#"task backgrounder
   gives Text
   do
     c = command "sleep 1" background true
@@ -607,7 +590,6 @@ task backgrounder
     give "fallback"
 
 fn main
-  say caught()
   say backgrounder()
 "#;
     let manager = Arc::new(std::sync::Mutex::new(CommandManager::new()));
@@ -623,7 +605,7 @@ fn main
         matches!(result, Err(RuntimeError::FlowError(ref message)) if message == "run stopped"),
         "{result:?}"
     );
-    assert_eq!(executor.outputs(), vec!["caught-ok"]);
+    assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());
 
     let try_src = r#"task backgrounder
   gives Text
@@ -645,6 +627,48 @@ fn main
     let result = executor.run().await;
     assert!(
         matches!(result, Err(RuntimeError::FlowError(ref message)) if message == "run stopped"),
+        "{result:?}"
+    );
+    assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());
+}
+
+#[tokio::test]
+async fn ordinary_error_after_stop_runs_no_fallback_or_block() {
+    let src = r#"task risky
+  gives Text
+  do
+    x = 1 / 0
+    give "no"
+  if fails
+    say "BAD-BLOCK"
+    give "caught"
+
+fn main
+  say risky()
+"#;
+    let owner = RunOwner::new();
+    owner.seal();
+    let program = forge::parser::parse(src).expect("parse");
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::counting()))
+        .with_stdout_echo(false)
+        .with_run_owner(owner);
+    let result = executor.run().await;
+    assert!(
+        matches!(result, Err(RuntimeError::DivisionByZero)),
+        "{result:?}"
+    );
+    assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());
+
+    let try_src = src.replace("say risky()", "say try risky() or \"BAD-TRY\"");
+    let owner = RunOwner::new();
+    owner.seal();
+    let program = forge::parser::parse(&try_src).expect("parse");
+    let executor = TaskExecutor::new(program, mock_registry(), Some(Tracer::counting()))
+        .with_stdout_echo(false)
+        .with_run_owner(owner);
+    let result = executor.run().await;
+    assert!(
+        matches!(result, Err(RuntimeError::DivisionByZero)),
         "{result:?}"
     );
     assert!(executor.outputs().is_empty(), "{:?}", executor.outputs());

@@ -19,7 +19,7 @@ use crate::runtime::instance_registry::{
 };
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SessionManager, SessionRunContext,
-    SessionRunError, SessionStop, SharedSessionManager,
+    SessionRunError, SessionStop, SharedSessionManager, SESSION_MANAGER_STOPPING,
 };
 use crate::runtime::system::SystemShutdownHandle;
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
@@ -315,18 +315,6 @@ async fn stop_program_work_count<'a>(
 
 /// The refusal returned by a closed flow-wave publish gate (#741, #777).
 const PUBLISH_REFUSED: &str = "publish refused: the flow stage has ended";
-
-/// Refusals that mean the run is stopping rather than a failed operation.
-fn is_stop_refusal(message: &str) -> bool {
-    matches!(
-        message,
-        "exec refused: the run is stopping"
-            | "command refused: the run is stopping"
-            | "flow refused: the run is stopping"
-            | "run stopped"
-            | "session manager is stopping for exit"
-    ) || (message.starts_with("pool '") && message.ends_with(": refused, the run is stopping"))
-}
 
 /// Closes a flow wave's publishing (#741): the gates live in the stage task's
 /// `ACTIVE_PUBLISH_GATES` scope. The lock orders a publish that has begun with
@@ -1965,7 +1953,7 @@ impl TaskExecutor {
                                 .await
                             {
                                 Err(hook_error)
-                                    if Self::is_uncatchable_runtime_error(&hook_error) =>
+                                    if self.is_uncatchable(&hook_error) =>
                                 {
                                     break Err(hook_error);
                                 }
@@ -2320,6 +2308,27 @@ impl TaskExecutor {
         }
     }
 
+    /// True when the run this executor works for has stopped: its `RunOwner`
+    /// is stopped, or a program stop without an owner stopped the session
+    /// managers.
+    fn run_stopped(&self) -> bool {
+        self.run_owner.as_ref().is_some_and(RunOwner::is_stopped)
+            || self
+                .session_manager
+                .as_ref()
+                .is_some_and(|manager| manager.stopping_for_exit())
+            || self
+                .lazy_session_manager
+                .get()
+                .is_some_and(|manager| manager.stopping_for_exit())
+    }
+
+    /// Whether `try ... or` and a task's `if fails` must pass `error` through.
+    /// A stopped run catches nothing, whatever the error says.
+    fn is_uncatchable(&self, error: &RuntimeError) -> bool {
+        self.run_stopped() || Self::is_uncatchable_runtime_error(error)
+    }
+
     /// Non-sensitive category for a handled failure's trace frame. The error
     /// message itself stays out: it can carry prompts, output or secrets.
     fn trace_error_kind(error: &RuntimeError) -> &'static str {
@@ -2348,10 +2357,10 @@ impl TaskExecutor {
         }
     }
 
-    /// Whether an error is a control-flow signal or a terminal stop that
+    /// Whether an error is a control-flow signal or a terminal refusal that
     /// `try ... or` and a task's `if fails` must both let through. Every
     /// `RuntimeError` variant is listed so a new variant cannot default into
-    /// being catchable.
+    /// being catchable. A stopped run is checked first in `is_uncatchable`.
     fn is_uncatchable_runtime_error(error: &RuntimeError) -> bool {
         match error {
             // Control-flow signals: not failures.
@@ -2360,15 +2369,16 @@ impl TaskExecutor {
             }
             // Budget and run-level terminal stops.
             RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. } => true,
-            // Refusals caused by a stopped run or a closed flow-stage gate.
+            // Refusals that are not the run's stop state: a closed flow-stage
+            // gate, a spawn refused before a stopped run, or session managers
+            // ended by a program stop without a run owner.
             RuntimeError::FlowError(message)
                 if message == PUBLISH_REFUSED
                     || message == SPAWN_REFUSED
-                    || is_stop_refusal(message) =>
+                    || message == SESSION_MANAGER_STOPPING =>
             {
                 true
             }
-            RuntimeError::PoolError(message) if is_stop_refusal(message) => true,
             // Failures: catchable by both `try ... or` and `if fails`.
             RuntimeError::UndefinedVariable { .. }
             | RuntimeError::TypeError { .. }
@@ -3869,7 +3879,7 @@ impl TaskExecutor {
         }
         Box::pin(GrowStack(async move {
             match self.eval_expr_inner(expr, env).await {
-                Err(error) if Self::is_uncatchable_runtime_error(&error) => Err(error),
+                Err(error) if self.is_uncatchable(&error) => Err(error),
                 result => {
                     check_publish_gates()?;
                     result
@@ -5497,7 +5507,7 @@ impl TaskExecutor {
                     Ok(val) => Ok(val),
                     Err(e) => match self.emit_overflow.get() {
                         Some(overflow) => Err(overflow.clone()),
-                        None if Self::is_uncatchable_runtime_error(&e) => Err(e),
+                        None if self.is_uncatchable(&e) => Err(e),
                         None => self.eval_expr(fallback, env).await,
                     },
                 },
@@ -5582,7 +5592,7 @@ impl TaskExecutor {
 
         let failure = match body_result {
             Ok(val) => return self.finish_task_call(&decl.name.node, Ok(val), None),
-            Err(error) if Self::is_uncatchable_runtime_error(&error) => {
+            Err(error) if self.is_uncatchable(&error) => {
                 return self.finish_task_call(&decl.name.node, Err(error), None);
             }
             Err(error) => error,
