@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
-use crate::runtime::sandbox::{has_active_worktrees, reserve_process_dir, ProcessReservation};
+use crate::runtime::sandbox::{
+    has_active_worktrees, read_start_gate, reserve_process_dir, ProcessReservation,
+};
 
 #[cfg(unix)]
 mod unix {
@@ -153,7 +155,15 @@ fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>
         };
         cwd.join(dir)
     };
-    let Ok(canonical) = std::fs::canonicalize(&dir) else {
+    let canonical = std::fs::canonicalize(&dir).ok().or_else(|| {
+        dir.ancestors().skip(1).find_map(|ancestor| {
+            let mut resolved = std::fs::canonicalize(ancestor).ok()?;
+            let tail = dir.strip_prefix(ancestor).ok()?;
+            resolved.push(tail);
+            Some(resolved)
+        })
+    });
+    let Some(canonical) = canonical else {
         return Ok(None);
     };
     Ok(Some(reserve_process_dir(&canonical)?))
@@ -266,6 +276,7 @@ impl Drop for ProcessGroup {
 
 #[cfg(unix)]
 pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+    let start_gate = read_start_gate();
     let reservation = prepare_start(command)?;
     command.kill_on_drop(true);
     // SAFETY: between fork and exec only async-signal-safe calls are made.
@@ -287,6 +298,7 @@ pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
     }
     let _starting = unix::begin_start()?;
     let child = command.spawn()?;
+    drop(start_gate);
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("spawned child has no pid"))? as i32;
@@ -299,9 +311,11 @@ pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
 }
 #[cfg(not(unix))]
 pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+    let start_gate = read_start_gate();
     let reservation = prepare_start(command)?;
     command.kill_on_drop(true);
     let child = command.spawn()?;
+    drop(start_gate);
     Ok(ProcessGroup {
         child: Some(child),
         reservation,

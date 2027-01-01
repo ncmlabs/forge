@@ -141,6 +141,32 @@ fn creating_worktree_blocks_starts_cancelled_creation_cleans_up_and_failed_add_r
         let creator = tokio::spawn(sandbox::create_worktree("904-create"));
         wait_for_async("slow git worktree add to start", || started.exists()).await;
 
+        // A directory below the worktree that does not exist yet is still
+        // refused as being created, instead of failing at the spawn.
+        let sub = worktree.join("sub");
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "printf ran > ran"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.current_dir(&sub);
+        let err = match process_group::start(&mut command) {
+            Ok(_) => panic!("a process must not start below a worktree being created"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("being created"),
+            "the refusal must say the worktree is being created: {err}"
+        );
+        assert!(
+            err.to_string().contains(&worktree.display().to_string()),
+            "the refusal must name the worktree: {err}"
+        );
+        assert!(
+            !sub.exists(),
+            "the refused command must not create the missing directory"
+        );
+
         // While creation is in progress, starting a process inside it is refused.
         std::fs::create_dir_all(&worktree).expect("create partial worktree dir");
         let marker = worktree.join("ran");

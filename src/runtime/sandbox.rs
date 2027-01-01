@@ -10,7 +10,9 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{
+    Arc, Condvar, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -304,6 +306,19 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
         creating: HashSet::new(),
     })
 });
+
+/// Process starts take the read side from before they inspect the worktree
+/// registry until their spawn returns; a creation takes the write side while
+/// it checks the registry and puts its `creating` marker in.
+static START_GATE: RwLock<()> = RwLock::new(());
+
+pub(crate) fn read_start_gate() -> RwLockReadGuard<'static, ()> {
+    START_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_start_gate() -> RwLockWriteGuard<'static, ()> {
+    START_GATE.write().unwrap_or_else(|e| e.into_inner())
+}
 
 fn lock_registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
@@ -755,6 +770,7 @@ fn create_worktree_blocking(
     let mut inherited_lock = None;
     loop {
         let wait_on = {
+            let _start_gate = write_start_gate();
             let mut registry = lock_registry();
             if registry.creating.contains(&dir) {
                 return Err(collision_error(branch));
