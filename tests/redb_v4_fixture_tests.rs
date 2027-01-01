@@ -10,7 +10,10 @@ fn fixture_copy() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("redb-v4-store.redb");
     std::fs::copy(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/redb-v4-store.redb"),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/redb-v4-store.redb"
+        ),
         &path,
     )
     .unwrap();
