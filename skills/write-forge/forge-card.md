@@ -12,7 +12,7 @@ Authoring loop: `forge check app.forge` (parse + resolve + check — fix every e
 
 - **Exact 2-space indentation.** Levels are 2 / 4 / 6 / 8 spaces (i1–i4) and nesting stops at i4; 3 spaces or a tab is a parse error. A block continues two spaces deeper than its first line everywhere, including in `fn main`: a `for` / `if` / `match` at i1 puts its body at i2 and `else` at i1, and consecutive `when` lines at one level are one block (first match runs). The old `fn main` indentation (bodies at i3, `else` at i2) still parses.
 - **No braces, no semicolons, no parentheses around conditions.** Newlines separate statements.
-- **No blank lines inside a body.** A blank line ends the block, and the indented line after it fails to parse.
+- **Blank lines and comment lines mean nothing.** They may appear between any two lines of a program; a body still ends where the indentation ends, and a comment line's indentation does not matter.
 - **`needs` / `gives` / `do`.** `needs name: Type` (the type is required), `gives Type`, body inside `do` at i1 → i2. `fn main` has none of them: its body sits at i1.
 - **Template strings.** `"{x}"` interpolates at parse time; `\{` and `\}` are literal braces; `\n`, `\t`, `\"`, `\\` are the other escapes.
 - **`when` takes an arrow, not a block.** `when x.sure -> give x` is one line, with `else -> ...` as a sibling; only `if`, `for`, and `match` take an indented body.
@@ -278,7 +278,7 @@ task load_host
 ## 6. Common errors
 
 - `expected statement` — bad indentation (3 spaces, a tab) or `when` without `->`; use exact 2-space levels and one-line `when x.sure -> ...`.
-- `expected eoi, top level` — a blank line inside `do`, a handler, or `fn main`; delete the blank line.
+- `expected eoi, top level` — a line fits no declaration (a tab-indented line, or a clause repeated after its block ended); fix the indentation or move the line into its block.
 - ``unhandled uncertain: ...`` — an oracle result reached `give` raw or inline; bind it, then dispatch with `when x.sure` / `.unsure` / `else`.
 - ``command result `x` used before checking `x.success` `` — an unchecked `command`/`exec` result reached `give`, `emit`, or a `reason`/`classify` prompt; branch on `x.success` (or `x.exit_code`) first.
 - ``pure function `<f>` cannot use `<op>` `` / ``cannot call `<kind>` `<d>` `` — an oracle, effect, call to a `task`/`flow`/`pool`, or built-in capability other than `text.to_number`, `text.replace`, `toml.parse` and `json.parse` inside `pure`; move that line into a `task` (`pure` may only call `pure`).

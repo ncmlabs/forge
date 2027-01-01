@@ -12,18 +12,26 @@ use
 
 fn main
   verdict = reason "Is 2 even?"
+
+  # Blank lines and comment lines mean nothing between lines.
   when verdict.sure -> say "sure: {verdict}"
+
   when verdict.unsure -> say "unsure: {verdict}"
   else -> say "uncertain"
+
   for n in [1, 2, 3]
     if n == 2
       say "two"
+
+    # The next two branches share one block.
     else if n == 3
       say "three"
     else
       say "other: {n}"
+
   label = classify "Is this a question?" into ["Question", "Statement"]
   match label
     Question -> say "a question"
+
     Statement -> say "a statement"
     _ -> say "unclassified"

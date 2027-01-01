@@ -114,7 +114,6 @@ fn emit_handler(buf: &mut String, handler: &HandlerSpec, agent_name: &str) {
     line(buf, 1, &format!("on {}{}", handler.event_name, params_str));
 
     // Stub body: a reason call + say so the handler parses.
-    // TODO hint is inline because standalone comment lines don't parse inside handlers.
     let hint = handler.todo_hint.as_deref().unwrap_or("implement logic");
     let first_param = handler
         .params

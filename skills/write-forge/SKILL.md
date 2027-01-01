@@ -146,8 +146,9 @@ total_tokens_in, total_tokens_out, estimated_cost_usd}`; `explain` → `{code, t
    at the same indentation. Only `if`, `for` and `match` take an indented body.
 2. **`fn main` has no parentheses and no return type.** Write `fn main`, never `fn main()`, and its
    body sits at i1 with no `needs`/`gives`/`do`. Keep it thin — put branching in a `task` or `pure`.
-3. **Indentation is exact: 2 spaces per level** (i1–i4, nesting stops at i4), never a tab, and a
-   blank line inside a body ends the block — the next indented line then fails to parse.
+3. **Indentation is exact: 2 spaces per level** (i1–i4, nesting stops at i4), never a tab. Blank
+   lines and comment lines between any two lines mean nothing; a body still ends where the
+   indentation ends.
 4. **`pure` cannot call LLMs or effects.** No `reason`, `classify`, `search`, `recall`, `knowledge.query`, `knowledge.list`, `knowledge.open`, `knowledge.supersede`,
    `exec`, `command`, `session`, `file.read`, `skill.*`, `escalate`, `try ... or`; no call to a `task`,
    `flow` or `pool`; and no built-in capability except `text.to_number`, `text.replace`, `toml.parse`
