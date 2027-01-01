@@ -5126,18 +5126,13 @@ impl TaskExecutor {
                     };
 
                     // 3. Apply working directory (explicit `in` overrides agent-level sandbox dir)
-                    let working_dir: Option<std::path::PathBuf> =
-                        if let Some(ref wd_expr) = cmd_expr.working_dir {
-                            let wd = self.eval_expr(wd_expr, env).await?;
-                            let dir = format!("{}", wd.value);
-                            Some(self.resolve_path(std::path::Path::new(&dir)))
-                        } else {
-                            self.working_dir
-                                .as_ref()
-                                .map(|dir| dir.path().to_path_buf())
-                        };
-                    if let Some(dir) = working_dir.as_deref() {
+                    if let Some(ref wd_expr) = cmd_expr.working_dir {
+                        let wd = self.eval_expr(wd_expr, env).await?;
+                        let dir = format!("{}", wd.value);
+                        let dir = self.resolve_path(std::path::Path::new(&dir));
                         process.current_dir(dir);
+                    } else if let Some(ref dir) = self.working_dir {
+                        process.current_dir(dir.path());
                     }
 
                     // 4. Apply environment variables

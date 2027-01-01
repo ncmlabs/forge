@@ -73,7 +73,6 @@ fn notify(inner: &WorktreeInner) {
 /// drops closes the worktree, drains the processes reserved inside it and
 /// removes it.
 pub struct Worktree {
-    branch: String,
     dir: PathBuf,
     inner: Arc<WorktreeInner>,
     /// Set when a live session at program end gives up its lease without
@@ -83,18 +82,11 @@ pub struct Worktree {
 
 impl fmt::Debug for Worktree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Worktree")
-            .field("branch", &self.branch)
-            .field("dir", &self.dir)
-            .finish()
+        f.debug_struct("Worktree").field("dir", &self.dir).finish()
     }
 }
 
 impl Worktree {
-    pub fn branch(&self) -> &str {
-        &self.branch
-    }
-
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -106,10 +98,6 @@ impl Worktree {
     /// Give up the lease without closing or removing the worktree (#904).
     fn keep_worktree(&self) {
         self.keep.store(true, Ordering::SeqCst);
-    }
-
-    fn inner(&self) -> Arc<WorktreeInner> {
-        Arc::clone(&self.inner)
     }
 
     /// Track the removal under `owner`. The latest owner wins so a builder's
@@ -126,7 +114,7 @@ impl Drop for Worktree {
         }
         begin_close(&self.inner);
         let owner = lock_owner(&self.inner).clone();
-        schedule_removal(self.inner(), owner);
+        schedule_removal(Arc::clone(&self.inner), owner);
     }
 }
 
@@ -762,7 +750,6 @@ fn create_worktree_blocking(
         registry.worktrees.insert(dir.clone(), Arc::clone(&inner));
     }
     Ok(Arc::new(Worktree {
-        branch: branch.to_string(),
         dir,
         inner,
         keep: AtomicBool::new(false),
@@ -1020,7 +1007,6 @@ mod tests {
         let owner = RunOwner::new();
         let inner = register_synthetic(&dir);
         let worktree = Worktree {
-            branch: "limited".to_string(),
             dir: dir.clone(),
             inner: Arc::clone(&inner),
             keep: AtomicBool::new(false),
@@ -1155,7 +1141,6 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create worktree dir");
         let inner = register_synthetic(&dir);
         let worktree = Worktree {
-            branch: "ownerless".to_string(),
             dir: dir.clone(),
             inner: Arc::clone(&inner),
             keep: AtomicBool::new(false),
