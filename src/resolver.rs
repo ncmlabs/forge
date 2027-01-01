@@ -472,6 +472,10 @@ impl CheckContext {
                 TopLevel::Task(task) => {
                     let mut env = params_env(&task.needs);
                     self.check_stmts_composition(&task_body_stmts(task), &mut env);
+                    if let Some(if_fails) = &task.if_fails {
+                        let mut fail_env = params_env(&task.needs);
+                        self.check_stmts_composition(if_fails, &mut fail_env);
+                    }
                 }
                 TopLevel::Pure(pure) => {
                     let mut env = params_env(&pure.needs);
