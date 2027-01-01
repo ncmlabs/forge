@@ -129,27 +129,31 @@ fn collect_within(child: &mut Child, limit: Duration) -> (ExitStatus, String, St
 }
 
 /// A program that says, starts a background command writing its pid, then
-/// hangs in a foreground command until signalled.
-fn hanging_program(pid_file: &Path) -> String {
+/// hangs in a foreground command that writes its own pid until signalled.
+fn hanging_program(pid_file: &Path, fg_pid_file: &Path) -> String {
     format!(
-        "fn main\n  say \"before\"\n  handle = command \"echo $$ > {}; sleep 60\" background true timeout 60s\n  wait = command \"sleep 60\"\n  say \"after\"\n",
-        pid_file.display()
+        "fn main\n  say \"before\"\n  handle = command \"echo $$ > {}; sleep 60\" background true timeout 60s\n  wait = command \"echo $$ > {}; sleep 60\"\n  say \"after\"\n",
+        pid_file.display(),
+        fg_pid_file.display()
     )
 }
 
-fn hanging_agent(pid_file: &Path) -> String {
+fn hanging_agent(pid_file: &Path, fg_pid_file: &Path) -> String {
     format!(
-        "agent sayer\n  on go\n    say \"handler before\"\n    handle = command \"echo $$ > {}; sleep 60\" background true timeout 60s\n    wait = command \"sleep 60\"\n    give \"done\"\n",
-        pid_file.display()
+        "agent sayer\n  on go\n    say \"handler before\"\n    handle = command \"echo $$ > {}; sleep 60\" background true timeout 60s\n    wait = command \"echo $$ > {}; sleep 60\"\n    give \"done\"\n",
+        pid_file.display(),
+        fg_pid_file.display()
     )
 }
 
-/// Spawn one entry point, wait until its pid file appears, signal it, and
-/// check the interrupted report. `json` selects `--json` mode.
+/// Spawn one entry point, wait until both the background command and the
+/// foreground command have written their pid files, signal it, and check the
+/// interrupted report. `json` selects `--json` mode.
 fn interrupted_case(
     args: &[&str],
     cwd: &Path,
     pid_file: &Path,
+    fg_pid_file: &Path,
     sig: libc::c_int,
     code: i32,
     json: bool,
@@ -157,6 +161,7 @@ fn interrupted_case(
     let mut child = spawn_forge(args, cwd, false);
     let pid = child.id();
     let bg_pid = wait_pid_file(pid_file);
+    let fg_pid = wait_pid_file(fg_pid_file);
     let signalled = Instant::now();
     signal(pid, sig);
     let (status, stdout, stderr) = collect(&mut child);
@@ -167,6 +172,7 @@ fn interrupted_case(
         signalled.elapsed()
     );
     process_gone(bg_pid);
+    process_gone(fg_pid);
     if json {
         let doc: serde_json::Value = serde_json::from_str(&stdout)
             .unwrap_or_else(|e| panic!("stdout is not exactly one JSON document ({e}): {stdout}"));
@@ -206,18 +212,28 @@ fn interrupted_each_entry_point_signal_and_mode() {
             // run (file)
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
-            std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
+            let fg_pid_file = dir.path().join("fg.pid");
+            std::fs::write(
+                dir.path().join("main.forge"),
+                hanging_program(&pid_file, &fg_pid_file),
+            )
+            .unwrap();
             let mut args = vec!["run"];
             if json {
                 args.push("--json");
             }
             args.push("main.forge");
-            interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
+            interrupted_case(&args, dir.path(), &pid_file, &fg_pid_file, sig, code, json);
 
             // run (manifest)
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
-            std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
+            let fg_pid_file = dir.path().join("fg.pid");
+            std::fs::write(
+                dir.path().join("main.forge"),
+                hanging_program(&pid_file, &fg_pid_file),
+            )
+            .unwrap();
             std::fs::write(
                 dir.path().join("lib.forge"),
                 "pure helper\n  needs x: Number\n  gives Number\n  do\n    give x + 1\n",
@@ -233,23 +249,33 @@ fn interrupted_each_entry_point_signal_and_mode() {
                 args.push("--json");
             }
             args.extend_from_slice(&["--manifest", "forge.project.toml"]);
-            interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
+            interrupted_case(&args, dir.path(), &pid_file, &fg_pid_file, sig, code, json);
 
             // trace
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
-            std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
+            let fg_pid_file = dir.path().join("fg.pid");
+            std::fs::write(
+                dir.path().join("main.forge"),
+                hanging_program(&pid_file, &fg_pid_file),
+            )
+            .unwrap();
             let mut args = vec!["trace"];
             if json {
                 args.push("--json");
             }
             args.push("main.forge");
-            interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
+            interrupted_case(&args, dir.path(), &pid_file, &fg_pid_file, sig, code, json);
 
             // test (replay, no LLM calls)
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
-            std::fs::write(dir.path().join("main.forge"), hanging_program(&pid_file)).unwrap();
+            let fg_pid_file = dir.path().join("fg.pid");
+            std::fs::write(
+                dir.path().join("main.forge"),
+                hanging_program(&pid_file, &fg_pid_file),
+            )
+            .unwrap();
             std::fs::write(
                 dir.path().join("main.forge.fixtures.json"),
                 "{\"version\":1,\"calls\":[]}\n",
@@ -260,18 +286,23 @@ fn interrupted_each_entry_point_signal_and_mode() {
                 args.push("--json");
             }
             args.push("main.forge");
-            interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
+            interrupted_case(&args, dir.path(), &pid_file, &fg_pid_file, sig, code, json);
 
             // send
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
-            std::fs::write(dir.path().join("agent.forge"), hanging_agent(&pid_file)).unwrap();
+            let fg_pid_file = dir.path().join("fg.pid");
+            std::fs::write(
+                dir.path().join("agent.forge"),
+                hanging_agent(&pid_file, &fg_pid_file),
+            )
+            .unwrap();
             let mut args = vec!["send"];
             if json {
                 args.push("--json");
             }
             args.extend_from_slice(&["agent.forge", "go"]);
-            interrupted_case(&args, dir.path(), &pid_file, sig, code, json);
+            interrupted_case(&args, dir.path(), &pid_file, &fg_pid_file, sig, code, json);
         }
     }
 }
@@ -282,7 +313,12 @@ fn agent_interrupted_while_waiting_for_input_and_during_dispatch() {
         // While waiting for input: signal before any dispatch.
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        std::fs::write(dir.path().join("agent.forge"), hanging_agent(&pid_file)).unwrap();
+        let fg_pid_file = dir.path().join("fg.pid");
+        std::fs::write(
+            dir.path().join("agent.forge"),
+            hanging_agent(&pid_file, &fg_pid_file),
+        )
+        .unwrap();
         let mut child = spawn_forge(&["agent", "agent.forge"], dir.path(), true);
         let seen: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         {
@@ -312,7 +348,12 @@ fn agent_interrupted_while_waiting_for_input_and_during_dispatch() {
         // During a dispatch.
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        std::fs::write(dir.path().join("agent.forge"), hanging_agent(&pid_file)).unwrap();
+        let fg_pid_file = dir.path().join("fg.pid");
+        std::fs::write(
+            dir.path().join("agent.forge"),
+            hanging_agent(&pid_file, &fg_pid_file),
+        )
+        .unwrap();
         let mut child = spawn_forge(&["agent", "agent.forge"], dir.path(), true);
         child
             .stdin
@@ -321,6 +362,7 @@ fn agent_interrupted_while_waiting_for_input_and_during_dispatch() {
             .write_all(b"go\n")
             .unwrap();
         let bg_pid = wait_pid_file(&pid_file);
+        let fg_pid = wait_pid_file(&fg_pid_file);
         signal(child.id(), sig);
         let (status, _stdout, stderr) = collect(&mut child);
         assert_eq!(
@@ -329,6 +371,7 @@ fn agent_interrupted_while_waiting_for_input_and_during_dispatch() {
             "dispatch agent sig {sig} stderr: {stderr}"
         );
         process_gone(bg_pid);
+        process_gone(fg_pid);
     }
 }
 
@@ -730,7 +773,12 @@ fn interrupted_record_run_keeps_recorded_calls() {
 
 fn expect_case(dir: &Path, sig: libc::c_int, code: i32) {
     let pid_file = dir.join("pid");
-    std::fs::write(dir.join("main.forge"), hanging_program(&pid_file)).unwrap();
+    let fg_pid_file = dir.join("fg.pid");
+    std::fs::write(
+        dir.join("main.forge"),
+        hanging_program(&pid_file, &fg_pid_file),
+    )
+    .unwrap();
     std::fs::write(dir.join("fixtures.json"), "{\"version\":1,\"calls\":[]}\n").unwrap();
     std::fs::write(dir.join("expected.txt"), "before\n").unwrap();
     let mut child = spawn_forge(
@@ -748,6 +796,7 @@ fn expect_case(dir: &Path, sig: libc::c_int, code: i32) {
     );
     let pid = child.id();
     let bg_pid = wait_pid_file(&pid_file);
+    let fg_pid = wait_pid_file(&fg_pid_file);
     signal(pid, sig);
     let (status, stdout, _stderr) = collect(&mut child);
     assert_eq!(status.code(), Some(code), "stdout: {stdout}");
@@ -762,6 +811,7 @@ fn expect_case(dir: &Path, sig: libc::c_int, code: i32) {
     );
     assert!(doc["cost"].is_null(), "cost must be null: {doc}");
     process_gone(bg_pid);
+    process_gone(fg_pid);
 }
 
 #[test]
