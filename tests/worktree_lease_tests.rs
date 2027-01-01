@@ -1,0 +1,1065 @@
+//! Real-process acceptance tests for worktree leases (#904).
+//!
+//! Every test runs the real `forge` binary in a temporary git project. A
+//! process that runs in an isolated agent's worktree holds a reservation; the
+//! worktree is only removed after the process is confirmed to have exited.
+//! A `git` wrapper on the child's PATH records whether the recorded process
+//! was still alive when `git worktree remove` ran, so the invariant is checked
+//! directly instead of inferred from timing.
+
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const GONE_LIMIT: Duration = Duration::from_secs(5);
+
+fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < LIMIT, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+fn pid_alive(pid: i32) -> bool {
+    (unsafe { libc::kill(pid, 0) }) == 0
+}
+
+fn read_pid(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+}
+
+fn wait_for_pid(path: &Path) -> i32 {
+    let mut pid = None;
+    wait_for(&format!("pid file {}", path.display()), || {
+        pid = read_pid(path);
+        pid.is_some()
+    });
+    pid.expect("pid")
+}
+
+fn wait_gone(pids: &[i32]) {
+    let start = Instant::now();
+    loop {
+        let alive: Vec<i32> = pids.iter().copied().filter(|pid| pid_alive(*pid)).collect();
+        if alive.is_empty() {
+            return;
+        }
+        assert!(
+            start.elapsed() < GONE_LIMIT,
+            "processes still alive (or zombie): {alive:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[derive(Default)]
+struct PidsGuard {
+    files: Vec<PathBuf>,
+    gone: Vec<i32>,
+}
+
+impl PidsGuard {
+    fn new(files: &[&Path]) -> Self {
+        Self {
+            files: files.iter().map(|p| p.to_path_buf()).collect(),
+            gone: Vec::new(),
+        }
+    }
+
+    fn disarm(&mut self, pids: &[i32]) {
+        self.gone.extend_from_slice(pids);
+    }
+}
+
+impl Drop for PidsGuard {
+    fn drop(&mut self) {
+        let mut pids = Vec::new();
+        for file in &self.files {
+            if let Some(pid) = read_pid(file) {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids.retain(|pid| !self.gone.contains(pid));
+        for pid in pids {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+fn real_git() -> String {
+    let path = std::env::var_os("PATH").expect("PATH must be set");
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("git");
+        if candidate.is_file() {
+            return candidate.display().to_string();
+        }
+    }
+    panic!("git must be on PATH");
+}
+
+/// A `git` wrapper that logs `alive` or `dead` for the pid in `pid_file` when
+/// `git worktree remove` runs, then forwards to the real git.
+fn write_git_wrapper(bin_dir: &Path, log: &Path, pid_file: &Path) -> PathBuf {
+    let real = real_git();
+    std::fs::create_dir_all(bin_dir).expect("create wrapper dir");
+    let script = bin_dir.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"worktree\" ] && [ \"$2\" = \"remove\" ]; then\n  pid=$(cat {pid} 2>/dev/null)\n  if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then\n    echo alive >> {log}\n  else\n    echo dead >> {log}\n  fi\nfi\nexec {git} \"$@\"\n",
+            pid = shell_quote(pid_file),
+            log = shell_quote(log),
+            git = shell_quote(Path::new(&real)),
+        ),
+    )
+    .expect("write git wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod git wrapper");
+    bin_dir.to_path_buf()
+}
+
+/// A shell script that records its pid and `started`, then blocks until
+/// `release` exists.
+fn write_block_script(
+    dir: &Path,
+    name: &str,
+    pid: &Path,
+    started: &Path,
+    release: &Path,
+) -> String {
+    let script = dir.join(name);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' $$ > {}\nprintf started > {}\nwhile [ ! -e {} ]; do sleep 0.02; done\n",
+            shell_quote(pid),
+            shell_quote(started),
+            shell_quote(release),
+        ),
+    )
+    .expect("write block script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod block script");
+    script.display().to_string()
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("HOME", dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn init_git_repo(dir: &Path) {
+    run_git(dir, &["init", "-q"]);
+    run_git(dir, &["config", "user.email", "forge-test@example.invalid"]);
+    run_git(dir, &["config", "user.name", "forge test"]);
+    run_git(dir, &["add", "-A"]);
+    run_git(dir, &["commit", "-q", "-m", "seed"]);
+}
+
+fn write_project(dir: &Path, program: &str, config_extra: &str) {
+    std::fs::create_dir_all(dir.join("sub")).expect("create sub dir");
+    std::fs::write(dir.join("sub/keep.txt"), "keep").expect("write sub file");
+    std::fs::write(
+        dir.join("forge.project.toml"),
+        "[project]\nname = \"worktree-lease-fixture\"\nversion = \"0.1.0\"\n\n\
+         [build]\nentry = \"main.forge\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(dir.join("main.forge"), program).expect("write program");
+    std::fs::write(
+        dir.join("forge.config.toml"),
+        format!(
+            "[llm]\ndefault = \"mock\"\n\n[providers.mock]\ntype = \"mock\"\nmodel = \"mock-model\"\n{config_extra}"
+        ),
+    )
+    .expect("write config");
+}
+
+fn worktree_dir(root: &Path, branch: &str) -> PathBuf {
+    let slug = branch.replace(['/', '\\'], "-");
+    root.join(".forge-data/worktrees").join(slug)
+}
+
+struct Forge {
+    child: Option<Child>,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+impl Forge {
+    fn spawn(dir: &Path, extra_path: Option<&Path>) -> Self {
+        let stdout_path = dir.join("forge.stdout");
+        let stderr_path = dir.join("forge.stderr");
+        let stdout = std::fs::File::create(&stdout_path).expect("create stdout file");
+        let stderr = std::fs::File::create(&stderr_path).expect("create stderr file");
+        let config = dir.join("forge.config.toml");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
+        command
+            .args(["run", "--json", "--manifest", "forge.project.toml"])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .env("HOME", dir)
+            .env("FORGE_CONFIG", &config)
+            .env_remove("FORGE_APP_CONFIG")
+            .env_remove("FORGE_MOCK")
+            .env_remove("FORGE_BUDGET")
+            .env_remove("FORGE_PROVIDER")
+            .env_remove("FORGE_OUTPUT")
+            .env_remove("FORGE_TRACE")
+            .env_remove("FORGE_STORAGE_ROOT");
+        if let Some(extra) = extra_path {
+            let base = std::env::var_os("PATH").unwrap_or_default();
+            let mut path = std::ffi::OsString::from(extra);
+            path.push(":");
+            path.push(base);
+            command.env("PATH", path);
+        }
+        let child = command.spawn().expect("spawn forge");
+        Self {
+            child: Some(child),
+            stdout_path,
+            stderr_path,
+        }
+    }
+
+    fn stdout(&self) -> String {
+        std::fs::read_to_string(&self.stdout_path).unwrap_or_default()
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
+    }
+
+    fn signal(&self, sig: i32) {
+        let pid = self.child.as_ref().expect("child running").id() as i32;
+        let rc = unsafe { libc::kill(pid, sig) };
+        assert_eq!(rc, 0, "kill({pid}, {sig}) failed");
+    }
+
+    fn finish(mut self) -> (ExitStatus, String, String) {
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            let child = self.child.as_mut().expect("child running");
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                self.child = None;
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let stdout = self.stdout();
+                let stderr = self.stderr();
+                let mut child = self.child.take().expect("child running");
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("forge did not exit within {LIMIT:?}\nstdout: {stdout}\nstderr: {stderr}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = self.stdout();
+        let stderr = self.stderr();
+        (status, stdout, stderr)
+    }
+}
+
+impl Drop for Forge {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn output_lines(stdout: &str) -> Vec<String> {
+    let doc: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("not one JSON envelope: {e}: {stdout}"));
+    doc["data"]["output"]
+        .as_array()
+        .expect("output array")
+        .iter()
+        .filter_map(|line| line.as_str().map(str::to_string))
+        .collect()
+}
+
+fn assert_removal_saw_dead_process(log: &Path, context: &str, stderr: &str) {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    assert!(
+        text.contains("dead"),
+        "{context}: git worktree remove did not run after the process died (log {text:?}); stderr: {stderr}"
+    );
+    assert!(
+        !text.contains("alive"),
+        "{context}: worktree was removed while the process was still alive (log {text:?}); stderr: {stderr}"
+    );
+}
+
+fn assert_interrupted(status: ExitStatus, stdout: &str, stderr: &str, context: &str) {
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "{context}: expected SIGINT exit code 130\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("{context}: not JSON ({e}): {stdout}"));
+    assert_eq!(doc["error"]["type"], "interrupted", "{context}: {doc}");
+}
+
+// ── stopped processes (one test per construct) ──────────────────────────────
+
+fn stopped_construct_removes_worktree_after_exit(
+    context: &str,
+    branch: &str,
+    program: &dyn Fn(&str) -> String,
+    setup: &dyn Fn(&Path, &str),
+    config_extra: &dyn Fn(&Path) -> String,
+) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let pid_file = dir.path().join("pid");
+    let started = dir.path().join("started");
+    let release = dir.path().join("release");
+    let script = write_block_script(dir.path(), "block.sh", &pid_file, &started, &release);
+    let source = program(&script);
+    setup(dir.path(), &script);
+    write_project(dir.path(), &source, &config_extra(dir.path()));
+    init_git_repo(dir.path());
+    let worktree = worktree_dir(&root, branch);
+    let log = dir.path().join("git-remove.log");
+    let wrapper = write_git_wrapper(dir.path(), &log, &pid_file);
+    let mut guard = PidsGuard::new(&[&pid_file]);
+    let forge = Forge::spawn(dir.path(), Some(&wrapper));
+    wait_for(&format!("{context} to start"), || started.exists());
+    let pid = wait_for_pid(&pid_file);
+    forge.signal(libc::SIGINT);
+    let (status, stdout, stderr) = forge.finish();
+    assert_interrupted(status, &stdout, &stderr, context);
+    wait_gone(&[pid]);
+    guard.disarm(&[pid]);
+    wait_for(&format!("{context} worktree removal"), || {
+        !worktree.exists()
+    });
+    assert_removal_saw_dead_process(&log, context, &stderr);
+}
+
+#[test]
+fn stop_removes_foreground_command_worktree_after_process_exits() {
+    let branch = "904-foreground";
+    let program = |script: &str| {
+        format!(
+            r#"agent child
+  on start
+    r = command ["sh", "{script}"] timeout 120s
+    say r
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+        )
+    };
+    stopped_construct_removes_worktree_after_exit(
+        "foreground command",
+        branch,
+        &program,
+        &|_, _| {},
+        &|_| String::new(),
+    );
+}
+
+#[test]
+fn stop_removes_flow_stage_worktree_after_process_exits() {
+    let branch = "904-flow";
+    let program = |script: &str| {
+        format!(
+            r#"flow holding
+  gives Text
+
+  stage holder
+    command ["sh", "{script}"] timeout 120s
+    give "held"
+
+  stage quick
+    give "quick"
+
+agent child
+  on start
+    r = holding()
+    say r
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+        )
+    };
+    stopped_construct_removes_worktree_after_exit(
+        "flow stage",
+        branch,
+        &program,
+        &|_, _| {},
+        &|_| String::new(),
+    );
+}
+
+#[test]
+fn stop_removes_pool_worker_worktree_after_process_exits() {
+    let branch = "904-pool";
+    let program = |script: &str| {
+        format!(
+            r#"task blocker
+  needs input: Text
+  gives Text
+  do
+    r = command ["sh", "{script}"] timeout 120s
+    give "blocked"
+
+pool workers
+  workers: blocker * 1
+  strategy: all
+
+agent child
+  on start
+    r = workers.send("ask", "x")
+    say r
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+        )
+    };
+    stopped_construct_removes_worktree_after_exit(
+        "pool worker",
+        branch,
+        &program,
+        &|_, _| {},
+        &|_| String::new(),
+    );
+}
+
+#[test]
+fn stop_removes_skill_worktree_after_process_exits() {
+    let branch = "904-skill";
+    let program = |_script: &str| {
+        format!(
+            r#"use
+  skill.demo.run
+
+agent child
+  on start
+    r = skill.demo.run("x")
+    say "skill:{{r}}"
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+        )
+    };
+    stopped_construct_removes_worktree_after_exit(
+        "skill",
+        branch,
+        &program,
+        &|dir, script| {
+            let skill_dir = dir.join("skills/demo");
+            std::fs::create_dir_all(&skill_dir).expect("create skill dir");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!(
+                    "---\nname: demo\ndescription: worktree lease test\ntimeout: 120\ncapabilities:\n  - name: run\n    inputs: [Text]\n    output: Text\n    params: [text]\n    executor:\n      kind: command\n      argv: [sh, {}]\n---\nbody\n",
+                    serde_json::to_string(script).expect("quote script path")
+                ),
+            )
+            .expect("write skill");
+        },
+        &|dir| {
+            let skills = dir.join("skills");
+            format!(
+                "\n[skills]\nskill_dirs = [{}]\n",
+                serde_json::to_string(&skills.display().to_string()).expect("quote skills dir")
+            )
+        },
+    );
+}
+
+#[test]
+fn stop_removes_background_command_worktree_after_process_exits() {
+    let branch = "904-background";
+    let program = |script: &str| {
+        format!(
+            r#"agent child
+  on start
+    h = command ["sh", "{script}"] background true timeout 120s
+    hold = command ["sh", "-c", "while [ ! -e release-forever ]; do sleep 0.05; done"] timeout 120s
+    say h
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+        )
+    };
+    // `release-forever` is relative to the worktree and never created: the
+    // foreground hold keeps the child alive until the signal stops the run.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let pid_file = dir.path().join("pid");
+    let started = dir.path().join("started");
+    let release = dir.path().join("release");
+    let script = write_block_script(dir.path(), "block.sh", &pid_file, &started, &release);
+    let source = program(&script);
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let worktree = worktree_dir(&root, branch);
+    let log = dir.path().join("git-remove.log");
+    let wrapper = write_git_wrapper(dir.path(), &log, &pid_file);
+    let mut guard = PidsGuard::new(&[&pid_file]);
+    let forge = Forge::spawn(dir.path(), Some(&wrapper));
+    wait_for("background command to start", || started.exists());
+    let pid = wait_for_pid(&pid_file);
+    forge.signal(libc::SIGINT);
+    let (status, stdout, stderr) = forge.finish();
+    assert_interrupted(status, &stdout, &stderr, "background command");
+    wait_gone(&[pid]);
+    guard.disarm(&[pid]);
+    wait_for("background command worktree removal", || !worktree.exists());
+    assert_removal_saw_dead_process(&log, "background command", &stderr);
+}
+
+// ── retire ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn retire_ends_the_agent_before_its_worktree_is_removed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-retire";
+    let pid_file = dir.path().join("pid");
+    let started = dir.path().join("started");
+    let release = dir.path().join("release");
+    let script = write_block_script(dir.path(), "block.sh", &pid_file, &started, &release);
+    let source = format!(
+        r#"event Never
+  n: Number
+
+agent owner
+  subscribe Never
+  on start
+    r = command ["sh", "{script}"] timeout 120s
+    say "owner-done"
+
+agent killer
+  on start
+    w = command ["sh", "-c", "while [ ! -s {started} ]; do sleep 0.02; done"] timeout 30s
+    retire "o"
+
+agent root
+  on start
+    spawn owner as "o"
+      isolate worktree "{branch}"
+    spawn killer as "k"
+
+fn main
+  spawn root as "r"
+"#,
+        started = started.display()
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let worktree = worktree_dir(&root, branch);
+    let log = dir.path().join("git-remove.log");
+    let wrapper = write_git_wrapper(dir.path(), &log, &pid_file);
+    let mut guard = PidsGuard::new(&[&pid_file]);
+    let forge = Forge::spawn(dir.path(), Some(&wrapper));
+    wait_for("owner command to start", || started.exists());
+    let pid = wait_for_pid(&pid_file);
+    // `retire "o"` ends the target agent before it returns; its command must
+    // die and be reaped before the worktree goes, and the run then ends.
+    wait_gone(&[pid]);
+    guard.disarm(&[pid]);
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        status.success(),
+        "retire run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    wait_for("retired agent worktree removal", || !worktree.exists());
+    wait_for("worktree removal log", || {
+        std::fs::read_to_string(&log).is_ok_and(|text| text.contains("dead"))
+    });
+    assert_removal_saw_dead_process(&log, "retire", &stderr);
+}
+
+// ── limit and unrelated processes ───────────────────────────────────────────
+
+#[test]
+fn process_outliving_the_stop_limit_leaves_the_worktree_with_a_warning() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-limit";
+    let worktree = worktree_dir(&root, branch);
+    let holder_pid = dir.path().join("holder.pid");
+    let holder_started = dir.path().join("holder.started");
+    let holder_release = dir.path().join("holder.release");
+    let holder_script = write_block_script(
+        dir.path(),
+        "holder.sh",
+        &holder_pid,
+        &holder_started,
+        &holder_release,
+    );
+    let fail_main = dir.path().join("fail-main");
+    let source = format!(
+        r#"event Never
+  n: Number
+
+agent owner
+  subscribe Never
+  on start
+    say "owner-up"
+
+agent holder
+  on start
+    r = command ["sh", "{holder_script}"] in "{worktree}" timeout 120s
+    say "holder-done"
+
+agent killer
+  on start
+    w = command ["sh", "-c", "while [ ! -s {holder_started} ]; do sleep 0.02; done"] timeout 30s
+    retire "o"
+
+agent root
+  on start
+    spawn owner as "o"
+      isolate worktree "{branch}"
+    spawn holder as "h"
+    spawn killer as "k"
+
+fn main
+  spawn root as "r"
+  gate = command ["sh", "-c", "while [ ! -e {fail_main} ]; do sleep 0.05; done"] timeout 120s
+  x = 1 / 0
+  say x
+"#,
+        worktree = worktree.display(),
+        holder_started = holder_started.display(),
+        fail_main = fail_main.display()
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let mut guard = PidsGuard::new(&[&holder_pid]);
+    let forge = Forge::spawn(dir.path(), None);
+    wait_for("holder process", || holder_started.exists());
+    let pid = wait_for_pid(&holder_pid);
+    let expected_warning = format!(
+        "warning: worktree '{}' left behind: a process is still running in it",
+        worktree.display()
+    );
+    wait_for("left-behind warning", || {
+        forge.stderr().contains(&expected_warning)
+    });
+    assert!(
+        worktree.exists(),
+        "the worktree must stay while the holder process runs"
+    );
+    assert!(pid_alive(pid), "the holder process must still be running");
+    // Trigger a terminal error in `fn main` while the holder still holds the
+    // worktree: the stop must report the left-behind worktree as outstanding.
+    std::fs::write(&fail_main, "go").expect("trigger stop");
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        !status.success(),
+        "the division by zero must fail the run: {stdout} {stderr}"
+    );
+    assert!(
+        stderr.contains("warning: run stopped with 1 task(s) or instance(s) still outstanding"),
+        "the stop must report the left-behind worktree as outstanding: {stderr}"
+    );
+    assert!(
+        worktree.exists(),
+        "nothing may remove a worktree left behind after the stop limit"
+    );
+    wait_gone(&[pid]);
+    guard.disarm(&[pid]);
+}
+
+#[test]
+fn unrelated_agent_process_is_not_waited_for() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-unrelated";
+    let worktree = worktree_dir(&root, branch);
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create elsewhere dir");
+    let holder_pid = dir.path().join("holder.pid");
+    let holder_started = dir.path().join("holder.started");
+    let holder_release = dir.path().join("holder.release");
+    let holder_script = write_block_script(
+        dir.path(),
+        "holder.sh",
+        &holder_pid,
+        &holder_started,
+        &holder_release,
+    );
+    let finish = dir.path().join("finish");
+    let source = format!(
+        r#"event Never
+  n: Number
+
+agent owner
+  subscribe Never
+  on start
+    say "owner-up"
+
+agent holder
+  on start
+    r = command ["sh", "{holder_script}"] in "{elsewhere}" timeout 120s
+    say "holder-done"
+
+agent killer
+  on start
+    w = command ["sh", "-c", "while [ ! -s {holder_started} ]; do sleep 0.02; done"] timeout 30s
+    retire "o"
+
+agent root
+  on start
+    spawn owner as "o"
+      isolate worktree "{branch}"
+    spawn holder as "h"
+    spawn killer as "k"
+
+fn main
+  spawn root as "r"
+  gate = command ["sh", "-c", "while [ ! -e {finish} ]; do sleep 0.05; done"] timeout 120s
+  say "main-done"
+"#,
+        elsewhere = elsewhere.display(),
+        holder_started = holder_started.display(),
+        finish = finish.display()
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let log = dir.path().join("git-remove.log");
+    let wrapper = write_git_wrapper(dir.path(), &log, &holder_pid);
+    let mut guard = PidsGuard::new(&[&holder_pid]);
+    let forge = Forge::spawn(dir.path(), Some(&wrapper));
+    wait_for("holder process", || holder_started.exists());
+    let pid = wait_for_pid(&holder_pid);
+    // The owner is retired while the holder blocks in another directory: the
+    // worktree must go without waiting for that process.
+    wait_for("worktree removal while holder runs", || !worktree.exists());
+    assert!(
+        pid_alive(pid),
+        "the unrelated holder must not be waited for or stopped"
+    );
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        log_text.contains("alive"),
+        "the removal must not wait for an unrelated process (log {log_text:?})"
+    );
+    std::fs::write(&holder_release, "go").expect("release holder");
+    std::fs::write(&finish, "go").expect("finish main");
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        status.success(),
+        "run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    wait_gone(&[pid]);
+    guard.disarm(&[pid]);
+    assert!(!worktree.exists());
+}
+
+// ── inheritance (#902 comment) ──────────────────────────────────────────────
+
+#[test]
+fn owner_ending_leaves_the_worktree_to_the_inheriting_child() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-inherit-child";
+    let worktree = worktree_dir(&root, branch);
+    let child_started = dir.path().join("child-started");
+    let child_go = dir.path().join("child-go");
+    let owner_ended = dir.path().join("owner-ended");
+    let source = format!(
+        r#"#! boundary: server
+
+use
+  file.read
+  file.write
+
+agent child
+  on start
+    s = command ["sh", "-c", "printf started > {child_started}"] timeout 10s
+    g = command ["sh", "-c", "while [ ! -e {child_go} ]; do sleep 0.02; done"] timeout 120s
+    w = file.write("child-later.txt", "written")
+    r = file.read("child-later.txt")
+    p = command ["sh", "-c", "printf %s $(pwd -P)"] timeout 10s
+    say "child:{{w}}:{{r}}:{{p.stdout}}"
+
+agent owner
+  on start
+    spawn child as "c"
+    say "owner-done"
+
+fn main
+  spawn owner as "o"
+      isolate worktree "{branch}"
+  after = command ["sh", "-c", "printf after > {owner_ended}"] timeout 10s
+  say "main-after-owner"
+"#,
+        child_started = child_started.display(),
+        child_go = child_go.display(),
+        owner_ended = owner_ended.display()
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let forge = Forge::spawn(dir.path(), None);
+    wait_for("owner to end", || owner_ended.exists());
+    wait_for("child to start", || child_started.exists());
+    assert!(
+        worktree.exists(),
+        "the owner ending must leave the worktree to the inheriting child"
+    );
+    assert!(
+        worktree.join(".git").is_file(),
+        "the worktree must still be the git worktree while the child holds it"
+    );
+    std::fs::write(&child_go, "go").expect("release child");
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        status.success(),
+        "run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let lines = output_lines(&stdout);
+    let expected = format!("child:ok:written:{}", worktree.display());
+    assert!(
+        lines.iter().any(|line| line == &expected),
+        "the child's later file operations must succeed in the worktree ({expected:?}): {lines:?}"
+    );
+    assert!(
+        !root.join("child-later.txt").exists(),
+        "the child's file must not land in the main checkout"
+    );
+    assert!(
+        !worktree.exists(),
+        "the worktree must be gone after the last holder (the child) ended"
+    );
+}
+
+#[test]
+fn owner_ending_leaves_the_worktree_to_the_inheriting_session() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-inherit-session";
+    let worktree = worktree_dir(&root, branch);
+    let session_pid = dir.path().join("session.pid");
+    let session_started = dir.path().join("session.started");
+    let session_gate = dir.path().join("session.gate");
+    let session_result = dir.path().join("session.result");
+    let owner_pid = dir.path().join("owner.pid");
+    let owner_started = dir.path().join("owner.started");
+    let owner_release = dir.path().join("owner.release");
+    let owner_script = write_block_script(
+        dir.path(),
+        "owner-bg.sh",
+        &owner_pid,
+        &owner_started,
+        &owner_release,
+    );
+    let finish = dir.path().join("finish");
+    let adapter_script = dir.path().join("session.sh");
+    std::fs::write(
+        &adapter_script,
+        format!(
+            "#!/bin/sh\nprintf '%s' $$ > {pid}\nprintf started > {started}\nwhile [ ! -e {gate} ]; do sleep 0.02; done\nprintf written > session-later.txt\n{{ printf '%s' \"$(pwd -P)\"; printf ' '; cat session-later.txt; }} > {result}\nprintf '{{\"result\":\"session-ok\"}}'\n",
+            pid = shell_quote(&session_pid),
+            started = shell_quote(&session_started),
+            gate = shell_quote(&session_gate),
+            result = shell_quote(&session_result),
+        ),
+    )
+    .expect("write adapter script");
+    std::fs::set_permissions(&adapter_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod adapter script");
+    let adapter_dir = dir.path().join("adapters/fixture");
+    std::fs::create_dir_all(&adapter_dir).expect("create adapter dir");
+    std::fs::write(
+        adapter_dir.join("ADAPTER.toml"),
+        format!(
+            "[adapter]\nname = \"fixture\"\ncommand = \"sh\"\nargs = ['-c', 'sh {script}']\noutput_format = \"json\"\nprompt_delivery = \"stdin\"\n\n[adapter.result_mapping]\nplan = \"result\"\n",
+            script = adapter_script.display(),
+        ),
+    )
+    .expect("write adapter");
+    let source = format!(
+        r#"agent owner
+  on start
+    h = command ["sh", "{owner_script}"] background true timeout 120s
+    r = session "s" agent "fixture" prompt "p" timeout 120s
+    say "session:{{r}}"
+
+agent killer
+  on start
+    w = command ["sh", "-c", "while [ ! -s {session_started} ]; do sleep 0.02; done"] timeout 30s
+    retire "o"
+
+agent root
+  on start
+    spawn owner as "o"
+      isolate worktree "{branch}"
+    spawn killer as "k"
+
+fn main
+  spawn root as "r"
+  gate = command ["sh", "-c", "while [ ! -e {finish} ]; do sleep 0.05; done"] timeout 120s
+  say "main-done"
+"#,
+        session_started = session_started.display(),
+        finish = finish.display()
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let mut guard = PidsGuard::new(&[&session_pid, &owner_pid]);
+    let forge = Forge::spawn(dir.path(), None);
+    wait_for("session to start", || session_started.exists());
+    let session_process = wait_for_pid(&session_pid);
+    wait_for("owner background command to start", || {
+        owner_started.exists()
+    });
+    let owner_process = wait_for_pid(&owner_pid);
+    // `retire "o"` ends the owner; its background command dies with it, which
+    // proves the owner ended while the session is still blocked.
+    wait_gone(&[owner_process]);
+    guard.disarm(&[owner_process]);
+    assert!(
+        pid_alive(session_process),
+        "the session must keep running after the owner ends"
+    );
+    assert!(
+        worktree.exists(),
+        "the owner ending must leave the worktree to the inheriting session"
+    );
+    std::fs::write(&session_gate, "go").expect("release session");
+    wait_for("session result", || {
+        std::fs::read_to_string(&session_result)
+            .map(|text| text.contains("written"))
+            .unwrap_or(false)
+    });
+    let result = std::fs::read_to_string(&session_result).expect("read session result");
+    assert_eq!(
+        result,
+        format!("{} written", worktree.display()),
+        "the session must run in the inheriting worktree"
+    );
+    wait_for("session worktree removal", || !worktree.exists());
+    assert!(
+        !root.join("session-later.txt").exists(),
+        "the session's file must not land in the main checkout"
+    );
+    std::fs::write(&finish, "go").expect("finish main");
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        status.success(),
+        "run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    wait_gone(&[session_process]);
+    guard.disarm(&[session_process]);
+    assert!(
+        !worktree.exists(),
+        "the worktree must be gone after the last holder (the session) ended"
+    );
+}
+
+#[test]
+fn run_stopped_with_owner_and_inheriting_child_alive_removes_the_worktree() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-run-stop";
+    let worktree = worktree_dir(&root, branch);
+    let owner_pid = dir.path().join("owner.pid");
+    let owner_started = dir.path().join("owner.started");
+    let owner_release = dir.path().join("owner.release");
+    let owner_script = write_block_script(
+        dir.path(),
+        "owner.sh",
+        &owner_pid,
+        &owner_started,
+        &owner_release,
+    );
+    let child_pid = dir.path().join("child.pid");
+    let child_started = dir.path().join("child.started");
+    let child_release = dir.path().join("child.release");
+    let child_script = write_block_script(
+        dir.path(),
+        "child.sh",
+        &child_pid,
+        &child_started,
+        &child_release,
+    );
+    let source = format!(
+        r#"event Never
+  n: Number
+
+agent child
+  on start
+    r = command ["sh", "{child_script}"] timeout 120s
+    say "child-done"
+
+agent owner
+  subscribe Never
+  on start
+    spawn child as "c"
+    r = command ["sh", "{owner_script}"] timeout 120s
+    say "owner-done"
+
+agent root
+  on start
+    spawn owner as "o"
+      isolate worktree "{branch}"
+
+fn main
+  spawn root as "r"
+"#
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let log = dir.path().join("git-remove.log");
+    let wrapper = write_git_wrapper(dir.path(), &log, &child_pid);
+    let mut guard = PidsGuard::new(&[&owner_pid, &child_pid]);
+    let forge = Forge::spawn(dir.path(), Some(&wrapper));
+    wait_for("owner process", || owner_started.exists());
+    let owner_process = wait_for_pid(&owner_pid);
+    wait_for("child process", || child_started.exists());
+    let child_process = wait_for_pid(&child_pid);
+    forge.signal(libc::SIGINT);
+    let (status, stdout, stderr) = forge.finish();
+    assert_interrupted(status, &stdout, &stderr, "run stop with both alive");
+    wait_gone(&[owner_process, child_process]);
+    guard.disarm(&[owner_process, child_process]);
+    wait_for("worktree removal", || !worktree.exists());
+    assert_removal_saw_dead_process(&log, "run stop with both alive", &stderr);
+}

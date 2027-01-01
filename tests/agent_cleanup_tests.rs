@@ -359,8 +359,11 @@ impl Drop for TempRepo {
 async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
     let repo = TempRepo::new();
     let branch = format!("feature/cleanup-{}", std::process::id());
-    let worktree = forge::runtime::sandbox::create_worktree(&branch).expect("create worktree");
-    assert!(worktree.exists());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    assert!(worktree.path().exists());
+    let worktree_path = worktree.path().to_path_buf();
 
     let (registry, entered_rx, _release_tx) = gated_registry();
     let owner = RunOwner::new();
@@ -384,7 +387,7 @@ async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
         None,
         None,
     )
-    .with_worktree_branch(branch)
+    .with_working_dir(worktree)
     .with_run_owner(owner.clone())
     .with_event_bus(bus.clone())
     .await;
@@ -402,7 +405,7 @@ async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
         .await;
     assert_eq!(outstanding, 0, "owner reported outstanding tasks");
     assert!(
-        !worktree.exists(),
+        !worktree_path.exists(),
         "worktree survived owner.stop() returning 0"
     );
     assert!(handle.await.unwrap_err().is_cancelled());
@@ -837,7 +840,10 @@ fn background_sleep_handler(fifo: &Path) -> Spanned<OnHandler> {
 async fn abort_with_worktree_waits_for_background_command_before_removing() {
     let repo = TempRepo::new();
     let branch = format!("feature/cmd-cleanup-{}", std::process::id());
-    let worktree = forge::runtime::sandbox::create_worktree(&branch).expect("create worktree");
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    let worktree_path = worktree.path().to_path_buf();
     let fifo = repo.path.join("pid.fifo");
     mkfifo(&fifo);
 
@@ -859,8 +865,7 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
         None,
         None,
     )
-    .with_working_dir(worktree.clone())
-    .with_worktree_branch(branch)
+    .with_working_dir(worktree)
     .with_run_owner(owner.clone())
     .with_event_bus(bus.clone())
     .await;
@@ -885,7 +890,7 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
     {
         assert_eq!(
             std::fs::read_link(format!("/proc/{pid}/cwd")).expect("read sleep cwd"),
-            worktree,
+            worktree_path,
             "background command did not run in the worktree"
         );
     }
@@ -904,7 +909,7 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
         .await;
     assert_eq!(outstanding, 0, "owner reported outstanding tasks");
     assert!(
-        !worktree.exists(),
+        !worktree_path.exists(),
         "worktree survived owner.stop() returning 0"
     );
     assert_process_gone(pid);

@@ -1,9 +1,23 @@
-// FORGE sandbox isolation — issue #194
-// Creates and cleans up git worktrees for agent/session filesystem isolation.
-// Uses sync std::process::Command — these are fast internal infra ops, not user-facing commands.
+// FORGE sandbox isolation — issue #194, worktree leases #904
+// Creates, leases and removes git worktrees for agent/session filesystem
+// isolation. Every removal goes through one close-then-drain path: the
+// worktree is closed for new processes, processes already reserved inside it
+// are waited for (up to the stop limit), and only then removed.
 
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::sync::watch;
+
+use crate::runtime::task_owner::RunOwner;
+
+const REMOVE_LIMIT: Duration = crate::cli_signal::STOP_LIMIT;
 
 /// Slug a branch name for use as a filesystem directory name.
 /// `"feature/fix-123"` → `"feature-fix-123"`
@@ -18,81 +32,599 @@ pub fn worktree_path(branch: &str) -> PathBuf {
         .join(branch_slug(branch))
 }
 
-/// Create a git worktree for the given branch.
-/// If the branch does not exist, creates it from HEAD with `-b`.
-/// Returns the absolute path to the worktree directory.
-pub fn create_worktree(branch: &str) -> Result<PathBuf, String> {
-    let wt_path = worktree_path(branch);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Open,
+    Removing,
+    Removed,
+    LeftBehind,
+}
 
-    // Collision check — another agent may already be using this branch
-    if wt_path.exists() {
-        return Err(format!(
-            "worktree path already exists: {} — another agent may be using branch '{}'",
-            wt_path.display(),
-            branch
-        ));
+struct WorktreeState {
+    closed: bool,
+    phase: Phase,
+    reservations: HashSet<u64>,
+}
+
+/// Shared worktree bookkeeping. Process reservations keep this alive, never the
+/// [`Worktree`] handle, so the last handle can leave while a process still
+/// runs inside the directory.
+struct WorktreeInner {
+    dir: PathBuf,
+    state: Mutex<WorktreeState>,
+    changed: watch::Sender<u64>,
+    condvar: Condvar,
+}
+
+fn lock_state(inner: &WorktreeInner) -> MutexGuard<'_, WorktreeState> {
+    inner.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn notify(inner: &WorktreeInner) {
+    inner.changed.send_modify(|v| *v = v.wrapping_add(1));
+    inner.condvar.notify_all();
+}
+
+/// A leased git worktree. The last [`WorkDir`] (or clone of this handle) that
+/// drops closes the worktree, drains the processes reserved inside it and
+/// removes it.
+pub struct Worktree {
+    branch: String,
+    dir: PathBuf,
+    inner: Arc<WorktreeInner>,
+    owner: Mutex<Option<RunOwner>>,
+}
+
+impl fmt::Debug for Worktree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Worktree")
+            .field("branch", &self.branch)
+            .field("dir", &self.dir)
+            .finish()
+    }
+}
+
+impl Worktree {
+    pub fn branch(&self) -> &str {
+        &self.branch
     }
 
-    // Ensure parent directory exists
-    if let Some(parent) = wt_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create worktree parent dir: {}", e))?;
+    pub fn path(&self) -> &Path {
+        &self.dir
     }
 
-    let wt_str = wt_path.to_string_lossy().to_string();
+    fn inner(&self) -> Arc<WorktreeInner> {
+        Arc::clone(&self.inner)
+    }
 
-    // Try to add worktree with existing branch first
+    /// Track the removal under `owner`. The latest owner wins so a builder's
+    /// default owner cannot shadow the run owner attached later (#904).
+    pub(crate) fn attach_owner(&self, owner: &RunOwner) {
+        *self.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner.clone());
+    }
+}
+
+impl Drop for Worktree {
+    fn drop(&mut self) {
+        begin_close(&self.inner);
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        schedule_removal(self.inner(), owner);
+    }
+}
+
+/// A working directory, optionally holding the lease of a worktree.
+/// Serializes as its path so persisted session state stays a plain string.
+#[derive(Clone)]
+pub struct WorkDir {
+    path: PathBuf,
+    worktree: Option<Arc<Worktree>>,
+}
+
+impl fmt::Debug for WorkDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkDir")
+            .field("path", &self.path)
+            .field("leased", &self.worktree.is_some())
+            .finish()
+    }
+}
+
+impl WorkDir {
+    pub fn plain(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            worktree: None,
+        }
+    }
+
+    pub fn worktree(worktree: Arc<Worktree>) -> Self {
+        let path = worktree.path().to_path_buf();
+        Self {
+            path,
+            worktree: Some(worktree),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn attach_owner(&self, owner: &RunOwner) {
+        if let Some(ref worktree) = self.worktree {
+            worktree.attach_owner(owner);
+        }
+    }
+
+    /// Release the worktree lease while keeping the path.
+    pub(crate) fn clear_worktree_lease(&mut self) {
+        self.worktree = None;
+    }
+}
+
+impl std::ops::Deref for WorkDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for WorkDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl From<PathBuf> for WorkDir {
+    fn from(path: PathBuf) -> Self {
+        Self::plain(path)
+    }
+}
+
+impl From<&Path> for WorkDir {
+    fn from(path: &Path) -> Self {
+        Self::plain(path.to_path_buf())
+    }
+}
+
+impl From<Arc<Worktree>> for WorkDir {
+    fn from(worktree: Arc<Worktree>) -> Self {
+        Self::worktree(worktree)
+    }
+}
+
+impl fmt::Display for WorkDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.path.display())
+    }
+}
+
+impl Serialize for WorkDir {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.path.to_string_lossy())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkDir {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let path = String::deserialize(deserializer)?;
+        Ok(Self::plain(PathBuf::from(path)))
+    }
+}
+
+/// A process's reservation of a worktree: it must stay until the process is
+/// confirmed to have exited, whatever happens to the process handle.
+pub(crate) struct ProcessReservation {
+    id: u64,
+    targets: Vec<Arc<WorktreeInner>>,
+}
+
+impl Drop for ProcessReservation {
+    fn drop(&mut self) {
+        for inner in self.targets.drain(..) {
+            let mut state = lock_state(&inner);
+            if state.reservations.remove(&self.id) {
+                notify(&inner);
+            }
+        }
+    }
+}
+
+struct Registry {
+    worktrees: HashMap<PathBuf, Arc<WorktreeInner>>,
+    creating: HashSet<PathBuf>,
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+    Mutex::new(Registry {
+        worktrees: HashMap::new(),
+        creating: HashSet::new(),
+    })
+});
+
+static NEXT_RESERVATION: AtomicU64 = AtomicU64::new(1);
+
+fn lock_registry() -> MutexGuard<'static, Registry> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reserve every worktree containing the resolved process directory. Fails
+/// when a containing worktree is closed for new processes.
+pub(crate) fn reserve_process_dir(dir: &Path) -> std::io::Result<ProcessReservation> {
+    let id = NEXT_RESERVATION.fetch_add(1, Ordering::Relaxed);
+    let registry = lock_registry();
+    let mut targets = Vec::new();
+    for inner in registry.worktrees.values() {
+        if !dir.starts_with(&inner.dir) {
+            continue;
+        }
+        let mut state = lock_state(inner);
+        if state.closed {
+            let dir_display = inner.dir.display().to_string();
+            drop(state);
+            for target in targets.drain(..) {
+                let inner: Arc<WorktreeInner> = target;
+                let mut state = lock_state(&inner);
+                if state.reservations.remove(&id) {
+                    notify(&inner);
+                }
+            }
+            return Err(std::io::Error::other(format!(
+                "worktree '{}' is being removed; cannot start a process in it",
+                dir_display
+            )));
+        }
+        state.reservations.insert(id);
+        targets.push(Arc::clone(inner));
+    }
+    Ok(ProcessReservation { id, targets })
+}
+
+fn collision_error(branch: &str) -> String {
+    format!(
+        "worktree path already exists: {} — another agent may be using branch '{}'",
+        worktree_path(branch).display(),
+        branch
+    )
+}
+
+fn begin_close(inner: &WorktreeInner) {
+    let registry = lock_registry();
+    let same = registry
+        .worktrees
+        .get(&inner.dir)
+        .is_some_and(|entry| std::ptr::eq(entry.as_ref(), inner));
+    if !same {
+        return;
+    }
+    let mut state = lock_state(inner);
+    if !state.closed {
+        state.closed = true;
+        if state.phase == Phase::Open {
+            state.phase = Phase::Removing;
+        }
+        notify(inner);
+    }
+}
+
+fn schedule_removal(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
+    if let Some(owner) = owner {
+        let task_inner = Arc::clone(&inner);
+        let task_owner = owner.clone();
+        let task = async move {
+            remove_async(task_inner, Some(task_owner)).await;
+        };
+        if owner.spawn_cleanup(task).is_some() {
+            return;
+        }
+        remove_sync(&inner, Some(&owner));
+    } else {
+        remove_sync(&inner, None);
+    }
+}
+
+async fn remove_async(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
+    if !wait_drained_async(&inner, REMOVE_LIMIT).await {
+        leave_behind(&inner, owner.as_ref());
+        return;
+    }
+    let dir = inner.dir.clone();
+    let removed = tokio::task::spawn_blocking(move || remove_git_worktree(&dir))
+        .await
+        .unwrap_or_else(|_| Err("worktree removal task failed".to_string()));
+    finish_removal(&inner, removed.err());
+}
+
+fn remove_sync(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
+    if !wait_drained_sync(inner, REMOVE_LIMIT) {
+        leave_behind(inner, owner);
+        return;
+    }
+    let removed = remove_git_worktree(&inner.dir);
+    finish_removal(inner, removed.err());
+}
+
+async fn wait_drained_async(inner: &Arc<WorktreeInner>, limit: Duration) -> bool {
+    let mut rx = inner.changed.subscribe();
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if lock_state(inner).reservations.is_empty() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        match tokio::time::timeout_at(deadline, rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return false,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn wait_drained_sync(inner: &WorktreeInner, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let mut state = lock_state(inner);
+    loop {
+        if state.reservations.is_empty() {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (guard, timeout) = inner
+            .condvar
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        state = guard;
+        if timeout.timed_out() && !state.reservations.is_empty() {
+            return false;
+        }
+    }
+}
+
+fn leave_behind(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
+    eprintln!(
+        "warning: worktree '{}' left behind: a process is still running in it",
+        inner.dir.display()
+    );
+    {
+        let registry = lock_registry();
+        if registry
+            .worktrees
+            .get(&inner.dir)
+            .is_some_and(|entry| Arc::ptr_eq(entry, inner))
+        {
+            let mut state = lock_state(inner);
+            state.closed = true;
+            state.phase = Phase::LeftBehind;
+            notify(inner);
+        }
+    }
+    if let Some(owner) = owner {
+        owner.mark_worktree_abandoned(inner.dir.clone());
+    }
+}
+
+fn finish_removal(inner: &Arc<WorktreeInner>, failure: Option<String>) {
+    if let Some(error) = failure {
+        eprintln!(
+            "warning: worktree '{}' left behind: {}",
+            inner.dir.display(),
+            error
+        );
+    }
+    let mut registry = lock_registry();
+    if registry
+        .worktrees
+        .get(&inner.dir)
+        .is_some_and(|entry| Arc::ptr_eq(entry, inner))
+    {
+        registry.worktrees.remove(&inner.dir);
+    }
+    let mut state = lock_state(inner);
+    state.phase = Phase::Removed;
+    notify(inner);
+}
+
+fn git_worktree_remove(wt_str: &str) -> Result<(), String> {
+    let output = Command::new("git")
+        .args(["worktree", "remove", "--force", wt_str])
+        .output()
+        .map_err(|e| format!("failed to run git worktree remove: {}", e))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_dir_all(wt_str);
+    let _ = Command::new("git").args(["worktree", "prune"]).output();
+    Ok(())
+}
+
+/// `canonicalize` returns a verbatim path on Windows (`\\?\C:\...`), which
+/// `git worktree` rejects. Git accepts the same path without that prefix.
+fn git_path(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = dir.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    dir.to_path_buf()
+}
+
+fn remove_git_worktree(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    git_worktree_remove(&git_path(dir).to_string_lossy())
+}
+
+fn git_worktree_add(dir: &Path, branch: &str) -> Result<(), String> {
+    let wt_str = git_path(dir).to_string_lossy().to_string();
     let output = Command::new("git")
         .args(["worktree", "add", &wt_str, branch])
         .output()
         .map_err(|e| format!("failed to run git worktree add: {}", e))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let output2 = Command::new("git")
+        .args(["worktree", "add", "-b", branch, &wt_str])
+        .output()
+        .map_err(|e| format!("failed to run git worktree add -b: {}", e))?;
+    if output2.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&output2.stderr).trim()
+    ))
+}
 
-    if !output.status.success() {
-        // Branch might not exist — create it with -b
-        let output2 = Command::new("git")
-            .args(["worktree", "add", "-b", branch, &wt_str])
-            .output()
-            .map_err(|e| format!("failed to run git worktree add -b: {}", e))?;
+/// Create (or reuse after its last holder removed it) the worktree for
+/// `branch`. The returned handle is the lease: drop it to close, drain and
+/// remove the worktree.
+pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
+    let base = Path::new(".forge-data").join("worktrees");
+    std::fs::create_dir_all(&base)
+        .map_err(|e| format!("failed to create worktree parent dir: {}", e))?;
+    let base = std::fs::canonicalize(&base)
+        .map_err(|e| format!("failed to resolve worktree parent dir: {}", e))?;
+    let dir = base.join(branch_slug(branch));
 
-        if !output2.status.success() {
-            return Err(format!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&output2.stderr).trim()
-            ));
+    loop {
+        let wait = {
+            let mut registry = lock_registry();
+            if registry.creating.contains(&dir) {
+                return Err(collision_error(branch));
+            }
+            if let Some(existing) = registry.worktrees.get(&dir).cloned() {
+                let rx = existing.changed.subscribe();
+                match lock_state(&existing).phase {
+                    Phase::Open => return Err(collision_error(branch)),
+                    Phase::Removing => Some(rx),
+                    Phase::Removed | Phase::LeftBehind => {
+                        if existing.dir.exists() || dir.exists() {
+                            return Err(collision_error(branch));
+                        }
+                        registry.worktrees.remove(&dir);
+                        registry.creating.insert(dir.clone());
+                        None
+                    }
+                }
+            } else if dir.exists() {
+                return Err(collision_error(branch));
+            } else {
+                registry.creating.insert(dir.clone());
+                None
+            }
+        };
+        match wait {
+            Some(mut rx) => {
+                if rx.changed().await.is_err() {
+                    return Err(collision_error(branch));
+                }
+            }
+            None => break,
         }
     }
 
-    // Return absolute path
-    std::fs::canonicalize(&wt_path).map_err(|e| format!("failed to resolve worktree path: {}", e))
-}
+    let git_dir = dir.clone();
+    let git_branch = branch.to_string();
+    let added = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle
+            .spawn_blocking(move || git_worktree_add(&git_dir, &git_branch))
+            .await
+            .map_err(|e| format!("worktree creation task failed: {}", e))
+            .and_then(|r| r),
+        Err(_) => git_worktree_add(&dir, branch),
+    };
 
-/// Remove a git worktree and clean up the directory.
-pub fn remove_worktree(branch: &str) -> Result<(), String> {
-    let wt_path = worktree_path(branch);
-
-    if !wt_path.exists() {
-        return Ok(()); // Already cleaned up
+    if let Err(error) = added {
+        lock_registry().creating.remove(&dir);
+        return Err(error);
     }
 
-    let wt_str = wt_path.to_string_lossy().to_string();
-
-    let output = Command::new("git")
-        .args(["worktree", "remove", "--force", &wt_str])
-        .output()
-        .map_err(|e| format!("failed to run git worktree remove: {}", e))?;
-
-    if !output.status.success() {
-        // Fallback: manually remove directory and prune
-        let _ = std::fs::remove_dir_all(&wt_path);
-        let _ = Command::new("git").args(["worktree", "prune"]).output();
+    let dir = match std::fs::canonicalize(&dir) {
+        Ok(dir) => dir,
+        Err(e) => {
+            lock_registry().creating.remove(&dir);
+            return Err(format!("failed to resolve worktree path: {}", e));
+        }
+    };
+    let inner = Arc::new(WorktreeInner {
+        dir: dir.clone(),
+        state: Mutex::new(WorktreeState {
+            closed: false,
+            phase: Phase::Open,
+            reservations: HashSet::new(),
+        }),
+        changed: watch::channel(0).0,
+        condvar: Condvar::new(),
+    });
+    {
+        let mut registry = lock_registry();
+        registry.creating.remove(&dir);
+        registry.worktrees.insert(dir.clone(), Arc::clone(&inner));
     }
-
-    Ok(())
+    Ok(Arc::new(Worktree {
+        branch: branch.to_string(),
+        dir,
+        inner,
+        owner: Mutex::new(None),
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::runtime::instance_registry::InstanceRegistry;
+
+    // Synthetic registry entry for a worktree directory. `Worktree::drop`
+    // without a registry entry would still call git in the repository's
+    // current directory, so tests either keep the handle or unregister it
+    // before dropping it.
+    fn register_synthetic(dir: &Path) -> Arc<WorktreeInner> {
+        let inner = Arc::new(WorktreeInner {
+            dir: dir.to_path_buf(),
+            state: Mutex::new(WorktreeState {
+                closed: false,
+                phase: Phase::Open,
+                reservations: HashSet::new(),
+            }),
+            changed: watch::channel(0).0,
+            condvar: Condvar::new(),
+        });
+        lock_registry()
+            .worktrees
+            .insert(dir.to_path_buf(), Arc::clone(&inner));
+        inner
+    }
+
+    fn unregister_synthetic(dir: &Path) {
+        lock_registry().worktrees.remove(dir);
+    }
+
+    static NEXT_TEST_TMP: AtomicUsize = AtomicUsize::new(1);
+
+    fn canonical_temp_root(tag: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let id = NEXT_TEST_TMP.fetch_add(1, Ordering::Relaxed);
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical temp dir");
+        let root = root.join(format!("{tag}-{id}"));
+        std::fs::create_dir_all(&root).expect("create test root");
+        (tmp, root)
+    }
 
     #[test]
     fn branch_slug_replaces_slashes() {
@@ -112,5 +644,222 @@ mod tests {
     fn worktree_path_simple_branch() {
         let path = worktree_path("main");
         assert_eq!(path, PathBuf::from(".forge-data/worktrees/main"));
+    }
+
+    #[test]
+    fn workdir_serializes_as_its_path() {
+        let dir = WorkDir::plain(PathBuf::from("/tmp/example"));
+        let json = serde_json::to_string(&dir).expect("serialize workdir");
+        assert_eq!(json, "\"/tmp/example\"");
+        let back: WorkDir = serde_json::from_str(&json).expect("deserialize workdir");
+        assert_eq!(back.path(), Path::new("/tmp/example"));
+    }
+
+    #[test]
+    fn reservation_covers_only_directories_below_the_worktree() {
+        let (_tmp, root) = canonical_temp_root("reserve");
+        let dir = root.join("foo");
+        let inner = register_synthetic(&dir);
+
+        let sibling = reserve_process_dir(&root.join("foo-2")).expect("sibling reserve");
+        assert!(
+            lock_state(&inner).reservations.is_empty(),
+            "a sibling sharing a name prefix must not reserve the worktree"
+        );
+        drop(sibling);
+
+        let sub = reserve_process_dir(&dir.join("sub")).expect("subdir reserve");
+        assert_eq!(lock_state(&inner).reservations.len(), 1);
+        let exact = reserve_process_dir(&dir).expect("exact reserve");
+        assert_eq!(lock_state(&inner).reservations.len(), 2);
+
+        drop(sub);
+        assert_eq!(lock_state(&inner).reservations.len(), 1);
+        drop(exact);
+        assert!(lock_state(&inner).reservations.is_empty());
+        unregister_synthetic(&dir);
+    }
+
+    #[test]
+    fn closed_worktree_refuses_new_reservations_and_names_it() {
+        let (_tmp, root) = canonical_temp_root("closed");
+        let dir = root.join("closed");
+        let inner = register_synthetic(&dir);
+        begin_close(&inner);
+
+        let err = match reserve_process_dir(&dir.join("sub")) {
+            Ok(_) => panic!("a closed worktree must refuse new reservations"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains(&dir.display().to_string()),
+            "the refusal must name the worktree: {message}"
+        );
+        assert!(
+            message.contains("being removed"),
+            "the refusal must say why: {message}"
+        );
+        assert!(lock_state(&inner).reservations.is_empty());
+        unregister_synthetic(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_drain_waits_for_a_reservation_and_gives_up_at_the_limit() {
+        let (_tmp, root) = canonical_temp_root("drain-async");
+        let dir = root.join("drained");
+        let inner = register_synthetic(&dir);
+        let reservation = reserve_process_dir(&dir).expect("reserve");
+
+        assert!(
+            !wait_drained_async(&inner, Duration::ZERO).await,
+            "a held reservation must fail a zero limit"
+        );
+
+        let mut wait = Box::pin(wait_drained_async(&inner, Duration::from_secs(30)));
+        tokio::select! {
+            biased;
+            drained = &mut wait => panic!("drain returned while a reservation was held: {drained}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(reservation);
+        let drained = tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("drain must wake when the reservation ends");
+        assert!(drained);
+        unregister_synthetic(&dir);
+    }
+
+    #[test]
+    fn sync_drain_waits_for_a_reservation_and_gives_up_at_the_limit() {
+        let (_tmp, root) = canonical_temp_root("drain-sync");
+        let dir = root.join("drained");
+        let inner = register_synthetic(&dir);
+        let reservation = reserve_process_dir(&dir).expect("reserve");
+        assert!(
+            !wait_drained_sync(&inner, Duration::ZERO),
+            "a held reservation must fail a zero limit"
+        );
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_drained_sync(&inner, Duration::from_secs(5)));
+            drop(reservation);
+            assert!(waiter.join().expect("drain thread"), "drain must succeed");
+        });
+        unregister_synthetic(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removal_limit_leaves_the_worktree_and_reports_it_outstanding() {
+        let (_tmp, root) = canonical_temp_root("limit");
+        let dir = root.join("limited");
+        std::fs::create_dir_all(&dir).expect("create worktree dir");
+        let owner = RunOwner::new();
+        let inner = register_synthetic(&dir);
+        let worktree = Worktree {
+            branch: "limited".to_string(),
+            dir: dir.clone(),
+            inner: Arc::clone(&inner),
+            owner: Mutex::new(Some(owner.clone())),
+        };
+        let reservation = reserve_process_dir(&dir).expect("reserve");
+        drop(worktree);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lock_state(&inner).phase != Phase::LeftBehind {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the removal must leave the worktree behind at the stop limit");
+        assert!(dir.exists(), "the worktree must stay while it is held");
+        assert!(lock_state(&inner).closed);
+
+        let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let outstanding = owner.stop(&registry, None, Duration::from_secs(1)).await;
+        assert_eq!(
+            outstanding, 1,
+            "the left-behind worktree must count as outstanding at the stop"
+        );
+
+        drop(reservation);
+        unregister_synthetic(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_start_reserves_the_canonical_worktree_and_releases_after_exit() {
+        let (_tmp, root) = canonical_temp_root("canonical");
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("sub")).expect("create real dir");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let inner = register_synthetic(&real);
+        let started = real.join("sub/started.txt");
+        let release = root.join("release");
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "pwd -P > started.txt; while [ ! -e \"$1\" ]; do sleep 0.01; done",
+                "sh",
+            ])
+            .arg(&release)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut group = crate::runtime::process_group::start(&mut command, Some(&link.join("sub")))
+            .expect("start in symlinked worktree directory");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the process did not start in the resolved worktree directory"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pwd = std::fs::read_to_string(&started).expect("read started marker");
+        assert_eq!(pwd.trim(), real.join("sub").display().to_string());
+        assert_eq!(
+            lock_state(&inner).reservations.len(),
+            1,
+            "the start must reserve the worktree while the process runs"
+        );
+
+        std::fs::write(&release, "go").expect("release process");
+        let status = group.wait().await.expect("wait");
+        assert!(status.success());
+        assert!(
+            lock_state(&inner).reservations.is_empty(),
+            "the reservation must end once the process exited"
+        );
+        unregister_synthetic(&real);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_start_in_a_closed_worktree_is_refused() {
+        let (_tmp, root) = canonical_temp_root("start-closed");
+        let dir = root.join("closed");
+        std::fs::create_dir_all(&dir).expect("create worktree dir");
+        let inner = register_synthetic(&dir);
+        begin_close(&inner);
+        let marker = dir.join("ran");
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "printf ran > ran"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let err = match crate::runtime::process_group::start(&mut command, Some(&dir)) {
+            Ok(_) => panic!("a process must not start in a closed worktree"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("being removed"),
+            "the refusal must say the worktree is being removed: {err}"
+        );
+        assert!(!marker.exists(), "the refused command must not run");
+        unregister_synthetic(&dir);
     }
 }

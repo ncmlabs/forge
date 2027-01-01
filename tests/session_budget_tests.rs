@@ -477,10 +477,11 @@ async fn wait_for_cleanup(owner: &RunOwner) {
     .expect("owner worktree cleanup must finish");
 }
 
-fn assert_branch_reusable(branch: &str) {
-    forge::runtime::sandbox::create_worktree(branch)
+async fn assert_branch_reusable(branch: &str) {
+    let worktree = forge::runtime::sandbox::create_worktree(branch)
+        .await
         .expect("the removed worktree must free its branch");
-    forge::runtime::sandbox::remove_worktree(branch).expect("probe worktree must be removed");
+    drop(worktree);
 }
 
 // ── Admission ───────────────────────────────────────────────────────────────
@@ -1048,7 +1049,7 @@ async fn failing_progress_hook_keeps_worktree_until_session_ends_and_frees_branc
         "the worktree stayed after the session ended: {}",
         worktree.display()
     );
-    assert_branch_reusable(branch);
+    assert_branch_reusable(branch).await;
 }
 
 // Guards: #753 — dropping the session expression while the session runs keeps
@@ -1126,7 +1127,7 @@ async fn dropped_expression_removes_worktree_after_session_ends_and_frees_branch
         "the worktree stayed after the dropped expression's session ended: {}",
         worktree.display()
     );
-    assert_branch_reusable(branch);
+    assert_branch_reusable(branch).await;
 }
 
 // Guards: #753 — the worktree is gone when the expression returns, so the next
@@ -1201,7 +1202,7 @@ async fn failed_session_start_removes_worktree_and_frees_branch() {
         "a failed start left its worktree behind: {}",
         worktree.display()
     );
-    assert_branch_reusable(branch);
+    assert_branch_reusable(branch).await;
 }
 
 // Guards: #753 — an `on complete` hook can read the worktree before it is

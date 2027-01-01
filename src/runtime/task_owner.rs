@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -35,6 +36,7 @@ struct Inner {
     owned: HashSet<Uuid>,
     tasks: HashMap<u64, Option<AbortHandle>>,
     cleanup_ids: HashSet<u64>,
+    abandoned: HashSet<PathBuf>,
     next_task_id: u64,
     empty_tx: watch::Sender<usize>,
     stop_tx: watch::Sender<bool>,
@@ -106,6 +108,7 @@ impl RunOwner {
                 owned: HashSet::new(),
                 tasks: HashMap::new(),
                 cleanup_ids: HashSet::new(),
+                abandoned: HashSet::new(),
                 next_task_id: 0,
                 empty_tx,
                 stop_tx: watch::channel(false).0,
@@ -139,6 +142,12 @@ impl RunOwner {
 
     pub fn forget_instance(&self, id: &Uuid) {
         lock_inner(&self.inner).owned.remove(id);
+    }
+
+    /// Record a worktree left behind because a process still held it at the
+    /// stop limit (#904). `stop` reports it as outstanding.
+    pub(crate) fn mark_worktree_abandoned(&self, dir: PathBuf) {
+        lock_inner(&self.inner).abandoned.insert(dir);
     }
 
     pub fn owned_instances(&self) -> Vec<Uuid> {
@@ -382,7 +391,8 @@ impl RunOwner {
                 bus.prune_closed();
             }
         }
-        outstanding + lock_inner(&self.inner).owned.len()
+        let inner = lock_inner(&self.inner);
+        outstanding + inner.owned.len() + inner.abandoned.len()
     }
 }
 

@@ -566,8 +566,6 @@ pub struct AgentProcess {
     pub timer_rx: mpsc::Receiver<TimerFired>,
     warden_tx: Option<mpsc::Sender<AgentSignal>>,
     storage: Option<crate::runtime::storage::SharedStorage>,
-    /// Worktree branch name for sandbox cleanup on agent exit (issue #194).
-    worktree_branch: Option<String>,
     /// Parent's `say` output buffer to share, when spawned inline from
     /// `fn main` (#437) — makes the parent's `outputs()` see child output.
     shared_output: Option<Arc<Mutex<Vec<String>>>>,
@@ -824,7 +822,6 @@ impl AgentProcess {
             timer_rx,
             warden_tx: None,
             storage,
-            worktree_branch: None,
             shared_output: None,
             start_gate: None,
             startup_error,
@@ -991,7 +988,7 @@ impl AgentProcess {
     }
 
     /// Set working directory for sandbox isolation (issue #194).
-    pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
+    pub fn with_working_dir(mut self, dir: impl Into<crate::runtime::sandbox::WorkDir>) -> Self {
         self.executor = self.executor.clone().with_working_dir(dir);
         self
     }
@@ -1002,12 +999,6 @@ impl AgentProcess {
         skill_exec: std::sync::Arc<crate::runtime::skill_executor::SkillExecutor>,
     ) -> Self {
         self.executor = self.executor.clone().with_skill_executor(skill_exec);
-        self
-    }
-
-    /// Set worktree branch name for cleanup on agent exit (issue #194).
-    pub fn with_worktree_branch(mut self, branch: String) -> Self {
-        self.worktree_branch = Some(branch);
         self
     }
 
@@ -1530,42 +1521,15 @@ impl AgentProcess {
             .unwrap_or_else(|e| e.into_inner())
             .cancel_all();
 
-        let has_worktree = self.worktree_branch.is_some();
-        let mut watchers = Vec::new();
         if let Some(mgr) = self.executor.command_manager() {
             let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
             mgr.shutdown_all();
-            if has_worktree {
-                watchers = mgr.take_watchers();
-            }
         }
-
-        if let Some(branch) = self.worktree_branch.take() {
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    let branch_for_task = branch.clone();
-                    let task = async move {
-                        for watcher in watchers {
-                            let _ = watcher.await;
-                        }
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = crate::runtime::sandbox::remove_worktree(&branch_for_task);
-                        })
-                        .await;
-                    };
-                    if let Some(owner) = self.run_owner.as_ref() {
-                        if owner.spawn_cleanup(task).is_none() {
-                            let _ = crate::runtime::sandbox::remove_worktree(&branch);
-                        }
-                    } else {
-                        handle.spawn(task);
-                    }
-                }
-                Err(_) => {
-                    let _ = crate::runtime::sandbox::remove_worktree(&branch);
-                }
-            }
-        }
+        // Releasing the working-dir lease closes, drains and removes the
+        // worktree once the last holder lets go (#904). The removal waits for
+        // process reservations, so background commands shut down above still
+        // count until they are reaped.
+        self.executor.clear_working_dir();
     }
 
     /// Dispatch positional arguments to a handler: each argument binds to

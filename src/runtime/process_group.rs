@@ -1,9 +1,18 @@
 //! One owner and one process-wide registry for process groups (#643).
+//!
+//! Every child process starts through [`start`], which reserves its resolved
+//! working directory in the worktree registry before the spawn (#904) and
+//! releases the reservation only after the process is confirmed to have
+//! exited.
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::time::Duration;
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+
+use crate::runtime::sandbox::{reserve_process_dir, ProcessReservation};
 
 #[cfg(unix)]
 mod unix {
@@ -71,24 +80,45 @@ mod unix {
 }
 
 pub struct ProcessGroup {
-    child: Child,
+    child: Option<Child>,
     #[cfg(unix)]
     pid: i32,
+    reservation: Option<ProcessReservation>,
 }
 
 impl ProcessGroup {
     pub fn id(&self) -> Option<u32> {
-        self.child.id()
+        self.child.as_ref().and_then(|child| child.id())
     }
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin.take()
+        self.child.as_mut().and_then(|child| child.stdin.take())
     }
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
+        self.child.as_mut().and_then(|child| child.stdout.take())
     }
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr.take()
+        self.child.as_mut().and_then(|child| child.stderr.take())
     }
+}
+
+/// Resolve the process's directory: relative to the parent's current
+/// directory, with symlinks resolved (#904).
+fn resolve_working_dir(working_dir: Option<&Path>) -> io::Result<PathBuf> {
+    let path = match working_dir {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => std::env::current_dir()?.join(dir),
+        None => std::env::current_dir()?,
+    };
+    std::fs::canonicalize(&path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "failed to resolve working directory '{}': {}",
+                path.display(),
+                e
+            ),
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -127,7 +157,13 @@ impl ProcessGroup {
         if unix::lock().remove(&self.pid) == Some(true) {
             let _ = unix::signal(self.pid, libc::SIGKILL);
         }
-        self.child.wait().await
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("process group has no child"))?;
+        let status = child.wait().await?;
+        self.reservation = None;
+        Ok(status)
     }
 }
 #[cfg(not(unix))]
@@ -136,22 +172,56 @@ impl ProcessGroup {
         Ok(())
     }
     pub fn kill(&mut self) {
-        let _ = self.child.start_kill();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait().await
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("process group has no child"))?;
+        let status = child.wait().await?;
+        self.reservation = None;
+        Ok(status)
     }
 }
-#[cfg(unix)]
+
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if unix::lock().remove(&self.pid).is_some() {
             let _ = unix::signal(self.pid, libc::SIGKILL);
         }
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let Some(reservation) = self.reservation.take() else {
+            return;
+        };
+        // Kill the leader if it is still running, then reap it on a thread so
+        // the reservation is released only after the process really exited,
+        // not when this handle was dropped.
+        let _ = child.start_kill();
+        std::thread::spawn(move || {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            drop(reservation);
+        });
     }
 }
+
 #[cfg(unix)]
-pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+pub fn start(command: &mut Command, working_dir: Option<&Path>) -> io::Result<ProcessGroup> {
+    let dir = resolve_working_dir(working_dir)?;
+    if working_dir.is_some() {
+        command.current_dir(&dir);
+    }
+    let reservation = reserve_process_dir(&dir)?;
     command.kill_on_drop(true);
     // SAFETY: between fork and exec only async-signal-safe calls are made.
     unsafe {
@@ -176,13 +246,25 @@ pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
         .id()
         .ok_or_else(|| io::Error::other("spawned child has no pid"))? as i32;
     unix::lock().insert(pid, false);
-    Ok(ProcessGroup { child, pid })
+    Ok(ProcessGroup {
+        child: Some(child),
+        pid,
+        reservation: Some(reservation),
+    })
 }
 #[cfg(not(unix))]
-pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+pub fn start(command: &mut Command, working_dir: Option<&Path>) -> io::Result<ProcessGroup> {
+    let dir = resolve_working_dir(working_dir)?;
+    if working_dir.is_some() {
+        command.current_dir(&dir);
+    }
+    let reservation = reserve_process_dir(&dir)?;
     command.kill_on_drop(true);
     let child = command.spawn()?;
-    Ok(ProcessGroup { child })
+    Ok(ProcessGroup {
+        child: Some(child),
+        reservation: Some(reservation),
+    })
 }
 pub fn kill_all_groups() {
     #[cfg(unix)]

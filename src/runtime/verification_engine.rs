@@ -533,15 +533,18 @@ impl Validator for ExecutionValidator {
             };
         };
 
-        // Run tests with timeout.
+        // Run tests through the process group so a test process still running
+        // when a worktree goes is reserved in it (#904).
+        let mut command = tokio::process::Command::new(cmd);
+        command.args(&args);
         let result = tokio::time::timeout(
             self.timeout,
-            tokio::process::Command::new(cmd)
-                .args(&args)
-                .current_dir(working_dir)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output(),
+            crate::runtime::command_manager::run_foreground_in(
+                command,
+                Some(working_dir),
+                None,
+                None,
+            ),
         )
         .await;
 
@@ -585,16 +588,28 @@ impl Validator for ExecutionValidator {
                     }
                 }
             }
-            Ok(Err(err)) => StageResult {
-                evidence: vec![Evidence::new(
-                    EvidenceKind::TestResult,
-                    format!("Failed to spawn test process: {err}"),
-                    EvidencePolarity::Contradicts,
-                    1.0,
-                )],
-                contradictions: Vec::new(),
-                fatal: true,
-            },
+            Ok(Err(err)) => {
+                let reason = match err {
+                    crate::runtime::command_manager::ForegroundError::Spawn(e)
+                    | crate::runtime::command_manager::ForegroundError::Wait(e) => e.to_string(),
+                    crate::runtime::command_manager::ForegroundError::Timeout => {
+                        format!("timed out after {}s", self.timeout.as_secs())
+                    }
+                    crate::runtime::command_manager::ForegroundError::Stopped => {
+                        "run stopped".to_string()
+                    }
+                };
+                StageResult {
+                    evidence: vec![Evidence::new(
+                        EvidenceKind::TestResult,
+                        format!("Failed to spawn test process: {reason}"),
+                        EvidencePolarity::Contradicts,
+                        1.0,
+                    )],
+                    contradictions: Vec::new(),
+                    fatal: true,
+                }
+            }
             Err(_) => StageResult {
                 evidence: vec![Evidence::new(
                     EvidenceKind::TestResult,

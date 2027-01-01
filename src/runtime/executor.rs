@@ -13,11 +13,13 @@ use crate::builtins;
 use crate::llm::registry::ProviderRegistry;
 use crate::llm::{AnswerConfidence, CompletionRequest};
 use crate::runtime::agent::{AgentContext, AgentSignal, EmittedEvent};
-use crate::runtime::command_manager::{run_foreground, ForegroundError, SharedCommandManager};
+use crate::runtime::command_manager::{run_foreground_in, ForegroundError, SharedCommandManager};
 use crate::runtime::confidence::{combine_confidence, min_confidence, ConfidentValue, Value};
 use crate::runtime::instance_registry::{
-    detached_terminal, InstanceInfo, InstanceRegistry, InstanceStatus, SharedInstanceRegistry,
+    detached_terminal, InstanceInfo, InstanceRegistry, InstanceStatus, ProcessState,
+    SharedInstanceRegistry,
 };
+use crate::runtime::sandbox::WorkDir;
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SessionManager, SessionRunContext,
     SessionRunError, SessionStop, SharedSessionManager, SESSION_MANAGER_STOPPING,
@@ -300,6 +302,15 @@ async fn stop_program_work_count<'a>(
             .unwrap_or_else(|e| e.into_inner())
             .shutdown_all();
     }
+    // Stop sessions before the owner stop: an inherited worktree's last
+    // lease goes when its session ends, and the removal task it schedules is
+    // then awaited by the owner stop (#904).
+    if stop.sessions {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !SessionStop::global().stop(remaining).await {
+            clean = false;
+        }
+    }
     for owner in &stop.owners {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let outstanding = owner
@@ -310,12 +321,6 @@ async fn stop_program_work_count<'a>(
             clean = false;
         }
         outstanding_total += outstanding;
-    }
-    if stop.sessions {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if !SessionStop::global().stop(remaining).await {
-            clean = false;
-        }
     }
     (clean, outstanding_total)
 }
@@ -380,95 +385,6 @@ fn check_publish_gates() -> Result<(), RuntimeError> {
         .unwrap_or(Ok(()))
 }
 
-/// Removes the worktree of a spawn that never handed it to a child process
-/// (#639). Disarmed once `with_worktree_branch` gives the branch to the child,
-/// whose `Drop` then owns the removal.
-struct WorktreeGuard {
-    branch: Option<String>,
-    owner: Option<RunOwner>,
-}
-
-impl WorktreeGuard {
-    fn new(owner: Option<&RunOwner>) -> Self {
-        Self {
-            branch: None,
-            owner: owner.cloned(),
-        }
-    }
-
-    fn arm(&mut self, branch: String) {
-        self.branch = Some(branch);
-    }
-
-    fn disarm(&mut self) {
-        self.branch = None;
-    }
-}
-
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        let Some(branch) = self.branch.take() else {
-            return;
-        };
-        // Decision 13: a stalled `git worktree remove` inside a `Drop` would
-        // block whoever drops this, so with an owner the removal is a blocking
-        // task the owner tracks and its stop waits for. Without one — a direct
-        // `exec_stmts` caller — there is nothing to track it, and the call that
-        // cannot take the task drops the closure without running it, so both
-        // fall back to removing inline, as before.
-        if let Some(owner) = self.owner.take() {
-            let for_task = branch.clone();
-            let admitted = owner
-                .spawn_cleanup_blocking(move || {
-                    let _ = crate::runtime::sandbox::remove_worktree(&for_task);
-                })
-                .is_some();
-            if admitted {
-                return;
-            }
-        }
-        let _ = crate::runtime::sandbox::remove_worktree(&branch);
-    }
-}
-
-/// Worktree of one session expression (#753). The expression (hooks included)
-/// and the session both report their end; whichever comes second removes it.
-struct SessionWorktree {
-    /// Branch, expression over, session over.
-    state: Mutex<(Option<String>, bool, bool)>,
-    owner: Option<RunOwner>,
-}
-
-impl SessionWorktree {
-    /// The branch to remove, for the caller that ended second.
-    fn finish(&self, expression: bool, session: bool) -> Option<String> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (branch, expression_over, session_over) = &mut *state;
-        *expression_over |= expression;
-        *session_over |= session;
-        if *expression_over && *session_over {
-            branch.take()
-        } else {
-            None
-        }
-    }
-
-    /// Called from the manager's event loop, so the owner takes the removal.
-    fn session_over(&self) {
-        if let Some(branch) = self.finish(false, true) {
-            WorktreeGuard::new(self.owner.as_ref()).arm(branch);
-        }
-    }
-}
-
-/// Reports the end of the session expression (#753). It holds the manager, not
-/// the shared state: the manager keeps the listener that owns that state.
-struct SessionWorktreeGuard {
-    worktree: Arc<SessionWorktree>,
-    working_dir: String,
-    manager: SharedSessionManager,
-}
-
 /// Stack headroom kept below a polled FORGE expression before stacker switches
 /// to a fresh segment. Measured stack use per recursive call level is ~500 KiB
 /// in a debug build and ~62 KiB in release, so 2 MiB leaves almost four debug
@@ -509,19 +425,6 @@ struct CallDepthGuard<'a> {
 impl Drop for CallDepthGuard<'_> {
     fn drop(&mut self) {
         self.depth.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl Drop for SessionWorktreeGuard {
-    fn drop(&mut self) {
-        // Also true if it never started or ended without an event to the listener.
-        let session_over = !self
-            .manager
-            .has_non_terminal_session_using(&self.working_dir);
-        // Inline: the next expression may use the same branch at once.
-        if let Some(branch) = self.worktree.finish(true, session_over) {
-            let _ = crate::runtime::sandbox::remove_worktree(&branch);
-        }
     }
 }
 
@@ -620,8 +523,9 @@ pub struct TaskExecutor {
     /// from a scoped tracer or explicitly set by `AgentProcess`. Session
     /// warden signals name it as origin.
     identity: Option<AgentIdentity>,
-    /// Working directory override for sandbox isolation (issue #194).
-    working_dir: Option<std::path::PathBuf>,
+    /// Working directory override for sandbox isolation (issue #194). A
+    /// worktree directory carries its lease (#904).
+    working_dir: Option<WorkDir>,
     /// Correlation driver for inbound event routing (issue #334).
     correlation_driver: Option<crate::runtime::correlation_driver::CorrelationDriver>,
     /// Agent lifecycle helper for rehydrate-before-publish (issues #333/#334).
@@ -1054,9 +958,18 @@ impl TaskExecutor {
     }
 
     /// Set working directory for sandbox isolation (issue #194).
-    pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
+    pub fn with_working_dir(mut self, dir: impl Into<WorkDir>) -> Self {
+        let dir = dir.into();
+        if let Some(owner) = self.run_owner.as_ref() {
+            dir.attach_owner(owner);
+        }
         self.working_dir = Some(dir);
         self
+    }
+
+    /// Release the worktree lease when an agent ends (#904).
+    pub(crate) fn clear_working_dir(&mut self) {
+        self.working_dir = None;
     }
 
     /// Resolve a path the program wrote against this agent's worktree (#902).
@@ -1255,6 +1168,9 @@ impl TaskExecutor {
 
     /// Attach the run owner that admits and tracks this run's spawns (#639).
     pub fn with_run_owner(mut self, owner: RunOwner) -> Self {
+        if let Some(dir) = self.working_dir.as_ref() {
+            dir.attach_owner(&owner);
+        }
         self.run_owner = Some(owner);
         self
     }
@@ -1289,7 +1205,11 @@ impl TaskExecutor {
     /// names exactly those handles (#643).
     pub fn prepare_run(mut self) -> (Self, ProgramStop) {
         if self.run_owner.is_none() {
-            self.run_owner = Some(RunOwner::new());
+            let owner = RunOwner::new();
+            if let Some(dir) = self.working_dir.as_ref() {
+                dir.attach_owner(&owner);
+            }
+            self.run_owner = Some(owner);
         }
         if self.instance_registry.is_none() {
             self.instance_registry =
@@ -1911,39 +1831,24 @@ impl TaskExecutor {
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)
-        let mut worktree_guard: Option<SessionWorktreeGuard> = None;
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
-            let dir = crate::runtime::sandbox::create_worktree(&branch)
+            let worktree = crate::runtime::sandbox::create_worktree(&branch)
+                .await
                 .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
-            let working_dir = dir.to_string_lossy().to_string();
-            config.working_dir = Some(working_dir.clone());
-            worktree_guard = Some(SessionWorktreeGuard {
-                worktree: Arc::new(SessionWorktree {
-                    state: Mutex::new((Some(branch), false, false)),
-                    owner: self.run_owner.clone(),
-                }),
-                working_dir,
-                manager: manager.clone(),
-            });
+            if let Some(owner) = self.run_owner() {
+                worktree.attach_owner(owner);
+            }
+            config.working_dir = Some(WorkDir::worktree(worktree));
         } else if let Some(ref dir) = self.working_dir {
-            config.working_dir = Some(dir.to_string_lossy().to_string());
+            config.working_dir = Some(dir.clone());
         }
-        let worktree = worktree_guard.as_ref().map(|guard| guard.worktree.clone());
+        // The expression holds a lease until its hooks finish (#753, #904).
+        let _session_lease = config.working_dir.clone();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let listener: SessionListener = Arc::new(move |event| {
-            if matches!(
-                event,
-                SessionEvent::Completed { .. }
-                    | SessionEvent::Failed { .. }
-                    | SessionEvent::Cancelled { .. }
-            ) {
-                if let Some(ref worktree) = worktree {
-                    worktree.session_over();
-                }
-            }
             let _ = tx.send(event);
         });
 
@@ -3492,8 +3397,7 @@ impl TaskExecutor {
                     let mut confidence_cap: Option<f32> = None;
                     let mut memory_inits: Vec<(String, ConfidentValue)> = Vec::new();
                     let mut isolate_branch: Option<String> = None;
-                    let mut isolate_dir: Option<std::path::PathBuf> = None;
-                    let mut worktree_guard = WorktreeGuard::new(owner.as_ref());
+                    let mut isolate_dir: Option<WorkDir> = None;
 
                     for opt in &spawn.options {
                         match &opt.node {
@@ -3532,13 +3436,16 @@ impl TaskExecutor {
                             SpawnOption::Isolate(iso) => {
                                 let branch_val = self.eval_expr(&iso.branch, env).await?;
                                 let branch = format!("{}", branch_val.value);
-                                let dir = crate::runtime::sandbox::create_worktree(&branch)
+                                let worktree = crate::runtime::sandbox::create_worktree(&branch)
+                                    .await
                                     .map_err(|e| {
                                         RuntimeError::FlowError(format!("isolate: {}", e))
                                     })?;
-                                worktree_guard.arm(branch.clone());
+                                if let Some(ref owner) = owner {
+                                    worktree.attach_owner(owner);
+                                }
                                 isolate_branch = Some(branch);
-                                isolate_dir = Some(dir);
+                                isolate_dir = Some(WorkDir::worktree(worktree));
                             }
                         }
                     }
@@ -3570,10 +3477,6 @@ impl TaskExecutor {
                     } else if let Some(ref dir) = self.working_dir {
                         child_process = child_process.with_working_dir(dir.clone());
                     }
-                    if let Some(ref branch) = isolate_branch {
-                        child_process = child_process.with_worktree_branch(branch.clone());
-                    }
-                    worktree_guard.disarm();
                     // Identity before subscription (plan decision 5): the child
                     // is admitted under the id the run owner and the bus both
                     // know (#639).
@@ -3750,6 +3653,7 @@ impl TaskExecutor {
                             // registry and the same owner, so descendants are
                             // covered too.
                             if let Some(ref mut reg) = reg {
+                                reg.set_abort_handle(&instance_id, handle.abort_handle());
                                 reg.track_detached(handle);
                             }
                         } else {
@@ -3790,6 +3694,7 @@ impl TaskExecutor {
                                 child_process.run().await
                             });
                             if let Some(ref mut registry) = registry {
+                                registry.set_abort_handle(&instance_id, handle.abort_handle());
                                 registry.track_detached(handle);
                             }
                             registered_id
@@ -3882,22 +3787,25 @@ impl TaskExecutor {
                         }
                     }
 
-                    // 3. Cleanup worktree + unregister from instance registry
+                    // 3. End the target before its worktree goes, then remove
+                    // its registry entry. Self-retirement ends this agent
+                    // through the RetireSignal propagation; its worktree is
+                    // removed by the last lease holder (#904).
                     if let Some(ref ir) = self.instance_registry {
-                        let mut registry = ir.write().await;
                         if let Some(ref alias) = target_alias {
-                            // Retire a specific instance by alias
-                            if let Some(info) = registry.find_by_alias(alias) {
-                                // Clean up worktree before unregister (issue #194)
-                                if let Some(ref branch) = info.worktree_branch {
-                                    let _ = crate::runtime::sandbox::remove_worktree(branch);
+                            let found = ir.read().await.find_by_alias(alias);
+                            if let Some(info) = found {
+                                if info.process_state() != ProcessState::Ended {
+                                    info.abort();
+                                    let _ = tokio::time::timeout(
+                                        crate::cli_signal::STOP_LIMIT,
+                                        info.wait_ended(),
+                                    )
+                                    .await;
                                 }
-                                registry.unregister(&info.instance_id);
+                                ir.write().await.unregister(&info.instance_id);
                             }
                         }
-                        // If no target, self-retirement — unregister happens via
-                        // the RetireSignal propagation in the agent event loop.
-                        // Worktree cleanup for self-retire happens in AgentProcess::run() exit.
                     }
 
                     // 4. Signal termination
@@ -5073,11 +4981,13 @@ impl TaskExecutor {
                     // before the run can stop.
                     let mut cmd = tokio::process::Command::new("sh");
                     cmd.arg("-c").arg(&cmd_str);
-                    if let Some(ref dir) = self.working_dir {
-                        cmd.current_dir(dir);
-                    }
-                    let result = run_foreground(
+                    let working_dir = self
+                        .working_dir
+                        .as_ref()
+                        .map(|dir| dir.path().to_path_buf());
+                    let result = run_foreground_in(
                         cmd,
+                        working_dir.as_deref(),
                         Some(std::time::Duration::from_secs(30)),
                         self.run_owner(),
                     )
@@ -5147,13 +5057,16 @@ impl TaskExecutor {
                     };
 
                     // 3. Apply working directory (explicit `in` overrides agent-level sandbox dir)
-                    if let Some(ref wd_expr) = cmd_expr.working_dir {
-                        let wd = self.eval_expr(wd_expr, env).await?;
-                        let dir = format!("{}", wd.value);
-                        process.current_dir(self.resolve_path(std::path::Path::new(&dir)));
-                    } else if let Some(ref default_wd) = self.working_dir {
-                        process.current_dir(default_wd);
-                    }
+                    let working_dir: Option<std::path::PathBuf> =
+                        if let Some(ref wd_expr) = cmd_expr.working_dir {
+                            let wd = self.eval_expr(wd_expr, env).await?;
+                            let dir = format!("{}", wd.value);
+                            Some(self.resolve_path(std::path::Path::new(&dir)))
+                        } else {
+                            self.working_dir
+                                .as_ref()
+                                .map(|dir| dir.path().to_path_buf())
+                        };
 
                     // 4. Apply environment variables
                     if let Some(ref entries) = cmd_expr.env {
@@ -5187,11 +5100,12 @@ impl TaskExecutor {
                         let handle_id = mgr
                             .lock()
                             .unwrap()
-                            .spawn_background(
+                            .spawn_background_in(
                                 process,
                                 cmd_display.clone(),
                                 Some(timeout_dur),
                                 self.tracer.clone(),
+                                working_dir.clone(),
                             )
                             .map_err(RuntimeError::FlowError)?;
 
@@ -5212,7 +5126,13 @@ impl TaskExecutor {
                     // #639: a foreground command runs under the run owner, which
                     // refuses it once the run is stopping, kills it on timeout
                     // and waits for its exit before the run can finish.
-                    let result = run_foreground(process, Some(timeout_dur), self.run_owner()).await;
+                    let result = run_foreground_in(
+                        process,
+                        working_dir.as_deref(),
+                        Some(timeout_dur),
+                        self.run_owner(),
+                    )
+                    .await;
                     let elapsed = start.elapsed();
 
                     // 8. Build structured result

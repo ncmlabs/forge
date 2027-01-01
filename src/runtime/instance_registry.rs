@@ -55,12 +55,17 @@ pub enum ProcessState {
 #[derive(Debug, Clone)]
 pub struct SharedProcessState {
     state: Arc<Mutex<ProcessState>>,
+    /// Flipped once `mark_ended` runs, so an alias retire can wait for the
+    /// target agent to actually finish before removing its worktree (#904).
+    ended: watch::Sender<bool>,
 }
 
 impl SharedProcessState {
     pub fn running() -> Self {
+        let (ended, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(ProcessState::Running)),
+            ended,
         }
     }
 
@@ -79,6 +84,16 @@ impl SharedProcessState {
     /// Mark the process as ended.
     pub fn mark_ended(&self) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ProcessState::Ended;
+        self.ended.send_replace(true);
+    }
+
+    /// Wait until the process has ended.
+    pub(crate) async fn wait_ended(&self) {
+        if *self.ended.borrow() {
+            return;
+        }
+        let mut rx = self.ended.subscribe();
+        let _ = rx.wait_for(|ended| *ended).await;
     }
 }
 
@@ -99,11 +114,26 @@ pub struct InstanceInfo {
     pub context: Option<Arc<Mutex<AgentContext>>>,
     /// Worktree branch name for sandbox cleanup on unregister (issue #194).
     pub worktree_branch: Option<String>,
+    /// Handle of the spawned task that runs the agent, so `retire "<alias>"`
+    /// can end it before its worktree goes (#904).
+    pub(crate) abort_handle: Option<tokio::task::AbortHandle>,
 }
 
 impl InstanceInfo {
     pub fn process_state(&self) -> ProcessState {
         self.process_state.get()
+    }
+
+    /// Request cancellation of the task running this agent (#904).
+    pub(crate) fn abort(&self) {
+        if let Some(handle) = self.abort_handle.as_ref() {
+            handle.abort();
+        }
+    }
+
+    /// Wait until the process reports it has ended.
+    pub(crate) async fn wait_ended(&self) {
+        self.process_state.wait_ended().await;
     }
 
     /// Lightweight JSON summary (no context lock required).
@@ -449,6 +479,7 @@ impl InstanceRegistry {
             process_state: process_state.unwrap_or_else(SharedProcessState::running),
             context,
             worktree_branch,
+            abort_handle: None,
         };
         self.by_id.insert(id, info);
         self.by_name
@@ -525,6 +556,13 @@ impl InstanceRegistry {
     pub fn update_lifecycle(&mut self, instance_id: &Uuid, state: &str) {
         if let Some(info) = self.by_id.get_mut(instance_id) {
             info.lifecycle_state = Some(state.to_string());
+        }
+    }
+
+    /// Record the task handle running an instance so it can be aborted (#904).
+    pub fn set_abort_handle(&mut self, instance_id: &Uuid, handle: tokio::task::AbortHandle) {
+        if let Some(info) = self.by_id.get_mut(instance_id) {
+            info.abort_handle = Some(handle);
         }
     }
 

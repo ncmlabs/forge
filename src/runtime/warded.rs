@@ -25,7 +25,9 @@ use crate::runtime::agent::{
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use crate::runtime::executor::{is_fatal_state_error, RunRecord, RuntimeError};
-use crate::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
+use crate::runtime::instance_registry::{
+    detached_terminal, InstanceRegistry, SharedInstanceRegistry,
+};
 use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::warden::{duration_to_ms, FailureSignal, WardAction, Warden};
 use crate::tracer::{AgentIdentity, Tracer};
@@ -782,7 +784,7 @@ impl WardedRuntime {
 
     /// Stop one agent: forget its registry entry and bus subscriptions before
     /// aborting it and waiting under the shared `STOP_JOIN_LIMIT` (#576).
-    /// Returns the fatal state error of the joined task, if it ended with one.
+    /// Returns the terminal error of the joined task, if it ended with one.
     async fn stop_agent(&mut self, name: &str) -> Option<RuntimeError> {
         self.stop_agents(&[name.to_string()]).await
     }
@@ -792,6 +794,9 @@ impl WardedRuntime {
     /// `STOP_JOIN_LIMIT` (#576). `abort()` only lands at the task's next
     /// `.await`, and a task inside a synchronous call must not stall the
     /// supervision loop — nor multiply the bound by the group size.
+    /// Returns the terminal error of a joined task: a fatal state error wins
+    /// over budget, exit, retry-limit and inbox-overflow errors, otherwise
+    /// the first one in stop order is kept (#904).
     async fn stop_agents(&mut self, names: &[String]) -> Option<RuntimeError> {
         let stopped = self.remove_agents(names).await;
         if stopped.is_empty() {
@@ -799,13 +804,21 @@ impl WardedRuntime {
         }
         let names: Vec<String> = stopped.iter().map(|(name, _)| name.clone()).collect();
         let deadline = tokio::time::Instant::now() + STOP_JOIN_LIMIT;
-        let mut fatal = None;
+        let mut terminal: Option<RuntimeError> = None;
         let mut all_stopped = true;
         for (_, handle) in stopped {
             match tokio::time::timeout_at(deadline, handle).await {
                 Ok(Ok(Err(err))) => {
-                    if is_fatal_state_error(&err) && fatal.is_none() {
-                        fatal = Some(err);
+                    if detached_terminal(&err) {
+                        let replace = match terminal.as_ref() {
+                            None => true,
+                            Some(existing) => {
+                                !is_fatal_state_error(existing) && is_fatal_state_error(&err)
+                            }
+                        };
+                        if replace {
+                            terminal = Some(err);
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -821,7 +834,7 @@ impl WardedRuntime {
                 self.warden.decl.name.node, names, STOP_JOIN_LIMIT,
             );
         }
-        fatal
+        terminal
     }
 
     /// Remove agents from supervision, unregister, unsubscribe and forget them
@@ -918,11 +931,19 @@ impl WardedRuntime {
         Err(error)
     }
 
-    /// Terminal path for a fatal state error (#615): stop every agent in the
-    /// group, keep the snapshot current, and return the error.
-    async fn terminal_storage_error(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
+    /// Terminal path for a terminal error (#615, #904): stop every agent in
+    /// the group, keep the snapshot current, and return the error. The stop
+    /// label names the cause, with storage/fatal state as the default.
+    async fn terminal_error(&mut self, error: RuntimeError) -> Result<(), RuntimeError> {
+        let label = match &error {
+            RuntimeError::BudgetExceeded { .. } => "budget",
+            RuntimeError::Exit(_) => "exit",
+            RuntimeError::RetryLimitExceeded { .. } => "retry-limit",
+            RuntimeError::InboxOverflow { .. } => "inbox-overflow",
+            _ => "storage",
+        };
         let names: Vec<String> = self.agents.keys().cloned().collect();
-        self.stop_agents_terminal(&names, "storage").await;
+        self.stop_agents_terminal(&names, label).await;
         self.update_shared_snapshot().await;
         Err(error)
     }
@@ -1000,7 +1021,7 @@ impl WardedRuntime {
                                 return self.stop_agents(&names).await.map_or(Ok(()), Err);
                             }
                             if is_fatal_state_error(&runtime_err) {
-                                return self.terminal_storage_error(runtime_err).await;
+                                return self.terminal_error(runtime_err).await;
                             }
                             // Budget exhaustion is classified once as Budget,
                             // never also as Crash; it terminates the group and
@@ -1147,7 +1168,7 @@ impl WardedRuntime {
                         AgentSignal::Shutdown => {
                             let names: Vec<String> = self.agents.keys().cloned().collect();
                             if let Some(err) = self.stop_agents(&names).await {
-                                return self.terminal_storage_error(err).await;
+                                return self.terminal_error(err).await;
                             }
                             self.update_shared_snapshot().await;
                             break;
@@ -1352,7 +1373,7 @@ impl WardedRuntime {
                 // v1: all four are restart (nudge with memory hint, downgrade model tier, and replace with config deferred)
                 let mut restarts = Vec::new();
                 if let Some(err) = self.stop_agent(&agent_name).await {
-                    return self.terminal_storage_error(err).await;
+                    return self.terminal_error(err).await;
                 }
                 if self.blueprints.contains_key(&agent_name) {
                     match self.spawn_one(&agent_name).await {
@@ -1364,7 +1385,7 @@ impl WardedRuntime {
                         }),
                         Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
                         Err(err) if is_fatal_state_error(&err) => {
-                            return self.terminal_storage_error(err).await;
+                            return self.terminal_error(err).await;
                         }
                         Err(err) => return Err(err),
                     }
@@ -1385,7 +1406,7 @@ impl WardedRuntime {
                 // The wiki serves deterministic endpoints while the agent is degraded.
                 let identity = self.lineage.get(&agent_name).cloned();
                 if let Some(err) = self.stop_agent(&agent_name).await {
-                    return self.terminal_storage_error(err).await;
+                    return self.terminal_error(err).await;
                 }
                 self.degraded_agents.insert(agent_name.clone());
 
@@ -1440,7 +1461,7 @@ impl WardedRuntime {
                     .collect();
                 other_names.sort();
                 if let Some(err) = self.stop_agents(&other_names).await {
-                    return self.terminal_storage_error(err).await;
+                    return self.terminal_error(err).await;
                 }
                 for name in other_names {
                     match self.spawn_one(&name).await {
@@ -1452,7 +1473,7 @@ impl WardedRuntime {
                         }),
                         Err(err) if Self::is_stop_refusal(&err) => return Ok(()),
                         Err(err) if is_fatal_state_error(&err) => {
-                            return self.terminal_storage_error(err).await;
+                            return self.terminal_error(err).await;
                         }
                         Err(err) => return Err(err),
                     }
@@ -2878,6 +2899,89 @@ warden boss
             "expected the finished member's storage error, got {fatal:?}"
         );
     }
+
+    /// #904: a budget, exit or retry-limit error of a stopped agent is not
+    /// lost just because it is not a fatal state error.
+    #[tokio::test]
+    async fn stop_agents_retains_budget_exit_and_retry_limit_errors() {
+        let program = test_program(
+            r#"agent worker
+  on start
+    say "worker"
+
+warden boss
+  manages [worker]
+"#,
+        );
+        let cases = [
+            RuntimeError::BudgetExceeded {
+                spent: 2.0,
+                budget: 1.0,
+            },
+            RuntimeError::Exit(3),
+            RuntimeError::RetryLimitExceeded {
+                warden: "boss".to_string(),
+                agent: "worker".to_string(),
+                retries: 3,
+                window: "60s".to_string(),
+            },
+        ];
+        for expected in cases {
+            let mut runtime =
+                WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+            let worker = finished(Err::<(), RuntimeError>(expected.clone())).await;
+            insert_custom_agent(&mut runtime, "worker", worker);
+            let got = runtime.stop_agents(&["worker".to_string()]).await;
+            assert!(
+                matches!((&got, &expected), (Some(a), b) if std::mem::discriminant(a) == std::mem::discriminant(b)),
+                "expected {expected:?}, got {got:?}"
+            );
+        }
+    }
+
+    /// #904: a storage error keeps precedence over a budget, exit or
+    /// retry-limit error of another stopped agent, whatever the stop order.
+    #[tokio::test]
+    async fn stop_agents_keeps_storage_error_over_budget_error() {
+        let program = test_program(
+            r#"agent budget
+  on start
+    say "budget"
+agent storage
+  on start
+    say "storage"
+
+warden boss
+  manages [budget, storage]
+"#,
+        );
+        for order in [["budget", "storage"], ["storage", "budget"]] {
+            let mut runtime =
+                WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+            let budget = finished(Err::<(), RuntimeError>(RuntimeError::BudgetExceeded {
+                spent: 2.0,
+                budget: 1.0,
+            }))
+            .await;
+            let storage = finished(Err::<(), RuntimeError>(RuntimeError::Storage {
+                key: "agent:storage:memory".to_string(),
+                message: "disk unavailable".to_string(),
+            }))
+            .await;
+            insert_custom_agent(&mut runtime, "budget", budget);
+            insert_custom_agent(&mut runtime, "storage", storage);
+            let names: Vec<String> = order.iter().map(|name| name.to_string()).collect();
+            let got = runtime.stop_agents(&names).await;
+            assert!(
+                matches!(
+                    got,
+                    Some(RuntimeError::Storage { ref key, .. }) if key == "agent:storage:memory"
+                ),
+                "storage error must win for order {order:?}, got {got:?}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn warded_agent_depth_error_names_file_and_local_line() {
         // First file with a few lines, an empty file in between, then the
