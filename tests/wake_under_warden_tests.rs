@@ -284,36 +284,6 @@ endpoint health() -> Text
   give "ok"
 "#;
 
-const RETIRE_ON_START_SOURCE: &str = r#"#! boundary: server
-
-event Wake
-  n: Number
-
-agent worker
-  webhook flip
-    mode: wake
-    emit: Wake
-  on start
-    retire
-  on Wake(n: Number)
-    say "handled"
-
-warden boss
-  manages [worker]
-  on crash: restart, self
-  on stuck: nudge, self
-  on hallucination: nudge, self
-  on budget: nudge, all
-  on timeout: restart, self
-
-system wake_retire_on_start
-  use
-    w: worker
-
-endpoint health() -> Text
-  give "ok"
-"#;
-
 const WEBHOOK_MEMORY_SOURCE: &str = r#"#! boundary: server
 
 event Init
@@ -853,49 +823,6 @@ async fn webhook_wake_revives_retired_supervised_agent_and_crash_restarts_it() {
         }),
     )
     .await;
-}
-
-#[tokio::test]
-async fn retire_on_start_agent_is_started_once_per_wake() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let storage = Arc::new(
-        ForgeStorage::open(&dir.path().join("retire-on-start.redb")).expect("open storage"),
-    );
-    storage
-        .upsert_wake_secret("worker", "flip", "secret")
-        .expect("seed wake secret");
-    let server = start_server(RETIRE_ON_START_SOURCE, storage).await;
-    wait_initial_retired(&server).await;
-    let starts_before = agent_starts(&server.tracer, "worker").len();
-    assert_eq!(starts_before, 1, "initial supervised spawn");
-
-    let response = server
-        .post_wake("worker", "flip", "secret", br#"{"n":1}"#)
-        .await;
-    assert_eq!(response.status().as_u16(), 202);
-    wait_for("the woken worker to start", || async {
-        agent_starts(&server.tracer, "worker").len() > starts_before
-    })
-    .await;
-    wait_for(
-        "the woken worker to retire and the warden to go idle",
-        || async {
-            let registry = server.registry.read().await;
-            let snapshots = server.snapshots.read().await;
-            registry.find_by_name("worker").is_empty()
-                && snapshots
-                    .iter()
-                    .any(|snapshot| snapshot.name == "boss" && snapshot.managed_agents.is_empty())
-        },
-    )
-    .await;
-
-    assert_eq!(
-        agent_starts(&server.tracer, "worker").len(),
-        starts_before + 1,
-        "one wake starts one instance even when `on start` retires it"
-    );
-    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

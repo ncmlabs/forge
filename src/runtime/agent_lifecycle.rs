@@ -1052,6 +1052,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wake_start_that_retires_on_start_creates_one_instance() {
+        let program = crate::parser::parse(
+            r#"agent worker
+  on start
+    retire
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+"#,
+        )
+        .expect("parse source");
+        let warden_decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                crate::ast::TopLevel::Warden(warden) => Some(warden.clone()),
+                _ => None,
+            })
+            .expect("warden declaration");
+        let agent_decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                crate::ast::TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+                _ => None,
+            })
+            .expect("agent declaration");
+        let mut providers = ProviderRegistry::new("mock");
+        providers.register(
+            "mock",
+            Arc::new(crate::llm::providers::mock::MockProvider::new("mock")),
+        );
+        let providers = Arc::new(providers);
+        let tracer = crate::tracer::Tracer::with_capture();
+        let bus: SharedEventBus = Arc::new(tokio::sync::RwLock::new(EventBus::new(Some(
+            tracer.clone(),
+        ))));
+        let reg: SharedInstanceRegistry =
+            Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+
+        let mut warded = crate::runtime::warded::WardedRuntime::with_shared_infrastructure(
+            warden_decl,
+            &program,
+            providers.clone(),
+            Some(tracer.clone()),
+            bus.clone(),
+            reg.clone(),
+            None,
+        );
+        warded.set_serve_lifetime(true);
+        let warden_tx = warded.wake_sender();
+        let warden_signals = warded.signal_sender();
+        let warden_run = tokio::spawn(async move { warded.run().await });
+
+        let mut bps = HashMap::new();
+        bps.insert(
+            "worker".to_string(),
+            AgentBlueprint {
+                decl: agent_decl,
+                states: None,
+                program: program.clone(),
+                registry: providers,
+                tracer: Some(tracer.clone()),
+                skill_executor: None,
+                source: None,
+            },
+        );
+        let (lc_tx, mut lc_rx) = mpsc::channel::<WakeRequest>(1);
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let proxy = tokio::spawn(async move {
+            let request = lc_rx.recv().await.expect("lifecycle wake request");
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            warden_tx
+                .send(WakeRequest {
+                    agent_name: request.agent_name,
+                    reply,
+                })
+                .await
+                .expect("forward wake to warden");
+            let _ = seen_tx.send(());
+            let answer = answer.await.expect("warden answer");
+            let _ = request.reply.send(answer);
+        });
+        let mut wakes = HashMap::new();
+        wakes.insert("worker".to_string(), lc_tx);
+        let lifecycle =
+            AgentLifecycle::new(Arc::new(bps), reg, bus, None, None).with_warden_wakes(wakes);
+
+        let wake_lifecycle = lifecycle.clone();
+        let wake_task =
+            tokio::spawn(async move { wake_lifecycle.rehydrate_or_spawn("worker").await });
+        seen_rx.await.expect("proxy saw the wake request");
+
+        let admission = lifecycle.admission.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let lock_holder = tokio::spawn(async move {
+            let _guard = admission.lock().await;
+            let _ = locked_tx.send(());
+            let _ = release_rx.await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), locked_rx)
+            .await
+            .expect("admission lock handoff within the bound")
+            .expect("admission lock acquired");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tracer.captured_log().iter().any(|(name, value)| {
+                name == "AgentShutdown" && value["agent"] == "worker" && value["reason"] == "retire"
+            }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the woken agent retires on start");
+        release_tx.send(()).expect("release admission");
+        lock_holder.await.expect("lock holder join");
+
+        let handle = tokio::time::timeout(Duration::from_secs(5), wake_task)
+            .await
+            .expect("wake finishes")
+            .expect("wake join")
+            .expect("wake succeeds");
+        assert!(!handle.was_already_live, "the warden started the instance");
+        let starts = tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, value)| name == "AgentStarted" && value["agent"] == "worker")
+            .count();
+        assert_eq!(starts, 1, "one wake starts one instance");
+
+        warden_signals
+            .send(crate::runtime::agent::AgentSignal::Shutdown)
+            .await
+            .expect("stop the warden");
+        warden_run
+            .await
+            .expect("warden join")
+            .expect("warden result");
+        proxy.await.expect("proxy join");
+    }
+
+    #[tokio::test]
     async fn peek_restored_keys_returns_intersection_with_declared_fields() {
         use crate::ast::{FieldDef, TypeName};
         let (_guard, storage) = temp_storage();
