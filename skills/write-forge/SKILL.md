@@ -73,6 +73,8 @@ forge explain --list
 
 Every diagnostic has a stable code. `explain` prints what it means with a wrong/right example;
 `next_steps` in the check envelope already hands you `forge explain <code>` for each distinct error.
+`W091` flags a warden or `warden_override` `restart`/`replace` with no `after N: escalate` or `max_retries` limit;
+consecutive restarts still pause 100 ms, doubling to 10 s, but the warning asks for a limit.
 
 **4. Replay — `forge test`**
 

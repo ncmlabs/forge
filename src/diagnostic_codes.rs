@@ -1123,6 +1123,40 @@ warden supervisor
   on timeout: restart, self"#,
     },
     CodeInfo {
+        code: "W091",
+        title: "warden restart or replace has no limit",
+        explain: r#"A warden policy, or an agent's `warden_override` policy, that answers a failure with `restart` or `replace` and no way to stop the repetition restarts the agent forever when it always fails. End the repetition with an `after N: escalate` step on that policy, or a `max_retries ... then escalate` cap on the warden. A warden policy that every managed agent overrides for its failure type is not warned; the overrides are checked instead, and `max_retries` covers them too.
+
+Wrong:
+agent bot
+  on start
+    say "hi"
+
+warden supervisor
+  manages [bot]
+  on stuck: nudge, self
+  on crash: restart, self
+  on hallucination: nudge, self
+  on contradiction: nudge, self
+  on budget: nudge, self
+  on timeout: nudge, self
+
+Right:
+agent bot
+  on start
+    say "hi"
+
+warden supervisor
+  manages [bot]
+  on stuck: nudge, self
+  on crash: restart, self
+    after 2: escalate
+  on hallucination: nudge, self
+  on contradiction: nudge, self
+  on budget: nudge, self
+  on timeout: nudge, self"#,
+    },
+    CodeInfo {
         code: "E100",
         title: "allows pattern does not start with skill.",
         explain: r#"Every allow-list entry must be a `skill.<namespace>` pattern; other namespaces are not gated by `allows`.
