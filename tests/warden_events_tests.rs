@@ -1657,13 +1657,12 @@ async fn seed_recovery_stuck(
     };
     let mut ctx = context.lock().unwrap();
     for _ in 0..6 {
-        ctx.stuck_detector.record_turn(TurnRecord::new(
-            "same".to_string(),
-            Some(confidence),
-            9,
-            "Ping",
-            9,
-        ));
+        ctx.stuck_detector.record_turn(TurnRecord {
+            response_text: "same".to_string(),
+            confidence: Some(confidence),
+            memory_hash: 9,
+            input_hash: 9,
+        });
     }
 }
 

@@ -12,6 +12,7 @@ use forge::llm::registry::ProviderRegistry;
 use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
+use forge::runtime::agent::AgentSignal;
 use forge::runtime::confidence::{ConfidentValue, Value};
 use forge::runtime::event_bus::{EventPayload, SharedEventBus};
 use forge::runtime::warded::WardedRuntime;
@@ -38,6 +39,19 @@ fn warden_decl(program: &Program, name: &str) -> forge::ast::WardenDecl {
 fn mock_registry() -> Arc<ProviderRegistry> {
     let mut registry = ProviderRegistry::new("mock");
     registry.register("mock", Arc::new(MockProvider::new("mock")));
+    Arc::new(registry)
+}
+
+fn low_confidence_registry() -> Arc<ProviderRegistry> {
+    let mut registry = ProviderRegistry::new("mock");
+    registry.register(
+        "mock",
+        Arc::new(
+            MockProvider::new("mock")
+                .with_default("same answer")
+                .with_confidence(Some(0.1)),
+        ),
+    );
     Arc::new(registry)
 }
 
@@ -125,6 +139,28 @@ fn started_count(tracer: &Tracer, agent: &str) -> usize {
         .count()
 }
 
+fn ward_action_count(tracer: &Tracer, failure_type: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| {
+            name == "ward_action" && v["failure_type"].as_str() == Some(failure_type)
+        })
+        .count()
+}
+
+fn stale_dropped(tracer: &Tracer, agent: &str) -> usize {
+    tracer
+        .captured_log()
+        .iter()
+        .filter(|(name, v)| {
+            name == "stale_signal_dropped"
+                && v["agent"].as_str() == Some(agent)
+                && v["signal"].as_str() == Some("stuck")
+        })
+        .count()
+}
+
 async fn wait_for<F>(tracer: &Tracer, mut check: F, what: &str)
 where
     F: FnMut(&Tracer) -> bool,
@@ -146,6 +182,7 @@ async fn spawn_with_bus(
     Tracer,
     SharedEventBus,
     forge::runtime::instance_registry::SharedInstanceRegistry,
+    tokio::sync::mpsc::Sender<AgentSignal>,
     tokio::task::JoinHandle<()>,
 ) {
     let program = parse_program(src);
@@ -155,8 +192,9 @@ async fn spawn_with_bus(
     runtime.spawn_all().await.expect("agents spawn");
     let bus = runtime.event_bus().clone();
     let registry = runtime.instance_registry().clone();
+    let signals = runtime.signal_sender();
     let handle = tokio::spawn(async move { runtime.run().await.expect("supervisor returns ok") });
-    (tracer, bus, registry, handle)
+    (tracer, bus, registry, signals, handle)
 }
 
 async fn await_supervisor(handle: tokio::task::JoinHandle<()>) {
@@ -184,7 +222,7 @@ async fn ten_different_events_without_memory_writes_are_not_stuck() {
         "  on Shutdown(n: Number)\n    say \"shutdown-handled\"\n    retire\n\n\
          warden boss\n  manages [worker]\n  on stuck: nudge, self\n  on crash: restart, self\n",
     );
-    let (tracer, bus, _registry, handle) = spawn_with_bus(&src, mock_registry()).await;
+    let (tracer, bus, _registry, _signals, handle) = spawn_with_bus(&src, mock_registry()).await;
     wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
     for i in 0..10 {
         publish(&bus, &format!("E{i}"), None).await;
@@ -229,7 +267,7 @@ warden boss
   on stuck: nudge, self
   on crash: restart, self
 "#;
-    let (tracer, bus, _registry, handle) = spawn_with_bus(src, mock_registry()).await;
+    let (tracer, bus, _registry, _signals, handle) = spawn_with_bus(src, mock_registry()).await;
     wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
     for _ in 0..3 {
         publish(&bus, "Ping", Some(1.0)).await;
@@ -281,7 +319,7 @@ warden boss
   on crash: restart, self
 "#;
     let (registry, prompts) = recording_registry();
-    let (tracer, bus, instances, handle) = spawn_with_bus(src, registry).await;
+    let (tracer, bus, instances, _signals, handle) = spawn_with_bus(src, registry).await;
     wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
     for _ in 0..3 {
         publish(&bus, "Ping", Some(1.0)).await;
@@ -379,7 +417,7 @@ warden boss
   manages [worker]
   on crash: nudge, self
 "#;
-    let (tracer, bus, _registry, handle) = spawn_with_bus(src, mock_registry()).await;
+    let (tracer, bus, _registry, _signals, handle) = spawn_with_bus(src, mock_registry()).await;
     wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
     publish(&bus, "Trigger", None).await;
     wait_for(
@@ -433,7 +471,7 @@ warden boss
   on crash: restart, self
 "#;
     let (registry, prompts) = recording_registry();
-    let (tracer, bus, _instances, handle) = spawn_with_bus(src, registry).await;
+    let (tracer, bus, _instances, _signals, handle) = spawn_with_bus(src, registry).await;
     wait_for(&tracer, |t| completed(t, "start") >= 2, "both agents start").await;
     publish(&bus, "Other", Some(1.0)).await;
     wait_for(
@@ -525,7 +563,7 @@ warden boss
   on crash: restart, self
 "#;
     let (registry, prompts) = recording_registry();
-    let (tracer, bus, _instances, handle) = spawn_with_bus(src, registry).await;
+    let (tracer, bus, _instances, _signals, handle) = spawn_with_bus(src, registry).await;
     wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
     for _ in 0..3 {
         publish(&bus, "Ping", Some(1.0)).await;
@@ -571,6 +609,338 @@ warden boss
     );
     handle.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+/// Two `Stuck` reports queued before the first nudge are one episode: the
+/// nudge drops the older one instead of letting `after 2: restart` fire at
+/// once.
+#[tokio::test]
+async fn two_queued_stuck_reports_with_after_two_restart_give_one_intervention() {
+    let src = r#"
+event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on start
+    say "ready"
+  on Ping(n: Number): Text
+    give "same answer"
+
+warden boss
+  manages [worker]
+  on stuck: nudge, self
+    after 2: restart
+    after 3: escalate
+"#;
+    let (tracer, bus, instances, signals, handle) = spawn_with_bus(src, mock_registry()).await;
+    wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
+    let guard = instances.write().await;
+    for _ in 0..4 {
+        publish(&bus, "Ping", Some(1.0)).await;
+    }
+    wait_for(
+        &tracer,
+        |t| completed(t, "Ping") >= 4,
+        "two stuck dispatches",
+    )
+    .await;
+    drop(guard);
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    await_supervisor(handle).await;
+
+    assert_eq!(
+        ward_actions(&tracer, "Stuck", "Nudge"),
+        1,
+        "the queued duplicate must not add an intervention"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck", "Restart"),
+        0,
+        "one episode must not reach after 2: restart"
+    );
+    assert_eq!(started_count(&tracer, "worker"), 1);
+}
+
+/// A turn that reports both `Hallucination` and `Stuck` is one episode: the
+/// first nudge drops the second signal of the same turn.
+#[tokio::test]
+async fn one_turn_with_hallucination_and_stuck_gives_one_intervention() {
+    let src = r#"
+event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on start
+    say "ready"
+  on Ping(n: Number): Text
+    answer = reason "answer for {n}"
+    when answer.sure -> give answer
+    else -> give answer
+
+warden boss
+  manages [worker]
+  on hallucination: nudge, self
+  on stuck: nudge, self
+"#;
+    let (tracer, bus, _instances, signals, handle) =
+        spawn_with_bus(src, low_confidence_registry()).await;
+    wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
+    for _ in 0..3 {
+        publish(&bus, "Ping", Some(1.0)).await;
+    }
+    wait_for(&tracer, |t| completed(t, "Ping") >= 3, "stuck turn").await;
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    await_supervisor(handle).await;
+
+    assert_eq!(
+        ward_action_count(&tracer, "Hallucination"),
+        1,
+        "the turn reports hallucination once"
+    );
+    assert_eq!(
+        ward_action_count(&tracer, "Stuck"),
+        0,
+        "the stuck signal from the same turn must be dropped"
+    );
+    assert_eq!(
+        ward_action_count(&tracer, "Hallucination") + ward_action_count(&tracer, "Stuck"),
+        1,
+        "one turn must produce one intervention"
+    );
+}
+
+/// A signal sent after the nudge belongs to the new episode and counts as the
+/// second stuck report, so `after 2: restart` restarts then.
+#[tokio::test]
+async fn new_episode_after_nudge_counts_as_second() {
+    let src = r#"
+event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on start
+    say "ready"
+  on Ping(n: Number): Text
+    give "same answer"
+
+warden boss
+  manages [worker]
+  on stuck: nudge, self
+    after 2: restart
+    after 3: escalate
+"#;
+    let (tracer, bus, instances, signals, handle) = spawn_with_bus(src, mock_registry()).await;
+    wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
+    let guard = instances.write().await;
+    for _ in 0..4 {
+        publish(&bus, "Ping", Some(1.0)).await;
+    }
+    wait_for(
+        &tracer,
+        |t| completed(t, "Ping") >= 4,
+        "first episode's two dispatches",
+    )
+    .await;
+    drop(guard);
+    wait_for(
+        &tracer,
+        |t| stale_dropped(t, "worker") >= 1 || ward_actions(t, "Stuck", "Restart") >= 1,
+        "first episode settled",
+    )
+    .await;
+    assert_eq!(
+        stale_dropped(&tracer, "worker"),
+        1,
+        "the queued duplicate from the first episode was dropped"
+    );
+    assert_eq!(ward_actions(&tracer, "Stuck", "Nudge"), 1);
+    assert_eq!(ward_actions(&tracer, "Stuck", "Restart"), 0);
+    assert_eq!(started_count(&tracer, "worker"), 1);
+
+    // A full new window after the nudge is the second stuck report.
+    for _ in 0..3 {
+        publish(&bus, "Ping", Some(1.0)).await;
+    }
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Stuck", "Restart") >= 1 && started_count(t, "worker") >= 2,
+        "second episode restart",
+    )
+    .await;
+    assert_eq!(ward_actions(&tracer, "Stuck", "Nudge"), 1);
+    assert_eq!(ward_actions(&tracer, "Stuck", "Restart"), 1);
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    await_supervisor(handle).await;
+}
+
+/// Scope `all` nudges the running sibling too, so the sibling's queued signal
+/// from before that nudge is stale and gets no action of its own.
+#[tokio::test]
+async fn hinted_sibling_with_an_older_queued_signal_gets_no_action() {
+    let src = r#"
+event WorkerPing
+  n: Number
+
+event SiblingPing
+  n: Number
+
+agent worker
+  subscribe WorkerPing
+  on start
+    say "worker ready"
+  on WorkerPing(n: Number): Text
+    give "same answer"
+
+agent sibling
+  subscribe SiblingPing
+  on start
+    say "sibling ready"
+  on SiblingPing(n: Number): Text
+    give "same answer"
+
+warden boss
+  manages [worker, sibling]
+  on stuck: nudge, all
+"#;
+    let (tracer, bus, instances, signals, handle) = spawn_with_bus(src, mock_registry()).await;
+    wait_for(&tracer, |t| completed(t, "start") >= 2, "both agents start").await;
+    let guard = instances.write().await;
+    for _ in 0..3 {
+        publish(&bus, "WorkerPing", Some(1.0)).await;
+    }
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Stuck", "Nudge") >= 1,
+        "worker nudge",
+    )
+    .await;
+    for _ in 0..3 {
+        publish(&bus, "SiblingPing", Some(1.0)).await;
+    }
+    wait_for(
+        &tracer,
+        |t| completed(t, "SiblingPing") >= 3,
+        "sibling stuck turn",
+    )
+    .await;
+    drop(guard);
+    wait_for(
+        &tracer,
+        |t| stale_dropped(t, "sibling") >= 1 || ward_actions(t, "Stuck", "Nudge") >= 2,
+        "sibling older signal settled",
+    )
+    .await;
+    assert_eq!(
+        stale_dropped(&tracer, "sibling"),
+        1,
+        "the hinted sibling's older signal must be dropped"
+    );
+    assert_eq!(
+        ward_actions(&tracer, "Stuck", "Nudge"),
+        1,
+        "the sibling's older signal must not call the warden again"
+    );
+    assert_eq!(
+        tracer
+            .captured_log()
+            .iter()
+            .filter(|(name, v)| name == "ward_action" && v["agent"].as_str() == Some("sibling"))
+            .count(),
+        0,
+        "the sibling must receive no ward action of its own"
+    );
+    assert_eq!(started_count(&tracer, "worker"), 1);
+    assert_eq!(started_count(&tracer, "sibling"), 1);
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    await_supervisor(handle).await;
+}
+
+/// The hint goes to the next `reason` of the agent itself. A `reason` in a
+/// pool worker does not take it, so the hint stays for the agent's next call.
+#[tokio::test]
+async fn reason_in_pool_worker_leaves_hint_for_agent() {
+    let src = r#"
+event Ping
+  n: Number
+
+task Worker
+  needs text: Text
+  gives Text
+  do
+    pool_answer = reason "pool answer for {text}"
+    when pool_answer.sure -> say pool_answer
+    else -> say pool_answer
+    give "pool done"
+
+pool helpers
+  workers: Worker * 1
+  strategy: all
+
+agent worker
+  subscribe Ping
+  on start
+    say "ready"
+  on Ping(n: Number): Text
+    pool_result = helpers.send("work", "{n}")
+    say pool_result
+    answer = reason "agent answer for {n}"
+    when answer.sure -> give answer
+    else -> give answer
+
+warden boss
+  manages [worker]
+  on stuck: nudge, self
+"#;
+    let (registry, prompts) = recording_registry();
+    let (tracer, bus, _instances, signals, handle) = spawn_with_bus(src, registry).await;
+    wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
+    for _ in 0..3 {
+        publish(&bus, "Ping", Some(1.0)).await;
+    }
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Stuck", "Nudge") >= 1,
+        "stuck nudge",
+    )
+    .await;
+    publish(&bus, "Ping", Some(1.0)).await;
+    wait_for(&tracer, |t| completed(t, "Ping") >= 4, "ping after nudge").await;
+    let _ = signals.send(AgentSignal::Shutdown).await;
+    await_supervisor(handle).await;
+
+    let prompts = prompts.lock().unwrap().clone();
+    let pool_prompts: Vec<&String> = prompts
+        .iter()
+        .filter(|p| p.contains("pool answer for"))
+        .collect();
+    let agent_prompts: Vec<&String> = prompts
+        .iter()
+        .filter(|p| p.contains("agent answer for"))
+        .collect();
+    assert_eq!(pool_prompts.len(), 4);
+    assert_eq!(agent_prompts.len(), 4);
+    for prompt in &pool_prompts {
+        assert!(
+            !prompt.contains(NUDGE_LINE),
+            "a pool worker must not take the hint: {prompt:?}"
+        );
+    }
+    assert!(
+        agent_prompts[3].starts_with(&format!("{NUDGE_LINE}\n")),
+        "the agent's own next reason carries the hint: {:?}",
+        agent_prompts[3]
+    );
+    assert_eq!(
+        agent_prompts
+            .iter()
+            .filter(|p| p.contains(NUDGE_LINE))
+            .count(),
+        1,
+        "the pool worker left the hint for the agent exactly once"
+    );
 }
 
 /// Through the real binary with the mock provider: ten different events,

@@ -612,7 +612,7 @@ fn main
         .expect("timed out waiting for the session's warden signal")
         .expect("channel closed");
     match signal {
-        AgentSignal::From { origin, signal } => {
+        AgentSignal::From { origin, signal, .. } => {
             assert_eq!(
                 origin, owner.instance_id,
                 "the session signal did not carry its owner's instance"
@@ -871,7 +871,7 @@ async fn recv_contradiction_owner(
         .expect("timed out waiting for contradiction signal")
         .expect("signal channel closed");
     match signal {
-        AgentSignal::From { origin, signal } => match *signal {
+        AgentSignal::From { origin, signal, .. } => match *signal {
             AgentSignal::Contradiction { agent_name, .. } => (origin, agent_name),
             other => panic!("expected contradiction, got {other:?}"),
         },

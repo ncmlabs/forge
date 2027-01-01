@@ -15,7 +15,7 @@ use forge::llm::{
 };
 use forge::runtime::agent::{AgentProcess, AgentSignal, TurnRecord};
 use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
-use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::instance_registry::{InstanceRegistry, ProcessState};
 use forge::runtime::task_owner::RunOwner;
 use forge::runtime::warded::{AgentBlueprint, WardedRuntime};
 use forge::runtime::warden::*;
@@ -1892,6 +1892,7 @@ async fn stale_origin_signal_does_not_restart_the_replacement() {
     signals
         .send(AgentSignal::From {
             origin: replaced,
+            nudges: 0,
             signal: Box::new(AgentSignal::Crash {
                 agent_name: "worker".to_string(),
             }),
@@ -1960,6 +1961,7 @@ async fn current_origin_signal_restarts_its_instance() {
     signals
         .send(AgentSignal::From {
             origin: current,
+            nudges: 0,
             signal: Box::new(AgentSignal::Crash {
                 agent_name: "worker".to_string(),
             }),
@@ -2055,6 +2057,7 @@ async fn wrapped_timeout_signal_from_the_live_instance_produces_its_ward_action(
     signals
         .send(AgentSignal::From {
             origin: current,
+            nudges: 0,
             signal: Box::new(AgentSignal::Timeout {
                 agent_name: "worker".to_string(),
             }),
@@ -2152,7 +2155,7 @@ async fn handler_timeout_signal_carries_its_origin_instance() {
         .try_recv()
         .expect("the timed-out handler never signalled")
     {
-        AgentSignal::From { origin, signal } => {
+        AgentSignal::From { origin, signal, .. } => {
             assert_eq!(
                 origin, identity.instance_id,
                 "the timeout signal names another instance as its origin"
@@ -2164,6 +2167,58 @@ async fn handler_timeout_signal_carries_its_origin_instance() {
         }
         other => panic!("the timeout signal was not wrapped with its origin: {other:?}"),
     }
+}
+
+/// A timed-out handler marks its instance stopping before it signals the
+/// warden, so a warden on another thread cannot nudge an instance that is
+/// already ending and count the failure twice.
+#[tokio::test(start_paused = true)]
+async fn handler_timeout_marks_the_instance_stopping_before_it_signals() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut registry = ProviderRegistry::new("pending");
+    registry.register(
+        "pending",
+        Arc::new(PendingOnceProvider {
+            inner: MockProvider::new("pending"),
+            calls: Mutex::new(0),
+            entered,
+        }),
+    );
+    let tracer = forge::tracer::Tracer::with_capture();
+    let identity = AgentIdentity::new("worker");
+    let decl = blocking_on_start_agent("worker");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let agent = AgentProcess::new_with_identity(
+        identity,
+        decl.clone(),
+        None,
+        Arc::new(registry),
+        Some(tracer),
+        make_program(vec![TopLevel::Agent(Box::new(decl))]),
+        None,
+        None,
+        None,
+    )
+    .with_warden_signal(tx);
+    let state = agent.process_state();
+
+    let err = agent
+        .dispatch("start", HashMap::new())
+        .await
+        .expect_err("a timed-out handler must fail dispatch");
+    assert!(
+        matches!(err, RuntimeError::HandlerTimeout { .. }),
+        "expected HandlerTimeout, got {err:?}"
+    );
+    assert_eq!(
+        state.get(),
+        ProcessState::Stopping,
+        "the instance must be stopping before its timeout signal is handled"
+    );
+    assert!(
+        rx.try_recv().is_ok(),
+        "the timed-out handler must signal its warden"
+    );
 }
 
 /// What one round of the handler-timeout scenario produced.
@@ -2386,13 +2441,12 @@ async fn detector_dispatch_scenario(
             .lock()
             .unwrap()
             .stuck_detector
-            .record_turn(TurnRecord::new(
-                "the same answer".to_string(),
-                Some(confidence),
-                7,
-                "Ping",
-                7,
-            ));
+            .record_turn(TurnRecord {
+                response_text: "the same answer".to_string(),
+                confidence: Some(confidence),
+                memory_hash: 7,
+                input_hash: 7,
+            });
     }
 
     publish_event(&bus, "ping").await;
@@ -3150,13 +3204,12 @@ fn immediate_registry(outcome: GateOutcome) -> Arc<ProviderRegistry> {
 fn seed_stuck_context(context: &Arc<Mutex<AgentContext>>, confidence: f32) {
     let mut ctx = context.lock().unwrap();
     for _ in 0..6 {
-        ctx.stuck_detector.record_turn(TurnRecord::new(
-            "the same answer".to_string(),
-            Some(confidence),
-            7,
-            "Ping",
-            7,
-        ));
+        ctx.stuck_detector.record_turn(TurnRecord {
+            response_text: "the same answer".to_string(),
+            confidence: Some(confidence),
+            memory_hash: 7,
+            input_hash: 7,
+        });
     }
 }
 
@@ -4387,6 +4440,7 @@ warden boss
 fn wrapped(origin: uuid::Uuid, signal: AgentSignal) -> AgentSignal {
     AgentSignal::From {
         origin,
+        nudges: 0,
         signal: Box::new(signal),
     }
 }

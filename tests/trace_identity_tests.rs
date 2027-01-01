@@ -1172,6 +1172,7 @@ async fn restart_lineage_and_stale_queued_failure_drop_without_ward_action() {
     signals
         .send(AgentSignal::From {
             origin: first,
+            nudges: 0,
             signal: Box::new(AgentSignal::Crash {
                 agent_name: "worker".to_string(),
             }),

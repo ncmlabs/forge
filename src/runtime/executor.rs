@@ -1431,7 +1431,8 @@ impl TaskExecutor {
 
     /// Take a warden `nudge` waiting on this agent's context, if any. The
     /// agent's executor clones share the context, so a `reason` inside a
-    /// task, flow stage or pool worker the agent calls consumes it too.
+    /// task or flow stage the agent calls consumes it too; a pool worker runs
+    /// on its own executor and does not take it.
     fn take_nudge(&self) -> bool {
         self.agent_context
             .as_ref()
@@ -1917,6 +1918,10 @@ impl TaskExecutor {
             self.tracer.clone(),
             self.run_owner.clone(),
         );
+        let context = match self.agent_context.clone() {
+            Some(agent_context) => context.with_owner_context(agent_context),
+            None => context,
+        };
         SessionManager::admit(&context).map_err(Self::session_run_error_to_runtime)?;
 
         // Evaluate isolate modifier — create worktree for session (issue #194)

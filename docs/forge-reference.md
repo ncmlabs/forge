@@ -2947,9 +2947,11 @@ A `nudge` on a running instance is a hint, not a restart: the instance
 stays, with its memory and attempt number, and no backoff pause applies. Its
 turn history starts from zero, so the next report needs a full window again.
 The next `reason` prompt evaluated on that agent's own executor — including
-one inside a task, flow stage or pool worker the agent calls — starts with
-one fixed line saying its recent turns repeated the same input and that it
-should try a different way; the line is consumed by that one prompt.
+one inside a task or flow stage the agent calls — starts with one fixed line
+saying its recent turns repeated the same input and that it should try a
+different way; the line is consumed by that one prompt. A pool worker runs
+on its own executor and does not take the hint: its prompt is not prefixed,
+and the hint stays for the agent's own next `reason`.
 `classify`, `session` and `skill.*` calls do not consume it, and a hint no
 model call consumes does no harm and does not pile up. The intervention is
 traced as a `ward_action` with response `Nudge` and publishes no

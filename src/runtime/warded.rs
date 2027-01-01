@@ -67,6 +67,9 @@ pub struct ManagedAgent {
     pub blueprint: AgentBlueprint,
     pub handle: JoinHandle<Result<(), RuntimeError>>,
     pub instance_id: Uuid,
+    /// Number of nudges this instance has received, matched against the
+    /// `nudges` count a self-signal carries when it was sent.
+    nudges: u64,
     /// The instance has ended and `handle` only carries its result to the loop.
     ended: bool,
 }
@@ -781,6 +784,7 @@ impl WardedRuntime {
                     blueprint: blueprint.clone(),
                     handle,
                     instance_id,
+                    nudges: 0,
                     ended: false,
                 },
             );
@@ -817,6 +821,7 @@ impl WardedRuntime {
                 blueprint: blueprint.clone(),
                 handle,
                 instance_id,
+                nudges: 0,
                 ended: false,
             },
         );
@@ -1278,7 +1283,12 @@ impl WardedRuntime {
     /// no subject (shutdown, a nested wrapper) is dropped. Every drop is
     /// traced, so a signal that never reached a policy is visible (#679).
     fn origin_checked(&self, signal: AgentSignal) -> Option<AgentSignal> {
-        let AgentSignal::From { origin, signal } = signal else {
+        let AgentSignal::From {
+            origin,
+            nudges,
+            signal,
+        } = signal
+        else {
             return Some(signal);
         };
         let agent_name = signal.agent_name();
@@ -1289,7 +1299,9 @@ impl WardedRuntime {
         } else {
             None
         };
-        if current.is_some_and(|instance| instance.instance_id == origin) {
+        if current
+            .is_some_and(|instance| instance.instance_id == origin && nudges >= instance.nudges)
+        {
             return Some(*signal);
         }
         if let Some(tracer) = self.warden.tracer() {
@@ -1449,7 +1461,8 @@ impl WardedRuntime {
                     .map(|agent| agent.instance_id);
                 if let Some(instance_id) = running {
                     if self.nudge_instance(&agent_name, instance_id).await {
-                        for (name, instance_id) in self.scope_targets(&agent_name, action.scope) {
+                        let targets = self.scope_targets(&agent_name, action.scope);
+                        for (name, instance_id) in targets {
                             let _ = self.nudge_instance(&name, instance_id).await;
                         }
                         return Ok(());
@@ -1486,9 +1499,12 @@ impl WardedRuntime {
 
     /// Deliver a `nudge` hint to one running instance through its shared
     /// context: flag its next `reason` prompt and clear its turn history.
+    /// Raises the context's and the managed instance's nudge count together
+    /// under the context lock, so a signal sent before the nudge carries an
+    /// older count and is dropped.
     /// `false` when no live, running instance with a context is registered
     /// under `instance_id`, so the caller restarts instead.
-    async fn nudge_instance(&self, name: &str, instance_id: Uuid) -> bool {
+    async fn nudge_instance(&mut self, name: &str, instance_id: Uuid) -> bool {
         let context = {
             let registry = self.instance_registry.read().await;
             registry
@@ -1501,7 +1517,15 @@ impl WardedRuntime {
         let Some(context) = context else {
             return false;
         };
-        context.lock().unwrap_or_else(|e| e.into_inner()).nudge();
+        let Some(agent) = self.agents.get_mut(name) else {
+            return false;
+        };
+        if agent.instance_id != instance_id {
+            return false;
+        }
+        let mut ctx = context.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.nudge();
+        agent.nudges = ctx.nudges;
         true
     }
 
@@ -2337,6 +2361,7 @@ agent worker
                 blueprint,
                 handle,
                 instance_id: Uuid::new_v4(),
+                nudges: 0,
                 ended: false,
             },
         );
