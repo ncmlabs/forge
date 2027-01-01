@@ -67,6 +67,8 @@ pub struct ManagedAgent {
     pub blueprint: AgentBlueprint,
     pub handle: JoinHandle<Result<(), RuntimeError>>,
     pub instance_id: Uuid,
+    /// The instance has ended and `handle` only carries its result to the loop.
+    ended: bool,
 }
 
 /// One admitted replacement to announce once the action's spawns are done (#703).
@@ -779,6 +781,7 @@ impl WardedRuntime {
                     blueprint: blueprint.clone(),
                     handle,
                     instance_id,
+                    ended: false,
                 },
             );
             return Ok(identity);
@@ -814,6 +817,7 @@ impl WardedRuntime {
                 blueprint: blueprint.clone(),
                 handle,
                 instance_id,
+                ended: false,
             },
         );
 
@@ -977,6 +981,7 @@ impl WardedRuntime {
             Some(rx) => rx,
             None => self.event_bus.read().await.overflow_watch(),
         };
+        let mut after_signal = false;
         loop {
             let overflow = overflow_rx.borrow().clone();
             if let Some(err) = overflow {
@@ -994,6 +999,10 @@ impl WardedRuntime {
                 .values()
                 .map(|pending| pending.due)
                 .min();
+            // A signal goes before a due restart, so that a queued `Shutdown`
+            // wins, but only one: a stream of signals must not hold it back.
+            let restart_first =
+                after_signal && earliest_due.is_some_and(|due| due <= tokio::time::Instant::now());
 
             tokio::select! {
                 biased;
@@ -1122,7 +1131,8 @@ impl WardedRuntime {
                     }
                 }
                 // Check for agent signals (stuck, timeout, hallucination, budget)
-                signal = self.signal_rx.recv() => {
+                signal = self.signal_rx.recv(), if !restart_first => {
+                    after_signal = true;
                     // A stop sealed elsewhere is not a supervision failure, and
                     // a signal that was queued before it is stale: stop acting
                     // and return cleanly without handling it (#655).
@@ -1207,14 +1217,13 @@ impl WardedRuntime {
                         AgentSignal::From { .. } => {}
                     }
                 }
-                // Due restarts run after the signal branch, so a queued
-                // `Shutdown` wins when a restart becomes due in the same poll.
                 _ = async {
                     match earliest_due {
                         Some(due) => tokio::time::sleep_until(due).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {
+                    after_signal = false;
                     if self
                         .run_owner
                         .as_ref()
@@ -1598,13 +1607,17 @@ impl WardedRuntime {
     ) -> Result<(), RuntimeError> {
         let mut other_names = Vec::new();
         for (name, instance_id) in other_targets {
+            // Released siblings keep running without a blueprint.
+            if !self.blueprints.contains_key(&name) {
+                continue;
+            }
             let Some(agent) = self.agents.get_mut(&name) else {
                 continue;
             };
             if agent.instance_id != instance_id {
                 continue;
             }
-            if !agent.handle.is_finished() {
+            if !agent.ended && !agent.handle.is_finished() {
                 other_names.push(name);
                 continue;
             }
@@ -1618,7 +1631,10 @@ impl WardedRuntime {
                     return self.terminal_storage_error(err).await;
                 }
                 // A fresh handle with the same result for the loop.
-                result => agent.handle = tokio::spawn(async move { result }),
+                result => {
+                    agent.handle = tokio::spawn(async move { result });
+                    agent.ended = true;
+                }
             }
         }
         if let Some(err) = self.stop_agents(&other_names).await {
@@ -1671,6 +1687,7 @@ async fn poll_agents(
             }
             // The result was read: a fresh handle keeps it for the next poll.
             agent.handle = tokio::spawn(async { Ok::<(), RuntimeError>(()) });
+            agent.ended = true;
             if ended.is_none() {
                 if signal_tx.capacity() == signal_tx.max_capacity() {
                     ended = Some((name.clone(), result));
@@ -2274,6 +2291,7 @@ agent worker
                 blueprint,
                 handle,
                 instance_id: Uuid::new_v4(),
+                ended: false,
             },
         );
     }
@@ -3521,6 +3539,83 @@ warden boss
             runtime.agents.get("b").map(|agent| agent.instance_id),
             Some(b),
             "the scope restart dropped the sibling's crash"
+        );
+    }
+
+    /// `poll_agents` holds a clean end back while signals are queued. The
+    /// sibling counts as ended although its new handle is not finished yet.
+    #[tokio::test(start_paused = true)]
+    async fn scope_restart_leaves_a_sibling_whose_clean_end_is_held_back() {
+        let (mut runtime, _tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "b", tokio::spawn(async { Ok(()) }));
+        let b = runtime.agents["b"].instance_id;
+        yield_until_paused(|| runtime.agents["b"].handle.is_finished(), "b did not end").await;
+        runtime
+            .signal_sender()
+            .try_send(AgentSignal::Stuck {
+                agent_name: "a".to_string(),
+            })
+            .expect("queue signal");
+        let (waker, _) = counting_waker();
+        {
+            let mut poll = Box::pin(poll_agents(&mut runtime.agents, &runtime.signal_tx));
+            assert!(poll_once(poll.as_mut(), &waker).is_pending());
+        }
+        assert!(!runtime.agents["b"].handle.is_finished());
+
+        let mut restarts = Vec::new();
+        runtime
+            .apply_scope(vec![("b".to_string(), b)], &mut restarts)
+            .await
+            .unwrap();
+        assert!(restarts.is_empty());
+        assert_eq!(runtime.agents["b"].instance_id, b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sibling_released_in_the_pause_keeps_running() {
+        let (mut runtime, _tracer) = captured_runtime(SCOPE_ALL_SOURCE);
+        insert_custom_agent(&mut runtime, "a", pending_handle());
+        insert_custom_agent(&mut runtime, "b", pending_handle());
+        let b = runtime.agents["b"].instance_id;
+        runtime.consecutive_failures.insert("a".to_string(), 1);
+        runtime.handle_signal(crash_signal("a")).await.unwrap();
+        runtime.release("b");
+
+        runtime.execute_due_restart("a").await.unwrap();
+        assert!(runtime.agents.contains_key("a"));
+        assert_eq!(runtime.agents["b"].instance_id, b);
+        assert!(!runtime.agents["b"].handle.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_signals_hold_a_due_restart_back_only_once() {
+        let (mut runtime, _tracer) = backoff_runtime();
+        insert_custom_agent(&mut runtime, "worker", pending_handle());
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        runtime.handle_signal(crash_signal("worker")).await.unwrap();
+        let bus = runtime.event_bus().clone();
+        let mut restarted_rx =
+            bus.write()
+                .await
+                .subscribe("WardenRestarted", "signal-stream-test", None);
+        let signal_tx = runtime.signal_sender();
+        for _ in 0..2 {
+            signal_tx
+                .try_send(AgentSignal::Stuck {
+                    agent_name: "ghost".to_string(),
+                })
+                .expect("queue signal");
+        }
+        signal_tx
+            .try_send(AgentSignal::Shutdown)
+            .expect("queue shutdown");
+        tokio::time::advance(Duration::from_millis(101)).await;
+
+        runtime.run().await.unwrap();
+        assert!(
+            restarted_rx.try_recv().is_ok(),
+            "the signals held the due restart back"
         );
     }
 
