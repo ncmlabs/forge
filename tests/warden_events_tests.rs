@@ -1661,6 +1661,7 @@ async fn seed_recovery_stuck(
             response_text: "same".to_string(),
             confidence: Some(confidence),
             memory_hash: 9,
+            input_hash: 9,
         });
     }
 }

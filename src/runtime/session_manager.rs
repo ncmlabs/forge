@@ -1975,6 +1975,7 @@ impl SessionManager {
             self.send_warden_signal(match origin {
                 Some(origin) => AgentSignal::From {
                     origin,
+                    nudges: 0,
                     signal: Box::new(signal),
                 },
                 None => signal,
