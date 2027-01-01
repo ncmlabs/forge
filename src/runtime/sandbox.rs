@@ -329,7 +329,7 @@ async fn remove_async(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
     let removed = tokio::task::spawn_blocking(move || remove_git_worktree(&dir))
         .await
         .unwrap_or_else(|_| Err("worktree removal task failed".to_string()));
-    finish_removal(&inner, removed.err());
+    finish_removal(&inner, owner.as_ref(), removed.err());
 }
 
 fn remove_sync(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
@@ -338,7 +338,7 @@ fn remove_sync(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
         return;
     }
     let removed = remove_git_worktree(&inner.dir);
-    finish_removal(inner, removed.err());
+    finish_removal(inner, owner, removed.err());
 }
 
 async fn wait_drained_async(inner: &Arc<WorktreeInner>, limit: Duration) -> bool {
@@ -384,34 +384,41 @@ fn wait_drained_sync(inner: &WorktreeInner, limit: Duration) -> bool {
 }
 
 fn leave_behind(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
+    abandon(inner, owner);
     eprintln!(
         "warning: worktree '{}' left behind: a process is still running in it",
         inner.dir.display()
     );
+}
+
+/// Mark a worktree closed and left behind, and count it as outstanding on the
+/// owner. Its registry entry stays so it is still refused and reported.
+fn abandon(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>) {
+    let registry = lock_registry();
+    if registry
+        .worktrees
+        .get(&inner.dir)
+        .is_some_and(|entry| Arc::ptr_eq(entry, inner))
     {
-        let registry = lock_registry();
-        if registry
-            .worktrees
-            .get(&inner.dir)
-            .is_some_and(|entry| Arc::ptr_eq(entry, inner))
-        {
-            let mut state = lock_state(inner);
-            state.phase = Phase::LeftBehind;
-            notify(inner);
-        }
+        let mut state = lock_state(inner);
+        state.phase = Phase::LeftBehind;
+        notify(inner);
     }
+    drop(registry);
     if let Some(owner) = owner {
         owner.mark_worktree_abandoned(inner.dir.clone());
     }
 }
 
-fn finish_removal(inner: &Arc<WorktreeInner>, failure: Option<String>) {
+fn finish_removal(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>, failure: Option<String>) {
     if let Some(error) = failure {
+        abandon(inner, owner);
         eprintln!(
             "warning: worktree '{}' left behind: {}",
             inner.dir.display(),
             error
         );
+        return;
     }
     let mut registry = lock_registry();
     if registry
@@ -427,15 +434,26 @@ fn finish_removal(inner: &Arc<WorktreeInner>, failure: Option<String>) {
 }
 
 fn git_worktree_remove(wt_str: &str) -> Result<(), String> {
+    let path = Path::new(wt_str);
     let output = Command::new("git")
         .args(["worktree", "remove", "--force", wt_str])
         .output()
         .map_err(|e| format!("failed to run git worktree remove: {}", e))?;
-    if output.status.success() {
-        return Ok(());
+    if !output.status.success() || path.exists() {
+        let remove_error = std::fs::remove_dir_all(path).err();
+        let _ = Command::new("git").args(["worktree", "prune"]).output();
+        if let Some(err) = remove_error {
+            if path.exists() {
+                return Err(format!("failed to remove worktree '{}': {}", wt_str, err));
+            }
+        }
     }
-    let _ = std::fs::remove_dir_all(wt_str);
-    let _ = Command::new("git").args(["worktree", "prune"]).output();
+    if path.exists() {
+        return Err(format!(
+            "worktree directory still exists after removal: {}",
+            wt_str
+        ));
+    }
     Ok(())
 }
 

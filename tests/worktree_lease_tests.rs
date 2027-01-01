@@ -791,6 +791,75 @@ fn main
 }
 
 #[test]
+fn failed_removal_warns_keeps_the_worktree_and_counts_it_outstanding() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-remove-fail";
+    let worktree = worktree_dir(&root, branch);
+    let fail_main = dir.path().join("fail-main");
+    let source = format!(
+        r#"agent owner
+  on start
+    r = command ["sh", "-c", "mkdir -p locked/sub && printf x > locked/sub/file && chmod 555 locked"] timeout 30s
+    say "owner-done"
+
+agent root
+  on start
+    spawn owner as "o"
+      isolate worktree "{branch}"
+
+fn main
+  spawn root as "r"
+  gate = command ["sh", "-c", "while [ ! -e {fail_main} ]; do sleep 0.05; done"] timeout 120s
+  x = 1 / 0
+  say x
+"#,
+        fail_main = fail_main.display()
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let forge = Forge::spawn(dir.path(), None);
+    let expected = format!("warning: worktree '{}' left behind: ", worktree.display());
+    wait_for("failed-removal warning", || {
+        forge.stderr().contains(&expected)
+    });
+    assert!(
+        worktree.exists(),
+        "a failed removal must leave the worktree in place"
+    );
+    assert!(
+        worktree.join("locked").exists(),
+        "the directory that blocked removal must still be there"
+    );
+    // Trigger a stop while the failed worktree is still outstanding.
+    std::fs::write(&fail_main, "go").expect("trigger stop");
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        !status.success(),
+        "the division by zero must fail the run: {stdout} {stderr}"
+    );
+    assert_eq!(
+        stderr.matches(&expected).count(),
+        1,
+        "the failed removal must warn once with the path: {stderr}"
+    );
+    assert!(
+        stderr.contains("warning: run stopped with 1 task(s) or instance(s) still outstanding"),
+        "the failed worktree must count as outstanding at the stop: {stderr}"
+    );
+    assert!(
+        worktree.exists(),
+        "a failed removal must never count as done"
+    );
+    // Restore write permission so the temporary directory can be cleaned up.
+    std::fs::set_permissions(
+        worktree.join("locked"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("restore worktree permissions");
+}
+
+#[test]
 fn unrelated_agent_process_is_not_waited_for() {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
