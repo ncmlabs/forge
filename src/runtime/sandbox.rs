@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use crate::runtime::task_owner::RunOwner;
 
 const REMOVE_LIMIT: Duration = crate::cli_signal::STOP_LIMIT;
+const GIT_REMOVE_LIMIT: Duration = Duration::from_secs(30);
 
 /// Slug a branch name for use as a filesystem directory name.
 /// `"feature/fix-123"` → `"feature-fix-123"`
@@ -541,19 +542,52 @@ fn finish_removal(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>, failure:
     notify(inner);
 }
 
-fn git_worktree_remove(wt_str: &str) -> Result<(), String> {
-    let path = Path::new(wt_str);
-    let output = Command::new("git")
-        .args(["worktree", "remove", "--force", wt_str])
-        .output()
-        .map_err(|e| format!("failed to run git worktree remove: {}", e))?;
-    if !output.status.success() || worktree_exists(path)? {
-        let remove_error = std::fs::remove_dir_all(path).err();
-        let _ = Command::new("git").args(["worktree", "prune"]).output();
-        if let Some(err) = remove_error {
-            if worktree_exists(path)? {
-                return Err(format!("failed to remove worktree '{}': {}", wt_str, err));
+fn run_git_removal(args: &[&str], limit: Duration) -> Result<std::process::ExitStatus, String> {
+    let mut child = Command::new("git")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to run git {}: {}", args.join(" "), e))?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "git {} timed out after {:?}",
+                        args.join(" "),
+                        limit
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to wait for git {}: {}", args.join(" "), e));
+            }
+        }
+    }
+}
+
+fn git_worktree_remove_within(wt_str: &str, limit: Duration) -> Result<(), String> {
+    let path = Path::new(wt_str);
+    let status = run_git_removal(&["worktree", "remove", "--force", wt_str], limit)?;
+    if status.success() {
+        return Ok(());
+    }
+    // Git reported a failure: remove the directory directly and prune its
+    // metadata. A successful git removal deletes nothing further.
+    let remove_error = std::fs::remove_dir_all(path).err();
+    let _ = run_git_removal(&["worktree", "prune"], limit);
+    if let Some(err) = remove_error {
+        if worktree_exists(path)? {
+            return Err(format!("failed to remove worktree '{}': {}", wt_str, err));
         }
     }
     if worktree_exists(path)? {
@@ -563,6 +597,10 @@ fn git_worktree_remove(wt_str: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn git_worktree_remove(wt_str: &str) -> Result<(), String> {
+    git_worktree_remove_within(wt_str, GIT_REMOVE_LIMIT)
 }
 
 /// `canonicalize` returns a verbatim path on Windows (`\\?\C:\...`), which
@@ -582,9 +620,6 @@ fn git_path(dir: &Path) -> PathBuf {
 }
 
 fn remove_git_worktree(dir: &Path) -> Result<(), String> {
-    if !worktree_exists(dir)? {
-        return Ok(());
-    }
     git_worktree_remove(&git_path(dir).to_string_lossy())
 }
 
@@ -1323,6 +1358,79 @@ mod tests {
         assert!(
             removal.contains(&dir.display().to_string()),
             "the error must name the path: {removal}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_git_removal_is_killed_at_the_limit_and_deletes_nothing() {
+        if let Some(root) = std::env::var_os("FORGE_TEST_HANGING_GIT_ROOT") {
+            let root = PathBuf::from(root);
+            let dir = root.join("worktree");
+            let marker = root.join("git-ran");
+            std::fs::create_dir_all(&dir).expect("create worktree dir");
+            std::fs::write(dir.join("keep.txt"), "keep").expect("write keep file");
+
+            let start = Instant::now();
+            let err = match git_worktree_remove_within(
+                &dir.to_string_lossy(),
+                Duration::from_millis(200),
+            ) {
+                Ok(()) => panic!("a hanging git removal must fail"),
+                Err(err) => err,
+            };
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "git removal was not killed at the limit: {:?}",
+                start.elapsed()
+            );
+            assert!(err.contains("timed out"), "timeout must be reported: {err}");
+            assert!(marker.exists(), "the fake git did not run");
+            assert!(
+                dir.join("keep.txt").exists(),
+                "no directory may be deleted when git hangs"
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical temp root");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("create bin dir");
+        let marker = root.join("git-ran");
+        let script = bin.join("git");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\nexec sleep 60\n", marker.display()),
+        )
+        .expect("write fake git");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake git");
+        }
+        let mut path = std::ffi::OsString::from(&bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let test_name = format!(
+            "{}::a_hanging_git_removal_is_killed_at_the_limit_and_deletes_nothing",
+            module_path!()
+                .split_once("::")
+                .map(|(_, rest)| rest)
+                .unwrap_or(module_path!())
+        );
+        let output = Command::new(std::env::current_exe().expect("current exe"))
+            .args(["--exact", &test_name, "--nocapture"])
+            .env("PATH", path)
+            .env("FORGE_TEST_HANGING_GIT_ROOT", &root)
+            .output()
+            .expect("run child test");
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

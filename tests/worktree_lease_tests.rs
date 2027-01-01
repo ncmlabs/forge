@@ -1602,3 +1602,62 @@ fn killed_holder_releases_the_name_after_its_directory_is_removed() {
     guard.disarm(&[second_process]);
     wait_for("second directory removed", || !worktree.exists());
 }
+
+// ── git's answer counts ─────────────────────────────────────────────────────
+
+#[test]
+fn removal_keeps_a_directory_recreated_after_git_succeeded() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-git-success";
+    let worktree = worktree_dir(&root, branch);
+    let source = format!(
+        r#"agent child
+  on start
+    say "ok"
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+
+    let env_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&env_bin).expect("create wrapper dir");
+    let real = real_git();
+    let script = env_bin.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"worktree\" ] && [ \"$2\" = \"remove\" ]; then\n\
+               {git} \"$@\"\n\
+               status=$?\n\
+               if [ $status -eq 0 ]; then\n\
+                 mkdir -p {worktree} && printf keep > {keep}\n\
+               fi\n\
+               exit $status\n\
+             fi\n\
+             exec {git} \"$@\"\n",
+            git = shell_quote(Path::new(&real)),
+            worktree = shell_quote(&worktree),
+            keep = shell_quote(&worktree.join("keep.txt")),
+        ),
+    )
+    .expect("write git wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod git wrapper");
+
+    let forge = Forge::spawn(dir.path(), Some(&env_bin));
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        status.success(),
+        "run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        std::fs::read_to_string(worktree.join("keep.txt")).is_ok_and(|text| text == "keep"),
+        "a directory recreated after git reported success must not be deleted\nstderr: {stderr}"
+    );
+}
