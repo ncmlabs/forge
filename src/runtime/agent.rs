@@ -1690,7 +1690,7 @@ impl AgentProcess {
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
         self.arm_for_run();
         let process_state = self.process_state.clone();
-        let aborted = {
+        {
             let mut cancel = process_state.cancel_receiver();
             let mut inner = Box::pin(self.run_inner());
             tokio::select! {
@@ -1701,14 +1701,11 @@ impl AgentProcess {
                     if process_state.is_finalizing() {
                         return inner.as_mut().await;
                     }
-                    true
                 }
                 result = &mut inner => return result,
             }
-        };
-        if aborted {
-            self.abort_run();
         }
+        self.abort_run();
         Ok(())
     }
 

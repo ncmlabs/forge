@@ -83,7 +83,6 @@ fn notify(inner: &WorktreeInner) {
 /// drops closes the worktree, drains the processes reserved inside it and
 /// removes it.
 pub struct Worktree {
-    dir: PathBuf,
     inner: Arc<WorktreeInner>,
     /// Set when a live session at program end gives up its lease without
     /// removing the worktree (#904).
@@ -92,13 +91,15 @@ pub struct Worktree {
 
 impl fmt::Debug for Worktree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Worktree").field("dir", &self.dir).finish()
+        f.debug_struct("Worktree")
+            .field("dir", &self.inner.dir)
+            .finish()
     }
 }
 
 impl Worktree {
     pub fn path(&self) -> &Path {
-        &self.dir
+        &self.inner.dir
     }
 
     fn is_kept(&self) -> bool {
@@ -866,7 +867,6 @@ fn create_worktree_blocking(
         registry.worktrees.insert(dir.clone(), Arc::clone(&inner));
     }
     Ok(Arc::new(Worktree {
-        dir,
         inner,
         keep: AtomicBool::new(false),
     }))
@@ -1126,7 +1126,6 @@ mod tests {
         let owner = RunOwner::new();
         let inner = register_synthetic(&dir);
         let worktree = Worktree {
-            dir: dir.clone(),
             inner: Arc::clone(&inner),
             keep: AtomicBool::new(false),
         };
@@ -1260,7 +1259,6 @@ mod tests {
             let inner = register_synthetic(&dir);
             let reservation = reserve_process_dir(&dir).expect("reserve the worktree");
             let worktree = Arc::new(Worktree {
-                dir: dir.clone(),
                 inner: Arc::clone(&inner),
                 keep: AtomicBool::new(false),
             });
@@ -1317,7 +1315,6 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create worktree dir");
         let inner = register_synthetic(&dir);
         let worktree = Worktree {
-            dir: dir.clone(),
             inner: Arc::clone(&inner),
             keep: AtomicBool::new(false),
         };
