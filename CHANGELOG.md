@@ -670,22 +670,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process group still holding it at the limit leaves the worktree in place
   with a warning naming the path and counts as outstanding at the stop. A
   removal that fails is reported the same way with its path and never counts
-  as done. Creating a worktree is one operation: starts in it are refused
-  until it is complete, a cancelled creator finishes creation and removes the
-  worktree again, and a failed creation leaves neither the folder nor the
-  branch it made itself (a folder or branch that already existed stays).
+  as done; a path that cannot be inspected is a failed removal. An old
+  removal only touches the worktree it was started for, so it never removes or
+  changes a worktree recreated at the same path; creating one is refused while
+  an old worktree there still has a reservation or exists, and succeeds after
+  it is removed. Creating a worktree is one operation: starts in it are refused
+  until it is complete, it is tracked as cleanup of the run owner so a stop
+  waits for it and removes a worktree the stopped run dropped, a cancelled
+  creator finishes creation and removes the worktree again, and a failed
+  creation leaves neither the folder nor the branch it made itself (a folder
+  or branch that already existed stays). When the rollback of a failed
+  creation fails, the creation error names the path or branch it could not
+  clean up and the failure. A command keeps the working directory the caller
+  gave it: FORGE never resolves or rewrites it for the spawn, resolves a
+  canonical directory only for a reservation while some worktree is active,
+  and lets the spawn report a directory it cannot use (including `in ""`).
   Foreground commands, flow stages, pool workers, skills, background commands
-  and sessions are covered. `retire "name"` asks the target first — it
-  finishes the handler it is in, delivers its events, saves its state and ends
-  like a plain `retire`; only a target that has not ended at the stop limit is
-  cut off, an agent naming itself retires normally, and a target that still
-  cannot be ended is an error that stays registered. An agent or session
-  without its own `isolate` holds an inherited worktree, and the last holder
-  removes it after the owner ends (#902). A stop with sessions and owners
-  shares one limit between them. Known limits: a command that changes
-  directory itself (`sh -c "cd ..."`) is not recognised, and a process that
-  moves itself into another session or process group is not seen as holding
-  the worktree.
+  and sessions are covered. `retire "name"` asks the target first — it looks
+  the instance up by alias only (a warden-managed agent has no alias, so its
+  declaration name does not match), lets it finish the handler it is in,
+  deliver its events and save its state, and ends it like a plain `retire`
+  once that result is settled, not waiting for cleanup; only a target that has
+  not ended at the stop limit is cut off, an agent naming itself retires
+  normally, and a target that still cannot be ended is an error that stays
+  registered. A target that had already decided its result (an exit or a
+  startup rejection) keeps it when cancelled during `finish_run` or startup
+  error handling; a target cut off before deciding anything closes its inbox
+  and forgets its owned instance. An agent or session without its own
+  `isolate` holds an inherited worktree, and the last holder removes it after
+  the owner ends (#902); a session still live at program end keeps its
+  worktree and stored `running` state, while an accepted stop stores
+  `cancelled` and removes its worktree. A stop shares one limit between
+  sessions and owners, and starts the session stop together with an awaited
+  system stop so the system cannot leave the sessions no time. Known limits: a
+  command that changes directory itself (`sh -c "cd ..."`) is not recognised,
+  and a process that moves itself into another session or process group is not
+  seen as holding the worktree.
 - A warden's `stop_agents` keeps a budget, exit or retry-limit error of an
   agent that ended at the same moment as another agent's storage error;
   storage errors keep precedence (#904).
