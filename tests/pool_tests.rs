@@ -920,3 +920,182 @@ async fn quorum_agent_pool_retire_gives_no_answer() {
 async fn quorum_task_pool_retire_gives_no_answer() {
     assert_retiring_worker_gives_no_answer("task", "quorum(2)").await;
 }
+
+// ── Agent handler parameters (#884) ──────────────────────────────────────────
+
+fn agent_pool_program(strategy: &str, call: &str, handler_body: &str) -> String {
+    format!(
+        r#"agent helper
+  on ask(q: Text)
+{handler_body}
+
+pool helpers
+  workers: helper * 2
+  strategy: {strategy}
+
+fn main
+  give {call}
+"#
+    )
+}
+
+#[tokio::test]
+async fn agent_pool_binds_declared_handler_parameters_for_every_strategy_and_call_form() {
+    let strategies = ["fastest", "all", "majority", "quorum(2)", "first(1)"];
+    let calls = [r#"helpers("ask", "hi")"#, r#"helpers.send("ask", "hi")"#];
+    for strategy in strategies {
+        for call in calls {
+            let source = agent_pool_program(strategy, call, r#"    give "got {q}""#);
+            let result = run_pool_program(&source, mock_registry_default("unused"), None)
+                .await
+                .unwrap_or_else(|e| panic!("{strategy} {call}: {e}"));
+            if strategy == "all" {
+                let Value::Array(items) = &result.value else {
+                    panic!("{strategy} {call}: expected Array, got {:?}", result.value);
+                };
+                assert_eq!(items.len(), 2);
+                assert!(
+                    items
+                        .iter()
+                        .all(|item| matches!(&item.value, Value::Text(s) if s == "got hi")),
+                    "{strategy} {call}: {items:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result.value, Value::Text(s) if s == "got hi"),
+                    "{strategy} {call}: {:?}",
+                    result.value
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_pool_keeps_arg_n_bindings_and_argument_types() {
+    let source = agent_pool_program(
+        "fastest",
+        r#"helpers("ask", 41)"#,
+        r#"    give "{q} {arg_0}""#,
+    );
+    let text = run_pool_program(&source, mock_registry_default("unused"), None)
+        .await
+        .expect("text pool call");
+    assert!(
+        matches!(&text.value, Value::Text(s) if s == "41 41"),
+        "{:?}",
+        text.value
+    );
+
+    let source = "agent helper\n  on ask(n: Number)\n    give n + 1\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  give helpers(\"ask\", 41)\n";
+    let number = run_pool_program(source, mock_registry_default("unused"), None)
+        .await
+        .expect("number pool call");
+    assert!(
+        matches!(&number.value, Value::Number(n) if *n == 42.0),
+        "{:?}",
+        number.value
+    );
+}
+
+#[tokio::test]
+async fn agent_pool_event_handler_keeps_event_field_bindings() {
+    let cases = [
+        (
+            "declared parameter",
+            "event Work\n  n: Text\n\nagent helper\n  subscribe Work\n  on Work(n: Text)\n    give \"got {n}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  give helpers(\"Work\", \"hi\")\n",
+        ),
+        (
+            "implicit field",
+            "event Work\n  n: Text\n\nagent helper\n  subscribe Work\n  on Work\n    give \"got {n}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  give helpers(\"Work\", \"hi\")\n",
+        ),
+    ];
+    for (label, source) in cases {
+        let result = run_pool_program(source, mock_registry_default("unused"), None)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(
+            matches!(&result.value, Value::Text(s) if s == "got hi"),
+            "{label}: {:?}",
+            result.value
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_pool_rejects_wrong_handler_argument_count_without_fallback() {
+    for (call, expected) in [
+        ("helpers(evt)", "got 0"),
+        ("helpers(evt, \"hi\", \"extra\")", "got 2"),
+        ("helpers.send(evt)", "got 0"),
+        ("helpers.send(evt, \"hi\", \"extra\")", "got 2"),
+    ] {
+        let source = format!(
+            r#"agent helper
+  on ask(q: Text)
+    give "got {{q}}"
+
+task backup
+  needs q: Text
+  gives Text
+  do
+    give "fallback"
+
+pool helpers
+  workers: helper * 2
+  strategy: fastest
+  fallback: backup
+
+fn main
+  evt = "ask"
+  give {call}
+"#
+        );
+        let err = run_pool_program(&source, mock_registry_default("unused"), None)
+            .await
+            .expect_err("wrong argument count must fail");
+        let message = err.to_string();
+        assert!(message.contains("handler 'ask'"), "{call}: {message}");
+        assert!(message.contains("expected 1 argument"), "{call}: {message}");
+        assert!(message.contains(expected), "{call}: {message}");
+        assert!(!message.contains("fallback"), "{call}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn agent_pool_declared_event_arguments_follow_event_field_order() {
+    let source = "event Work\n  a: Text\n  b: Text\n\nagent helper\n  subscribe Work\n  on Work(b: Text, a: Text)\n    give \"{b}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  give helpers(\"Work\", \"A\", \"B\")\n";
+    let result = run_pool_program(source, mock_registry_default("unused"), None)
+        .await
+        .expect("declared event pool call");
+    assert!(
+        matches!(&result.value, Value::Text(s) if s == "B"),
+        "{:?}",
+        result.value
+    );
+}
+
+#[tokio::test]
+async fn agent_pool_declared_event_subset_handler_reads_other_fields() {
+    let source = "event Work\n  a: Text\n  b: Text\n\nagent helper\n  subscribe Work\n  on Work(b: Text)\n    give \"{a}-{b}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  give helpers(\"Work\", \"A\", \"B\")\n";
+    let result = run_pool_program(source, mock_registry_default("unused"), None)
+        .await
+        .expect("declared event subset handler");
+    assert!(
+        matches!(&result.value, Value::Text(s) if s == "A-B"),
+        "{:?}",
+        result.value
+    );
+}
+
+#[tokio::test]
+async fn agent_pool_rejects_wrong_declared_event_argument_count() {
+    let source = "event Work\n  a: Text\n  b: Text\n\nagent helper\n  subscribe Work\n  on Work(b: Text)\n    give \"{b}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  give helpers(\"Work\", \"A\")\n";
+    let err = run_pool_program(source, mock_registry_default("unused"), None)
+        .await
+        .expect_err("wrong declared-event argument count must fail");
+    let message = err.to_string();
+    assert!(message.contains("handler 'Work'"), "{message}");
+    assert!(message.contains("expected 2 arguments"), "{message}");
+    assert!(message.contains("got 1"), "{message}");
+}

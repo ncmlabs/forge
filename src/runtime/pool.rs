@@ -2,7 +2,6 @@
 // Runs N workers concurrently and resolves results via strategy
 // (fastest, all, majority, quorum, first).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::task::{JoinError, JoinSet};
@@ -385,6 +384,20 @@ impl PoolExecutor {
         event: &str,
         args: &[ConfidentValue],
     ) -> Result<(), RuntimeError> {
+        if let WorkerKind::Agent(agent_decl) = &self.worker_kind {
+            if let Some(handler) = handler_for_event(agent_decl, event) {
+                let event_decl = declared_event(&self.program, event);
+                if let Some((expected, given)) =
+                    handler_param_mismatch(event_decl, &handler.params, args.len())
+                {
+                    return Err(RuntimeError::PoolError(format!(
+                        "pool '{}': {}",
+                        self.decl.name.node,
+                        handler_param_mismatch_message(event, expected, given)
+                    )));
+                }
+            }
+        }
         for _ in 0..self.worker_count {
             match &self.worker_kind {
                 WorkerKind::Task(task_decl) => {
@@ -422,12 +435,8 @@ impl PoolExecutor {
                         if let Some(owner) = owner {
                             process = process.with_run_owner(owner);
                         }
-                        let mut params = HashMap::new();
-                        for (i, arg) in args.into_iter().enumerate() {
-                            params.insert(format!("arg_{}", i), arg);
-                        }
                         process
-                            .dispatch(&event, params)
+                            .dispatch_positional(&event, args)
                             .await
                             .map(|opt| opt.unwrap_or(ConfidentValue::deterministic(Value::Unit)))
                     };

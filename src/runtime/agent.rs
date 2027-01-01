@@ -22,6 +22,24 @@ use crate::runtime::task_owner::{spawn_refused, RunOwner};
 use crate::runtime::timer_engine::{TimerEngine, TimerFired};
 use crate::tracer::{AgentIdentity, Tracer};
 
+/// Map positional pool arguments to handler bindings: each argument binds to
+/// `arg_N` and to its name in the list from [`positional_handler_names`].
+pub(crate) fn positional_handler_params(
+    handler: Option<&OnHandler>,
+    event: Option<&EventDecl>,
+    args: &[ConfidentValue],
+) -> HashMap<String, ConfidentValue> {
+    let names = positional_handler_names(event, handler.map_or(&[], |h| &h.params));
+    let mut params = HashMap::new();
+    for (i, arg) in args.iter().enumerate() {
+        params.insert(format!("arg_{}", i), arg.clone());
+        if let Some(name) = names.get(i) {
+            params.insert((*name).to_string(), arg.clone());
+        }
+    }
+    params
+}
+
 // ── Timer Manager ────────────────────────────────────────────────────────────
 
 /// Timer state for synchronous tracking. Issue #20 adds async tokio timers.
@@ -1548,6 +1566,22 @@ impl AgentProcess {
                 }
             }
         }
+    }
+
+    /// Dispatch positional arguments to a handler: each argument binds to
+    /// `arg_N` and to its name from [`positional_handler_names`] — a declared
+    /// event's fields in declaration order, otherwise the handler's
+    /// parameters. The pool has checked the count when the handler declares
+    /// parameters.
+    pub(crate) async fn dispatch_positional(
+        &self,
+        event: &str,
+        args: Vec<ConfidentValue>,
+    ) -> Result<Option<ConfidentValue>, RuntimeError> {
+        let handler = handler_for_event(&self.decl, event);
+        let event_decl = declared_event(self.executor.program(), event);
+        let params = positional_handler_params(handler, event_decl, &args);
+        self.dispatch(event, params).await
     }
 
     /// Trace an early error exit that returns before `shutdown()` (#637).

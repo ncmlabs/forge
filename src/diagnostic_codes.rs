@@ -28,6 +28,7 @@
 //! | E171        | resolution checker    |
 //! | E172        | build                 |
 //! | E173        | resolution checker    |
+//! | E174        | resolution checker    |
 //!
 //! Warnings use the same range prefixed with `W` instead of `E`.
 
@@ -2027,6 +2028,35 @@ Right:
 fn main
   t = "Ab"
   say t.length"#,
+    },
+    CodeInfo {
+        code: "E174",
+        title: "pool call argument count",
+        explain: r#"A call to a pool whose worker is an agent passes the event name followed by arguments for one list of names: a declared event's fields in declaration order when the event is declared, also when the handler declares parameters; otherwise the handler's parameters in order. Each argument binds to its name and to `arg_N` (`arg_0`, `arg_1`, ...), so a handler with a subset of a declared event's fields can read the others as with `emit`. The count is checked against the same list, and only if the handler declares parameters: a handler with declared parameters is refused with a wrong count even if it reads only `arg_N`, so such a program has to change its call or drop the parameters. A handler without parameters accepts any number of arguments as `arg_N` bindings. A call with no event name uses the `default` handler. A literal event name may be parenthesized.
+
+Wrong:
+agent helper
+  on ask(q: Text)
+    give "got {q}"
+
+pool helpers
+  workers: helper * 2
+  strategy: fastest
+
+fn main
+  say helpers("ask")
+
+Right:
+agent helper
+  on ask(q: Text)
+    give "got {q}"
+
+pool helpers
+  workers: helper * 2
+  strategy: fastest
+
+fn main
+  say helpers("ask", "hi")"#,
     },
 ];
 

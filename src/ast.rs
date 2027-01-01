@@ -292,6 +292,70 @@ pub fn is_pool_arg_name(name: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The handler an agent dispatches for `event`: the first declaration whose
+/// event matches, as `AgentProcess::dispatch` selects it.
+pub fn handler_for_event<'a>(agent: &'a AgentDecl, event: &str) -> Option<&'a OnHandler> {
+    agent
+        .handlers
+        .iter()
+        .find(|handler| handler.node.event.node == event)
+        .map(|handler| &handler.node)
+}
+
+/// The declared event named `event` in `program`, when visible.
+pub fn declared_event<'a>(program: &'a Program, event: &str) -> Option<&'a EventDecl> {
+    program.items.iter().find_map(|item| match &item.node {
+        TopLevel::Event(decl) if decl.name.node == event => Some(decl),
+        _ => None,
+    })
+}
+
+/// Ordered names a pool call's positional arguments stand for: a declared
+/// event's fields in declaration order, also when the handler declares
+/// parameters; otherwise the handler's parameters in order.
+pub fn positional_handler_names<'a>(
+    event: Option<&'a EventDecl>,
+    params: &'a [Spanned<Param>],
+) -> Vec<&'a str> {
+    match event {
+        Some(event) => event
+            .fields
+            .iter()
+            .map(|field| field.node.name.as_str())
+            .collect(),
+        None => params
+            .iter()
+            .map(|param| param.node.name.as_str())
+            .collect(),
+    }
+}
+
+/// `Some((expected, given))` when a handler with declared parameters receives
+/// a different number of positional arguments from the names above. A handler
+/// without parameters accepts any count as `arg_N` bindings.
+pub fn handler_param_mismatch(
+    event: Option<&EventDecl>,
+    params: &[Spanned<Param>],
+    given: usize,
+) -> Option<(usize, usize)> {
+    if params.is_empty() {
+        return None;
+    }
+    let expected = positional_handler_names(event, params).len();
+    (expected != given).then_some((expected, given))
+}
+
+/// Error text shared by `forge check` and the runtime for a wrong argument
+/// count on a handler with declared parameters.
+pub fn handler_param_mismatch_message(event: &str, expected: usize, given: usize) -> String {
+    let noun = if expected == 1 {
+        "argument"
+    } else {
+        "arguments"
+    };
+    format!("handler '{event}': expected {expected} {noun}, got {given}")
+}
+
 /// Named typed field — used in events, type defs, and memory blocks.
 #[derive(Debug, Clone)]
 pub struct FieldDef {

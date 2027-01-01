@@ -2737,6 +2737,20 @@ Invoke a pool using dot-method syntax:
 result = <pool_name>.send(<method>, <args>)
 ```
 
+Arguments after the event name stand for one list of names: if the event is
+declared, its fields in declaration order, also when the handler declares
+parameters; otherwise the handler's parameters in order. Each argument binds
+to its name and to `arg_N` (`arg_0`, `arg_1`, ...), so a handler with a subset
+of a declared event's fields can read the others as with `emit`. The count is
+checked against the same list, and only if the handler declares parameters: a
+wrong count is an `E174` check error when the event name is a literal
+(including a parenthesized name, and a call with no event name uses the
+`default` handler) and a runtime error otherwise, naming the handler and the
+expected and given counts. A handler with declared parameters is refused with
+a wrong count even if it reads only `arg_N`, so such a program has to change
+its call or drop the parameters. Argument values keep their types, as in a
+direct call.
+
 Pool workers share the run's cost tracker. A worker that crosses the run
 budget ends the pool call with the typed budget error rather than a failed
 answer or a fallback result. With a budget configured, the pool call returns
@@ -4304,6 +4318,7 @@ Diagnostics have a fixed order: by file in the order given, then by source posit
 | `E171` | resolution checker (`give` whose certain type cannot be the declared type) |
 | `E172` | build (skill in a built program) |
 | `E173` | resolution checker (unknown built-in function or method) |
+| `E174` | resolution checker (pool call argument count) |
 
 The correlate checker (`E130`–`E139`) requires a `correlate ... emit: E` block to name a declared event (`E138`), to have an `on E` handler in the same agent for `mode: wake` and `mode: spawn` (`E135`), and every field declared by `E` to exist on the inbound event with the same type (`E139`, one error per field); fields that only the inbound event declares are allowed. A correlate without `emit:` must have an `on <inbound event>` handler in either mode (`E135`), and a reserved warden event name stays `E166` only.
 
