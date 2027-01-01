@@ -58,14 +58,23 @@ pub struct SharedProcessState {
     /// Flipped once `mark_ended` runs, so an alias retire can wait for the
     /// target agent to actually finish before removing its worktree (#904).
     ended: watch::Sender<bool>,
+    /// `retire "<name>"` asks the target to finish gracefully (#904).
+    retire: watch::Sender<bool>,
+    /// Wakes a run that did not end at the stop limit so it can be cut off
+    /// (#904).
+    cancel: watch::Sender<bool>,
 }
 
 impl SharedProcessState {
     pub fn running() -> Self {
         let (ended, _) = watch::channel(false);
+        let (retire, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(ProcessState::Running)),
             ended,
+            retire,
+            cancel,
         }
     }
 
@@ -95,6 +104,27 @@ impl SharedProcessState {
         let mut rx = self.ended.subscribe();
         let _ = rx.wait_for(|ended| *ended).await;
     }
+
+    /// Ask the process to end like a plain `retire` after its current handler
+    /// (#904). Marking it stopping keeps a replacement or a wake from starting
+    /// while it finishes.
+    pub(crate) fn request_retire(&self) {
+        self.mark_stopping();
+        self.retire.send_replace(true);
+    }
+
+    /// Cut the process off when it did not end at the stop limit (#904).
+    pub(crate) fn request_cancel(&self) {
+        self.cancel.send_replace(true);
+    }
+
+    pub(crate) fn retire_receiver(&self) -> watch::Receiver<bool> {
+        self.retire.subscribe()
+    }
+
+    pub(crate) fn cancel_receiver(&self) -> watch::Receiver<bool> {
+        self.cancel.subscribe()
+    }
 }
 
 // ── Instance Info ───────────────────────────────────────────────────────────
@@ -112,21 +142,11 @@ pub struct InstanceInfo {
     pub(crate) process_state: SharedProcessState,
     /// Optional handle to the agent's runtime context (for deep introspection).
     pub context: Option<Arc<Mutex<AgentContext>>>,
-    /// Handle of the spawned task that runs the agent, so `retire "<alias>"`
-    /// can end it before its worktree goes (#904).
-    pub(crate) abort_handle: Option<tokio::task::AbortHandle>,
 }
 
 impl InstanceInfo {
     pub fn process_state(&self) -> ProcessState {
         self.process_state.get()
-    }
-
-    /// Request cancellation of the task running this agent (#904).
-    pub(crate) fn abort(&self) {
-        if let Some(handle) = self.abort_handle.as_ref() {
-            handle.abort();
-        }
     }
 
     /// Wait until the process reports it has ended.
@@ -445,7 +465,6 @@ impl InstanceRegistry {
             status: InstanceStatus::Running,
             process_state: process_state.unwrap_or_else(SharedProcessState::running),
             context,
-            abort_handle: None,
         };
         self.by_id.insert(id, info);
         self.by_name
@@ -522,13 +541,6 @@ impl InstanceRegistry {
     pub fn update_lifecycle(&mut self, instance_id: &Uuid, state: &str) {
         if let Some(info) = self.by_id.get_mut(instance_id) {
             info.lifecycle_state = Some(state.to_string());
-        }
-    }
-
-    /// Record the task handle running an instance so it can be aborted (#904).
-    pub fn set_abort_handle(&mut self, instance_id: &Uuid, handle: tokio::task::AbortHandle) {
-        if let Some(info) = self.by_id.get_mut(instance_id) {
-            info.abort_handle = Some(handle);
         }
     }
 

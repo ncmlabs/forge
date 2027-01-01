@@ -3658,7 +3658,6 @@ impl TaskExecutor {
                             // registry and the same owner, so descendants are
                             // covered too.
                             if let Some(ref mut reg) = reg {
-                                reg.set_abort_handle(&instance_id, handle.abort_handle());
                                 reg.track_detached(handle);
                             }
                         } else {
@@ -3698,7 +3697,6 @@ impl TaskExecutor {
                                 child_process.run().await
                             });
                             if let Some(ref mut registry) = registry {
-                                registry.set_abort_handle(&instance_id, handle.abort_handle());
                                 registry.track_detached(handle);
                             }
                             registered_id
@@ -3790,21 +3788,56 @@ impl TaskExecutor {
                         }
                     }
 
-                    // 3. End the target before its worktree goes, then remove
-                    // its registry entry. Self-retirement ends this agent
-                    // through the RetireSignal propagation; its worktree is
-                    // removed by the last lease holder (#904).
+                    // 3. Ask the target to end like a plain retire, give it the
+                    // stop limit, and only then cut it off. An agent naming
+                    // itself retires through the RetireSignal propagation; a
+                    // target that cannot be ended is an error and stays
+                    // registered (#904).
                     if let Some(ref ir) = self.instance_registry {
                         if let Some(ref alias) = target_alias {
-                            let found = ir.read().await.find_by_alias(alias);
+                            let found = {
+                                let registry = ir.read().await;
+                                registry.find_by_alias(alias).or_else(|| {
+                                    let by_name = registry.find_by_name(alias);
+                                    by_name
+                                        .iter()
+                                        .rev()
+                                        .find(|info| info.process_state() != ProcessState::Ended)
+                                        .cloned()
+                                        .or_else(|| by_name.last().cloned())
+                                })
+                            };
                             if let Some(info) = found {
+                                if self
+                                    .identity
+                                    .as_ref()
+                                    .is_some_and(|id| id.instance_id == info.instance_id)
+                                {
+                                    return Err(RuntimeError::RetireSignal);
+                                }
                                 if info.process_state() != ProcessState::Ended {
-                                    info.abort();
-                                    let _ = tokio::time::timeout(
+                                    info.process_state.request_retire();
+                                    let ended = tokio::time::timeout(
                                         crate::cli_signal::STOP_LIMIT,
                                         info.wait_ended(),
                                     )
-                                    .await;
+                                    .await
+                                    .is_ok();
+                                    if !ended {
+                                        info.process_state.request_cancel();
+                                        let cut_off = tokio::time::timeout(
+                                            crate::cli_signal::STOP_LIMIT,
+                                            info.wait_ended(),
+                                        )
+                                        .await
+                                        .is_ok();
+                                        if !cut_off {
+                                            return Err(RuntimeError::FlowError(format!(
+                                                "retire: agent '{}' did not end after the stop limit and was not cut off",
+                                                alias
+                                            )));
+                                        }
+                                    }
                                 }
                                 ir.write().await.unregister(&info.instance_id);
                             }

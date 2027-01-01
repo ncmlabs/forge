@@ -1576,11 +1576,39 @@ impl AgentProcess {
         }
     }
 
+    /// Run the agent event loop until it ends, or cut it off when the stop
+    /// limit ran out after `retire "<name>"` asked it to finish (#904).
+    pub async fn run(&mut self) -> Result<(), RuntimeError> {
+        self.arm_for_run();
+        let mut cancel = self.process_state.cancel_receiver();
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|requested| *requested) => {}
+            result = self.run_inner() => return result,
+        }
+        self.abort_run();
+        Ok(())
+    }
+
+    /// Cut the run off after the stop limit: stop its resources and report the
+    /// process ended without draining what the unfinished handler emitted.
+    fn abort_run(&mut self) {
+        self.cleanup_resources();
+        if self.armed_for_run && !self.shutdown_traced {
+            if let Some(t) = self.executor.tracer() {
+                t.agent_shutdown(&self.decl.name.node, "aborted");
+            }
+            self.shutdown_traced = true;
+        }
+        self.live_claim = None;
+        self.process_state.mark_ended();
+    }
+
     /// Run the agent event loop: receive events from the bus and timer expiry
     /// events, dispatch to handlers, and drain emitted events back through the bus.
     /// Returns when all event channels are closed.
-    pub async fn run(&mut self) -> Result<(), RuntimeError> {
-        self.arm_for_run();
+    async fn run_inner(&mut self) -> Result<(), RuntimeError> {
+        let mut retire = self.process_state.retire_receiver();
         if let Some(err) = self.startup_error.take() {
             self.release_resources().await;
             self.trace_error_exit();
@@ -1651,6 +1679,13 @@ impl AgentProcess {
             t.agent_started(&self.decl.name.node, std::process::id());
         }
 
+        // `retire "<name>"` arrived before any handler ran: end like a plain
+        // retire without starting work (#904).
+        if *retire.borrow() {
+            self.finish_run("retire").await?;
+            return Ok(());
+        }
+
         // Auto-dispatch the `on start` handler when the agent comes up (issue #273).
         // Closes a Composition gap: agents declaring `on start` previously needed an
         // external event-bus trigger to fire it, leaving the handler dormant under
@@ -1705,6 +1740,12 @@ impl AgentProcess {
 
         let shutdown_reason: &'static str;
         loop {
+            // A retire asked while the last handler ran wins over queued
+            // events; the handler already delivered its emits and saved state.
+            if *retire.borrow() {
+                shutdown_reason = "retire";
+                break;
+            }
             let step: Result<Option<&'static str>, RuntimeError> = tokio::select! {
                 msg = inbox.recv() => {
                     match msg {
@@ -1723,6 +1764,9 @@ impl AgentProcess {
                         }
                         None => Ok(None),
                     }
+                }
+                _ = async { let _ = retire.wait_for(|requested| *requested).await; } => {
+                    Ok(Some("retire"))
                 }
             };
             match step {
