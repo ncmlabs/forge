@@ -861,7 +861,8 @@ async fn dispatch(command: Command, out: &forge::cli_output::OutputMode) -> anyh
             if !diagnostics.is_empty() && !out.json {
                 forge::diagnostic::render_diagnostics(&source, &diagnostics);
             }
-            let estimate = forge::cost_estimator::estimate(&program, &config);
+            let estimate =
+                forge::cost_estimator::estimate(&program, &config, scope.registry.as_ref());
             if !out.json {
                 print!("{}", estimate);
             }
@@ -1789,7 +1790,7 @@ fn dry_run_program(file: &Path, out: &forge::cli_output::OutputMode) -> anyhow::
         forge::diagnostic::render_diagnostics(&source, &diagnostics);
     }
 
-    let estimate = forge::cost_estimator::estimate(&program, &config);
+    let estimate = forge::cost_estimator::estimate(&program, &config, scope.registry.as_ref());
     let mut data = plan_json(file, &estimate);
     data["dry_run"] = serde_json::Value::Bool(true);
 

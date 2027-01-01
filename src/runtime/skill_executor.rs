@@ -194,13 +194,7 @@ impl SkillExecutor {
         tracer: Option<&Tracer>,
         owner: Option<&RunOwner>,
     ) -> Result<ConfidentValue, SkillError> {
-        if let Some(executor) = skill
-            .manifest
-            .capabilities
-            .iter()
-            .find(|cap| cap.name == method)
-            .and_then(|cap| cap.executor.as_ref())
-        {
+        if let Some(executor) = skill.deterministic_executor(method) {
             return self
                 .execute_deterministic_with_owner(skill, method, executor, args, owner)
                 .await;

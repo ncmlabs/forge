@@ -181,7 +181,7 @@ fn ten_thousand_term_expression_parses_clones_checks_and_costs() {
         .expect("resolver must accept the chain");
     let boundary = forge::checker::boundary_checker::check(&[(&program, "long.forge")]);
     assert!(boundary.is_empty(), "boundary diagnostics: {boundary:?}");
-    let cost = forge::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+    let cost = forge::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
     assert_eq!(cost.total_cost_usd, 0.0);
     drop(program);
 }
