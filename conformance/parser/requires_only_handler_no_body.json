@@ -1,0 +1,10 @@
+{
+  "name": "requires_only_handler_no_body",
+  "category": "parser",
+  "description": "A handler with no body at all stays a parse error",
+  "input": "agent worker\n  on start\n",
+  "expected": {
+    "outcome": "parse_error",
+    "error_contains": ["expected"]
+  }
+}

@@ -115,6 +115,13 @@ fn agent_with_memory_on_requires_and_if_stuck() {
 }
 
 #[test]
+fn agent_with_requires_only_handler() {
+    assert_same_ast(
+        "agent guard\n  on start\n    requires true on fail: crash\n    requires 1 == 1\n",
+    );
+}
+
+#[test]
 fn agent_with_blocks() {
     assert_same_ast(
         "agent helper\n  knowledge store: \"ks\"\n    max_entries: 100\n    retention: 30d\n  allows skill.llm.*\n  timer idle_check: 2min\n  schedule review\n    when: daily at \"09:00\"\n    mode: wake\n    emit: ReviewDue\n  correlate on Mention.thread_ts\n    mode: wake\n    emit: Mention\n  webhook inbound\n    mode: spawn\n    emit: Inbound\n  subscribe Mention where category == \"chat\"\n  warden_override\n    on stuck: nudge, self\n  on start\n    say \"ready\"\n",
