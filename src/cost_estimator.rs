@@ -127,40 +127,55 @@ impl CostWalker {
     }
 
     fn walk_program(&mut self, program: &Program) {
+        for_each_stmt_body(program, |body| match body {
+            StatementBody::Task(task, stmts) | StatementBody::TaskIfFails(task, stmts) => {
+                self.walk_stmts(stmts, &format!("task {}", task.name.node), 1);
+            }
+            StatementBody::TaskIs(task, expr) => {
+                self.walk_expr(expr, &format!("task {}", task.name.node), 1);
+            }
+            StatementBody::Pure(_) => {} // pure declarations cannot call a model or perform effects
+            StatementBody::FlowStage(flow, stage) => {
+                let ctx = format!("flow {}.{}", flow.name.node, stage.node.name.node);
+                self.walk_stmts(&stage.node.body, &ctx, 1);
+            }
+            StatementBody::AgentHandler(agent, handler) => {
+                let ctx = format!("agent {}.on {}", agent.name.node, handler.node.event.node);
+                for req in &handler.node.requires {
+                    self.walk_expr(&req.node.condition, &format!("{ctx} requires"), 1);
+                    if let Some(policy) = &req.node.on_fail {
+                        if let FailPolicy::Give(expr) = &policy.node {
+                            self.walk_expr(expr, &format!("{ctx} requires on fail"), 1);
+                        }
+                    }
+                }
+                self.walk_stmts(&handler.node.body, &ctx, 1);
+            }
+            StatementBody::AgentStuck(agent, stmts) => {
+                let ctx = format!("agent {}.if stuck", agent.name.node);
+                self.walk_stmts(stmts, &ctx, 1);
+            }
+            StatementBody::Endpoint(ep) => {
+                self.walk_stmts(&ep.body, &format!("endpoint {}", ep.name.node), 1);
+            }
+            StatementBody::FnMain(main) => {
+                self.walk_stmts(&main.body, "fn main", 1);
+            }
+        });
+
+        // Subscription filters are evaluated by the agent for each matching
+        // event, so a model call or effect inside one is a real site.
         for item in &program.items {
-            match &item.node {
-                TopLevel::Task(task) => {
-                    let ctx = format!("task {}", task.name.node);
-                    match &task.body.node {
-                        TaskBody::Do(stmts) => self.walk_stmts(stmts, &ctx, 1),
-                        TaskBody::Is(expr) => self.walk_expr(expr, &ctx, 1),
-                    }
-                    if let Some(if_fails) = &task.if_fails {
-                        self.walk_stmts(if_fails, &ctx, 1);
-                    }
-                }
-                TopLevel::Pure(_) => {} // no LLM ops
-                TopLevel::Flow(flow) => {
-                    for stage in &flow.stages {
-                        let ctx = format!("flow {}.{}", flow.name.node, stage.node.name.node);
-                        self.walk_stmts(&stage.node.body, &ctx, 1);
+            if let TopLevel::Agent(agent) = &item.node {
+                for subscription in &agent.subscriptions {
+                    if let Some(filter) = &subscription.node.filter {
+                        let ctx = format!(
+                            "agent {}.subscribe {} where",
+                            agent.name.node, subscription.node.event_name.node
+                        );
+                        self.walk_expr(filter, &ctx, 1);
                     }
                 }
-                TopLevel::Agent(agent) => {
-                    for handler in &agent.handlers {
-                        let ctx =
-                            format!("agent {}.on {}", agent.name.node, handler.node.event.node);
-                        self.walk_stmts(&handler.node.body, &ctx, 1);
-                    }
-                }
-                TopLevel::Endpoint(ep) => {
-                    let ctx = format!("endpoint {}", ep.name.node);
-                    self.walk_stmts(&ep.body, &ctx, 1);
-                }
-                TopLevel::FnMain(main) => {
-                    self.walk_stmts(&main.body, "fn main", 1);
-                }
-                _ => {}
             }
         }
     }
@@ -296,28 +311,53 @@ impl CostWalker {
                 let tokens_in = estimate_prompt_tokens(&reason.prompt) * multiplier;
                 let tokens_out = 1000 * multiplier;
                 self.add_op("reason", context.to_string(), tokens_in, tokens_out);
+                self.walk_expr(&reason.prompt, context, multiplier);
             }
             Expr::Classify(cls) => {
                 let tokens_in = estimate_prompt_tokens(&cls.input) * multiplier;
                 let tokens_out = 50 * multiplier;
                 self.add_op("classify", context.to_string(), tokens_in, tokens_out);
+                self.walk_expr(&cls.input, context, multiplier);
             }
             Expr::Search(inner) => {
                 let tokens_in = estimate_prompt_tokens(inner) * multiplier;
                 let tokens_out = 200 * multiplier;
                 self.add_op("search", context.to_string(), tokens_in, tokens_out);
+                self.walk_expr(inner, context, multiplier);
             }
-            Expr::Exec(_) => {
+            Expr::Recall(inner) => {
+                self.walk_expr(inner, context, multiplier);
+            }
+            Expr::Exec(inner) => {
                 // exec has zero token cost (direct CLI, no LLM)
                 self.add_effect("exec", context);
+                self.walk_expr(inner, context, multiplier);
             }
-            Expr::Command(_) | Expr::CommandMethod(_, _) => {
+            Expr::Command(command) => {
                 // command has zero token cost (direct CLI, no LLM)
                 self.add_effect("command", context);
+                self.walk_expr(&command.cmd, context, multiplier);
+                if let Some(dir) = &command.working_dir {
+                    self.walk_expr(dir, context, multiplier);
+                }
+                if let Some(env) = &command.env {
+                    for entry in env {
+                        self.walk_expr(&entry.node.value, context, multiplier);
+                    }
+                }
             }
-            Expr::SessionMethod(_, _) => {
+            Expr::CommandMethod(_, args) => {
+                self.add_effect("command", context);
+                for arg in args {
+                    self.walk_expr(&arg.node.value, context, multiplier);
+                }
+            }
+            Expr::SessionMethod(_, args) => {
                 // a session handle method drives an already-running session
                 self.add_effect("session", context);
+                for arg in args {
+                    self.walk_expr(&arg.node.value, context, multiplier);
+                }
             }
             Expr::Session(session) => {
                 self.add_effect("session", context);
@@ -352,6 +392,9 @@ impl CostWalker {
                     for arg in &hook.node.args {
                         self.walk_expr(&arg.node.value, context, multiplier);
                     }
+                }
+                if let Some(ref isolate) = session.isolate {
+                    self.walk_expr(&isolate.branch, context, multiplier);
                 }
             }
             Expr::TryOr(a, b) => {
@@ -424,6 +467,11 @@ impl CostWalker {
                         }
                         _ => {}
                     }
+                }
+            }
+            Expr::Find(find) => {
+                if let FindKind::ByAlias(inner) = &find.kind {
+                    self.walk_expr(inner, context, multiplier);
                 }
             }
             _ => {}
@@ -680,6 +728,234 @@ fn main
         assert_eq!(
             effect_sites("fn main\n  body = web.fetch(\"http://example.com\")\n"),
             vec![("http", "fn main".to_string())]
+        );
+    }
+
+    fn operation_sites(source: &str) -> Vec<(&'static str, String)> {
+        let program = parse(source).unwrap();
+        let estimate =
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+        estimate
+            .operations
+            .iter()
+            .map(|op| (op.kind, op.location.clone()))
+            .collect()
+    }
+
+    fn effect_sites_allow_ops(source: &str) -> Vec<(&'static str, String)> {
+        let program = parse(source).unwrap();
+        let estimate =
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+        estimate
+            .effects
+            .iter()
+            .map(|effect| (effect.kind, effect.location.clone()))
+            .collect()
+    }
+
+    fn assert_not_counted(source: &str) {
+        let program = parse(source).unwrap();
+        let estimate =
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+        assert!(
+            estimate.operations.is_empty(),
+            "unexpected operations: {:?}",
+            estimate.operations
+        );
+        assert!(
+            estimate.effects.is_empty(),
+            "unexpected effects: {:?}",
+            estimate.effects
+        );
+    }
+
+    #[test]
+    fn handler_requires_condition_is_counted_with_location() {
+        let source = r#"agent w
+  on ask(q: Text)
+    requires reason "is {q} fine?" != "" and exec "guard" == "" on fail: crash
+    give q
+"#;
+        assert_eq!(
+            operation_sites(source),
+            vec![("reason", "agent w.on ask requires".to_string())]
+        );
+        assert_eq!(
+            effect_sites_allow_ops(source),
+            vec![("exec", "agent w.on ask requires".to_string())]
+        );
+    }
+
+    #[test]
+    fn handler_on_fail_give_expression_is_counted_with_location() {
+        let source = r#"agent w
+  on ask(q: Text)
+    requires q != "" on fail: give reason "why {q}"
+    requires q != "x" on fail: give exec "fallback"
+    give q
+"#;
+        assert_eq!(
+            operation_sites(source),
+            vec![("reason", "agent w.on ask requires on fail".to_string())]
+        );
+        assert_eq!(
+            effect_sites_allow_ops(source),
+            vec![("exec", "agent w.on ask requires on fail".to_string())]
+        );
+    }
+
+    #[test]
+    fn agent_if_stuck_body_is_counted_with_location() {
+        let source = r#"agent w
+  on start
+    say "ok"
+  if stuck for 3 turns
+    result = reason "recover"
+    exec "recover"
+"#;
+        assert_eq!(
+            operation_sites(source),
+            vec![("reason", "agent w.if stuck".to_string())]
+        );
+        assert_eq!(
+            effect_sites_allow_ops(source),
+            vec![("exec", "agent w.if stuck".to_string())]
+        );
+    }
+
+    #[test]
+    fn subscription_filter_is_counted_with_location() {
+        let source = r#"event Tick
+  n: Number
+
+agent w
+  subscribe Tick where reason "keep?" == "yes"
+  on Tick(n: Number)
+    say "ok"
+"#;
+        assert_eq!(
+            operation_sites(source),
+            vec![("reason", "agent w.subscribe Tick where".to_string())]
+        );
+    }
+
+    /// Every AST place that holds a statement body or an expression, and
+    /// whether it can ask a model or perform an effect:
+    ///
+    /// Statement bodies (`StatementBody`): task `do`, task `if fails`,
+    /// task `is`, flow stages, agent handlers, agent `if stuck`, endpoints
+    /// and `fn main` are counted. `pure` is skipped by language rule: it
+    /// cannot call a model or perform an effect.
+    ///
+    /// Handler `requires` conditions and `on fail: give` expressions are
+    /// counted (runtime evaluates both).
+    ///
+    /// Other declaration expression slots:
+    /// - `agent subscribe ... where` filter: counted (the agent evaluates it
+    ///   for each event).
+    /// - `states ... when` transition condition: not counted; `E048` forbids
+    ///   model calls and effects there and the runtime never calls a model.
+    /// - `knowledge store` / `project_id`: not counted; the runtime reads
+    ///   literal template text and never evaluates an expression.
+    /// - `schedule prompt`: not counted; the wake service extracts literal
+    ///   template text and ignores interpolation.
+    /// - `import ... from`: not counted; the source is a package path literal,
+    ///   not an evaluated expression.
+    /// - `system` wiring: not counted; runtime wiring accepts only aliases
+    ///   and compose chains, never model or effect expressions.
+    /// - `pool`: no expression or body slots; workers, count, strategy,
+    ///   timeout and `fallback` are names, numbers and enums.
+    /// - `warden`: no expression or body slots; manages, policies, retries
+    ///   and responses are names, enums and durations.
+    /// - `skill`: `use`/`allows` hold static names/patterns, not expressions;
+    ///   skill calls are ordinary method-call expressions in walked bodies
+    ///   and their argument expressions are walked.
+    #[test]
+    fn every_statement_body_and_model_expression_slot_is_accounted_for() {
+        let counted_bodies = [
+            (
+                "task do",
+                "task t\n  gives Text\n  do\n    exec \"task-do\"\n",
+                vec![("exec", "task t")],
+            ),
+            (
+                "task if fails",
+                "task t\n  gives Text\n  do\n    give \"ok\"\n  if fails\n    exec \"task-if-fails\"\n",
+                vec![("exec", "task t")],
+            ),
+            (
+                "task is",
+                "task t\n  gives Text\n  is exec \"task-is\"\n",
+                vec![("exec", "task t")],
+            ),
+            (
+                "flow stage",
+                "flow f\n  stage s\n    exec \"flow\"\n",
+                vec![("exec", "flow f.s")],
+            ),
+            (
+                "agent handler",
+                "agent a\n  on start\n    exec \"handler\"\n",
+                vec![("exec", "agent a.on start")],
+            ),
+            (
+                "agent if stuck",
+                "agent a\n  on start\n    say \"ok\"\n  if stuck\n    exec \"stuck\"\n",
+                vec![("exec", "agent a.if stuck")],
+            ),
+            (
+                "endpoint",
+                "endpoint e()\n  exec \"endpoint\"\n",
+                vec![("exec", "endpoint e")],
+            ),
+            (
+                "fn main",
+                "fn main\n  exec \"main\"\n",
+                vec![("exec", "fn main")],
+            ),
+        ];
+        for (name, source, expected) in counted_bodies {
+            let expected = expected
+                .into_iter()
+                .map(|(kind, location)| (kind, location.to_string()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                effect_sites_allow_ops(source),
+                expected,
+                "statement body `{name}` must be counted"
+            );
+        }
+
+        // `pure` is the one statement body that cannot ask a model or make an effect.
+        assert!(
+            effect_sites_allow_ops("pure p\n  gives Text\n  do\n    give exec \"pure\"\n")
+                .is_empty()
+        );
+
+        assert_eq!(
+            operation_sites(
+                "agent a\n  on start\n    say skill.github.create_pr(reason \"title\", \"b\", \"t\", \"body\")\n"
+            ),
+            vec![("reason", "agent a.on start".to_string())],
+            "skill call arguments are walked as ordinary expressions"
+        );
+
+        assert_not_counted("states Phase\n  idle -> busy when reason \"go\" == \"go\"\n");
+        assert_not_counted(
+            "agent w\n  knowledge store: \"path\"\n    project_id: reason \"project\"\n  on start\n    say \"ok\"\n",
+        );
+        assert_not_counted(
+            "agent w\n  schedule tick\n    when: every 1h\n    mode: spawn\n    prompt: \"hello {reason q}\"\n  on tick(prompt: Text)\n    say prompt\n",
+        );
+        assert_not_counted("import knowledge from \"{reason q}\" as pkg\nfn main\n  say \"ok\"\n");
+        assert_not_counted(
+            "task Worker\n  gives Text\n  do\n    give \"ok\"\n\npool p\n  workers: Worker * 2\n  strategy: all\n  timeout: 30s\n  fallback: Worker\n",
+        );
+        assert_not_counted(
+            "task Worker\n  gives Text\n  do\n    give \"ok\"\n\nwarden wd\n  manages [Worker]\n  on crash: restart, self\n  max_retries 2 per 1h then escalate\n",
+        );
+        assert_not_counted(
+            "task Worker\n  gives Text\n  do\n    give \"ok\"\n\nsystem s\n  use\n    a: Worker\n  a >> a\n",
         );
     }
 }
