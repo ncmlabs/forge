@@ -1280,7 +1280,7 @@ mod tests {
                     while gate.load(Ordering::SeqCst) == 0 {
                         std::hint::spin_loop();
                     }
-                    let mut release = Box::pin(holder.release());
+                    let mut release = std::pin::pin!(holder.release());
                     let mut cx = Context::from_waker(Waker::noop());
                     let waited = matches!(release.as_mut().poll(&mut cx), Poll::Pending);
                     let _ = tx.send(waited);
