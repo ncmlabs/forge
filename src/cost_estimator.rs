@@ -869,7 +869,8 @@ agent w
     ///   and responses are names, enums and durations.
     /// - `skill`: `use`/`allows` hold static names/patterns, not expressions;
     ///   skill calls are ordinary method-call expressions in walked bodies
-    ///   and their argument expressions are walked.
+    ///   and their argument expressions are walked. A skill that runs through
+    ///   a model is not counted itself yet (#892).
     #[test]
     fn every_statement_body_and_model_expression_slot_is_accounted_for() {
         let counted_bodies = [
