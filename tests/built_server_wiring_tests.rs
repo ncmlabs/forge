@@ -13,7 +13,7 @@ use forge::build::BuildPipeline;
 use forge::manifest::ProjectManifest;
 use forge::runtime::storage::ForgeStorage;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 const SOURCE: &str = r#"#! boundary: server
@@ -132,8 +132,8 @@ impl Drop for ServerProcess {
     }
 }
 
-async fn wait_for_line(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+async fn wait_for_line<R: AsyncBufRead + Unpin>(
+    lines: &mut tokio::io::Lines<R>,
     needle: &str,
     timeout: Duration,
 ) -> String {
@@ -341,6 +341,176 @@ async fn built_server_routes_correlated_event_and_signed_webhook() {
         !err.contains("System runtime error"),
         "built server reported a system runtime error: {err}"
     );
+}
+
+const SERVE_WAKE_SOURCE: &str = r#"#! boundary: server
+
+use
+  llm.reason
+
+event Init
+  n: Number
+
+event Flip
+  n: Number
+
+agent worker
+  webhook flip
+    mode: wake
+    emit: Flip
+  subscribe Init
+  on Init(n: Number)
+    retire
+  on Flip(n: Number)
+    result = reason "wake budget call"
+    say result
+    retire
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+system built_serve_wake
+  use
+    w: worker
+    s: starter
+
+endpoint health() -> Text
+  give "ok"
+"#;
+
+#[tokio::test]
+async fn built_server_keeps_consuming_wakes_after_agents_ended() {
+    let dir = TempDir::new().expect("tempdir");
+    let program = dir.path().join("server.forge");
+    std::fs::write(&program, SERVE_WAKE_SOURCE).expect("write server source");
+    std::fs::write(
+        dir.path().join("forge.project.toml"),
+        r#"[project]
+name = "servewake"
+version = "0.1.0"
+
+[build]
+entry = "server.forge"
+"#,
+    )
+    .expect("write manifest");
+
+    let storage_root = dir.path().join("storage");
+    let config_path = dir.path().join("forge.config.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"[llm]
+default = "mock"
+
+[llm.budget]
+max_cost_usd = 0.001
+alert_at_pct = 100
+
+[providers.mock]
+type = "mock"
+model = "mock-model"
+
+[providers.mock.capabilities]
+cost_per_1k_input = 1.0
+cost_per_1k_output = 1.0
+
+[storage]
+root = "{}"
+"#,
+            shell_path(&storage_root)
+        ),
+    )
+    .expect("write config");
+
+    let manifest =
+        ProjectManifest::load(&dir.path().join("forge.project.toml")).expect("load manifest");
+    let bin_dir = dir.path().join("bin");
+    let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("forge-build-test");
+    std::fs::create_dir_all(&target_dir).expect("create build target directory");
+    let built = {
+        let _lock = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _target_guard = EnvGuard::set_path("CARGO_TARGET_DIR", &target_dir);
+        BuildPipeline::new(manifest, dir.path().to_path_buf())
+            .release(false)
+            .output_dir(Some(bin_dir))
+            .build()
+            .expect("build server binary")
+    };
+
+    std::fs::create_dir_all(&storage_root).expect("storage root");
+    {
+        let storage =
+            ForgeStorage::open(&storage_root.join("store.redb")).expect("open storage for seed");
+        storage
+            .upsert_wake_secret("worker", "flip", "test-secret")
+            .expect("seed wake secret");
+    }
+
+    let port = free_port();
+    let mut child = server_command(&built.binary_path, dir.path(), &config_path, port)
+        .spawn()
+        .expect("spawn built server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut stdout_lines = BufReader::new(stdout).lines();
+    wait_for_line(&mut stdout_lines, "Listening on", Duration::from_secs(15)).await;
+    common::wait_for_http_answer(&mut child, port, Duration::from_secs(5)).await;
+
+    let stderr = child.stderr.take().expect("server stderr");
+    let mut stderr_lines = BufReader::new(stderr).lines();
+    wait_for_line(
+        &mut stderr_lines,
+        "all agents exited",
+        Duration::from_secs(15),
+    )
+    .await;
+    let mut process = ServerProcess { child: Some(child) };
+
+    let base = format!("http://127.0.0.1:{port}");
+    let body = br#"{"n":1}"#;
+    let signature = format!("sha256={}", hmac_hex("test-secret", body));
+    let response = reqwest::Client::new()
+        .post(format!("{base}/wake/worker/flip"))
+        .header("Content-Type", "application/json")
+        .header("X-Hub-Signature-256", signature)
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("webhook wake request");
+    assert_eq!(
+        response.status(),
+        202,
+        "signed wake must be accepted after agents ended: {}",
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_line(
+        &mut stderr_lines,
+        "System runtime error: budget exceeded",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let health = reqwest::Client::new()
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .expect("health request");
+    assert_eq!(health.status(), 200);
+    assert_eq!(health.text().await.unwrap(), "ok");
+    assert!(
+        process
+            .child
+            .as_mut()
+            .expect("server child")
+            .try_wait()
+            .expect("check server")
+            .is_none(),
+        "built server must stay up after a woken budget error"
+    );
+    process.stop().await;
 }
 
 const FULL_SOURCE: &str = r#"#! boundary: server
