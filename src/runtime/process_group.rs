@@ -4,9 +4,11 @@
 //! working directory of the command in the worktree registry before the spawn
 //! (#904) and releases the reservation only after the process is confirmed to
 //! have exited. The directory comes from the command itself
-//! (`Command::current_dir`); a relative directory is made absolute, and the
-//! path the caller gave is kept as the process's working directory. The
-//! canonical path is used only for the reservation comparison.
+//! (`Command::current_dir`) and is never rewritten: the command keeps the
+//! directory the caller gave, and the canonical path is used only for the
+//! reservation comparison. With no worktree registered or being created there
+//! is nothing to reserve and the command starts as it always did. A directory
+//! that cannot be resolved is not a start error: the spawn reports its own.
 
 use std::io;
 use std::process::ExitStatus;
@@ -14,7 +16,7 @@ use std::time::Duration;
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
-use crate::runtime::sandbox::{reserve_process_dir, ProcessReservation};
+use crate::runtime::sandbox::{has_active_worktrees, reserve_process_dir, ProcessReservation};
 
 #[cfg(unix)]
 mod unix {
@@ -128,12 +130,15 @@ impl ProcessGroup {
     }
 }
 
-/// Read the directory the command will run in, make a relative one absolute
-/// on the command, and reserve its canonical directory in the worktree
-/// registry (#904). A command that names no directory reserves FORGE's own
-/// canonical current directory; if that cannot be resolved, the process still
-/// starts, without a reservation.
+/// Reserve the canonical directory the command will run in (#904). The
+/// command's own working directory is left untouched. A command that names no
+/// directory reserves FORGE's own canonical current directory; when nothing
+/// can be resolved, the process still starts without a reservation and the
+/// spawn reports its own error.
 fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>> {
+    if !has_active_worktrees() {
+        return Ok(None);
+    }
     let Some(dir) = command.as_std().get_current_dir() else {
         return match std::env::current_dir().and_then(std::fs::canonicalize) {
             Ok(dir) => Ok(Some(reserve_process_dir(&dir)?)),
@@ -143,20 +148,14 @@ fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>
     let dir = if dir.is_absolute() {
         dir.to_path_buf()
     } else {
-        let abs = std::env::current_dir()?.join(dir);
-        command.current_dir(&abs);
-        abs
+        let Ok(cwd) = std::env::current_dir() else {
+            return Ok(None);
+        };
+        cwd.join(dir)
     };
-    let canonical = std::fs::canonicalize(&dir).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "failed to resolve working directory '{}': {}",
-                dir.display(),
-                e
-            ),
-        )
-    })?;
+    let Ok(canonical) = std::fs::canonicalize(&dir) else {
+        return Ok(None);
+    };
     Ok(Some(reserve_process_dir(&canonical)?))
 }
 

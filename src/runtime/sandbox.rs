@@ -313,6 +313,12 @@ fn lock_registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// True when any worktree is registered or being created (#904).
+pub(crate) fn has_active_worktrees() -> bool {
+    let registry = lock_registry();
+    !registry.worktrees.is_empty() || !registry.creating.is_empty()
+}
+
 /// True when `inner` is still the registry entry for its directory.
 fn still_registered(inner: &Arc<WorktreeInner>) -> bool {
     lock_registry()
@@ -1094,8 +1100,8 @@ mod tests {
         assert_eq!(pwd.trim(), real.join("sub").display().to_string());
         assert_eq!(
             command.as_std().get_current_dir(),
-            Some(cwd.join(&relative).as_path()),
-            "a relative directory is made absolute without canonicalizing it"
+            Some(relative.as_path()),
+            "a command keeps the working directory the caller gave"
         );
         assert_eq!(
             lock_state(&inner).reservations,
