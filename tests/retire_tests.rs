@@ -572,22 +572,29 @@ system demo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retire_works_by_declaration_name_for_a_warden_managed_agent() {
-    let source = r#"event Never
+    let dir = tempfile::tempdir().expect("temp dir");
+    let started = dir.path().join("worker.started");
+    let source = format!(
+        r#"event Never
   n: Number
 
 agent worker
   subscribe Never
   on start
+    r = command ["sh", "-c", "printf started > '{started}'"] timeout 10s
     say "worker-start"
 
 agent killer
   on start
+    w = command ["sh", "-c", "while [ ! -s '{started}' ]; do sleep 0.02; done"] timeout 10s
     retire "worker"
 
 warden boss
   manages [worker, killer]
-"#;
-    let program = parse_program(source);
+"#,
+        started = started.display()
+    );
+    let program = parse_program(&source);
     let tracer = Tracer::with_capture();
     let mut runtime = WardedRuntime::new(
         warden_decl(&program, "boss"),
@@ -611,27 +618,36 @@ warden boss
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_agents_retiring_each_other_both_end() {
-    let source = r#"event Never
+    let dir = tempfile::tempdir().expect("temp dir");
+    let alpha_ready = dir.path().join("alpha.ready");
+    let beta_ready = dir.path().join("beta.ready");
+    let source = format!(
+        r#"event Never
   n: Number
 
 agent alpha
   subscribe Never
   on start
     say "alpha-before"
+    g = command ["sh", "-c", "printf r > '{alpha_ready}'; while [ ! -e '{beta_ready}' ]; do sleep 0.02; done"] timeout 30s
     retire "y"
 
 agent beta
   subscribe Never
   on start
     say "beta-before"
+    g = command ["sh", "-c", "printf r > '{beta_ready}'; while [ ! -e '{alpha_ready}' ]; do sleep 0.02; done"] timeout 30s
     retire "x"
 
 system mutual
   use
     x: alpha
     y: beta
-"#;
-    let (system_decl, program) = parse_system(source);
+"#,
+        alpha_ready = alpha_ready.display(),
+        beta_ready = beta_ready.display(),
+    );
+    let (system_decl, program) = parse_system(&source);
     let tracer = Tracer::with_capture();
     let runtime = SystemRuntime::new(
         &system_decl,
