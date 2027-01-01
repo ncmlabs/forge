@@ -638,6 +638,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overflow, `proc.exit`, fatal state) stops the system and is reported on
   stderr while the server stays up; an ordinary woken error is logged and the
   server continues. `forge run` still ends when its agents end.
+- `forge cost` and `forge run --dry-run` now count model calls and effects in
+  handler `requires` conditions, `on fail: give` expressions, agent
+  `if stuck` bodies and `subscribe ... where` filters, with locations naming
+  the place (`... requires`, `... requires on fail`, `... .if stuck`,
+  `... .subscribe <event> where`); nested expressions inside model calls,
+  `exec`, `command`, sessions and `find` are walked too (#883).
+- A handler may consist of `requires` clauses only (#881): if every guard
+  holds it ends without a value, like a handler whose last statement gives
+  nothing. A handler with no body at all stays a parse error.
 - Tasks run their `if fails` block when the task body returns a catchable
   error (#875); the block sees only the task's parameters (a body-bound name
   is `E168`) and its `give` is checked against `gives` (`E171`). Control

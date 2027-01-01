@@ -2403,6 +2403,8 @@ Handlers can declare preconditions using `requires` clauses. Each guard specifie
 requires <expr> on fail: <policy>
 ```
 
+A handler may consist of `requires` clauses only. When every guard holds it ends without a value, like a handler whose last statement gives nothing. A handler with no body at all — neither guards nor statements — is a parse error.
+
 | Fail Policy | Description |
 |-------------|-------------|
 | `silent` | Silently drop the event |

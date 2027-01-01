@@ -391,8 +391,11 @@ on_handler = {
     (_s_opt ~ "(" ~ _s_opt ~ param_list? ~ _s_opt ~ ")")? ~
     (_s_opt ~ ":" ~ _s_opt ~ type_name)? ~
     nl ~
-    (blank_lines ~ i2 ~ requires_clause ~ nl)* ~
-    (blank_lines ~ i2 ~ statement ~ nl)+
+    (
+        (blank_lines ~ i2 ~ requires_clause ~ nl)+ ~
+        (blank_lines ~ i2 ~ statement ~ nl)*
+      | (blank_lines ~ i2 ~ statement ~ nl)+
+    )
 }
 
 // Supports dotted names like reconnect_window.expired
