@@ -122,6 +122,12 @@ impl RunOwner {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// A receiver for the stop signal, for waits that must end when the owner
+    /// is sealed instead of polling [`RunOwner::is_stopped`].
+    pub fn stop_receiver(&self) -> watch::Receiver<bool> {
+        lock_inner(&self.inner).stop_tx.subscribe()
+    }
+
     pub fn own_instance(&self, id: Uuid) -> bool {
         let mut inner = lock_inner(&self.inner);
         if inner.admission == Admission::Stopped {

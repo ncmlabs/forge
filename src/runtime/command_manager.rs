@@ -231,9 +231,11 @@ impl CommandManager {
     /// Spawn a background process. Returns a UUID handle immediately.
     ///
     /// The command must have stdout/stderr set to `Stdio::piped()` before calling.
-    /// The owner is checked before the process starts, so a stopped run never
-    /// launches it. Reader tasks buffer output lines; a watcher task collects
-    /// exit status.
+    /// The owner is checked before the process starts and again once the
+    /// handle is registered, so a stop landing between the two kills the
+    /// process and removes the registration instead of returning `Ok` for
+    /// a run that is stopping. Reader tasks buffer output lines; a
+    /// watcher task collects exit status.
     pub fn spawn_background(
         &mut self,
         mut command: Command,
@@ -241,6 +243,9 @@ impl CommandManager {
         timeout: Option<Duration>,
         tracer: Option<Tracer>,
     ) -> Result<HandleId, String> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err("background command requires a Tokio runtime".to_string());
+        }
         if self.owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
             return Err("run stopped".to_string());
         }
@@ -251,12 +256,16 @@ impl CommandManager {
         let handle_id = Uuid::new_v4().to_string();
 
         // Take piped streams from the child
-        let child_stdout = process
-            .take_stdout()
-            .ok_or_else(|| "child stdout not piped".to_string())?;
-        let child_stderr = process
-            .take_stderr()
-            .ok_or_else(|| "child stderr not piped".to_string())?;
+        let Some(child_stdout) = process.take_stdout() else {
+            process.kill();
+            drop(process);
+            return Err("child stdout not piped".to_string());
+        };
+        let Some(child_stderr) = process.take_stderr() else {
+            process.kill();
+            drop(process);
+            return Err("child stderr not piped".to_string());
+        };
 
         let state = Arc::new(Mutex::new(ProcessState {
             id: handle_id.clone(),
@@ -343,6 +352,16 @@ impl CommandManager {
             self.watchers.insert(handle_id.clone(), watcher);
         }
 
+        // A stop between the pre-start check and the registration must not
+        // leave a live process behind an `Ok`: kill it through the watcher,
+        // which stays registered so that cleanup can wait for it.
+        if self.owner.as_ref().is_some_and(|owner| owner.is_stopped()) {
+            if let Some(tx) = self.kill_senders.remove(&handle_id) {
+                let _ = tx.send(());
+            }
+            self.processes.remove(&handle_id);
+            return Err("run stopped".to_string());
+        }
         Ok(handle_id)
     }
 
@@ -966,6 +985,42 @@ mod tests {
             .spawn_background(command, "stopped".to_string(), None, None)
             .unwrap_err();
         assert_eq!(err, "run stopped");
+        assert!(mgr.processes.is_empty());
+        assert!(mgr.kill_senders.is_empty());
+        assert!(mgr.watchers.is_empty());
+        assert_eq!(owner.running(), 0);
+    }
+
+    /// With no runtime, `spawn_background` must refuse before the process
+    /// starts, leaving nothing registered. Fails without the pre-start
+    /// runtime check: the process runs and a handle is returned.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_background_requires_a_runtime_before_starting() {
+        use crate::runtime::task_owner::RunOwner;
+
+        let owner = RunOwner::new();
+        let mut mgr = CommandManager::new().with_owner(owner.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let mut command = tokio::process::Command::new("sh");
+        command.kill_on_drop(true);
+        command
+            .arg("-c")
+            .arg(r#"touch "$1""#)
+            .arg("sh")
+            .arg(&marker);
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        let err = mgr
+            .spawn_background(command, "no runtime".to_string(), None, None)
+            .unwrap_err();
+        assert_eq!(err, "background command requires a Tokio runtime");
+        assert!(
+            !marker.exists(),
+            "a background command ran without a runtime"
+        );
         assert!(mgr.processes.is_empty());
         assert!(mgr.kill_senders.is_empty());
         assert!(mgr.watchers.is_empty());

@@ -8,11 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use forge::ast::{
-    AgentDecl, DurationUnit, Program, ScheduleField, ScheduleMode, Span, Spanned, SystemDecl,
-    TopLevel, WhenExpr,
-};
-use forge::config::ForgeConfig;
+use forge::ast::{DurationUnit, Program, ScheduleField, ScheduleMode, Span, Spanned, WhenExpr};
 use forge::llm::cost_tracker::CostTracker;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
@@ -26,50 +22,16 @@ use forge::runtime::event_bus::{EventBus, EventPayload, SharedEventBus};
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::http_server::ForgeServer;
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
-use forge::runtime::storage::{ForgeStorage, ScheduleStatus, SharedStorage};
+use forge::runtime::storage::ScheduleStatus;
 use forge::runtime::system::SystemRuntime;
 use forge::runtime::task_owner::RunOwner;
 use forge::runtime::wake_service::{
     FireOutcome, ScheduleRegistration, WakeService, WakeServiceConfig,
 };
-use forge::runtime::warded::AgentBlueprint;
 use forge::runtime::webhook_driver::{WebhookDriver, WebhookRegistration};
 use forge::runtime::webhook_rate_limiter::WebhookRateLimiter;
 use forge::tracer::Tracer;
 use tokio::sync::{mpsc, Notify};
-
-fn parse_program(src: &str) -> Program {
-    forge::parser::parse(src).expect("test source must parse")
-}
-
-fn system_decl(program: &Program) -> SystemDecl {
-    program
-        .items
-        .iter()
-        .find_map(|item| match &item.node {
-            TopLevel::System(s) => Some(s.clone()),
-            _ => None,
-        })
-        .expect("source must declare a system")
-}
-
-fn agent_decl(program: &Program, name: &str) -> AgentDecl {
-    program
-        .items
-        .iter()
-        .find_map(|item| match &item.node {
-            TopLevel::Agent(a) if a.name.node == name => Some(a.as_ref().clone()),
-            _ => None,
-        })
-        .expect("source must declare the agent")
-}
-
-fn mock_providers() -> Arc<ProviderRegistry> {
-    Arc::new(
-        ProviderRegistry::from_config(ForgeConfig::default_mock_config())
-            .expect("mock provider registry"),
-    )
-}
 
 fn priced_providers() -> Arc<ProviderRegistry> {
     let mut registry = ProviderRegistry::new("mock");
@@ -78,23 +40,6 @@ fn priced_providers() -> Arc<ProviderRegistry> {
         Arc::new(MockProvider::new("mock").with_cost(Some(2.0), Some(2.0))),
     );
     Arc::new(registry)
-}
-
-fn blueprint_from(
-    program: &Program,
-    agent: &str,
-    providers: Arc<ProviderRegistry>,
-    tracer: &Tracer,
-) -> AgentBlueprint {
-    AgentBlueprint {
-        decl: agent_decl(program, agent),
-        states: None,
-        program: program.clone(),
-        registry: providers,
-        tracer: Some(tracer.clone()),
-        skill_executor: None,
-        source: None,
-    }
 }
 
 fn sp<T>(node: T) -> Spanned<T> {
@@ -119,15 +64,14 @@ fn schedule_every(name: &str, mode: ScheduleMode, emit: Option<&str>) -> Schedul
     }
 }
 
-fn temp_storage() -> (tempfile::TempDir, SharedStorage) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let storage = ForgeStorage::open(&dir.path().join("owner.redb")).expect("open storage");
-    (dir, Arc::new(storage))
-}
-
 fn noop_budget() -> forge::runtime::wake_service::BudgetQuery {
     Arc::new(|_| None)
 }
+
+#[path = "owner_harness.rs"]
+#[allow(dead_code)]
+mod owner_harness;
+use owner_harness::{blueprint_from, mock_providers, parse_program, system_decl, temp_storage};
 
 async fn publish(bus: &SharedEventBus, event_name: &str) -> usize {
     let mut fields = HashMap::new();
@@ -917,6 +861,7 @@ async fn late_webhook_wake_is_refused(mode: ScheduleMode) {
     let body = b"{}";
     let signature = format!("sha256={}", hmac_hex("test-secret", body));
     let url = format!("http://127.0.0.1:{port}/wake/worker/trigger");
+    let server_owner = server.run_owner();
     let bus_guard = bus.write().await;
     let request_task = tokio::spawn(async move {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -934,6 +879,18 @@ async fn late_webhook_wake_is_refused(mode: ScheduleMode) {
         .await
         .expect("handler must start")
         .expect("handler entry channel");
+    // Wait until the handler is admitted under the server owner: its
+    // first poll then drives it synchronously and uncontended to its
+    // first bus read, where it blocks on the write guard held above
+    // instead of running ahead of the stop.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server_owner.running() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "handler did not start while the bus guard was held"
+        );
+        tokio::task::yield_now().await;
+    }
 
     let stop_task = tokio::spawn({
         let owner = owner.clone();
@@ -945,7 +902,18 @@ async fn late_webhook_wake_is_refused(mode: ScheduleMode) {
                 .await
         }
     });
-    tokio::task::yield_now().await;
+    // Seal the owner while the handler is still blocked, then release the
+    // guard: the handler's read waiter was queued before the stop's write
+    // waiter, so it returns `Live` and hits the post-rehydration gate
+    // instead of the earlier admission refusal.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !owner.is_stopped() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stop did not seal the owner while the handler was blocked"
+        );
+        tokio::task::yield_now().await;
+    }
     drop(bus_guard);
 
     let status = tokio::time::timeout(Duration::from_secs(5), request_task)

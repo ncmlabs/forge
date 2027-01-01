@@ -887,6 +887,16 @@ impl WardedRuntime {
         }
     }
 
+    /// End supervision because the run owner is stopped. The terminal stop
+    /// seals the owner (idempotent) and aborts every handle still supervised,
+    /// including ones the owner never tracked — `spawn_all` may run before
+    /// `set_run_owner` — instead of detaching them with the return.
+    async fn return_stopped(&mut self) -> Result<(), RuntimeError> {
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        self.stop_agents_terminal(&names, "stop").await;
+        Ok(())
+    }
+
     /// Forget a finished instance when its task exits: remove it from the
     /// instance registry and drop its bus subscriptions, before the failure
     /// policy runs (#576).
@@ -974,7 +984,20 @@ impl WardedRuntime {
                                 return Err(runtime_err);
                             }
                             if Self::is_stop_refusal(&runtime_err) {
-                                return Ok(());
+                                // A refused spawn can happen with an open
+                                // owner (a dropped start gate): only a
+                                // stopped owner takes the stop path, which
+                                // seals it. Otherwise stop this warden's
+                                // own agents without touching the owner.
+                                if self
+                                    .run_owner
+                                    .as_ref()
+                                    .is_some_and(|owner| owner.is_stopped())
+                                {
+                                    return self.return_stopped().await;
+                                }
+                                let names: Vec<String> = self.agents.keys().cloned().collect();
+                                return self.stop_agents(&names).await.map_or(Ok(()), Err);
                             }
                             if is_fatal_state_error(&runtime_err) {
                                 return self.terminal_storage_error(runtime_err).await;
@@ -1000,7 +1023,7 @@ impl WardedRuntime {
                                 .as_ref()
                                 .is_some_and(|owner| owner.is_stopped())
                             {
-                                return Ok(());
+                                return self.return_stopped().await;
                             }
                             // A handler that exceeded its timeout is a Timeout
                             // failure whether the supervisor reads it here or
@@ -1027,17 +1050,17 @@ impl WardedRuntime {
                         }
                         Err(join_err) => {
                             self.forget_finished_instance(&instance_id).await;
-                            // A cancelled join while the owner is stopped is the
-                            // stop, not a crash: no failure signal, no
-                            // `ward_action` trace and no restart, and supervision
-                            // ends here (#640 decision 16, #655).
-                            if join_err.is_cancelled()
+                            // A cancelled or panicked join while the owner is
+                            // stopped is the stop, not a crash: no failure
+                            // signal, no `ward_action` trace and no restart,
+                            // and supervision ends here (#640 decision 16, #655).
+                            if (join_err.is_cancelled() || join_err.is_panic())
                                 && self
                                     .run_owner
                                     .as_ref()
                                     .is_some_and(|owner| owner.is_stopped())
                             {
-                                return Ok(());
+                                return self.return_stopped().await;
                             }
                             let fs = FailureSignal {
                                 agent_name: name,
@@ -1058,7 +1081,7 @@ impl WardedRuntime {
                         .as_ref()
                         .is_some_and(|owner| owner.is_stopped())
                     {
-                        return Ok(());
+                        return self.return_stopped().await;
                     }
                     let Some(signal) = signal else { break };
                     let overflow = overflow_rx.borrow().clone();
@@ -1142,7 +1165,7 @@ impl WardedRuntime {
                 .as_ref()
                 .is_some_and(|owner| owner.is_stopped())
             {
-                return Ok(());
+                return self.return_stopped().await;
             }
 
             // Update shared snapshot after state changes
@@ -1729,6 +1752,183 @@ agent worker
             .await
             .expect("the stop must abort the agent it dropped")
             .expect("the aborted task reports its drop");
+    }
+
+    /// Guards (#665): a panicked agent under a stopped owner is the stop,
+    /// not a crash to handle. Fails without this change: `handle_signal`
+    /// traces a `ward_action` for the panic and the sibling, whose handle
+    /// the owner never tracked, keeps running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panic_under_a_stopped_owner_is_not_handled_and_aborts_the_rest() {
+        let program = test_program(
+            r#"agent panicker
+  on start
+    say "panicker"
+agent sibling
+  on start
+    say "sibling"
+warden boss
+  manages [panicker, sibling]
+  on crash: escalate, self
+"#,
+        );
+        let tracer = Tracer::with_capture();
+        let mut runtime = WardedRuntime::new(
+            test_warden_decl(&program),
+            &program,
+            test_providers(),
+            Some(tracer.clone()),
+        );
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let panicker = tokio::spawn(async move {
+            let _ = release_rx.await;
+            panic!("boom");
+        });
+        insert_custom_agent(&mut runtime, "panicker", panicker);
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let sibling = tokio::spawn(async move {
+            struct Report(tokio::sync::mpsc::UnboundedSender<()>);
+            impl Drop for Report {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _report = Report(dropped_tx);
+            let _ = polled_tx.send(());
+            std::future::pending::<Result<(), RuntimeError>>().await
+        });
+        insert_custom_agent(&mut runtime, "sibling", sibling);
+        let owner = RunOwner::new();
+        owner.seal();
+        runtime.set_run_owner(owner);
+        polled_rx.await.expect("the sibling task must be polled");
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        release_tx.send(()).expect("release the panicking agent");
+        let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("supervisor did not return")
+            .expect("supervisor join");
+        assert!(result.is_ok(), "panic under a stopped owner: {result:?}");
+        assert!(
+            tracer
+                .captured_log()
+                .iter()
+                .all(|(name, v)| !(name == "ward_action" && v["failure_type"] == "Crash")),
+            "a panic under a stopped owner must not be handled as a crash"
+        );
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .expect("the early return must abort the sibling it dropped")
+            .expect("the aborted sibling reports its drop");
+    }
+
+    /// Guards (#665): a refused spawn with an open owner ends supervision
+    /// by stopping this warden's own agents, without sealing the owner.
+    /// Fails without this change: the refusal takes `return_stopped`,
+    /// which seals the owner the refusal was not about.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_refusal_with_an_open_owner_does_not_seal_it() {
+        let program = test_program(
+            r#"agent refuser
+  on start
+    say "refuser"
+agent sibling
+  on start
+    say "sibling"
+warden boss
+  manages [refuser, sibling]
+  on crash: escalate, self
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let refuser = tokio::spawn(async move { Err::<(), RuntimeError>(spawn_refused()) });
+        insert_custom_agent(&mut runtime, "refuser", refuser);
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let sibling = tokio::spawn(async move {
+            struct Report(tokio::sync::mpsc::UnboundedSender<()>);
+            impl Drop for Report {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _report = Report(dropped_tx);
+            let _ = polled_tx.send(());
+            std::future::pending::<Result<(), RuntimeError>>().await
+        });
+        insert_custom_agent(&mut runtime, "sibling", sibling);
+        let owner = RunOwner::new();
+        runtime.set_run_owner(owner.clone());
+        polled_rx.await.expect("the sibling task must be polled");
+
+        let result = tokio::time::timeout(Duration::from_secs(5), runtime.run())
+            .await
+            .expect("supervisor did not return");
+        assert!(result.is_ok(), "refusal with an open owner: {result:?}");
+        assert!(
+            !owner.is_stopped(),
+            "a refusal with an open owner must not seal the owner"
+        );
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .expect("the refusal must stop the sibling it dropped")
+            .expect("the stopped sibling reports its drop");
+    }
+
+    /// Guards (#665): a signal received while the owner is stopped ends
+    /// supervision without detaching the handles still supervised. Fails
+    /// without this change: the early return drops the runtime, which
+    /// detaches the sibling task instead of aborting it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_owner_signal_return_aborts_remaining_handles() {
+        let program = test_program(
+            r#"agent sibling
+  on start
+    say "sibling"
+warden boss
+  manages [sibling]
+  on stuck: escalate, self
+"#,
+        );
+        let mut runtime =
+            WardedRuntime::new(test_warden_decl(&program), &program, test_providers(), None);
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let sibling = tokio::spawn(async move {
+            struct Report(tokio::sync::mpsc::UnboundedSender<()>);
+            impl Drop for Report {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _report = Report(dropped_tx);
+            let _ = polled_tx.send(());
+            std::future::pending::<Result<(), RuntimeError>>().await
+        });
+        insert_custom_agent(&mut runtime, "sibling", sibling);
+        let owner = RunOwner::new();
+        owner.seal();
+        runtime.set_run_owner(owner);
+        runtime
+            .signal_sender()
+            .send(AgentSignal::Stuck {
+                agent_name: "sibling".to_string(),
+            })
+            .await
+            .expect("queue the stale signal");
+        polled_rx.await.expect("the sibling task must be polled");
+        let supervisor = tokio::spawn(async move { runtime.run().await });
+        let result = tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("supervisor did not return")
+            .expect("supervisor join");
+        assert!(result.is_ok(), "stopped-owner return: {result:?}");
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .expect("the early return must abort the sibling it dropped")
+            .expect("the aborted sibling reports its drop");
     }
 
     /// A supplied overflow receiver lets the warden's first poll handle a

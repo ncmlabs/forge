@@ -145,6 +145,11 @@ impl ForgeServer {
         }
     }
 
+    /// The run owner request work is admitted under.
+    pub fn run_owner(&self) -> RunOwner {
+        self.state.owner.clone()
+    }
+
     /// Override host (CLI flag takes precedence over config).
     pub fn with_host(mut self, host: String) -> Self {
         self.host = host;

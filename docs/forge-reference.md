@@ -1474,9 +1474,10 @@ system: the system waits for it, and its budget, retry-limit, inbox-overflow,
 or fatal state error stops the system (#624), and agents
 spawned by pool workers are tracked too (#631). A terminal error — budget
 exhaustion, a retry-limit error, or any error raised by the run body itself
-(a storage error, a refused spawn, a failed stage), or by a supervised or
-unsupervised system agent, and not an ordinary error of a detached child or a
-pool worker — stops everything the run started: agents, detached children,
+(a storage error, a refused spawn, a failed stage), or a terminal error from
+a system agent (a storage, duplicate-state, budget, inbox-overflow, or exit
+error), and not an ordinary error of a detached child or a pool worker —
+stops everything the run started: agents, detached children,
 wake-created agents, pool workers, flow stages, timers and commands, inside one
 3-second deadline. Work still inside a blocking call at that deadline is
 reported on stderr as outstanding; the stop is bounded and never claims such a
@@ -1484,7 +1485,10 @@ task has ended, and its warning counts the outstanding tasks and still-owned
 instances. Normal completion stops nothing: it waits for the run's own cleanup
 tasks (worktree removal, command reaping) with one deadline once every other
 part of the run is idle, and reports what is still running as a warning before
-returning. Skill subprocesses are owned by the run like other commands: a stop
+returning. An ordinary error from an unsupervised system agent is logged and
+the system keeps running; an error from a supervised agent follows its
+warden's policy, which returns an error only for a terminal outcome.
+Skill subprocesses are owned by the run like other commands: a stop
 kills their process group with SIGKILL and waits for the group to be reaped
 before the stop returns. Work
 arriving after the stop is refused: `spawn refused`, `flow refused`, `pool …
@@ -1492,8 +1496,11 @@ refused`, `exec refused`, a foreground `command refused`; a background
 `command` reports `run stopped`. Webhooks answer `503`, and a schedule fire is
 skipped (zero deliveries, counted as a schedule error like a refused wake).
 Normal completion does not stop the run's wakes. Parallel flow stages are
-aborted together when one fails, and the earliest declared failing stage's
-error is returned. A stage declared before the failing one that sits inside a
+aborted together when one fails. A terminal error (budget, exit, overflow,
+retry limit, storage, or duplicate state) wins over any other failing stage's
+error, and `retire` or a refusal because of the stop wins over an ordinary one;
+within one class, the earliest declared failing stage's error is
+returned. A stage declared before the failing one that sits inside a
 synchronous call is waited for by the flow's own bounded drain before the run's
 stop starts, so in that case the stop can take two deadlines, about 6 seconds.
 

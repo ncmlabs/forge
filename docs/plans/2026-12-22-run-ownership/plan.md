@@ -120,7 +120,7 @@ aborted agent; no false crash trace. III and IV: no accounting or purity change.
 Both supports returned blockers with concrete failure scenarios; I confirmed each against the code
 at a3fec69 and accepted all of them. They changed decisions 2, 6, 7 and 8 and added 12 to 16.
 Nothing was rejected, so no blocker is open. Known limit recorded at the slice 2 audit: a skill subprocess is killed when its task is aborted,
-but the run does not wait for its exit. Accepted notes: unbiased timer select, the cleanup
+but the run does not wait for its exit. Accepted notes: biased timer select, the cleanup
 guard's fallback spawn, bounded owner memory under `forge serve`, and the invalid multi-filter
 `cargo test` command. Accepted limit from #655: a spawn the stopped run refused still traces
 `AgentShutdown("aborted")` for a process that never ran. Suppressing it by checking whether `run()`

@@ -5861,24 +5861,52 @@ impl TaskExecutor {
                 // The drain that follows is bounded (#639): a stage inside a
                 // synchronous call does not end, and the flow must not wait for
                 // it. It keeps collecting while it drains, so the error that
-                // surfaces is the one of the lowest declared failing stage,
-                // whatever the completion order was, and the cancellations the
-                // abort caused are not failures. Results are applied in the
+                // surfaces is the terminal one when there is one, else the
+                // one of the lowest declared failing stage, whatever the
+                // completion order was, and the cancellations the abort
+                // caused are not failures. Results are applied in the
                 // wave's declared order, not in completion order.
                 let mut results: Vec<(usize, StageBindings)> = Vec::with_capacity(wave.len());
                 let mut stage_joined: Vec<bool> = vec![false; wave.len()];
                 let mut failure: Option<(usize, RuntimeError)> = None;
                 let mut drain_deadline: Option<tokio::time::Instant> = None;
+                // The join below races the owner's stop signal, so a stop
+                // landing while no join is ready arms the deadline instead
+                // of leaving the wave waiting without a bound for a sibling
+                // in a synchronous call. `None` means a stop fired; the
+                // deadline is armed at the one place that sees it.
+                let mut stop_rx = self.run_owner().map(|owner| owner.stop_receiver());
                 while !set.is_empty() {
-                    let joined = match drain_deadline {
-                        Some(deadline) => {
-                            match tokio::time::timeout_at(deadline, set.join_next_with_id()).await {
-                                Ok(joined) => joined,
-                                // A stage is still in a synchronous call.
-                                Err(_) => break,
-                            }
+                    if drain_deadline.is_none() && stop_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        drain_deadline = Some(tokio::time::Instant::now() + DETACHED_STOP_LIMIT);
+                    }
+                    let next = async {
+                        match &mut stop_rx {
+                            Some(rx) => tokio::select! {
+                                biased;
+                                joined = set.join_next_with_id() => Some(joined),
+                                _ = rx.changed() => None,
+                            },
+                            None => Some(set.join_next_with_id().await),
                         }
-                        None => set.join_next_with_id().await,
+                    };
+                    let joined = match drain_deadline {
+                        Some(deadline) => match tokio::time::timeout_at(deadline, next).await {
+                            Ok(Some(joined)) => joined,
+                            // A stop fired while the deadline already ran:
+                            // re-enter with the same deadline.
+                            Ok(None) => continue,
+                            // A stage is still in a synchronous call.
+                            Err(_) => break,
+                        },
+                        None => match next.await {
+                            Some(joined) => joined,
+                            None => {
+                                drain_deadline =
+                                    Some(tokio::time::Instant::now() + DETACHED_STOP_LIMIT);
+                                continue;
+                            }
+                        },
                     };
                     let mut failed = false;
                     match joined {
@@ -5892,7 +5920,7 @@ impl TaskExecutor {
                             if let Some(done) = stage_joined.get_mut(index) {
                                 *done = true;
                             }
-                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                            if Self::failure_wins(failure.as_ref(), index, &e) {
                                 failure = Some((index, e));
                             }
                             failed = true;
@@ -5904,26 +5932,16 @@ impl TaskExecutor {
                                     *done = true;
                                 }
                             }
-                            // A stop cancels the wave's stages: the drain gets
-                            // the same bounded deadline, or a sibling parked in
-                            // a synchronous call would hold the flow forever
-                            // (#655).
-                            if self.run_owner().is_some_and(|owner| owner.is_stopped()) {
-                                drain_deadline.get_or_insert_with(|| {
-                                    tokio::time::Instant::now() + DETACHED_STOP_LIMIT
-                                });
-                            }
                         }
                         Some(Err(e)) => {
                             let index = stage_ids.get(&e.id()).copied().unwrap_or(usize::MAX);
                             if let Some(done) = stage_joined.get_mut(index) {
                                 *done = true;
                             }
-                            if failure.as_ref().is_none_or(|(first, _)| index < *first) {
-                                failure = Some((
-                                    index,
-                                    RuntimeError::FlowError(format!("stage join error: {}", e)),
-                                ));
+                            let join_error =
+                                RuntimeError::FlowError(format!("stage join error: {}", e));
+                            if Self::failure_wins(failure.as_ref(), index, &join_error) {
+                                failure = Some((index, join_error));
                             }
                             failed = true;
                         }
@@ -5951,6 +5969,14 @@ impl TaskExecutor {
                                 .is_some_and(|lower| lower.iter().all(|&done| done))
                     }) {
                         let (_, error) = failure.expect("failure recorded");
+                        // With an owner, the run's own stop is the single
+                        // bounded wait for the aborted stages. Without one
+                        // (an endpoint under `forge serve` / `forge send`)
+                        // nothing else waits for them, so drain here, with
+                        // the same bound, before returning (#665).
+                        if self.run_owner().is_none() {
+                            Self::abort_and_drain(&mut set).await;
+                        }
                         return Err(error);
                     }
                     if failed {
@@ -5998,6 +6024,34 @@ impl TaskExecutor {
         }
 
         Ok(last_result)
+    }
+
+    /// Whether a newly joined stage error replaces the recorded failure. A
+    /// terminal error (`detached_terminal`, as in the eager return) wins over
+    /// everything, control flow and stop refusals win over ordinary errors,
+    /// and within one class the lowest declared stage wins.
+    fn failure_wins(
+        current: Option<&(usize, RuntimeError)>,
+        index: usize,
+        error: &RuntimeError,
+    ) -> bool {
+        match current {
+            None => true,
+            Some((first, first_error)) => {
+                let rank = |error: &RuntimeError| {
+                    if detached_terminal(error) {
+                        2
+                    } else {
+                        i32::from(Self::is_uncatchable_runtime_error(error))
+                    }
+                };
+                match rank(error).cmp(&rank(first_error)) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => index < *first,
+                }
+            }
+        }
     }
 
     /// Abort a wave's remaining stages and wait for the ones that can still
@@ -7566,5 +7620,71 @@ fn main
         assert!(
             TaskExecutor::check_verification_gate(&verified_text, RiskClass::FileSystem).is_ok()
         );
+    }
+
+    #[test]
+    fn failure_wins_prefers_terminal_errors_in_either_declaration_order() {
+        let ordinary = RuntimeError::LLMError("stage failed".to_string());
+        let retry_limit = RuntimeError::RetryLimitExceeded {
+            warden: "boss".to_string(),
+            agent: "worker".to_string(),
+            retries: 2,
+            window: "10s".to_string(),
+        };
+        let storage = RuntimeError::Storage {
+            key: "agent:worker".to_string(),
+            message: "write failed".to_string(),
+        };
+        let budget = RuntimeError::BudgetExceeded {
+            spent: 2.0,
+            budget: 1.0,
+        };
+        let refusal = RuntimeError::FlowError(SPAWN_REFUSED.to_string());
+        // A terminal error wins over an ordinary one in both declaration
+        // orders: a later terminal replaces an earlier ordinary, and an
+        // earlier terminal is not replaced by a later ordinary.
+        for (terminal, label) in [(&retry_limit, "retry limit"), (&storage, "storage")] {
+            assert!(
+                TaskExecutor::failure_wins(Some(&(0, ordinary.clone())), 1, terminal),
+                "{label} must win over an earlier ordinary error"
+            );
+            assert!(
+                !TaskExecutor::failure_wins(Some(&(0, terminal.clone())), 1, &ordinary),
+                "{label} must not be replaced by a later ordinary error"
+            );
+        }
+        // A stop refusal is a consequence, never a terminal error: it
+        // loses to a budget error in both declaration orders.
+        assert!(
+            !TaskExecutor::failure_wins(Some(&(0, budget.clone())), 1, &refusal),
+            "a refusal must not replace an earlier budget error"
+        );
+        assert!(
+            TaskExecutor::failure_wins(Some(&(0, refusal.clone())), 1, &budget),
+            "a budget error must win over an earlier refusal"
+        );
+        // A refusal wins over an ordinary error in both orders.
+        assert!(TaskExecutor::failure_wins(
+            Some(&(0, ordinary.clone())),
+            1,
+            &refusal
+        ));
+        assert!(!TaskExecutor::failure_wins(
+            Some(&(0, refusal.clone())),
+            1,
+            &ordinary
+        ));
+        // Within one class the lowest declared stage wins.
+        assert!(TaskExecutor::failure_wins(
+            Some(&(1, ordinary.clone())),
+            0,
+            &ordinary
+        ));
+        assert!(!TaskExecutor::failure_wins(
+            Some(&(0, ordinary.clone())),
+            1,
+            &ordinary
+        ));
+        assert!(TaskExecutor::failure_wins(None, 0, &ordinary));
     }
 }

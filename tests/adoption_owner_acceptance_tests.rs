@@ -3,8 +3,6 @@
 
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::io::Read;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -15,8 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use forge::ast::{AgentDecl, Program, ScheduleMode, TopLevel};
-use forge::config::ForgeConfig;
+use forge::ast::ScheduleMode;
 use forge::llm::cost_tracker::CostTracker;
 use forge::llm::providers::mock::MockProvider;
 use forge::llm::registry::ProviderRegistry;
@@ -28,56 +25,14 @@ use forge::runtime::correlation_driver::{CorrelationDriver, CorrelationRegistrat
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::{RuntimeError, TaskExecutor};
 use forge::runtime::instance_registry::{InstanceRegistry, SharedInstanceRegistry};
-use forge::runtime::storage::{ForgeStorage, SharedStorage};
 use forge::runtime::task_owner::RunOwner;
-use forge::runtime::warded::AgentBlueprint;
 use forge::tracer::Tracer;
 use tokio::sync::{mpsc, Notify};
 
-fn parse_program(src: &str) -> Program {
-    forge::parser::parse(src).expect("test source must parse")
-}
-
-fn agent_decl(program: &Program, name: &str) -> AgentDecl {
-    program
-        .items
-        .iter()
-        .find_map(|item| match &item.node {
-            TopLevel::Agent(a) if a.name.node == name => Some(a.as_ref().clone()),
-            _ => None,
-        })
-        .expect("source must declare the agent")
-}
-
-fn mock_providers() -> Arc<ProviderRegistry> {
-    Arc::new(
-        ProviderRegistry::from_config(ForgeConfig::default_mock_config())
-            .expect("mock provider registry"),
-    )
-}
-
-fn blueprint_from(
-    program: &Program,
-    agent: &str,
-    providers: Arc<ProviderRegistry>,
-    tracer: &Tracer,
-) -> AgentBlueprint {
-    AgentBlueprint {
-        decl: agent_decl(program, agent),
-        states: None,
-        program: program.clone(),
-        registry: providers,
-        tracer: Some(tracer.clone()),
-        skill_executor: None,
-        source: None,
-    }
-}
-
-fn temp_storage() -> (tempfile::TempDir, SharedStorage) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let storage = ForgeStorage::open(&dir.path().join("owner.redb")).expect("open storage");
-    (dir, Arc::new(storage))
-}
+#[path = "owner_harness.rs"]
+#[allow(dead_code)]
+mod owner_harness;
+use owner_harness::{blueprint_from, mock_providers, parse_program, temp_storage};
 
 // ── (3) correlation path: a held emit publishes nothing after stop ───────────
 
@@ -620,6 +575,11 @@ async fn fallback_worker_chain_is_stopped_by_an_outer_terminal_error() {
 #[cfg(unix)]
 static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(unix)]
+/// Held by `GitHold` for the whole `PATH` mutation, and taken by every
+/// `git` spawn in this binary, so no other test can run git against the
+/// wrapper while it is on `PATH`.
+static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(unix)]
 static NEXT_TEMP_REPO: AtomicUsize = AtomicUsize::new(0);
 
 /// A real git repository entered as the process working directory.
@@ -632,6 +592,7 @@ struct TempRepo {
 
 #[cfg(unix)]
 fn run_git(dir: &Path, args: &[&str]) {
+    let _path_lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)
@@ -717,6 +678,9 @@ struct GitHold {
     old_path: std::ffi::OsString,
     ready_fifo: PathBuf,
     release_fifo: PathBuf,
+    // Dropped last, after `PATH` is restored, so the mutation is never
+    // visible outside `PATH_LOCK`.
+    _path_lock: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(unix)]
@@ -751,12 +715,14 @@ impl GitHold {
         let mut paths = vec![wrapper_dir.path().to_path_buf()];
         paths.extend(std::env::split_paths(&old_path));
         let new_path = std::env::join_paths(paths).expect("join PATH");
+        let path_lock = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("PATH", new_path);
         Self {
             _wrapper_dir: wrapper_dir,
             old_path,
             ready_fifo,
             release_fifo,
+            _path_lock: path_lock,
         }
     }
 }
@@ -797,12 +763,37 @@ async fn inline_agent_held_worktree_removal_is_outstanding_at_stop_deadline() {
     let git_hold = GitHold::new();
     let ready_fifo = git_hold.ready_fifo.clone();
     let release_fifo = git_hold.release_fifo.clone();
+    // Hold both FIFOs open read/write: opening never blocks, and the guard
+    // releases the held removal and closes the ready write end on any
+    // failure, so the reader thread below cannot stay blocked.
+    struct HoldRelease {
+        _ready_writer: std::fs::File,
+        release_writer: std::fs::File,
+    }
+    impl Drop for HoldRelease {
+        fn drop(&mut self) {
+            use std::io::Write;
+            let _ = self.release_writer.write_all(b"go\n");
+        }
+    }
+    let mut _hold_release = HoldRelease {
+        _ready_writer: std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ready_fifo)
+            .expect("open ready fifo read/write"),
+        release_writer: std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&release_fifo)
+            .expect("open release fifo read/write"),
+    };
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        use std::io::BufRead;
         let mut ready = String::new();
-        std::fs::File::open(&ready_fifo)
-            .expect("open ready fifo")
-            .read_to_string(&mut ready)
+        std::io::BufReader::new(std::fs::File::open(&ready_fifo).expect("open ready fifo"))
+            .read_line(&mut ready)
             .expect("read ready fifo");
         let _ = ready_tx.send(ready);
     });
@@ -869,12 +860,12 @@ async fn inline_agent_held_worktree_removal_is_outstanding_at_stop_deadline() {
     assert_eq!(owner.running(), 1, "the held cleanup must still be running");
     assert!(worktree.exists(), "the removal is still held");
 
-    let release_fifo_for_write = release_fifo.clone();
-    tokio::task::spawn_blocking(move || {
-        std::fs::write(&release_fifo_for_write, b"go\n").expect("release git wrapper");
-    })
-    .await
-    .expect("release join");
+    // Release through the guard's write end: it is already open, so this
+    // never blocks on a reader that has not arrived yet.
+    {
+        use std::io::Write;
+        let _ = _hold_release.release_writer.write_all(b"go\n");
+    }
 
     let real_start = std::time::Instant::now();
     loop {

@@ -336,8 +336,22 @@ impl WakeService {
     /// One sweep of the tick loop: fire every schedule whose `next_run_at_ms`
     /// has been reached.
     pub async fn sweep(&self) -> Result<(), WakeServiceError> {
+        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+        self.sweep_until(&mut shutdown_rx).await.map(|_| ())
+    }
+
+    /// [`WakeService::sweep`], stopping before any schedule once shutdown
+    /// is signalled, so nothing due fires after the stop.
+    /// `true`: the signal was taken from the channel, so the caller must end.
+    async fn sweep_until(
+        &self,
+        shutdown_rx: &mut broadcast::Receiver<()>,
+    ) -> Result<bool, WakeServiceError> {
         let now_ms = self.clock.now_ms();
         for reg in &self.schedules {
+            if shutdown_requested(shutdown_rx) {
+                return Ok(true);
+            }
             let Some(state) = self
                 .storage
                 .get_schedule_state(&reg.agent, &reg.schedule.name.node)?
@@ -351,7 +365,7 @@ impl WakeService {
                 self.fire_once(reg).await?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Fire a single schedule: claim, budget gate, dispatch, update state.
@@ -592,12 +606,13 @@ impl WakeService {
         ticker.tick().await;
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
-                    if let Err(e) = self.sweep().await {
-                        eprintln!("wake_service sweep error: {e}");
-                    }
-                }
+                biased;
                 _ = shutdown_rx.recv() => break,
+                _ = ticker.tick() => match self.sweep_until(&mut shutdown_rx).await {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => eprintln!("wake_service sweep error: {e}"),
+                },
             }
         }
         Ok(())
@@ -1138,5 +1153,76 @@ mod tests {
             noop_budget(),
         );
         assert!(svc_hi.wants_high_precision());
+    }
+
+    /// The sweep takes the signal from the channel, so it has to report it:
+    /// the loop would otherwise wait for a second signal and keep firing.
+    #[tokio::test]
+    async fn sweep_reports_the_shutdown_it_consumed() {
+        let clock = MockClock::new(0);
+        let regs = vec![ScheduleRegistration {
+            agent: "sensei".into(),
+            schedule: schedule_every("heartbeat", 30),
+        }];
+        let (service, tracer, _d, _storage, _bus) =
+            make_service(regs, clock.clone(), noop_budget());
+        service.reconcile().unwrap();
+        clock.set(60_000);
+        let (shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+        shutdown_tx.send(()).unwrap();
+        assert!(service.sweep_until(&mut shutdown_rx).await.unwrap());
+        assert!(!tracer
+            .captured_events()
+            .contains(&"schedule_fired".to_string()));
+    }
+
+    /// A shutdown signal and a tick ready at the same poll must not let a
+    /// due schedule fire: the timer select checks shutdown first. Fails
+    /// without this change: the unbiased select sometimes takes the tick,
+    /// and the sweep writes state (and would publish) after the stop.
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_fires_nothing_once_shutdown_is_signalled() {
+        for _ in 0..25 {
+            let clock = MockClock::new(0);
+            let regs = vec![ScheduleRegistration {
+                agent: "sensei".into(),
+                schedule: schedule_every("heartbeat", 30),
+            }];
+            let (service, tracer, _d, storage, bus) =
+                make_service(regs, clock.clone(), noop_budget());
+            let mut rx = subscribe(&bus, "heartbeat", "sensei").await;
+            let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            let run = tokio::spawn(service.run(shutdown_rx));
+            // Let catch-up and the ticker's first tick pass while nothing
+            // is due, so the loop is waiting on the next tick.
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+            clock.set(60_000);
+            let _ = shutdown_tx.send(());
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+            let result = tokio::time::timeout(StdDuration::from_secs(2), run)
+                .await
+                .expect("run must end on shutdown")
+                .expect("run task must not panic");
+            result.expect("run must end cleanly");
+            assert!(
+                rx.try_recv().is_err(),
+                "a due schedule fired after shutdown"
+            );
+            assert!(
+                !tracer
+                    .captured_events()
+                    .contains(&"schedule_fired".to_string()),
+                "a due schedule was traced as fired after shutdown"
+            );
+            let state = storage
+                .get_schedule_state("sensei", "heartbeat")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                state.last_status,
+                ScheduleStatus::Pending,
+                "shutdown wrote schedule state"
+            );
+        }
     }
 }
