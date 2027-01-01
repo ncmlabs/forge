@@ -659,15 +659,16 @@ fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Resu
         .args(["branch", "--", branch])
         .output()
         .map_err(|e| format!("failed to run git branch: {}", e))?;
-    if !branch_output.status.success() {
-        return Err(format!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&branch_output.stderr).trim()
-        ));
-    }
-    *created_branch = true;
+    *created_branch = branch_output.status.success();
+    let args = if *created_branch {
+        ["worktree", "add", "--", &wt_str, branch].to_vec()
+    } else {
+        // Without a commit there is nothing a branch could point to, but git
+        // adds the worktree with an unborn one. Otherwise this names the fault.
+        ["worktree", "add", "-b", branch, "--", &wt_str].to_vec()
+    };
     let retry = Command::new("git")
-        .args(["worktree", "add", "--", &wt_str, branch])
+        .args(args)
         .output()
         .map_err(|e| format!("failed to run git worktree add: {}", e))?;
     if retry.status.success() {

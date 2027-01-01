@@ -702,8 +702,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reservation or exists, and succeeds after it is removed. Creating a worktree
   is one operation: starts in it are refused until it is complete, a start and
   a creation cannot slip past each other's check, a start whose directory does
-  not exist yet is judged by its nearest existing parent with the missing
-  components appended, it is tracked as cleanup of the run owner so a stop
+  not exist is refused as not found even if it is about to appear, it is tracked as cleanup of the run owner so a stop
   waits for it and removes a worktree the stopped run dropped, and a cancelled
   creator finishes creation and removes the worktree again. A missing branch
   is made in its own `git branch` step and the add is retried; rollback deletes

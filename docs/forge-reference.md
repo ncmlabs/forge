@@ -4179,11 +4179,11 @@ Creating a worktree is one operation: a start and a creation cannot slip past
 each other's check, starts in it are refused until it is complete, it is
 tracked as cleanup of the run owner, and a program stop waits for it and
 removes a worktree the stopped run dropped. A start whose working directory
-does not exist yet is judged by its nearest existing parent with the missing
-path components appended, so a start below a worktree that is being created
-is refused as being created; outside a worktree the spawn still reports the
-unusable directory. When the first `git worktree add` fails, the creation
-makes a missing branch in its own `git branch` step and retries the add.
+does not exist is refused as not found, also if the directory is about to
+appear in a worktree that is being created. When the first `git worktree add`
+fails, the creation makes a missing branch in its own `git branch` step and
+retries the add; in a repository without a commit git adds the worktree with
+an unborn branch.
 Rollback deletes only a branch made by that step, using `git branch -d`, so a
 branch with commits of its own, one checked out elsewhere, or one made by
 someone else stays and the refusal names the branch in the creation error; a

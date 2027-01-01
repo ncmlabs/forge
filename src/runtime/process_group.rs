@@ -7,8 +7,8 @@
 //! (`Command::current_dir`) and is never rewritten: the command keeps the
 //! directory the caller gave, and the canonical path is used only for the
 //! reservation comparison. With no worktree registered or being created there
-//! is nothing to reserve and the command starts as it always did. A directory
-//! that cannot be resolved is not a start error: the spawn reports its own.
+//! is nothing to reserve and the command starts as it always did. While there
+//! is one, a directory that cannot be resolved refuses the start.
 
 use std::io;
 use std::process::ExitStatus;
@@ -134,9 +134,8 @@ impl ProcessGroup {
 
 /// Reserve the canonical directory the command will run in (#904). The
 /// command's own working directory is left untouched. A command that names no
-/// directory reserves FORGE's own canonical current directory; when nothing
-/// can be resolved, the process still starts without a reservation and the
-/// spawn reports its own error.
+/// directory reserves FORGE's own canonical current directory; if FORGE's
+/// directory is gone, the process starts without a reservation.
 fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>> {
     if !has_active_worktrees() {
         return Ok(None);
@@ -155,18 +154,9 @@ fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>
         };
         cwd.join(dir)
     };
-    let canonical = std::fs::canonicalize(&dir).ok().or_else(|| {
-        dir.ancestors().skip(1).find_map(|ancestor| {
-            let mut resolved = std::fs::canonicalize(ancestor).ok()?;
-            let tail = dir.strip_prefix(ancestor).ok()?;
-            resolved.push(tail);
-            Some(resolved)
-        })
-    });
-    let Some(canonical) = canonical else {
-        return Ok(None);
-    };
-    Ok(Some(reserve_process_dir(&canonical)?))
+    // A directory that is missing now could appear inside a worktree before
+    // the spawn, without a reservation: report it missing.
+    Ok(Some(reserve_process_dir(&std::fs::canonicalize(&dir)?)?))
 }
 
 #[cfg(unix)]
