@@ -194,12 +194,14 @@ async fn cancel_and_timeout_kill_a_child_that_ignores_sigint() {
 }
 
 /// An agent that handles SIGINT by writing a file and exiting cleanly.
+/// It sleeps in short steps: a shell runs its trap only after the foreground
+/// command, and a signal before `sleep` starts does not end that `sleep`.
 fn writes_marker_in_trap_script(pid_path: &Path, marker: &Path, ready: &Path) -> String {
     format!(
         r#"trap 'sleep 0.5; echo done > {marker}; exit 0' INT
 echo $$ > {pid}
 touch {ready}
-while :; do sleep 60; done
+while :; do sleep 0.1; done
 "#,
         marker = shell_quote(marker),
         pid = shell_quote(pid_path),
