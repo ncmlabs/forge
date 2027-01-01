@@ -657,6 +657,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `parse`, `schema`, `run --dry-run` or `build --dry-run` changes only the run
   times. `forge build` names the file an unknown capability is in, not the
   first source.
+- Pool agent-worker positional arguments stand for one list of names: a
+  declared event's fields in declaration order, also when the handler
+  declares parameters; otherwise the handler's parameters in order
+  (`helpers("ask", "hi")` and `helpers.send("ask", "hi")`, every strategy, in
+  `forge run`, `forge serve`, `forge test` and built programs). Each argument
+  binds to its name and to `arg_N` (`arg_0`, `arg_1`, ...), so a handler with
+  a subset of a declared event's fields can read the others as with `emit`.
+  The count is checked against the same list, and only if the handler
+  declares parameters: a wrong count is `E174` in `forge check` for a literal
+  event name (including a parenthesized name, while a call with no event name
+  uses the `default` handler) and a runtime error otherwise, naming the
+  handler and the expected and given counts. A handler with declared
+  parameters is now refused with a wrong count even if it reads only `arg_N`,
+  so such a program has to change its call or drop the parameters. Argument
+  values keep their types as in a direct call.
 - Under `forge serve` and in built servers, a system's result consumer now
   lives until the server stops (#632): webhook, schedule and correlation wakes
   after every agent has ended are consumed and tracked like wakes while agents

@@ -97,8 +97,14 @@ struct Index {
     /// than one composed source.
     event_fields: HashMap<String, HashSet<String>>,
     event_types: HashMap<String, HashMap<String, ForgeType>>,
-    /// Declared pool names — valid as the receiver of `.send(...)`.
-    pools: HashSet<String>,
+    /// Declared events visible in this source, with fields in declaration
+    /// order.
+    event_decls: HashMap<String, EventDecl>,
+    /// Declared pool name -> worker type name.
+    pools: HashMap<String, String>,
+    /// Agent name -> event -> first handler's declared parameters, as dispatch
+    /// selects it.
+    agent_handlers: HashMap<String, HashMap<String, Vec<Spanned<Param>>>>,
     /// Declared type names and `gives` variants — capitalized names a
     /// transition condition may use.
     variants: HashSet<String>,
@@ -142,7 +148,9 @@ impl Index {
             states: HashMap::new(),
             event_fields: HashMap::new(),
             event_types: HashMap::new(),
-            pools: HashSet::new(),
+            event_decls: HashMap::new(),
+            pools: HashMap::new(),
+            agent_handlers: HashMap::new(),
             variants: HashSet::new(),
             bound_agents: HashMap::new(),
             build_skills,
@@ -195,12 +203,20 @@ impl Index {
                 }
                 TopLevel::Pool(d) => {
                     index.callable.insert(d.name.node.clone());
-                    index.pools.insert(d.name.node.clone());
+                    index
+                        .pools
+                        .insert(d.name.node.clone(), d.worker_type.node.clone());
                 }
                 TopLevel::Agent(d) => {
                     index
                         .global_fields
                         .extend(d.memory.iter().map(|f| f.node.name.clone()));
+                    let handlers = index.agent_handlers.entry(d.name.node.clone()).or_default();
+                    for handler in &d.handlers {
+                        handlers
+                            .entry(handler.node.event.node.clone())
+                            .or_insert_with(|| handler.node.params.clone());
+                    }
                     if let Some(lifecycle) = &d.lifecycle {
                         index
                             .bound_agents
@@ -219,6 +235,7 @@ impl Index {
                 }
                 TopLevel::Event(d) => {
                     let typed = field_types(&d.fields);
+                    index.event_decls.insert(d.name.node.clone(), d.clone());
                     let fields = event_fields.entry(d.name.node.clone()).or_default();
                     fields.extend(typed.keys().cloned());
                     fields.extend(
@@ -714,6 +731,58 @@ pub fn check_conditions(program: &Program, file: &str) -> Vec<Diagnostic> {
 }
 
 impl Index {
+    /// E174 — a pool call with a literal event name and a wrong argument count
+    /// for its agent worker's positional names: the declared event's fields in
+    /// declaration order, otherwise the handler's parameters.
+    fn check_pool_call(
+        &self,
+        pool_name: &str,
+        args: &[Spanned<CallArg>],
+        span: Span,
+        file: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let (event, given) = match args.first() {
+            None => ("default".to_string(), 0),
+            Some(event_arg) => {
+                let Some(event) = literal_text(&event_arg.node.value) else {
+                    return;
+                };
+                (event, args.len() - 1)
+            }
+        };
+        let Some(worker_type) = self.pools.get(pool_name) else {
+            return;
+        };
+        let Some(params) = self
+            .agent_handlers
+            .get(worker_type)
+            .and_then(|handlers| handlers.get(&event))
+        else {
+            return;
+        };
+        let event_decl = self.event_decls.get(&event);
+        if self.composed && event_decl.is_none() {
+            return;
+        }
+        let Some((expected, given)) = handler_param_mismatch(event_decl, params, given) else {
+            return;
+        };
+        let names = positional_handler_names(event_decl, params).join(", ");
+        diagnostics.push(
+            Diagnostic::error(
+                "E174",
+                file,
+                handler_param_mismatch_message(&event, expected, given),
+                span.start..span.end,
+                "wrong number of arguments",
+            )
+            .with_help(format!(
+                "handler '{event}' arguments bind in order to: {names}"
+            )),
+        );
+    }
+
     /// Declaration-level expressions that no statement body owns: knowledge
     /// store paths and project ids, schedule prompts and subscribe filters. A
     /// `{!expr}` in any of them would otherwise slip past E163 — and a schedule
@@ -1093,7 +1162,7 @@ impl Index {
         }
         // `skill` and pool references are reported by the pure checker as
         // forbidden operations (E048).
-        if name == "skill" || self.pools.contains(name) {
+        if name == "skill" || self.pools.contains_key(name) {
             return;
         }
         let (message, help) = if name == "memory" {
@@ -1239,6 +1308,15 @@ impl Index {
                 for arg in &c.args {
                     self.expr_with(&arg.node.value, ctx);
                 }
+                if self.pools.contains_key(&c.name.node) {
+                    self.check_pool_call(
+                        &c.name.node,
+                        &c.args,
+                        expr.span,
+                        ctx.file,
+                        ctx.diagnostics,
+                    );
+                }
             }
             Expr::Constructor(c) => {
                 push_removed_type(&c.type_name, ctx.file, ctx.diagnostics);
@@ -1338,8 +1416,15 @@ impl Index {
                         }
                     }
                 }
+                if method.node == "send" {
+                    if let Expr::Ident(name) = &inner.node {
+                        if self.pools.contains_key(name) {
+                            self.check_pool_call(name, args, expr.span, ctx.file, ctx.diagnostics);
+                        }
+                    }
+                }
                 let ns_call = match &inner.node {
-                    Expr::Ident(ns) if !self.pools.contains(ns) => {
+                    Expr::Ident(ns) if !self.pools.contains_key(ns) => {
                         builtins::namespace_call(ns, &method.node, ctx.names.contains(ns))
                     }
                     _ => None,
@@ -1374,7 +1459,7 @@ impl Index {
                     _ => None,
                 };
                 let exempt_receiver = ns
-                    .is_some_and(|ns| is_runtime_namespace(ns) || self.pools.contains(ns))
+                    .is_some_and(|ns| is_runtime_namespace(ns) || self.pools.contains_key(ns))
                     || self.is_skill_receiver(inner, ctx);
                 if !exempt_receiver {
                     self.expr_with(inner, ctx);
@@ -1383,7 +1468,7 @@ impl Index {
                     self.expr_with(&arg.node.value, ctx);
                 }
                 if let Some(ns) = ns {
-                    if self.pools.contains(ns) {
+                    if self.pools.contains_key(ns) {
                         if !builtins::POOL_METHODS.contains(&method.node.as_str()) {
                             ctx.diagnostics.push(
                                 Diagnostic::error(
@@ -2254,17 +2339,20 @@ fn literal_gives_stmt(stmt: &Spanned<Stmt>) -> Option<Vec<String>> {
 
 /// A template with no interpolation is a compile-time Text literal.
 fn literal_text(expr: &Spanned<Expr>) -> Option<String> {
-    let Expr::Template(parts) = &expr.node else {
-        return None;
-    };
-    let mut text = String::new();
-    for part in parts {
-        match &part.node {
-            TemplatePart::Text(t) => text.push_str(t),
-            TemplatePart::Interp(_) | TemplatePart::RawInterp(_) => return None,
+    match &expr.node {
+        Expr::Paren(inner) => literal_text(inner),
+        Expr::Template(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match &part.node {
+                    TemplatePart::Text(t) => text.push_str(t),
+                    TemplatePart::Interp(_) | TemplatePart::RawInterp(_) => return None,
+                }
+            }
+            Some(text)
         }
+        _ => None,
     }
-    Some(text)
 }
 
 // ── Removed surfaces (#485) ─────────────────────────────────────
@@ -4314,5 +4402,94 @@ fn main
             "{:?}",
             ds[0].help
         );
+    }
+
+    #[test]
+    fn e174_pool_call_with_literal_event_rejects_wrong_argument_counts() {
+        let base = "agent helper\n  on ask(q: Text)\n    give \"got {q}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n";
+        for (call, expected, given) in [
+            ("helpers(\"ask\")", "expected 1 argument", "got 0"),
+            ("helpers.send(\"ask\")", "expected 1 argument", "got 0"),
+            (
+                "helpers(\"ask\", \"hi\", \"extra\")",
+                "expected 1 argument",
+                "got 2",
+            ),
+            (
+                "helpers.send(\"ask\", \"hi\", \"extra\")",
+                "expected 1 argument",
+                "got 2",
+            ),
+        ] {
+            let src = format!("{base}  say {call}\n");
+            let ds = diags(&src);
+            assert_eq!(codes(&src), vec!["E174"], "{call}: {ds:?}");
+            assert!(ds[0].message.contains("handler 'ask'"), "{call}: {ds:?}");
+            assert!(ds[0].message.contains(expected), "{call}: {ds:?}");
+            assert!(ds[0].message.contains(given), "{call}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn e174_pool_call_accepts_matching_count_no_params_and_dynamic_event() {
+        let matching = |call: &str| {
+            format!(
+                "agent helper\n  on ask(q: Text)\n    give \"got {{q}}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  say {call}\n"
+            )
+        };
+        for src in [
+            matching("helpers(\"ask\", \"hi\")"),
+            matching("helpers.send(\"ask\", \"hi\")"),
+            "agent helper\n  on ask(q: Text)\n    give \"got {q}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  evt = \"ask\"\n  say helpers(evt)\n".to_string(),
+            "agent helper\n  on ask\n    give \"ok\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  say helpers(\"ask\", \"hi\", \"extra\")\n".to_string(),
+            "task Worker\n  needs input: Text\n  gives Text\n  do\n    give input\n\npool helpers\n  workers: Worker * 2\n  strategy: fastest\n\nfn main\n  say helpers(\"go\")\n".to_string(),
+        ] {
+            let ds = diags(&src);
+            assert!(ds.is_empty(), "{src}: {ds:?}");
+        }
+    }
+
+    #[test]
+    fn e174_pool_call_declared_event_counts_event_fields() {
+        let src = "event Work\n  a: Text\n  b: Text\n\nagent helper\n  subscribe Work\n  on Work(b: Text)\n    give \"{b}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  say helpers(\"Work\", \"A\")\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E174"], "{ds:?}");
+        assert!(ds[0].message.contains("handler 'Work'"), "{ds:?}");
+        assert!(ds[0].message.contains("expected 2 arguments"), "{ds:?}");
+        assert!(ds[0].message.contains("got 1"), "{ds:?}");
+    }
+
+    #[test]
+    fn e174_pool_call_unwraps_parenthesized_event_name() {
+        let base = "agent helper\n  on ask(q: Text)\n    give \"got {q}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n";
+        let wrong = format!("{base}  say helpers((\"ask\"))\n");
+        let ds = diags(&wrong);
+        assert_eq!(codes(&wrong), vec!["E174"], "{ds:?}");
+        assert!(ds[0].message.contains("expected 1 argument"), "{ds:?}");
+        assert!(ds[0].message.contains("got 0"), "{ds:?}");
+
+        let right = format!("{base}  say helpers((\"ask\"), \"hi\")\n");
+        let ds = diags(&right);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    #[test]
+    fn e174_pool_call_without_event_name_checks_default_handler() {
+        let src = "agent helper\n  on default(q: Text)\n    give \"got {q}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  say helpers()\n";
+        let ds = diags(src);
+        assert_eq!(codes(src), vec!["E174"], "{ds:?}");
+        assert!(ds[0].message.contains("handler 'default'"), "{ds:?}");
+        assert!(ds[0].message.contains("expected 1 argument"), "{ds:?}");
+        assert!(ds[0].message.contains("got 0"), "{ds:?}");
+    }
+
+    #[test]
+    fn e174_composed_source_skips_events_not_visible_in_the_file() {
+        let hidden = "#! boundary: server\n\nagent helper\n  on ask(q: Text)\n    give \"got {q}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  say helpers(\"ask\")\n";
+        assert!(diags(hidden).is_empty());
+
+        let visible = "#! boundary: server\n\nevent Work\n  a: Text\n  b: Text\n\nagent helper\n  subscribe Work\n  on Work(b: Text)\n    give \"{b}\"\n\npool helpers\n  workers: helper * 2\n  strategy: fastest\n\nfn main\n  say helpers(\"Work\", \"A\")\n";
+        let ds = diags(visible);
+        assert_eq!(codes(visible), vec!["E174"], "{ds:?}");
     }
 }
