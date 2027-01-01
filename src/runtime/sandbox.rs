@@ -603,7 +603,10 @@ fn rollback_failed_creation(dir: &Path, branch: &str, dir_existed: bool, branch_
 /// marker, rollback and registration, so a cancelled caller cannot leave a
 /// half-created worktree or a stuck marker behind. Returning the `Worktree`
 /// handle means a dropped result removes the worktree through its `Drop`.
-fn create_worktree_blocking(branch: &str) -> Result<Arc<Worktree>, String> {
+fn create_worktree_blocking(
+    branch: &str,
+    owner: Option<&RunOwner>,
+) -> Result<Arc<Worktree>, String> {
     let base = Path::new(".forge-data").join("worktrees");
     std::fs::create_dir_all(&base)
         .map_err(|e| format!("failed to create worktree parent dir: {}", e))?;
@@ -677,7 +680,7 @@ fn create_worktree_blocking(branch: &str) -> Result<Arc<Worktree>, String> {
         }),
         changed: watch::channel(0).0,
         condvar: Condvar::new(),
-        owner: Mutex::new(None),
+        owner: Mutex::new(owner.cloned()),
     });
     {
         let mut registry = lock_registry();
@@ -695,15 +698,42 @@ fn create_worktree_blocking(branch: &str) -> Result<Arc<Worktree>, String> {
 /// `branch`. The returned handle is the lease: drop it to close, drain and
 /// remove the worktree.
 pub async fn create_worktree(branch: &str) -> Result<Arc<Worktree>, String> {
+    create_worktree_for(branch, None).await
+}
+
+/// Create the worktree for `branch`, attaching `owner` from the start so its
+/// creation and any cancelled result's removal are tracked by the run (#904).
+pub(crate) async fn create_worktree_for(
+    branch: &str,
+    owner: Option<RunOwner>,
+) -> Result<Arc<Worktree>, String> {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
+            if let Some(ref owner) = owner {
+                let owner = owner.clone();
+                let call_owner = owner.clone();
+                let branch = branch.to_string();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let spawned = owner.spawn_cleanup_blocking(move || {
+                    let result = create_worktree_blocking(&branch, Some(&call_owner));
+                    // Sending inside the tracked call drops a result whose
+                    // receiver is gone before the task guard is released, so
+                    // its removal is scheduled while the stop still waits.
+                    let _ = tx.send(result);
+                });
+                if spawned.is_some() {
+                    return rx
+                        .await
+                        .map_err(|e| format!("worktree creation task failed: {}", e))?;
+                }
+            }
             let branch = branch.to_string();
             handle
-                .spawn_blocking(move || create_worktree_blocking(&branch))
+                .spawn_blocking(move || create_worktree_blocking(&branch, owner.as_ref()))
                 .await
                 .map_err(|e| format!("worktree creation task failed: {}", e))?
         }
-        Err(_) => create_worktree_blocking(branch),
+        Err(_) => create_worktree_blocking(branch, owner.as_ref()),
     }
 }
 

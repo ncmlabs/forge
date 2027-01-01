@@ -1877,12 +1877,10 @@ impl TaskExecutor {
         if let Some(ref iso) = session.isolate {
             let branch_val = self.eval_expr(&iso.branch, env).await?;
             let branch = format!("{}", branch_val.value);
-            let worktree = crate::runtime::sandbox::create_worktree(&branch)
-                .await
-                .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
-            if let Some(owner) = self.run_owner() {
-                worktree.attach_owner(owner);
-            }
+            let worktree =
+                crate::runtime::sandbox::create_worktree_for(&branch, self.run_owner.clone())
+                    .await
+                    .map_err(|e| RuntimeError::FlowError(format!("session isolate: {}", e)))?;
             config.working_dir = Some(WorkDir::worktree(worktree));
         } else if let Some(ref dir) = self.working_dir {
             config.working_dir = Some(dir.clone());
@@ -3478,14 +3476,12 @@ impl TaskExecutor {
                             SpawnOption::Isolate(iso) => {
                                 let branch_val = self.eval_expr(&iso.branch, env).await?;
                                 let branch = format!("{}", branch_val.value);
-                                let worktree = crate::runtime::sandbox::create_worktree(&branch)
-                                    .await
-                                    .map_err(|e| {
-                                        RuntimeError::FlowError(format!("isolate: {}", e))
-                                    })?;
-                                if let Some(ref owner) = owner {
-                                    worktree.attach_owner(owner);
-                                }
+                                let worktree = crate::runtime::sandbox::create_worktree_for(
+                                    &branch,
+                                    owner.clone(),
+                                )
+                                .await
+                                .map_err(|e| RuntimeError::FlowError(format!("isolate: {}", e)))?;
                                 isolate_dir = Some(WorkDir::worktree(worktree));
                             }
                         }
