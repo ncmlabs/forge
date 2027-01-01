@@ -35,6 +35,13 @@ fn redb_v4_fixture_reads_writes_and_reopens() {
             Some("ready")
         );
         assert_eq!(
+            storage
+                .get("agent:slack_specialist:lifecycle")
+                .unwrap()
+                .as_deref(),
+            Some("ready")
+        );
+        assert_eq!(
             storage.get("data:example:key").unwrap().as_deref(),
             Some("value")
         );
