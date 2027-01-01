@@ -646,6 +646,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- An isolated agent's worktree now covers all of its relative file and process
+  operations (#902): `file.read`, `file.write`, `learn from document`, `exec`,
+  `command` (in the foreground and background, including a relative `in "dir"`) and skills run in the worktree, while absolute paths
+  stay as written and error messages keep showing the path the program wrote.
+  Pools, tasks, sessions and spawned agents started without their own
+  `isolate` inherit the caller's worktree; a session or child that inherits it
+  does not remove it. FORGE's own storage (`data`, memory, knowledge stores,
+  traces and `.forge-data`) and the file of `retire with knowledge export` stay
+  where the program was started.
 - Under `forge serve` and generated servers, a data store (`server.redb` for
   `forge serve`, `store.redb` for generated servers) or wake-secret store
   (`store.redb`) that is configured (`FORGE_STORAGE_ROOT`, `[storage] root`, or

@@ -4037,6 +4037,20 @@ child = spawn specialist as "specialist_{topic}"
   isolate worktree "specialist-{topic}"
 ```
 
+In an agent with a worktree, every operation that takes a relative path or
+starts a process runs in that worktree: `file.read`, `file.write`,
+`learn from document`, `exec`,
+`command` (a relative `in "dir"` is relative to the worktree), skills, and
+background commands. Absolute paths stay as written, and error messages show
+the path as the program wrote it. Pools, tasks, sessions and spawned agents
+started without their own `isolate` inherit the caller's worktree; a session
+or child that inherits it does not remove it. A nested `isolate worktree`
+still creates its worktree under the main checkout's `.forge-data/worktrees/`.
+FORGE's own storage (`data`, memory, knowledge stores, traces and
+`.forge-data`) stays where the program was started, not in the worktree. So does
+the file of `retire with knowledge export`, because the worktree is removed with
+the agent.
+
 The category in `with knowledge where category == <expr>` is any Text expression — a literal, an interpolation or a variable — evaluated when the agent is spawned; a non-Text value is a runtime type error.
 
 Entries transferred with `with knowledge where` take the child store's scope: they are tagged with the child's `project_id` (or left unscoped when the child has none).
