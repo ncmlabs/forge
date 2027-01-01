@@ -2,10 +2,12 @@
 //!
 //! `retire "name"` asks the target to finish the handler it is in, deliver its
 //! emitted events, save its state and end like a plain `retire`. Only a target
-//! that has not ended at the stop limit is cut off. The target can have been
-//! started from any path (detached child, inline under `fn main`, system,
-//! warden), an agent naming itself retires normally, and a target that cannot
-//! be ended is an error that stays registered.
+//! that has not ended at the stop limit is cut off. The target is matched by
+//! instance alias only: an agent started from a detached child, inline under
+//! `fn main` or a system binds an alias, while a warden-managed agent has no
+//! alias and its declaration name does not match. An agent naming itself
+//! retires normally, and a target that cannot be ended is an error that stays
+//! registered.
 
 #![cfg(unix)]
 
@@ -571,9 +573,10 @@ system demo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retire_works_by_declaration_name_for_a_warden_managed_agent() {
+async fn retire_does_not_match_a_declaration_name_for_a_warden_managed_agent() {
     let dir = tempfile::tempdir().expect("temp dir");
     let started = dir.path().join("worker.started");
+    let release = dir.path().join("worker.release");
     let source = format!(
         r#"event Never
   n: Number
@@ -581,18 +584,20 @@ async fn retire_works_by_declaration_name_for_a_warden_managed_agent() {
 agent worker
   subscribe Never
   on start
-    r = command ["sh", "-c", "printf started > '{started}'"] timeout 10s
-    say "worker-start"
+    r = command ["sh", "-c", "printf started > {started}; while [ ! -e {release} ]; do sleep 0.02; done"] timeout 30s
+    say "worker-done"
+    retire
 
 agent killer
   on start
-    w = command ["sh", "-c", "while [ ! -s '{started}' ]; do sleep 0.02; done"] timeout 10s
+    w = command ["sh", "-c", "while [ ! -e {started} ]; do sleep 0.02; done"] timeout 30s
     retire "worker"
 
 warden boss
   manages [worker, killer]
 "#,
-        started = started.display()
+        started = shell_quote(&started),
+        release = shell_quote(&release),
     );
     let program = parse_program(&source);
     let tracer = Tracer::with_capture();
@@ -604,18 +609,36 @@ warden boss
     );
     runtime.spawn_all().await.expect("spawn managed agents");
     let registry = runtime.instance_registry().clone();
-    let result = tokio::time::timeout(Duration::from_secs(8), runtime.run())
-        .await
-        .expect("warden did not end after retire");
-    assert!(result.is_ok(), "warden run must succeed: {result:?}");
-    assert!(say_logged(&tracer, "worker-start"));
-    assert_eq!(shutdown_reason(&tracer, "worker"), vec!["retire"]);
-    assert!(
-        registry.read().await.find_by_name("worker").is_empty(),
-        "the retired worker must leave the registry"
-    );
-}
+    let run = tokio::spawn(async move { runtime.run().await });
 
+    let start = Instant::now();
+    while shutdown_reason(&tracer, "killer").is_empty() {
+        assert!(
+            start.elapsed() < LIMIT,
+            "the killer did not end after its retire statement"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(shutdown_reason(&tracer, "killer"), vec!["retire"]);
+    assert!(
+        !say_logged(&tracer, "worker-done"),
+        "the warden-managed worker must still be in its handler, not retired by declaration name"
+    );
+    assert_eq!(
+        registry.read().await.find_by_name("worker").len(),
+        1,
+        "retire must not match a warden-managed agent by its declaration name"
+    );
+
+    std::fs::write(&release, "go").expect("release the worker handler");
+    let result = tokio::time::timeout(LIMIT, run)
+        .await
+        .expect("warden did not end after the worker retired")
+        .expect("warden task panicked");
+    assert!(result.is_ok(), "warden run must succeed: {result:?}");
+    assert!(say_logged(&tracer, "worker-done"));
+    assert_eq!(shutdown_reason(&tracer, "worker"), vec!["retire"]);
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_agents_retiring_each_other_both_end() {
     let dir = tempfile::tempdir().expect("temp dir");

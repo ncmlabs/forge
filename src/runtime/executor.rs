@@ -3826,18 +3826,7 @@ impl TaskExecutor {
                     // registered (#904).
                     if let Some(ref ir) = self.instance_registry {
                         if let Some(ref alias) = target_alias {
-                            let found = {
-                                let registry = ir.read().await;
-                                registry.find_by_alias(alias).or_else(|| {
-                                    let by_name = registry.find_by_name(alias);
-                                    by_name
-                                        .iter()
-                                        .rev()
-                                        .find(|info| info.process_state() != ProcessState::Ended)
-                                        .cloned()
-                                        .or_else(|| by_name.last().cloned())
-                                })
-                            };
+                            let found = ir.read().await.find_by_alias(alias);
                             if let Some(info) = found {
                                 if self
                                     .identity
