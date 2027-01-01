@@ -376,10 +376,10 @@ impl ForgeStorage {
         let table = txn
             .open_table(FORGE_KV)
             .map_err(|e| StorageError::Table(Box::new(e)))?;
-        match table
+        let found = table
             .get(key)
-            .map_err(|e| StorageError::Read(Box::new(e)))?
-        {
+            .map_err(|e| StorageError::Read(Box::new(e)))?;
+        match found {
             Some(val) => Ok(Some(val.value().to_string())),
             None => Ok(None),
         }
@@ -490,10 +490,10 @@ impl ForgeStorage {
         let table = txn
             .open_table(FORGE_SCHEDULES)
             .map_err(|e| StorageError::Table(Box::new(e)))?;
-        match table
+        let found = table
             .get(key.as_str())
-            .map_err(|e| StorageError::Read(Box::new(e)))?
-        {
+            .map_err(|e| StorageError::Read(Box::new(e)))?;
+        match found {
             Some(val) => {
                 let s: ScheduleState =
                     serde_json::from_str(val.value()).map_err(StorageError::Json)?;
@@ -661,10 +661,10 @@ impl ForgeStorage {
         let table = txn
             .open_table(FORGE_CORRELATIONS)
             .map_err(|e| StorageError::Table(Box::new(e)))?;
-        match table
+        let found = table
             .get(key.as_str())
-            .map_err(|e| StorageError::Read(Box::new(e)))?
-        {
+            .map_err(|e| StorageError::Read(Box::new(e)))?;
+        match found {
             Some(v) => Ok(Some(v.value().to_string())),
             None => Ok(None),
         }
@@ -832,10 +832,10 @@ impl ForgeStorage {
         let table = txn
             .open_table(FORGE_WAKE_SECRETS)
             .map_err(|e| StorageError::Table(Box::new(e)))?;
-        match table
+        let found = table
             .get(key.as_str())
-            .map_err(|e| StorageError::Read(Box::new(e)))?
-        {
+            .map_err(|e| StorageError::Read(Box::new(e)))?;
+        match found {
             Some(v) => Ok(Some(v.value().to_string())),
             None => Ok(None),
         }
