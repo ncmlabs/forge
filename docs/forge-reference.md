@@ -1740,23 +1740,34 @@ forge run --dry-run program.forge
 forge run --dry-run --json program.forge
 ```
 
-The plan is the cost table (every `reason`/`classify`/`search` site and
-`session` budget with estimated tokens and cost), then an `Effects:` list with
-one `kind  location` line per side effect — `command`, `exec`, `http`
-(`web.fetch`/`web.post`), `file.write`, `session`, `spawn` — then the line
-`nothing was executed`. Effects are sites, not estimates: a site inside a `for`
-body is listed once.
+The plan is the cost table (every `reason`/`classify`/`search` site, every
+model-run `skill` call and `session` budget with estimated tokens and cost),
+then an `Effects:` list with one `kind  location` line per side effect —
+`command`, `exec`, `http` (`web.fetch`/`web.post`), `file.write`, `session`,
+`spawn`, `skill` — then the line `nothing was executed`. Effects are sites, not
+estimates: a site inside a `for` body is listed once.
+
+A skill call with a deterministic executor is an effect `skill` and costs zero
+tokens. Any other skill call is a `skill` operation estimated as one request
+from the skill's instructions plus its arguments; for a skill that is not
+loaded the instructions count as 500 tokens. The model may take more turns with
+tools, so this is a lower bound. A skill call inside a `for` body is multiplied
+like `reason`.
 
 Exit codes follow `forge check`: `0` when the plan is clean, `1` when errors
 blocked it (the diagnostics are printed, and `--json` reports the `check` error
 envelope), `2` for warnings only. `--dry-run` conflicts with `--record`
 (recording needs a provider), and `--manifest` is refused for now — a dry run
 plans one `.forge` file. `forge cost <file>` reports the same estimate — the
-same LLM operations and totals — and runs the same static check: skills resolve
-from the configuration found as usual plus the `forge.project.toml` beside the
-program when present; errors are reported and exit `1`, warnings keep exit code
-`2` without blocking. It builds no provider, exactly like the dry run; only its
-JSON `data` carries `effects`.
+same LLM operations, effects and totals — and runs the same static check:
+skills resolve from the configuration found as usual plus the
+`forge.project.toml` beside the program when present; errors are reported and
+exit `1`, warnings keep exit code `2` without blocking. Both commands estimate
+with the skills their own check loaded, without loading them again or building
+a provider: a skill declared only in `forge.project.toml` is known to
+`forge cost`, not to the dry run, which plans what `forge run` would do. Both
+JSON payloads carry `effects`; only `run --dry-run`'s JSON adds `dry_run`, and
+its human output appends the effects list.
 
 #### `forge send` and `forge agent`
 

@@ -59,6 +59,18 @@ pub struct LoadedSkill {
     pub path: std::path::PathBuf,
 }
 
+impl LoadedSkill {
+    /// The deterministic executor for `method`, when the capability declares
+    /// one. A capability without an executor asks the model.
+    pub fn deterministic_executor(&self, method: &str) -> Option<&SkillCapabilityExecutor> {
+        self.manifest
+            .capabilities
+            .iter()
+            .find(|cap| cap.name == method)
+            .and_then(|cap| cap.executor.as_ref())
+    }
+}
+
 /// Error from skill execution.
 #[derive(Debug, thiserror::Error)]
 pub enum SkillError {

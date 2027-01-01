@@ -1,12 +1,13 @@
 use crate::ast::*;
 use crate::config::ForgeConfig;
+use crate::runtime::skill_registry::SkillRegistry;
 
 #[derive(Debug, Clone)]
 pub struct OpEstimate {
     pub kind: &'static str,
     pub location: String,
-    pub estimated_tokens_in: u32,
-    pub estimated_tokens_out: u32,
+    pub estimated_tokens_in: u64,
+    pub estimated_tokens_out: u64,
     pub estimated_cost_usd: f32,
 }
 
@@ -25,8 +26,8 @@ pub struct CostEstimate {
     /// Effect sites in walk order. An effect costs no tokens, so it never
     /// appears in `operations`.
     pub effects: Vec<EffectSite>,
-    pub total_tokens_in: u32,
-    pub total_tokens_out: u32,
+    pub total_tokens_in: u64,
+    pub total_tokens_out: u64,
     pub total_cost_usd: f32,
 }
 
@@ -65,15 +66,16 @@ impl std::fmt::Display for CostEstimate {
     }
 }
 
-struct CostWalker {
+struct CostWalker<'a> {
     operations: Vec<OpEstimate>,
     effects: Vec<EffectSite>,
     cost_per_1k_in: f32,
     cost_per_1k_out: f32,
+    skills: Option<&'a SkillRegistry>,
 }
 
-impl CostWalker {
-    fn new(config: &ForgeConfig) -> Self {
+impl<'a> CostWalker<'a> {
+    fn new(config: &ForgeConfig, skills: Option<&'a SkillRegistry>) -> Self {
         let default_provider = config.providers.get(&config.llm.default);
         let (cost_in, cost_out) = default_provider
             .and_then(|p| p.capabilities.as_ref())
@@ -90,6 +92,7 @@ impl CostWalker {
             effects: Vec::new(),
             cost_per_1k_in: cost_in,
             cost_per_1k_out: cost_out,
+            skills,
         }
     }
 
@@ -102,7 +105,7 @@ impl CostWalker {
         });
     }
 
-    fn add_op(&mut self, kind: &'static str, location: String, tokens_in: u32, tokens_out: u32) {
+    fn add_op(&mut self, kind: &'static str, location: String, tokens_in: u64, tokens_out: u64) {
         let cost = (tokens_in as f32 * self.cost_per_1k_in
             + tokens_out as f32 * self.cost_per_1k_out)
             / 1000.0;
@@ -113,8 +116,8 @@ impl CostWalker {
         &mut self,
         kind: &'static str,
         location: String,
-        tokens_in: u32,
-        tokens_out: u32,
+        tokens_in: u64,
+        tokens_out: u64,
         cost: f32,
     ) {
         self.operations.push(OpEstimate {
@@ -180,13 +183,13 @@ impl CostWalker {
         }
     }
 
-    fn walk_stmts(&mut self, stmts: &[Spanned<Stmt>], context: &str, multiplier: u32) {
+    fn walk_stmts(&mut self, stmts: &[Spanned<Stmt>], context: &str, multiplier: u64) {
         for stmt in stmts {
             self.walk_stmt(stmt, context, multiplier);
         }
     }
 
-    fn walk_stmt(&mut self, stmt: &Spanned<Stmt>, context: &str, multiplier: u32) {
+    fn walk_stmt(&mut self, stmt: &Spanned<Stmt>, context: &str, multiplier: u64) {
         match &stmt.node {
             Stmt::Bind(_, expr) | Stmt::Say(expr) | Stmt::ExprStmt(expr) => {
                 self.walk_expr(expr, context, multiplier);
@@ -305,7 +308,7 @@ impl CostWalker {
         }
     }
 
-    fn walk_expr(&mut self, expr: &Spanned<Expr>, context: &str, multiplier: u32) {
+    fn walk_expr(&mut self, expr: &Spanned<Expr>, context: &str, multiplier: u64) {
         match &expr.node {
             Expr::Reason(reason) => {
                 let tokens_in = estimate_prompt_tokens(&reason.prompt) * multiplier;
@@ -446,6 +449,33 @@ impl CostWalker {
                         _ => {}
                     }
                 }
+                // Runtime shape for a skill call: `skill.<namespace>.<method>(...)`.
+                if let Expr::FieldAccess(receiver, namespace) = &inner.node {
+                    if matches!(&receiver.node, Expr::Ident(prefix) if prefix == "skill") {
+                        let skill = self
+                            .skills
+                            .and_then(|registry| registry.get(&namespace.node));
+                        if skill.is_some_and(|skill| {
+                            skill.deterministic_executor(&method.node).is_some()
+                        }) {
+                            self.add_effect("skill", context);
+                        } else {
+                            let instructions = skill
+                                .map(|skill| skill.instructions.len() as u64 / 4)
+                                .unwrap_or(500);
+                            let args_tokens: u64 = args
+                                .iter()
+                                .map(|arg| estimate_prompt_tokens(&arg.node.value))
+                                .sum();
+                            self.add_op(
+                                "skill",
+                                context.to_string(),
+                                (instructions + args_tokens) * multiplier,
+                                1000 * multiplier,
+                            );
+                        }
+                    }
+                }
                 self.walk_expr(inner, context, multiplier);
                 for arg in args {
                     self.walk_expr(&arg.node.value, context, multiplier);
@@ -479,7 +509,7 @@ impl CostWalker {
     }
 }
 
-fn estimate_prompt_tokens(expr: &Spanned<Expr>) -> u32 {
+fn estimate_prompt_tokens(expr: &Spanned<Expr>) -> u64 {
     match &expr.node {
         Expr::Template(parts) => {
             let char_count: usize = parts
@@ -490,22 +520,26 @@ fn estimate_prompt_tokens(expr: &Spanned<Expr>) -> u32 {
                 })
                 .sum();
             // ~4 chars per token
-            (char_count as u32 / 4).max(10)
+            (char_count as u64 / 4).max(10)
         }
         _ => 500, // default for dynamic expressions
     }
 }
 
-pub fn estimate(program: &Program, config: &ForgeConfig) -> CostEstimate {
-    let mut walker = CostWalker::new(config);
+pub fn estimate(
+    program: &Program,
+    config: &ForgeConfig,
+    skills: Option<&SkillRegistry>,
+) -> CostEstimate {
+    let mut walker = CostWalker::new(config, skills);
     walker.walk_program(program);
 
-    let total_in: u32 = walker
+    let total_in: u64 = walker
         .operations
         .iter()
         .map(|o| o.estimated_tokens_in)
         .sum();
-    let total_out: u32 = walker
+    let total_out: u64 = walker
         .operations
         .iter()
         .map(|o| o.estimated_tokens_out)
@@ -532,7 +566,7 @@ mod tests {
             parse("task t\n  gives Text\n  do\n    result = session \"review\" prompt \"check\" budget 2.5\n    give result\n")
                 .unwrap();
         let estimate =
-            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
         assert!(
             estimate.operations.iter().any(
                 |op| op.kind == "session" && (op.estimated_cost_usd - 2.5).abs() < f32::EPSILON
@@ -548,7 +582,7 @@ mod tests {
             parse("task t\n  gives Text\n  do\n    result = session \"review\" prompt \"check\"\n    give result\n")
                 .unwrap();
         let estimate =
-            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
         assert!(
             estimate.operations.iter().all(|op| op.kind != "session"),
             "session without explicit budget should not create a synthetic cost: {:?}",
@@ -563,7 +597,7 @@ mod tests {
         )
         .unwrap();
         let estimate =
-            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
         assert!(
             estimate
                 .operations
@@ -579,7 +613,7 @@ mod tests {
     fn effect_sites(source: &str) -> Vec<(&'static str, String)> {
         let program = parse(source).unwrap();
         let estimate =
-            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
         assert!(
             estimate.operations.is_empty(),
             "effects must not add operations: {:?}",
@@ -734,7 +768,7 @@ fn main
     fn operation_sites(source: &str) -> Vec<(&'static str, String)> {
         let program = parse(source).unwrap();
         let estimate =
-            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
         estimate
             .operations
             .iter()
@@ -745,7 +779,7 @@ fn main
     fn effect_sites_allow_ops(source: &str) -> Vec<(&'static str, String)> {
         let program = parse(source).unwrap();
         let estimate =
-            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
         estimate
             .effects
             .iter()
@@ -756,7 +790,7 @@ fn main
     fn assert_not_counted(source: &str) {
         let program = parse(source).unwrap();
         let estimate =
-            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config(), None);
         assert!(
             estimate.operations.is_empty(),
             "unexpected operations: {:?}",
@@ -869,8 +903,9 @@ agent w
     ///   and responses are names, enums and durations.
     /// - `skill`: `use`/`allows` hold static names/patterns, not expressions;
     ///   skill calls are ordinary method-call expressions in walked bodies
-    ///   and their argument expressions are walked. A skill that runs through
-    ///   a model is not counted itself yet (#892).
+    ///   and their argument expressions are walked. A model-run skill call is
+    ///   counted as a `skill` operation; a deterministic one as a `skill`
+    ///   effect.
     #[test]
     fn every_statement_body_and_model_expression_slot_is_accounted_for() {
         let counted_bodies = [
@@ -937,8 +972,11 @@ agent w
             operation_sites(
                 "agent a\n  on start\n    say skill.github.create_pr(reason \"title\", \"b\", \"t\", \"body\")\n"
             ),
-            vec![("reason", "agent a.on start".to_string())],
-            "skill call arguments are walked as ordinary expressions"
+            vec![
+                ("skill", "agent a.on start".to_string()),
+                ("reason", "agent a.on start".to_string()),
+            ],
+            "an unloaded model skill call and its arguments are counted"
         );
 
         assert_not_counted("states Phase\n  idle -> busy when reason \"go\" == \"go\"\n");

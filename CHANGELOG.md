@@ -664,6 +664,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overflow, `proc.exit`, fatal state) stops the system and is reported on
   stderr while the server stays up; an ordinary woken error is logged and the
   server continues. `forge run` still ends when its agents end.
+- `forge cost` and `forge run --dry-run` now plan skill calls (#892): a
+  capability with a deterministic executor is a zero-token `skill` effect, and
+  any other skill call is a `skill` operation estimated as one request from
+  the skill's instructions (500 tokens if it is not loaded) plus its
+  arguments, a lower bound because the model may take more tool turns. A skill call in a
+  loop is multiplied like `reason`, and both commands use the skills their
+  check already loaded. Programs without skills keep the same output.
 - `forge cost` and `forge run --dry-run` now count model calls and effects in
   handler `requires` conditions, `on fail: give` expressions, agent
   `if stuck` bodies and `subscribe ... where` filters, with locations naming
