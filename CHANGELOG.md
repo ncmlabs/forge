@@ -646,6 +646,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A second `needs` line after the first in `task`, `pure`, `flow` or a flow
+  stage now reports ``only one `needs` line: write `needs tags: Text[],
+  target: Text` `` with the combined line; a second `gives` line and `needs`
+  after `gives` are reported the same way (#886). If the combined line would
+  not be valid, the error stays as it was.
 - Diagnostics have a fixed order (#890): by file in the order given, then
   position, then code, then message, in both human and JSON output. Lists
   inside messages have a fixed order too, so repeating `check`, `cost`,

@@ -1,0 +1,13 @@
+{
+  "name": "wrong_order_needs_gives",
+  "category": "parser",
+  "description": "needs after gives names the wrong order and both lines to write",
+  "input": "pure p\n  gives Text\n  needs a: Text\n  do\n    give \"x\"\n",
+  "expected": {
+    "outcome": "parse_error",
+    "error_code": "E001",
+    "error_contains": [
+      "`needs` and `gives` are in the wrong order: write `needs a: Text` then `gives Text`"
+    ]
+  }
+}
