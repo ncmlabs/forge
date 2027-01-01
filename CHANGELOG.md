@@ -627,7 +627,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
-- Tasks run their `if fails` block when the `do` body or `is` expression ends with an error that `try ... or` catches (#875): the block starts with the task's parameters at their original values, its `give` is the task result checked against `gives` (`E171`), a block without `give` returns unit, and an error in the block is the task's error. Control signals (`give`, `retire`, `proc.exit`), run budget exhaustion, inbox overflow and stopped-run or closed-stage refusals pass through unchanged; `retire` is no longer caught by `try ... or`. The trace records the failure kind (`error_kind`) with `handled_by: "if_fails"` on the task's `task_return` and never the raw error text, and the cost estimate counts the block. **Breaking:** a name bound in the body is no longer visible in `if fails` and is `E168`. `forge run`, `forge serve`, `forge test`, built programs and pool workers behave the same.
+- Tasks run their `if fails` block when the task body returns a catchable
+  error (#875); the block sees only the task's parameters (a body-bound name
+  is `E168`) and its `give` is checked against `gives` (`E171`). Control
+  signals, budget exhaustion, inbox overflow and stopped-run or closed-stage
+  refusals are not caught. **Breaking:** a body-bound name is no longer
+  visible in `if fails`, and `retire` is no longer caught by `try ... or`.
 - `learn` keeps the confidence of what it stores (#849): `learn x` stores the confidence of `x` (a number or unknown); `learn from interaction(question, answer)` stores the confidence of `answer` (a third `Number` argument is stored as stated, limited to 0..1; any other value is a runtime type error); `learn from document` stays `1.0`.
   `knowledge.supersede` stores the confidence of `content`, and learning, importing or superseding with a text that another current entry already has keeps the more certain confidence (a number replaces unknown or lower; otherwise nothing changes).
   A text that only another project's entry has is stored for the own project; before, `learn` dropped it.
