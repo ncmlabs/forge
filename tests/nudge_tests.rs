@@ -139,7 +139,15 @@ where
     panic!("timed out waiting for {what}: {:?}", tracer.captured_log());
 }
 
-async fn spawn_with_bus(src: &str, registry: Arc<ProviderRegistry>) -> (Tracer, SharedEventBus, forge::runtime::instance_registry::SharedInstanceRegistry, tokio::task::JoinHandle<()>) {
+async fn spawn_with_bus(
+    src: &str,
+    registry: Arc<ProviderRegistry>,
+) -> (
+    Tracer,
+    SharedEventBus,
+    forge::runtime::instance_registry::SharedInstanceRegistry,
+    tokio::task::JoinHandle<()>,
+) {
     let program = parse_program(src);
     let decl = warden_decl(&program, "boss");
     let tracer = Tracer::with_capture();
@@ -147,9 +155,7 @@ async fn spawn_with_bus(src: &str, registry: Arc<ProviderRegistry>) -> (Tracer, 
     runtime.spawn_all().await.expect("agents spawn");
     let bus = runtime.event_bus().clone();
     let registry = runtime.instance_registry().clone();
-    let handle = tokio::spawn(async move {
-        runtime.run().await.expect("supervisor returns ok")
-    });
+    let handle = tokio::spawn(async move { runtime.run().await.expect("supervisor returns ok") });
     (tracer, bus, registry, handle)
 }
 
@@ -170,7 +176,9 @@ async fn ten_different_events_without_memory_writes_are_not_stuck() {
     }
     src.push_str("  subscribe Shutdown\n  on start\n    say \"ready\"\n");
     for i in 0..10 {
-        src.push_str(&format!("  on E{i}(n: Number): Text\n    give \"same answer\"\n"));
+        src.push_str(&format!(
+            "  on E{i}(n: Number): Text\n    give \"same answer\"\n"
+        ));
     }
     src.push_str(
         "  on Shutdown(n: Number)\n    say \"shutdown-handled\"\n    retire\n\n\
@@ -184,7 +192,11 @@ async fn ten_different_events_without_memory_writes_are_not_stuck() {
     wait_for(&tracer, |t| completed(t, "E9") >= 1, "last event handled").await;
     publish(&bus, "Shutdown", None).await;
     await_supervisor(handle).await;
-    assert_eq!(ward_actions(&tracer, "Stuck", "Nudge"), 0, "different events must not report stuck");
+    assert_eq!(
+        ward_actions(&tracer, "Stuck", "Nudge"),
+        0,
+        "different events must not report stuck"
+    );
     assert_eq!(started_count(&tracer, "worker"), 1);
     assert!(
         tracer
@@ -222,8 +234,17 @@ warden boss
     for _ in 0..3 {
         publish(&bus, "Ping", Some(1.0)).await;
     }
-    wait_for(&tracer, |t| ward_actions(t, "Stuck", "Nudge") >= 1, "stuck nudge").await;
-    assert_eq!(started_count(&tracer, "worker"), 1, "nudge must not restart");
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Stuck", "Nudge") >= 1,
+        "stuck nudge",
+    )
+    .await;
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        1,
+        "nudge must not restart"
+    );
     publish(&bus, "Ping", Some(1.0)).await;
     wait_for(&tracer, |t| completed(t, "Ping") >= 4, "event after nudge").await;
     let signals_bus = bus.clone();
@@ -265,8 +286,17 @@ warden boss
     for _ in 0..3 {
         publish(&bus, "Ping", Some(1.0)).await;
     }
-    wait_for(&tracer, |t| ward_actions(t, "Stuck", "Nudge") >= 1, "stuck nudge").await;
-    assert_eq!(started_count(&tracer, "worker"), 1, "nudge must keep the instance");
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Stuck", "Nudge") >= 1,
+        "stuck nudge",
+    )
+    .await;
+    assert_eq!(
+        started_count(&tracer, "worker"),
+        1,
+        "nudge must keep the instance"
+    );
     assert_eq!(
         ward_actions(&tracer, "Stuck", "Restart"),
         0,
@@ -277,19 +307,30 @@ warden boss
     publish(&bus, "Ping", Some(1.0)).await;
     wait_for(&tracer, |t| completed(t, "Ping") >= 4, "event after nudge").await;
     publish(&bus, "Ping", Some(1.0)).await;
-    wait_for(&tracer, |t| completed(t, "Ping") >= 5, "second event after nudge").await;
+    wait_for(
+        &tracer,
+        |t| completed(t, "Ping") >= 5,
+        "second event after nudge",
+    )
+    .await;
 
     let prompts = prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 5, "one prompt per Ping: {prompts:?}");
     for prompt in &prompts[..3] {
-        assert!(!prompt.starts_with(NUDGE_LINE), "no hint before the nudge: {prompt:?}");
+        assert!(
+            !prompt.starts_with(NUDGE_LINE),
+            "no hint before the nudge: {prompt:?}"
+        );
     }
     assert!(
         prompts[3].starts_with(&format!("{NUDGE_LINE}\n")),
         "the first prompt after the nudge carries the hint: {:?}",
         prompts[3]
     );
-    assert!(!prompts[4].starts_with(NUDGE_LINE), "the hint is consumed once");
+    assert!(
+        !prompts[4].starts_with(NUDGE_LINE),
+        "the hint is consumed once"
+    );
     assert_eq!(
         prompts.iter().filter(|p| p.contains(NUDGE_LINE)).count(),
         1,
@@ -341,8 +382,18 @@ warden boss
     let (tracer, bus, _registry, handle) = spawn_with_bus(src, mock_registry()).await;
     wait_for(&tracer, |t| completed(t, "start") >= 1, "worker start").await;
     publish(&bus, "Trigger", None).await;
-    wait_for(&tracer, |t| ward_actions(t, "Crash", "Nudge") >= 1, "crash nudge").await;
-    wait_for(&tracer, |t| started_count(t, "worker") >= 2, "restart after crash nudge").await;
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Crash", "Nudge") >= 1,
+        "crash nudge",
+    )
+    .await;
+    wait_for(
+        &tracer,
+        |t| started_count(t, "worker") >= 2,
+        "restart after crash nudge",
+    )
+    .await;
     assert_eq!(started_count(&tracer, "worker"), 2);
     handle.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -385,21 +436,42 @@ warden boss
     let (tracer, bus, _instances, handle) = spawn_with_bus(src, registry).await;
     wait_for(&tracer, |t| completed(t, "start") >= 2, "both agents start").await;
     publish(&bus, "Other", Some(1.0)).await;
-    wait_for(&tracer, |t| completed(t, "Other") >= 1, "sibling first event").await;
+    wait_for(
+        &tracer,
+        |t| completed(t, "Other") >= 1,
+        "sibling first event",
+    )
+    .await;
     for _ in 0..3 {
         publish(&bus, "Ping", Some(1.0)).await;
     }
-    wait_for(&tracer, |t| ward_actions(t, "Stuck", "Nudge") >= 1, "worker stuck").await;
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Stuck", "Nudge") >= 1,
+        "worker stuck",
+    )
+    .await;
     assert_eq!(started_count(&tracer, "worker"), 1);
     assert_eq!(started_count(&tracer, "sibling"), 1);
 
     publish(&bus, "Ping", Some(1.0)).await;
     publish(&bus, "Other", Some(1.0)).await;
-    wait_for(&tracer, |t| completed(t, "Ping") >= 4 && completed(t, "Other") >= 2, "events after nudge").await;
+    wait_for(
+        &tracer,
+        |t| completed(t, "Ping") >= 4 && completed(t, "Other") >= 2,
+        "events after nudge",
+    )
+    .await;
 
     let prompts = prompts.lock().unwrap().clone();
-    let worker_prompts: Vec<&String> = prompts.iter().filter(|p| p.contains("worker answer")).collect();
-    let sibling_prompts: Vec<&String> = prompts.iter().filter(|p| p.contains("sibling answer")).collect();
+    let worker_prompts: Vec<&String> = prompts
+        .iter()
+        .filter(|p| p.contains("worker answer"))
+        .collect();
+    let sibling_prompts: Vec<&String> = prompts
+        .iter()
+        .filter(|p| p.contains("sibling answer"))
+        .collect();
     assert_eq!(worker_prompts.len(), 4);
     assert_eq!(sibling_prompts.len(), 2);
     assert!(
@@ -458,12 +530,27 @@ warden boss
     for _ in 0..3 {
         publish(&bus, "Ping", Some(1.0)).await;
     }
-    wait_for(&tracer, |t| ward_actions(t, "Stuck", "Nudge") >= 1, "stuck nudge").await;
+    wait_for(
+        &tracer,
+        |t| ward_actions(t, "Stuck", "Nudge") >= 1,
+        "stuck nudge",
+    )
+    .await;
 
     publish(&bus, "Classify", None).await;
-    wait_for(&tracer, |t| completed(t, "Classify") >= 1, "classify handled").await;
+    wait_for(
+        &tracer,
+        |t| completed(t, "Classify") >= 1,
+        "classify handled",
+    )
+    .await;
     publish(&bus, "Ping", Some(1.0)).await;
-    wait_for(&tracer, |t| completed(t, "Ping") >= 4, "ping after classify").await;
+    wait_for(
+        &tracer,
+        |t| completed(t, "Ping") >= 4,
+        "ping after classify",
+    )
+    .await;
 
     let prompts = prompts.lock().unwrap().clone();
     let classify_prompt = prompts
@@ -476,8 +563,7 @@ warden boss
     );
     let last_reason = prompts
         .iter()
-        .filter(|p| p.contains("answer for"))
-        .last()
+        .rfind(|p| p.contains("answer for"))
         .expect("a reason prompt was sent");
     assert!(
         last_reason.starts_with(&format!("{NUDGE_LINE}\n")),
@@ -502,7 +588,9 @@ fn binary_ten_different_events_are_not_stuck() {
     src.push_str("    emit Shutdown(n: 0)\n");
     src.push_str("  on Shutdown(n: Number)\n    say \"shutdown-handled\"\n    retire\n");
     for i in 0..10 {
-        src.push_str(&format!("  on E{i}(n: Number): Text\n    give \"same answer\"\n"));
+        src.push_str(&format!(
+            "  on E{i}(n: Number): Text\n    give \"same answer\"\n"
+        ));
     }
     src.push_str(
         "\nwarden boss\n  manages [worker]\n  on stuck: nudge, self\n  on crash: restart, self\n\n\
@@ -511,11 +599,28 @@ fn binary_ten_different_events_are_not_stuck() {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = dir.path().join("program.forge");
     std::fs::write(&program, src).expect("write program");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+    // Bounded: a restart dropping the shutdown event leaves the run alive,
+    // and that must fail the test rather than hang it.
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
         .args(["trace", program.to_str().unwrap()])
         .env("FORGE_MOCK", "1")
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("forge binary runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let output = loop {
+        match child.try_wait().expect("poll forge binary") {
+            Some(_) => break child.wait_with_output().expect("collect forge output"),
+            None => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "forge run did not finish: the shutdown event was lost"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
     let text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
