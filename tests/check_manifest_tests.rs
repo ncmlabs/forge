@@ -426,3 +426,67 @@ fn manifest_check_reports_handler_parameter_in_the_agent_source_file() {
         "diagnostic must name the agent source file: {stderr}"
     );
 }
+
+/// Resolver and checker diagnostics share one order (#890): file as given, then
+/// position. `forge build` names the file an unknown capability is in.
+#[test]
+fn resolver_and_checker_diagnostics_share_one_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    std::fs::write(
+        dir.join("forge.project.toml"),
+        "[project]\nname = \"order\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"b.forge\"\nsources = [\"a.forge\"]\n",
+    )
+    .unwrap();
+    // W041 (line 1) comes from a checker, E010 (line 5) from the resolver.
+    std::fs::write(
+        dir.join("b.forge"),
+        "states B\n  on -> off\n\nuse\n  data.nope\n\nfn main\n  say \"x\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("a.forge"), "use\n  data.none\n").unwrap();
+
+    let order = |args: &[&str]| -> Vec<(String, String)> {
+        let output = forge_in(dir, args, &[]);
+        assert_exit(&output, 1);
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        doc["data"]["diagnostics"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no diagnostics array: {doc}"))
+            .iter()
+            .map(|d| {
+                (
+                    d["file"].as_str().unwrap().to_string(),
+                    d["code"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let expected = [
+        ("b.forge", "W041"),
+        ("b.forge", "E010"),
+        ("a.forge", "E010"),
+    ]
+    .map(|(file, code)| (file.to_string(), code.to_string()));
+    for args in [
+        &["check", "--json", "--manifest", "forge.project.toml"][..],
+        &["check", "--json", "b.forge", "a.forge"],
+        &["check", "--json", "--merge", "b.forge", "a.forge"],
+    ] {
+        assert_eq!(order(args), expected, "{args:?}");
+    }
+    assert_eq!(order(&["check", "--json", "b.forge"]), expected[..2]);
+
+    let output = forge_in(
+        dir,
+        &["build", "--dry-run", "--manifest", "forge.project.toml"],
+        &[],
+    );
+    assert_exit(&output, 1);
+    let stderr = stderr_of(&output);
+    let places = ["b.forge:1", "b.forge:5", "a.forge:2"].map(|place| stderr.find(place));
+    assert!(
+        places.iter().all(Option::is_some) && places.is_sorted(),
+        "the build must show the same files in the same order: {stderr}"
+    );
+}

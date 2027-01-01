@@ -119,6 +119,28 @@ impl Diagnostic {
     }
 }
 
+/// Fixed diagnostic order: file in the order given, then source position, then
+/// code, then message. Files not in `file_order` sort after them by path.
+pub fn sort_diagnostics(diagnostics: &mut [Diagnostic], file_order: &[&str]) {
+    let rank = |file: &str| {
+        file_order
+            .iter()
+            .position(|ordered| *ordered == file)
+            .unwrap_or(file_order.len())
+    };
+    diagnostics.sort_by(|a, b| {
+        rank(&a.file)
+            .cmp(&rank(&b.file))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.span.start.cmp(&b.span.start))
+            .then_with(|| a.span.end.cmp(&b.span.end))
+            .then_with(|| a.code.cmp(b.code))
+            .then_with(|| a.message.cmp(&b.message))
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.help.cmp(&b.help))
+    });
+}
+
 pub fn render_diagnostics(source: &str, diagnostics: &[Diagnostic]) {
     for diag in diagnostics {
         diag.render(source);

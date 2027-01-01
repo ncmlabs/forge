@@ -18,7 +18,7 @@ pub mod warden_checker;
 pub mod webhook_checker;
 
 use crate::ast::Program;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{sort_diagnostics, Diagnostic};
 
 pub use crate::ast::{for_each_stmt_body, StatementBody};
 
@@ -71,5 +71,36 @@ pub fn check_all(program: &Program, file: &str) -> Vec<Diagnostic> {
 
     diagnostics.extend(duplicate_checker::check(program, file));
     // boundary_checker::check() is called separately from main.rs (multi-program signature)
+    sort_diagnostics(&mut diagnostics, &[file]);
     diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostic::DiagnosticKind;
+    use crate::parser::parse;
+
+    #[test]
+    fn warnings_at_one_position_have_a_fixed_order() {
+        let source = "states S\n  a -> b\n  a -> c\n  a -> d\n  a -> e\n  a -> f\n";
+        let program = parse(source).expect("parse failed");
+        let expected: Vec<String> = ["b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|state| format!("terminal state `{state}` in `S` has no outgoing transitions"))
+            .collect();
+        // Fresh hash seeds on every call: without the sort, this order changes.
+        for _ in 0..32 {
+            let diagnostics = check_all(&program, "order.forge");
+            assert_eq!(diagnostics.len(), expected.len(), "{diagnostics:?}");
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|d| d.kind == DiagnosticKind::Warning && d.code == "W041"),
+                "{diagnostics:?}"
+            );
+            let messages: Vec<String> = diagnostics.into_iter().map(|d| d.message).collect();
+            assert_eq!(messages, expected);
+        }
+    }
 }
