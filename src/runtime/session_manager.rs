@@ -842,6 +842,12 @@ impl SessionManager {
             {
                 let snapshot = entry.finish_ending(Ending::Cancelled(None)).1;
                 let _ = write_state(&base_dir, &snapshot);
+            } else if !entry.state.status.is_terminal() {
+                // A session that did not finish stays running in stored state:
+                // give up its lease without removing the worktree (#904).
+                if let Some(dir) = entry.state.config.working_dir.as_mut() {
+                    dir.keep_worktree();
+                }
             }
         }
         clean

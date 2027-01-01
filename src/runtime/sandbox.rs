@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,9 @@ pub struct Worktree {
     branch: String,
     dir: PathBuf,
     inner: Arc<WorktreeInner>,
+    /// Set when a live session at program end gives up its lease without
+    /// removing the worktree (#904).
+    keep: AtomicBool,
 }
 
 impl fmt::Debug for Worktree {
@@ -95,6 +99,15 @@ impl Worktree {
         &self.dir
     }
 
+    fn is_kept(&self) -> bool {
+        self.keep.load(Ordering::SeqCst)
+    }
+
+    /// Give up the lease without closing or removing the worktree (#904).
+    fn keep_worktree(&self) {
+        self.keep.store(true, Ordering::SeqCst);
+    }
+
     fn inner(&self) -> Arc<WorktreeInner> {
         Arc::clone(&self.inner)
     }
@@ -108,6 +121,9 @@ impl Worktree {
 
 impl Drop for Worktree {
     fn drop(&mut self) {
+        if self.is_kept() {
+            return;
+        }
         begin_close(&self.inner);
         let owner = lock_owner(&self.inner).clone();
         schedule_removal(self.inner(), owner);
@@ -168,6 +184,9 @@ impl WorkDir {
         let Some(worktree) = self.worktree.as_ref() else {
             return;
         };
+        if worktree.is_kept() {
+            return;
+        }
         if Arc::strong_count(worktree) != 1 {
             return;
         }
@@ -182,6 +201,13 @@ impl WorkDir {
             if changed.changed().await.is_err() {
                 return;
             }
+        }
+    }
+
+    /// Give up this lease without removing the worktree (#904).
+    pub(crate) fn keep_worktree(&self) {
+        if let Some(ref worktree) = self.worktree {
+            worktree.keep_worktree();
         }
     }
 }
@@ -733,6 +759,7 @@ fn create_worktree_blocking(
         branch: branch.to_string(),
         dir,
         inner,
+        keep: AtomicBool::new(false),
     }))
 }
 
@@ -990,6 +1017,7 @@ mod tests {
             branch: "limited".to_string(),
             dir: dir.clone(),
             inner: Arc::clone(&inner),
+            keep: AtomicBool::new(false),
         };
         worktree.attach_owner(&owner);
         let reservation = reserve_process_dir(&dir).expect("reserve");
@@ -1124,6 +1152,7 @@ mod tests {
             branch: "ownerless".to_string(),
             dir: dir.clone(),
             inner: Arc::clone(&inner),
+            keep: AtomicBool::new(false),
         };
         let mut command = tokio::process::Command::new("sh");
         command

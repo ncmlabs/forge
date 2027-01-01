@@ -1313,3 +1313,82 @@ fn main
     wait_for("worktree removal", || !worktree.exists());
     assert_removal_saw_dead_process(&log, "run stop with both alive", &stderr);
 }
+
+#[test]
+fn live_session_at_program_end_keeps_its_worktree_and_running_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-end-session";
+    let worktree = worktree_dir(&root, branch);
+    let session_pid = dir.path().join("session.pid");
+    let session_started = dir.path().join("session.started");
+    let session_gate = dir.path().join("session.gate");
+    let adapter_script = write_block_script(
+        dir.path(),
+        "session.sh",
+        &session_pid,
+        &session_started,
+        &session_gate,
+    );
+    let adapter_dir = dir.path().join("adapters/fixture");
+    std::fs::create_dir_all(&adapter_dir).expect("create adapter dir");
+    std::fs::write(
+        adapter_dir.join("ADAPTER.toml"),
+        format!(
+            "[adapter]\nname = \"fixture\"\ncommand = \"sh\"\nargs = ['-c', 'sh {script}']\noutput_format = \"json\"\nprompt_delivery = \"stdin\"\n\n[adapter.result_mapping]\nplan = \"result\"\n",
+            script = adapter_script,
+        ),
+    )
+    .expect("write adapter");
+    let source = format!(
+        r#"agent runner
+  on start
+    r = session "s" agent "fixture" prompt "p" isolate worktree "{branch}" timeout 120s
+    say "session:{{r}}"
+
+fn main
+  spawn runner as "r"
+  say "main-done"
+"#
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let mut guard = PidsGuard::new(&[&session_pid]);
+    let forge = Forge::spawn(dir.path(), None);
+    wait_for("session to start", || session_started.exists());
+    let session_process = wait_for_pid(&session_pid);
+    wait_for("session worktree to exist", || worktree.exists());
+    forge.signal(libc::SIGINT);
+    let (status, stdout, stderr) = forge.finish();
+    assert_interrupted(status, &stdout, &stderr, "live session at program end");
+    wait_gone(&[session_process]);
+    guard.disarm(&[session_process]);
+    assert!(
+        worktree.exists(),
+        "a live session at program end must keep its worktree for the stored running state"
+    );
+
+    let session_dir = forge::runtime::session_manager::default_session_dir(&root);
+    let mut states = Vec::new();
+    for entry in std::fs::read_dir(&session_dir).expect("read session dir") {
+        let path = entry.expect("session entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read session state");
+        let state = serde_json::from_str::<forge::runtime::session_manager::SessionState>(&text)
+            .expect("parse session state");
+        states.push(state);
+    }
+    assert_eq!(
+        states.len(),
+        1,
+        "expected one stored session state: {states:?}"
+    );
+    assert_eq!(states[0].config.name, "s");
+    assert_eq!(
+        states[0].status,
+        forge::runtime::session_manager::SessionStatus::Running,
+        "a session left live at program end stays running in stored state"
+    );
+}

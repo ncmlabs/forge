@@ -168,8 +168,10 @@ async fn slow_session_stop_and_worktree_removal_share_one_limit() {
         }),
     );
     let mut config = SessionConfig::new("review", "gated");
+    config.cancel_timeout_secs = 60;
     config.working_dir = Some(lease);
-    let _session_id = manager.spawn(config).await.expect("spawn the session");
+    let session_id = manager.spawn(config).await.expect("spawn the session");
+    manager.cancel(&session_id).expect("accept the stop");
 
     let mut stop_task = tokio::spawn(async move {
         let mut no_run: Option<RunFuture<'static>> = None;
