@@ -496,6 +496,21 @@ impl Tracer {
         );
     }
 
+    /// A task body failed and its `if fails` block handled the failure. The
+    /// frame names the handler and the failure kind, never the error text,
+    /// which can carry prompts, output or secrets.
+    pub fn task_return_handled(&self, name: &str, error_kind: &str) {
+        self.emit(
+            "task_return",
+            serde_json::json!({
+                "task": name,
+                "success": true,
+                "error_kind": error_kind,
+                "handled_by": "if_fails",
+            }),
+        );
+    }
+
     // ── Say tracing (issue #138) ──────────────────────────────────────────────
 
     pub fn say(&self, text: &str) {

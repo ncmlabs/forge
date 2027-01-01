@@ -391,18 +391,7 @@ impl PoolExecutor {
                     let executor = self.task_executor();
                     let decl = task_decl.clone();
                     let args = args.to_vec();
-                    let tracer = self.tracer.clone();
-                    let fut = async move {
-                        if let Some(ref tracer) = tracer {
-                            tracer.task_call(&decl.name.node);
-                        }
-                        let result = executor.call_task(&decl, args).await;
-                        if let Some(ref tracer) = tracer {
-                            // No error text: it can hold prompts or secrets.
-                            tracer.task_return(&decl.name.node, result.is_ok());
-                        }
-                        result
-                    };
+                    let fut = async move { executor.call_task(&decl, args).await };
                     if !self.spawn_worker(join_set, fut) {
                         return Err(self.worker_refused(join_set));
                     }

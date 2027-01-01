@@ -19,10 +19,10 @@ use crate::runtime::instance_registry::{
 };
 use crate::runtime::session_manager::{
     SessionConfig, SessionEvent, SessionListener, SessionManager, SessionRunContext,
-    SessionRunError, SessionStop, SharedSessionManager,
+    SessionRunError, SessionStop, SharedSessionManager, SESSION_MANAGER_STOPPING,
 };
 use crate::runtime::system::SystemShutdownHandle;
-use crate::runtime::task_owner::{spawn_refused, RunOwner};
+use crate::runtime::task_owner::{spawn_refused, RunOwner, SPAWN_REFUSED};
 use crate::runtime::timer_engine::TimerEngine;
 use crate::runtime::verification::{RiskClass, VerificationResult, VerificationStatus};
 use crate::tracer::{AgentIdentity, LLMResponseInfo, Tracer};
@@ -1953,7 +1953,7 @@ impl TaskExecutor {
                                 .await
                             {
                                 Err(hook_error)
-                                    if Self::is_uncatchable_runtime_error(&hook_error) =>
+                                    if self.is_uncatchable(&hook_error) =>
                                 {
                                     break Err(hook_error);
                                 }
@@ -2308,13 +2308,103 @@ impl TaskExecutor {
         }
     }
 
+    /// True when the run this executor works for has stopped: its `RunOwner`
+    /// is stopped, or a program stop without an owner stopped the session
+    /// managers.
+    fn run_stopped(&self) -> bool {
+        self.run_owner.as_ref().is_some_and(RunOwner::is_stopped)
+            || self
+                .session_manager
+                .as_ref()
+                .is_some_and(|manager| manager.stopping_for_exit())
+            || self
+                .lazy_session_manager
+                .get()
+                .is_some_and(|manager| manager.stopping_for_exit())
+    }
+
+    /// Whether `try ... or` and a task's `if fails` must pass `error` through.
+    /// A stopped run catches nothing, whatever the error says.
+    fn is_uncatchable(&self, error: &RuntimeError) -> bool {
+        self.run_stopped() || Self::is_uncatchable_runtime_error(error)
+    }
+
+    /// The error a failed `try` or task body raises instead of being caught:
+    /// a latched overflow wins, then an uncatchable error passes through.
+    /// `None` means the error may be caught.
+    fn uncatchable_error(&self, error: &RuntimeError) -> Option<RuntimeError> {
+        if let Some(overflow) = self.emit_overflow.get() {
+            return Some(overflow.clone());
+        }
+        self.is_uncatchable(error).then(|| error.clone())
+    }
+
+    /// Non-sensitive category for a handled failure's trace frame. Only a
+    /// catchable failure reaches here (`uncatchable_error` filters control
+    /// signals, budget, overflow and refusals); the error message itself
+    /// stays out: it can carry prompts, output or secrets.
+    fn trace_error_kind(error: &RuntimeError) -> &'static str {
+        match error {
+            RuntimeError::UndefinedVariable { .. } => "undefined_variable",
+            RuntimeError::TypeError { .. } => "type_error",
+            RuntimeError::NoMainFunction => "no_main_function",
+            RuntimeError::NotCallable { .. } => "not_callable",
+            RuntimeError::CallDepthExceeded { .. } => "call_depth_exceeded",
+            RuntimeError::DivisionByZero => "division_by_zero",
+            RuntimeError::IndexOutOfBounds { .. } => "index_out_of_bounds",
+            RuntimeError::LLMError(_) => "llm_error",
+            RuntimeError::Unsupported(_) => "unsupported",
+            RuntimeError::FlowError(_) => "flow_error",
+            RuntimeError::PoolError(_) => "pool_error",
+            RuntimeError::RetryLimitExceeded { .. } => "retry_limit_exceeded",
+            RuntimeError::Storage { .. } => "storage_error",
+            RuntimeError::DuplicateAgentState { .. } => "duplicate_agent_state",
+            RuntimeError::HandlerTimeout { .. } => "handler_timeout",
+            RuntimeError::StuckRecoveryFailed { .. } => "stuck_recovery_failed",
+            _ => "error",
+        }
+    }
+
+    /// Whether an error is a control-flow signal or a terminal refusal that
+    /// `try ... or` and a task's `if fails` must both let through. Every
+    /// `RuntimeError` variant is listed so a new variant cannot default into
+    /// being catchable. A stopped run is checked first in `is_uncatchable`.
     fn is_uncatchable_runtime_error(error: &RuntimeError) -> bool {
-        matches!(
-            error,
-            RuntimeError::BudgetExceeded { .. }
-                | RuntimeError::InboxOverflow { .. }
-                | RuntimeError::Exit(_)
-        ) || matches!(error, RuntimeError::FlowError(message) if message == PUBLISH_REFUSED)
+        match error {
+            // Control-flow signals: not failures.
+            RuntimeError::GiveSignal(..) | RuntimeError::RetireSignal | RuntimeError::Exit(_) => {
+                true
+            }
+            // Budget and run-level terminal stops.
+            RuntimeError::BudgetExceeded { .. } | RuntimeError::InboxOverflow { .. } => true,
+            // Refusals that are not the run's stop state: a closed flow-stage
+            // gate, a spawn refused before a stopped run, or session managers
+            // ended by a program stop without a run owner.
+            RuntimeError::FlowError(message)
+                if message == PUBLISH_REFUSED
+                    || message == SPAWN_REFUSED
+                    || message == SESSION_MANAGER_STOPPING =>
+            {
+                true
+            }
+            // Failures: catchable by both `try ... or` and `if fails`.
+            RuntimeError::UndefinedVariable { .. }
+            | RuntimeError::TypeError { .. }
+            | RuntimeError::NoMainFunction
+            | RuntimeError::NotCallable { .. }
+            | RuntimeError::CallDepthExceeded { .. }
+            | RuntimeError::DivisionByZero
+            | RuntimeError::IndexOutOfBounds { .. }
+            | RuntimeError::LLMError(_)
+            | RuntimeError::Unsupported(_)
+            | RuntimeError::FlowError(_)
+            | RuntimeError::PoolError(_)
+            | RuntimeError::RetryLimitExceeded { .. }
+            | RuntimeError::Storage { .. }
+            | RuntimeError::DuplicateAgentState { .. }
+            | RuntimeError::HandlerTimeout { .. }
+            | RuntimeError::StuckRecoveryFailed { .. } => false,
+        }
     }
 
     /// Consume the detached registry while a `fn main` body runs (#623
@@ -3797,7 +3887,7 @@ impl TaskExecutor {
         }
         Box::pin(GrowStack(async move {
             match self.eval_expr_inner(expr, env).await {
-                Err(error) if Self::is_uncatchable_runtime_error(&error) => Err(error),
+                Err(error) if self.is_uncatchable(&error) => Err(error),
                 result => {
                     check_publish_gates()?;
                     result
@@ -4770,16 +4860,8 @@ impl TaskExecutor {
                     }
 
                     if let Some(task_decl) = self.task_map.get(name).cloned() {
-                        if let Some(ref tracer) = self.tracer {
-                            tracer.task_call(name);
-                        }
-                        let result = self
-                            .call_task_at(&task_decl, arg_vals, call.name.span)
-                            .await;
-                        if let Some(ref tracer) = self.tracer {
-                            tracer.task_return(name, result.is_ok());
-                        }
-                        result
+                        self.call_task_at(&task_decl, arg_vals, call.name.span)
+                            .await
                     } else if let Some(pure_decl) = self.pure_map.get(name).cloned() {
                         self.call_pure_at(&pure_decl, arg_vals, call.name.span)
                             .await
@@ -5431,9 +5513,8 @@ impl TaskExecutor {
                 // ── Composition ───────────────────────────────────────────────
                 Expr::TryOr(primary, fallback) => match self.eval_expr(primary, env).await {
                     Ok(val) => Ok(val),
-                    Err(e) => match self.emit_overflow.get() {
-                        Some(overflow) => Err(overflow.clone()),
-                        None if Self::is_uncatchable_runtime_error(&e) => Err(e),
+                    Err(e) => match self.uncatchable_error(&e) {
+                        Some(error) => Err(error),
                         None => self.eval_expr(fallback, env).await,
                     },
                 },
@@ -5468,6 +5549,16 @@ impl TaskExecutor {
     }
     // ── Task/Pure call helpers ─────────────────────────────────────────────────
 
+    fn bind_task_params(env: &mut Env, decl: &TaskDecl, args: &[ConfidentValue]) {
+        for (i, param) in decl.needs.iter().enumerate() {
+            let val = args
+                .get(i)
+                .cloned()
+                .unwrap_or(ConfidentValue::deterministic(Value::Unit));
+            env.bind(&param.node.name, val);
+        }
+    }
+
     pub(crate) async fn call_task(
         &self,
         decl: &TaskDecl,
@@ -5482,25 +5573,69 @@ impl TaskExecutor {
         args: Vec<ConfidentValue>,
         call_site: Span,
     ) -> Result<ConfidentValue, RuntimeError> {
-        let _depth = self.enter_call(&decl.name.node, call_site)?;
-        tokio::task::consume_budget().await;
-        let mut env = Env::new();
-        for (i, param) in decl.needs.iter().enumerate() {
-            let val = args
-                .get(i)
-                .cloned()
-                .unwrap_or(ConfidentValue::deterministic(Value::Unit));
-            env.bind(&param.node.name, val);
+        if let Some(ref tracer) = self.tracer {
+            tracer.task_call(&decl.name.node);
         }
 
-        match &decl.body.node {
-            TaskBody::Do(stmts) => match self.exec_stmts(stmts, &mut env).await {
-                Ok(val) => Ok(val),
-                Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
-                Err(e) => Err(e),
-            },
-            TaskBody::Is(expr) => self.eval_expr(expr, &mut env).await,
+        // The body's call frame ends before `if fails` runs, so the block
+        // sees the same state as a `try task() or ...` fallback.
+        let body_result = {
+            let _depth = match self.enter_call(&decl.name.node, call_site) {
+                Ok(depth) => depth,
+                Err(error) => return self.finish_task_call(&decl.name.node, Err(error), None),
+            };
+            tokio::task::consume_budget().await;
+            let mut env = Env::new();
+            Self::bind_task_params(&mut env, decl, &args);
+            match &decl.body.node {
+                TaskBody::Do(stmts) => match self.exec_stmts(stmts, &mut env).await {
+                    Ok(val) => Ok(val),
+                    Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
+                    Err(e) => Err(e),
+                },
+                TaskBody::Is(expr) => self.eval_expr(expr, &mut env).await,
+            }
+        };
+
+        let failure = match body_result {
+            Ok(val) => return self.finish_task_call(&decl.name.node, Ok(val), None),
+            Err(error) => {
+                if let Some(error) = self.uncatchable_error(&error) {
+                    return self.finish_task_call(&decl.name.node, Err(error), None);
+                }
+                error
+            }
+        };
+
+        let Some(if_fails) = &decl.if_fails else {
+            return self.finish_task_call(&decl.name.node, Err(failure), None);
+        };
+
+        let error_kind = Self::trace_error_kind(&failure);
+        let mut fail_env = Env::new();
+        Self::bind_task_params(&mut fail_env, decl, &args);
+        let result = match self.exec_stmts(if_fails, &mut fail_env).await {
+            Ok(val) => Ok(val),
+            Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
+            Err(error) => Err(error),
+        };
+        let handled = result.is_ok().then_some(error_kind);
+        self.finish_task_call(&decl.name.node, result, handled)
+    }
+
+    fn finish_task_call(
+        &self,
+        name: &str,
+        result: Result<ConfidentValue, RuntimeError>,
+        handled: Option<&str>,
+    ) -> Result<ConfidentValue, RuntimeError> {
+        if let Some(ref tracer) = self.tracer {
+            match handled {
+                Some(kind) => tracer.task_return_handled(name, kind),
+                None => tracer.task_return(name, result.is_ok()),
+            }
         }
+        result
     }
 
     async fn call_pure_at(

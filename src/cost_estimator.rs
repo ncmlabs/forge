@@ -135,6 +135,9 @@ impl CostWalker {
                         TaskBody::Do(stmts) => self.walk_stmts(stmts, &ctx, 1),
                         TaskBody::Is(expr) => self.walk_expr(expr, &ctx, 1),
                     }
+                    if let Some(if_fails) = &task.if_fails {
+                        self.walk_stmts(if_fails, &ctx, 1);
+                    }
                 }
                 TopLevel::Pure(_) => {} // no LLM ops
                 TopLevel::Flow(flow) => {
@@ -501,6 +504,24 @@ mod tests {
         assert!(
             estimate.operations.iter().all(|op| op.kind != "session"),
             "session without explicit budget should not create a synthetic cost: {:?}",
+            estimate.operations
+        );
+    }
+
+    #[test]
+    fn task_if_fails_block_is_counted() {
+        let program = parse(
+            "task t\n  gives Text\n  do\n    say \"ok\"\n    give \"ok\"\n  if fails\n    result = reason \"recover\"\n    give result\n",
+        )
+        .unwrap();
+        let estimate =
+            crate::cost_estimator::estimate(&program, &ForgeConfig::default_mock_config());
+        assert!(
+            estimate
+                .operations
+                .iter()
+                .any(|op| op.kind == "reason" && op.location == "task t"),
+            "expected the if fails reason operation, got {:?}",
             estimate.operations
         );
     }

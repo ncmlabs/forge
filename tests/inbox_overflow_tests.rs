@@ -1159,6 +1159,85 @@ fn main
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_overflow_passes_through_task_if_fails_without_running_block() {
+    use forge::runtime::executor::{RuntimeError, TaskExecutor};
+    use forge::runtime::task_owner::RunOwner;
+
+    for (first, second) in [("plain", "overflow"), ("overflow", "plain")] {
+        let program = forge::parser::parse(
+            r#"use
+  llm.reason
+
+event Item
+  n: Number
+
+flow competing
+  gives Text
+
+  stage plain
+    result = reason "plain probe"
+    give result
+
+  stage overflowing
+    result = reason "overflow probe"
+    emit Item(n: 1)
+    give result
+
+task guarded
+  gives Text
+  do
+    result = competing()
+    give result
+  if fails
+    say "BAD-BLOCK"
+    give "fallback"
+
+fn main
+  say guarded()
+"#,
+        )
+        .expect("parse");
+        let (providers, mut started, senders) = flow_gate_provider();
+        let bus = EventBus::new_shared(None);
+        let (full_tx, _keep_full) = tokio::sync::mpsc::channel(1);
+        bus.write()
+            .await
+            .subscribe_into("Item", "full", None, full_tx.clone());
+        full_tx
+            .try_send(EventPayload {
+                event_name: "Item".to_string(),
+                args: Vec::new(),
+                source_agent: "prefill".to_string(),
+                fields: std::collections::HashMap::new(),
+            })
+            .expect("prefill full subscriber");
+        let owner = RunOwner::new();
+        let executor = TaskExecutor::new(program, providers, None)
+            .with_event_bus(bus.clone())
+            .with_run_owner(owner.clone())
+            .with_stdout_echo(false);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (result, ()) = tokio::join!(
+                executor.run(),
+                release_flow_in_order(first, second, &mut started, &senders, &owner, 0)
+            );
+            result
+        })
+        .await
+        .expect("the flow must end");
+        assert!(
+            matches!(outcome, Err(RuntimeError::InboxOverflow { .. })),
+            "{first}-then-{second}: overflow must pass through if fails, got {outcome:?}"
+        );
+        assert!(
+            executor.outputs().is_empty(),
+            "{first}-then-{second}: the if fails block must not run: {:?}",
+            executor.outputs()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn endpoint_flow_overflow_wins_over_ordinary_stage_error_as_503() {
     use forge::runtime::executor::TaskExecutor;
     use forge::runtime::http_server::ForgeServer;

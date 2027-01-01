@@ -492,6 +492,10 @@ struct SessionManagerInner {
     stopping_for_exit: bool,
 }
 
+/// Refusal of session work once the program stop has ended the session
+/// managers. Shared with the catch check in the executor.
+pub(crate) const SESSION_MANAGER_STOPPING: &str = "session manager is stopping for exit";
+
 /// Process-wide list of live managers (#803): weak references so an unused
 /// manager is never kept alive, and the exit stop flag so a manager created
 /// after the stop begins refuses new sessions too.
@@ -742,7 +746,7 @@ impl SessionManager {
         self.inner.lock().unwrap().listeners.remove(id);
     }
 
-    fn stopping_for_exit(&self) -> bool {
+    pub(crate) fn stopping_for_exit(&self) -> bool {
         self.inner.lock().unwrap().stopping_for_exit
     }
 
@@ -902,9 +906,7 @@ impl SessionManager {
         let driver = {
             let mut inner = self.inner.lock().unwrap();
             if inner.stopping_for_exit {
-                return Err(SessionRunError::Other(
-                    "session manager is stopping for exit".to_string(),
-                ));
+                return Err(SessionRunError::Other(SESSION_MANAGER_STOPPING.to_string()));
             }
             let driver = match inner.drivers.get(&config.agent).cloned() {
                 Some(d) => d,
@@ -1378,7 +1380,7 @@ impl SessionManager {
         let attached = {
             let mut inner = self.inner.lock().unwrap();
             if inner.stopping_for_exit {
-                Err("session manager is stopping for exit".to_string())
+                Err(SESSION_MANAGER_STOPPING.to_string())
             } else if let Some(entry) = inner.sessions.get_mut(&session_id) {
                 entry.state.external_session_id = external_session_id;
                 entry.state.process_id = process_id;

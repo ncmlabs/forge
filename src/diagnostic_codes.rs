@@ -1926,7 +1926,7 @@ agent supervisor
     CodeInfo {
         code: "E168",
         title: "undeclared name",
-        explain: r#"A plain name is read where no parameter, binding, loop variable, pattern binding, built-in or injected scope name can have bound it on any path first, so the read can only fail at runtime with `undefined variable`. The help suggests the closest name in scope or runtime namespace; a name bound on any path in the same body, or in an earlier loop pass, is accepted.
+        explain: r#"A plain name is read where no parameter, binding, loop variable, pattern binding, built-in or injected scope name can have bound it on any path first, so the read can only fail at runtime with `undefined variable`. The help suggests the closest name in scope or runtime namespace; a name bound on any path in the same body, or in an earlier loop pass, is accepted. A task's `if fails` block starts fresh with the task's parameters only: a name bound in the body is reported here because the body may fail before binding it, while a parameter the body reassigns keeps its original type in the block.
 
 Wrong:
 task show
@@ -1982,7 +1982,7 @@ event Ping
     CodeInfo {
         code: "E171",
         title: "give does not match gives",
-        explain: r#"A `give` whose type is certain and cannot be the declared type: for example literals, templates, comparisons, arithmetic, array literals, record constructors, `needs` parameters, calls with a declared type, and names certain on every path. Anything else is not reported; there is no run-time check. In a flow only the last stages' `give`s are checked; names used as values (`Draw`), undeclared type names and declarations with a built-in type that has no value of its own are not reported.
+        explain: r#"A `give` whose type is certain and cannot be the declared type: for example literals, templates, comparisons, arithmetic, array literals, record constructors, `needs` parameters, calls with a declared type, and names certain on every path. Anything else is not reported; there is no run-time check. A task's `if fails` block is checked against `gives` like its body, and its parameters keep the type they were declared with; a name the body binds is `E168` in the block. In a flow only the last stages' `give`s are checked; names used as values (`Draw`), undeclared type names and declarations with a built-in type that has no value of its own are not reported.
 
 Wrong:
 pure f
