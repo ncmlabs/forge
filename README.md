@@ -59,10 +59,11 @@ This is what the compiler says when an answer is used unchecked:
 - **A large library ecosystem.** FORGE has a small set of built-ins. It reaches everything else
   through commands, skills and HTTP.
 - **A single prompt in an existing application.** An SDK call is simpler.
-- **Proof that an answer is right.** FORGE makes you decide what happens when confidence is low; it
-  cannot tell you that a confident answer is true. For model answers the estimate is still simple: it
-  starts at 0.85 and falls when the answer hedges ("I think", "possibly"). Check important answers
-  with a `pure` function, a command or a person.
+- **Proof that an answer is right.** A model answer's confidence is measured from token
+  probabilities, or unknown when the provider returns none; `when` branches on it and `else` runs
+  when it is unknown. Confidence says how sure the model was of its wording, not whether the
+  answer is true, so a fluent wrong answer can be `sure`. Check important answers with a `pure`
+  function, a command or a person.
 
 FORGE is young (v0.x), and the language still changes between releases.
 

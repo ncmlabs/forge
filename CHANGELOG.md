@@ -10,9 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Blank lines and comment lines between any two lines of a program (#868):
   they mean nothing, a body still ends where the indentation ends, and a
-  comment line's indentation does not matter. Block statements in
-  `endpoint` bodies now parse at normal indentation, as in `fn main`.
-- Block statements in `fn main` at normal indentation (#863): `when … else`,
+  comment line's indentation does not matter.
+- Block statements in `fn main` and endpoints at normal indentation (#863): `when … else`,
   `if … else if … else`, `for` and `match` are indented as in a task. The
   indentation needed before (bodies at 6 spaces, `else` at 4) still works.
 - Build diagnostic (`E172`): `forge build` refuses any skill use (`use` entry
@@ -345,21 +344,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to v1 complete. Closes epic #292.
 
 ### Changed
-- **Breaking:** `when` lines on the same level in `fn main` are one block, as in a
+- **Breaking: model answers carry a measured confidence or none at all
+  (#814).** The wording-based estimate (0.85, less for hedging) is gone.
+  `reason` and `classify` use the geometric mean of answer-token
+  probabilities, or are **unknown**: `sure`, `unsure` and `unreliable` do
+  not match, so `else` runs. That covers Anthropic, other providers without
+  probabilities, `logprobs = false`, and skills after the first tool call.
+  `assumed_confidence = <0..1>` in `[providers.<name>]` fills only unknown
+  values; an off-list `classify` label is 0.0, the mock provider reports
+  0.85, and a refused `logprobs` request gets one retry without the field.
+  The trace records the number or `null` with `confidence_origin` (and
+  `confidence_reason` for unknown); recordings keep v1 estimates and store
+  value and origin from now on. A three-part `when` chain
+  (`sure`/`unsure`/`unreliable`) with no `else` on a value that can be
+  unknown warns as `W020`. An older FORGE cannot read agent memory that
+  holds an unknown confidence.
+- **Breaking:** `when` lines on the same level in `fn main` and endpoints are one block, as in a
   task: only the first match runs, also when the lines ask about different
   values (#863). Before, each line was a block of its own. To test two values
   independently, put another statement between the lines.
-- **Breaking:** `when` lines on the same level in an `endpoint` are one block,
-  as in a task and in `fn main` (#868): only the first match runs. Before,
-  each line was a block of its own. The old indentation of endpoint blocks
-  still parses.
-- Model answers now carry a measured confidence from token probabilities or are
-  unknown (#814): unknown matches no `sure`/`unsure`/`unreliable` predicate, so
-  `else` runs, and the trace says why and where the value came from. Programs on
-  Anthropic and other providers without probabilities must handle `else`, set
-  `assumed_confidence` (0..1) in the provider section, or use a pool. An older
-  FORGE cannot read agent memory that contains an unknown confidence. Old
-  recordings keep their branches; new recordings store value and origin.
 - `forge send`, `forge agent` and generated agent commands now refuse saved
   agent state they cannot read instead of silently starting fresh and
   overwriting it (#854). A damaged memory value, an unknown stored lifecycle
@@ -617,6 +620,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `learn` keeps the confidence of what it stores (#849): `learn x` stores the confidence of `x` (a number or unknown); `learn from interaction(question, answer)` stores the confidence of `answer` (a third `Number` argument is stored as stated, limited to 0..1; any other value is a runtime type error); `learn from document` stays `1.0`.
+  `knowledge.supersede` stores the confidence of `content`, and learning, importing or superseding with a text that another current entry already has keeps the more certain confidence (a number replaces unknown or lower; otherwise nothing changes).
+  A text that only another project's entry has is stored for the own project; before, `learn` dropped it.
+  `recall`, `knowledge.query` and `knowledge.list` are never more certain than the entries returned (`knowledge.open` gives the stored confidence): the result takes the lower of the match and the returned stored confidences, unknown wins over numbers unless a value is `0.0` (which wins), and an unknown result has source `Unknown`.
+  A `knowledge.list` reference field shows stored confidence as a deterministic `Number` or unknown (`()`/JSON `null`).
+  Spawn and import confidence caps leave unknown entries unknown (a `0.0` cap makes every entry `0.0`), and exporting above a confidence skips unknown entries.
+  Known-confidence store and package JSON is unchanged and existing stores load unchanged; unknown confidence serializes as `null`, which older readers reject instead of reading as certain, and package `avg_confidence` counts unknown as `0.0`.
 - Built servers behave like `forge serve` (#795): `[embeddings]` opens the
   vector index at `<storage root>/vectors.json` (provider failures warn);
   `content/` is read from the first source's folder and seeded as

@@ -1013,21 +1013,21 @@ impl TaskExecutor {
         }
 
         if spec.name == "knowledge.query" {
-            let query = knowledge_text_arg(&mut values, spec, "query")?;
+            let (query, _) = knowledge_text_arg(&mut values, spec, "query")?;
             let max_tokens = knowledge_whole_number_arg(&mut values, spec, "max_tokens")?;
             self.knowledge_recall(&query, max_tokens)
         } else if spec.name == "knowledge.list" {
-            let query = knowledge_text_arg(&mut values, spec, "query")?;
+            let (query, _) = knowledge_text_arg(&mut values, spec, "query")?;
             let limit = knowledge_whole_number_arg(&mut values, spec, "limit")?;
             self.knowledge_list(&query, limit)
         } else if spec.name == "knowledge.open" {
-            let id = knowledge_text_arg(&mut values, spec, "id")?;
+            let (id, _) = knowledge_text_arg(&mut values, spec, "id")?;
             let max_tokens = knowledge_whole_number_arg(&mut values, spec, "max_tokens")?;
             self.knowledge_open(&id, max_tokens)
         } else {
-            let id = knowledge_text_arg(&mut values, spec, "id")?;
-            let content = knowledge_text_arg(&mut values, spec, "content")?;
-            self.knowledge_supersede(&id, &content)
+            let (id, _) = knowledge_text_arg(&mut values, spec, "id")?;
+            let (content, confidence) = knowledge_text_arg(&mut values, spec, "content")?;
+            self.knowledge_supersede(&id, &content, confidence)
         }
     }
 
@@ -1529,10 +1529,15 @@ impl TaskExecutor {
         }
     }
 
-    fn knowledge_supersede(&self, id: &str, content: &str) -> Result<ConfidentValue, RuntimeError> {
+    fn knowledge_supersede(
+        &self,
+        id: &str,
+        content: &str,
+        confidence: Option<f32>,
+    ) -> Result<ConfidentValue, RuntimeError> {
         if let Some(ks_arc) = self.resolve_knowledge_store()? {
             let mut ks = ks_arc.lock().unwrap();
-            let new_id = ks.supersede(id, content)?;
+            let new_id = ks.supersede(id, content, confidence)?;
             Ok(ConfidentValue::deterministic(Value::Text(new_id)))
         } else {
             Err(RuntimeError::FlowError(
@@ -3191,12 +3196,9 @@ impl TaskExecutor {
                             LearnSource::Direct(expr) => {
                                 let val = self.eval_expr(expr, env).await?;
                                 let text = format!("{}", val.value);
+                                let confidence = val.confidence;
                                 let mut ks = ks_arc.lock().unwrap();
-                                if let Some(ref cat) = category {
-                                    ks.learn_direct_categorized(&text, cat)?;
-                                } else {
-                                    ks.learn_direct(&text)?;
-                                }
+                                ks.learn_direct(&text, category.as_deref(), confidence)?;
                             }
                             LearnSource::FromInteraction(args) => {
                                 let mut arg_vals = Vec::new();
@@ -3212,21 +3214,25 @@ impl TaskExecutor {
                                     .get(1)
                                     .map(|v| format!("{}", v.value))
                                     .unwrap_or_default();
-                                let confidence = arg_vals
-                                    .get(2)
-                                    .and_then(|v| match &v.value {
+                                let confidence = match arg_vals.get(2) {
+                                    Some(v) => match &v.value {
                                         Value::Number(n) => Some(*n as f32),
-                                        _ => None,
-                                    })
-                                    .unwrap_or(0.5);
+                                        other => {
+                                            return Err(RuntimeError::TypeError {
+                                                expected: "Number".to_string(),
+                                                got: executor_value_kind(other).to_string(),
+                                            });
+                                        }
+                                    },
+                                    None => arg_vals.get(1).and_then(|v| v.confidence),
+                                };
                                 let mut ks = ks_arc.lock().unwrap();
-                                if let Some(ref cat) = category {
-                                    ks.learn_from_interaction_categorized(
-                                        &question, &answer, confidence, cat,
-                                    )?;
-                                } else {
-                                    ks.learn_from_interaction(&question, &answer, confidence)?;
-                                }
+                                ks.learn_from_interaction(
+                                    &question,
+                                    &answer,
+                                    confidence,
+                                    category.as_deref(),
+                                )?;
                             }
                             LearnSource::FromDocument(expr) => {
                                 let val = self.eval_expr(expr, env).await?;
@@ -3483,7 +3489,7 @@ impl TaskExecutor {
                         // Apply confidence cap (Principle I — Honesty)
                         let cap = confidence_cap.unwrap_or(1.0);
                         for entry in &mut transferred_entries {
-                            entry.confidence = entry.confidence.min(cap);
+                            entry.confidence = combine_confidence(entry.confidence, Some(cap));
                             entry.project_id = child_project_id.clone();
                             entry.source =
                                 crate::runtime::knowledge_store::KnowledgeSource::AgentTransfer {
@@ -5957,13 +5963,14 @@ fn knowledge_text_arg(
     values: &mut HashMap<&str, ConfidentValue>,
     spec: &KnowledgeCallSpec,
     name: &str,
-) -> Result<String, RuntimeError> {
-    match values
+) -> Result<(String, Option<f32>), RuntimeError> {
+    let ConfidentValue {
+        value, confidence, ..
+    } = values
         .remove(name)
-        .expect("validated argument was evaluated")
-        .value
-    {
-        Value::Text(s) => Ok(s),
+        .expect("validated argument was evaluated");
+    match value {
+        Value::Text(s) => Ok((s, confidence)),
         other => Err(RuntimeError::FlowError(format!(
             "{}: argument `{name}` must be Text, got {}",
             spec.name,

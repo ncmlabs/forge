@@ -206,6 +206,32 @@ task good
     else -> give "unknown""#,
     },
     CodeInfo {
+        code: "W020",
+        title: "when chain without else matches nothing when confidence is unknown",
+        explain: r#"A `when` chain covering `sure`, `unsure` and `unreliable` on a model answer has no `else`. When the provider returns no token probabilities the confidence is unknown, none of the three clauses matches, and nothing runs. Add an `else` for that case.
+
+Wrong:
+task bad
+  needs q: Text
+  gives Text
+  do
+    answer = reason "answer {q}"
+    when answer.sure -> give answer
+    when answer.unsure -> give "unclear"
+    when answer.unreliable -> give "unreliable"
+
+Right:
+task good
+  needs q: Text
+  gives Text
+  do
+    answer = reason "answer {q}"
+    when answer.sure -> give answer
+    when answer.unsure -> give "unclear"
+    when answer.unreliable -> give "unreliable"
+    else -> give "unknown""#,
+    },
+    CodeInfo {
         code: "E030",
         title: "pure function uses a stochastic or side-effecting operation",
         explain: r#"A `pure` function performs an operation that is not deterministic (`reason`, `classify`, `search`, `recall`, `learn`, `spawn`, `find`, ...). Pure functions must stay deterministic.

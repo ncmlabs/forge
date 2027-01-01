@@ -20,6 +20,9 @@
     "note": "direct requests by the script; FORGE does not expose logprobs",
     "direct_requests_made": 596
   },
+  "confidence": {
+    "source": "direct requests by the script (earlier)"
+  },
   "metrics": [
     {
       "method": "baseline",

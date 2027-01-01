@@ -163,5 +163,7 @@ total_tokens_in, total_tokens_out, estimated_cost_usd}`; `explain` → `{code, t
    `prior = recall "{q}"` then `give prior` fails with **E020** (`prior` may be uncertain and must
    be dispatched). Bind it, then dispatch with `when result.sure -> ...` / `.unsure` / `else`, or
    `match`. Thresholds: `sure` ≥ 0.8, `unsure` 0.5–0.8, `unreliable` < 0.5; override with
-   `when result.sure(above: 0.9)`.
+   `when result.sure(above: 0.9)`. A model answer can also be unknown (the provider returned no
+   token probabilities): no threshold matches and `else` runs. A three-part chain without `else`
+   warns as `W020`.
    `knowledge.supersede` is a write effect, not an oracle: it returns the exact `Text` id of the current entry and needs no confidence dispatch.

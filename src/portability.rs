@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::runtime::confidence::combine_confidence;
 use crate::runtime::knowledge_store::{KnowledgeEntry, KnowledgeSource};
 
 // ── Package format ────────────────────────────────────────────
@@ -101,7 +102,11 @@ pub fn build_package(
     // Expertise metrics
     let total_entries = knowledge.len();
     let avg_confidence = if total_entries > 0 {
-        knowledge.iter().map(|e| e.confidence).sum::<f32>() / total_entries as f32
+        knowledge
+            .iter()
+            .map(|e| e.confidence.unwrap_or(0.0))
+            .sum::<f32>()
+            / total_entries as f32
     } else {
         0.0
     };
@@ -212,7 +217,7 @@ pub fn verify_integrity(pkg: &ForgePackage) -> Result<(), ImportError> {
 /// Each entry gets:
 /// - a fresh UUID
 /// - `KnowledgeSource::AgentTransfer` with the source agent name
-/// - confidence capped at `max_confidence`
+/// - confidence capped at `max_confidence`; unknown stays unknown
 /// - counters (`access_count`, `success_associations`) reset to 0
 pub fn prepare_imported_entries(pkg: &ForgePackage, max_confidence: f32) -> Vec<KnowledgeEntry> {
     let source_agent = pkg.metadata.agent_name.clone();
@@ -225,7 +230,7 @@ pub fn prepare_imported_entries(pkg: &ForgePackage, max_confidence: f32) -> Vec<
             source: KnowledgeSource::AgentTransfer {
                 source_agent: source_agent.clone(),
             },
-            confidence: entry.confidence.min(max_confidence),
+            confidence: combine_confidence(entry.confidence, Some(max_confidence)),
             category: entry.category.clone(),
             superseded_by: None,
             project_id: entry.project_id.clone(),
@@ -282,7 +287,7 @@ mod tests {
             id: "test-1".to_string(),
             content: "Rust is great".to_string(),
             source: KnowledgeSource::Direct,
-            confidence: 0.9,
+            confidence: Some(0.9),
             category: None,
             superseded_by: None,
             project_id: None,
@@ -366,7 +371,7 @@ mod tests {
         let imported = prepare_imported_entries(&pkg, 0.8);
 
         assert_eq!(imported.len(), 1);
-        assert!(imported[0].confidence <= 0.8);
+        assert_eq!(imported[0].confidence, Some(0.8));
         assert_eq!(imported[0].access_count, 0);
         assert_eq!(imported[0].success_associations, 0);
         assert!(

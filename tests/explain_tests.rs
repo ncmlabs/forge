@@ -45,6 +45,21 @@ fn explain_w073_covers_recall_and_knowledge_calls() {
 }
 
 #[test]
+fn explain_w020_names_unknown_confidence_and_else() {
+    let output = forge(&["explain", "W020"]);
+    assert!(
+        output.status.success(),
+        "forge explain W020 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("unknown"), "stdout: {stdout}");
+    assert!(stdout.contains("else"), "stdout: {stdout}");
+    assert!(stdout.contains("sure"), "stdout: {stdout}");
+    assert!(stdout.contains("unreliable"), "stdout: {stdout}");
+}
+
+#[test]
 fn explain_works_for_every_registered_code() {
     for info in CODES {
         let output = forge(&["explain", info.code]);
