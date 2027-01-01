@@ -285,6 +285,16 @@ async fn stop_program_work_count<'a>(
     for owner in &stop.owners {
         owner.owner.seal();
     }
+    // Begin the session stop together with the system stop under the same
+    // deadline: an awaited system must not leave the sessions no time (#904).
+    let session_stop = if stop.sessions {
+        Some(tokio::spawn(async move {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            SessionStop::global().stop(remaining).await
+        }))
+    } else {
+        None
+    };
     if let Some(system) = stop.system.as_ref() {
         system.request_stop(deadline);
         if let Some(future) = run.take() {
@@ -317,12 +327,17 @@ async fn stop_program_work_count<'a>(
             (index, count)
         });
     }
-    let session_stop = async {
-        if !stop.sessions {
-            return true;
+    let session_stop = async move {
+        match session_stop {
+            Some(handle) => match handle.await {
+                Ok(clean) => clean,
+                Err(error) => {
+                    eprintln!("session stop task failed: {}", error);
+                    false
+                }
+            },
+            None => true,
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        SessionStop::global().stop(remaining).await
     };
     let drain_owners = async {
         while let Some(joined) = owner_stops.join_next().await {
