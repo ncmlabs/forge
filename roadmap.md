@@ -124,7 +124,7 @@ Baselines, 2026-10-13: 30 specs, forge `551de6e`, results in `bench/results/`.
 | [#624](https://github.com/ncmlabs/forge/issues/624) | runtime: a budget error from an agent re-created by a wake has no consumer | Done ✅ |
 | [#625](https://github.com/ncmlabs/forge/issues/625) | config: a `FORGE_CONFIG` path that does not exist is silently ignored | Open |
 | [#631](https://github.com/ncmlabs/forge/issues/631) | runtime: agents spawned by a pool worker are not tracked by the run | Done ✅ |
-| [#632](https://github.com/ncmlabs/forge/issues/632) | runtime: an agent woken under `forge serve` after its system finished has no consumer for its terminal error | Open |
+| [#632](https://github.com/ncmlabs/forge/issues/632) | runtime: an agent woken under `forge serve` after its system finished has no consumer for its terminal error | Done ✅ |
 
 ## Suggested order
 

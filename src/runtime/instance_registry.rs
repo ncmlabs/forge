@@ -244,6 +244,7 @@ impl InstanceRegistry {
         }
         self.prune_detached();
         self.detached.push(handle);
+        self.note_change();
     }
 
     /// Close detached tracking once the system monitor has consumed every

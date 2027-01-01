@@ -205,6 +205,10 @@ pub struct SystemRuntime {
     shutdown: SystemShutdownHandle,
     /// Keep consuming results for the lifetime of an HTTP server (#632).
     serve_lifetime: bool,
+    #[cfg(test)]
+    monitor_rounds: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    idle_signal: watch::Sender<u64>,
 }
 
 impl SystemRuntime {
@@ -368,6 +372,8 @@ impl SystemRuntime {
             .collect();
 
         let max_agents = config.and_then(|c| c.max_agents);
+        #[cfg(test)]
+        let (idle_signal, _) = watch::channel(0u64);
 
         Ok(Self {
             name,
@@ -391,6 +397,10 @@ impl SystemRuntime {
             run_owner: RunOwner::new(),
             shutdown: SystemShutdownHandle::new(),
             serve_lifetime: false,
+            #[cfg(test)]
+            monitor_rounds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            idle_signal,
         })
     }
 
@@ -788,9 +798,9 @@ impl SystemRuntime {
         let handle = match owner.try_spawn(async move { process.run().await }) {
             Some(handle) => handle,
             None => {
-                owner.forget_instance(&instance_id);
                 registry.unregister(&instance_id);
                 bus_guard.unsubscribe_instance(&instance_id);
+                owner.forget_instance(&instance_id);
                 return Err(spawn_refused());
             }
         };
@@ -854,7 +864,7 @@ impl SystemRuntime {
         state: &mut RunState,
     ) -> Result<(), RuntimeError> {
         let event_bus = self.event_bus.clone();
-        let overflow_rx = event_bus.read().await.overflow_watch();
+        let mut overflow_rx = event_bus.read().await.overflow_watch();
         self.validate_storage_state()?;
         eprintln!("system '{}': starting", self.name);
 
@@ -921,6 +931,9 @@ impl SystemRuntime {
         let mut cleanup_deadline: Option<tokio::time::Instant> = None;
         let mut serve_idle_logged = false;
         loop {
+            #[cfg(test)]
+            self.monitor_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let overflow = overflow_rx.borrow().clone();
             if let Some(e) = overflow {
                 return Err(e);
@@ -945,6 +958,9 @@ impl SystemRuntime {
                 };
                 registry.unregister(&instance_id);
                 drop(registry);
+                if let Ok(mut bus) = self.event_bus.try_write() {
+                    bus.unsubscribe_instance(&instance_id);
+                }
                 self.run_owner.forget_instance(&instance_id);
                 let result = match self.unsupervised_agents.get_mut(alias) {
                     Some(agent) => (&mut agent.handle).await,
@@ -1009,7 +1025,7 @@ impl SystemRuntime {
             // the system must also wait for every recorded child to finish
             // before it exits — a bound agent retiring says nothing about the
             // agents it spawned from its handlers.
-            let (detached_error, system_done) = match self.instance_registry.try_write() {
+            let (detached_error, system_done, changes) = match self.instance_registry.try_write() {
                 Ok(mut registry) => 'check: {
                     let finished_detached = registry.take_detached_finished();
                     drop(registry);
@@ -1023,8 +1039,9 @@ impl SystemRuntime {
                     let Some(mut registry) =
                         record_detached_results(&self.instance_registry, state, log_ordinary).await
                     else {
-                        break 'check (None, false);
+                        break 'check (None, false, None);
                     };
+                    let changes = self.serve_lifetime.then(|| registry.subscribe_changes());
                     let error = registry.take_detached_terminal_error();
                     let detached_done =
                         registry.detached_running() == 0 && !registry.has_finished_detached();
@@ -1072,9 +1089,9 @@ impl SystemRuntime {
                         // runs unobserved; one tracked before was consumed.
                         registry.close_detached();
                     }
-                    (error, system_done)
+                    (error, system_done, changes)
                 }
-                Err(_) => (None, false),
+                Err(_) => (None, false, None),
             };
             if let Some(e) = detached_error {
                 return Err(e);
@@ -1083,6 +1100,17 @@ impl SystemRuntime {
                 break;
             }
 
+            if self.serve_lifetime && serve_idle_logged && self.run_owner.cleanup_running() == 0 {
+                if let Some(mut changes) = changes {
+                    #[cfg(test)]
+                    self.idle_signal.send_modify(|generation| *generation += 1);
+                    tokio::select! {
+                        _ = changes.changed() => {}
+                        _ = overflow_rx.changed() => {}
+                    }
+                    continue;
+                }
+            }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
@@ -1422,5 +1450,157 @@ mod tests {
             registry.take_detached_terminal_error().is_none(),
             "the terminal error must be recorded once"
         );
+    }
+
+    const IDLE_RETIRE_SOURCE: &str = "\
+agent worker
+  on start
+    retire
+
+system idle_serve
+  use
+    w: worker
+";
+
+    fn parse_system(source: &str) -> (SystemDecl, Program) {
+        let program = crate::parser::parse(source).expect("test source must parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::System(system) => Some(system.clone()),
+                _ => None,
+            })
+            .expect("system declaration");
+        (decl, program)
+    }
+
+    fn mock_providers() -> Arc<ProviderRegistry> {
+        Arc::new(
+            ProviderRegistry::from_config(crate::config::ForgeConfig::default_mock_config())
+                .expect("mock provider registry"),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_monitor_does_not_poll_while_idle() {
+        let (decl, program) = parse_system(IDLE_RETIRE_SOURCE);
+        let runtime = SystemRuntime::new(&decl, &program, mock_providers(), None, None)
+            .expect("system builds")
+            .with_serve_lifetime();
+        let mut idle_rx = runtime.idle_signal.subscribe();
+        let rounds = runtime.monitor_rounds.clone();
+        let shutdown = runtime.shutdown_handle();
+        let system = tokio::spawn(async move { runtime.start().await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), idle_rx.changed())
+            .await
+            .expect("serve monitor must reach its idle wait")
+            .expect("idle signal closed");
+        let idle_rounds = rounds.load(std::sync::atomic::Ordering::Relaxed);
+
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            rounds.load(std::sync::atomic::Ordering::Relaxed),
+            idle_rounds,
+            "an idle serve monitor must not keep polling"
+        );
+
+        shutdown.request_stop(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), system)
+            .await
+            .expect("idle system must stop")
+            .expect("system join");
+        assert!(result.is_ok(), "system failed: {result:?}");
+    }
+
+    const SERVE_WAKE_SOURCE: &str = "\
+event Init
+  n: Number
+
+event Flip
+  n: Number
+
+agent worker
+  subscribe Init
+  subscribe Flip
+  on Init(n: Number)
+    retire
+  on Flip(n: Number)
+    retire
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+system serve_wake
+  use
+    w: worker
+    s: starter
+";
+
+    #[tokio::test(start_paused = true)]
+    async fn woken_agent_after_idle_is_observed_a_thousand_times() {
+        let (decl, program) = parse_system(SERVE_WAKE_SOURCE);
+        let mut runtime = SystemRuntime::new(&decl, &program, mock_providers(), None, None)
+            .expect("system builds")
+            .with_serve_lifetime();
+        let lifecycle = runtime.ensure_lifecycle();
+        let registry = runtime.instance_registry.clone();
+        let owner = runtime.run_owner.clone();
+        let mut idle_rx = runtime.idle_signal.subscribe();
+        let shutdown = runtime.shutdown_handle();
+        let system = tokio::spawn(async move { runtime.start().await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), idle_rx.changed())
+            .await
+            .expect("serve monitor must reach its idle wait")
+            .expect("idle signal closed");
+        assert!(owner.owned_instances().is_empty());
+
+        let payload = crate::runtime::event_bus::EventPayload {
+            event_name: "Flip".to_string(),
+            args: Vec::new(),
+            source_agent: "test".to_string(),
+            fields: HashMap::from([(
+                "n".to_string(),
+                crate::runtime::confidence::ConfidentValue::deterministic(
+                    crate::runtime::confidence::Value::Number(1.0),
+                ),
+            )]),
+        };
+        for cycle in 0..1000 {
+            let (_handle, guard) = lifecycle
+                .rehydrate_or_spawn_for_publish("w")
+                .await
+                .unwrap_or_else(|err| panic!("cycle {cycle}: wake refused: {err:?}"));
+            assert_eq!(guard.publish(&payload), 1, "cycle {cycle}: wake delivery");
+            drop(guard);
+            tokio::time::timeout(std::time::Duration::from_secs(10), idle_rx.changed())
+                .await
+                .unwrap_or_else(|_| panic!("cycle {cycle}: woken agent was not observed"))
+                .expect("idle signal closed");
+            assert!(
+                owner.owned_instances().is_empty(),
+                "cycle {cycle}: owned id left behind"
+            );
+            assert!(
+                registry.read().await.find_by_name("worker").is_empty(),
+                "cycle {cycle}: worker entry left behind"
+            );
+        }
+        assert!(
+            !system.is_finished(),
+            "serve monitor must stay alive after 1000 wakes"
+        );
+        shutdown.request_stop(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), system)
+            .await
+            .expect("serve system must stop")
+            .expect("system join");
+        assert!(result.is_ok(), "system failed: {result:?}");
     }
 }

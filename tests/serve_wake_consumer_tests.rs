@@ -16,7 +16,7 @@ use forge::llm::{
 };
 use forge::runtime::event_bus::EventBus;
 use forge::runtime::executor::TaskExecutor;
-use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::instance_registry::{InstanceRegistry, InstanceStatus};
 use forge::runtime::server_wiring::wire_server;
 use forge::runtime::storage::ForgeStorage;
 use forge::tracer::Tracer;
@@ -633,6 +633,210 @@ where
         tokio::task::yield_now().await;
     }
     panic!("timed out waiting for {what}");
+}
+
+async fn wait_for_timeout<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if check().await {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::task::yield_now().await;
+    }
+}
+
+const WAKE_SPAWN_CHILD_SRC: &str = r#"#! boundary: server
+
+event Init
+  n: Number
+
+event Flip
+  n: Number
+
+event Ping
+  n: Number
+
+agent child
+  subscribe Ping
+  on start
+    retire
+  on Ping(n: Number)
+    retire
+
+agent worker
+  webhook flip
+    mode: wake
+    emit: Flip
+  subscribe Init
+  on Init(n: Number)
+    retire
+  on Flip(n: Number)
+    spawn child as "c"
+    retire
+
+agent starter
+  on start
+    emit Init(n: 1)
+
+system serve_spawn
+  use
+    w: worker
+    s: starter
+
+endpoint health() -> Text
+  give "ok"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_wakes_spawning_children_leave_no_owned_ids_or_subscribers() {
+    const WAKES: usize = 20;
+    let program = forge::parser::parse(WAKE_SPAWN_CHILD_SRC).expect("parse source");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).expect("open storage"));
+    storage
+        .upsert_wake_secret("worker", "flip", "test-secret")
+        .expect("seed wake secret");
+    let config = ForgeConfig::default_mock_config();
+    let providers =
+        Arc::new(ProviderRegistry::from_config(config.clone()).expect("mock provider registry"));
+    let tracer = Tracer::with_capture();
+    let (events_tx, _) = broadcast::channel(256);
+    let event_bus =
+        EventBus::new_shared_with_capacity(Some(tracer.clone()), config.inbox_capacity());
+    let instance_registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let warden_snapshots = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let executor = TaskExecutor::new(program, providers, Some(tracer.clone()))
+        .with_config(config.clone())
+        .with_storage(storage.clone())
+        .with_stdout_echo(false);
+    let mut wired = wire_server(
+        executor,
+        &config,
+        event_bus.clone(),
+        events_tx,
+        instance_registry.clone(),
+        warden_snapshots,
+        Some(storage.clone()),
+        Some(storage),
+        None,
+        None,
+    )
+    .await;
+    let system_owner = wired
+        .stop
+        .owners
+        .last()
+        .expect("system owner")
+        .owner
+        .clone();
+    let system_shutdown = wired.stop.system.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let port = listener.local_addr().expect("listener addr").port();
+    let system_run = wired.system_run.take();
+    let router = wired.server.build_router();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    wait_for_timeout("initial agents to run and retire", || async {
+        let log = tracer.captured_log();
+        let worker_retired = log.iter().any(|(name, value)| {
+            name == "AgentShutdown" && value["agent"] == "worker" && value["reason"] == "retire"
+        });
+        let starter_ended = log
+            .iter()
+            .any(|(name, value)| name == "AgentShutdown" && value["agent"] == "starter");
+        worker_retired && starter_ended
+    })
+    .await;
+    wait_for_timeout("initial agents to be consumed", || async {
+        let mut reg = instance_registry.write().await;
+        reg.find_by_name("worker").is_empty()
+            && reg.find_by_name("starter").is_empty()
+            && reg.detached_running() == 0
+            && !reg.has_finished_detached()
+            && system_owner.owned_instances().is_empty()
+    })
+    .await;
+    let baseline_subscribers = event_bus.read().await.subscription_info().len();
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+    for i in 0..WAKES {
+        let body = format!(r#"{{"n":{i}}}"#);
+        let signature = format!("sha256={}", hmac_hex("test-secret", body.as_bytes()));
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/wake/worker/flip"))
+            .header("Content-Type", "application/json")
+            .header("X-Hub-Signature-256", signature)
+            .body(body.into_bytes())
+            .send()
+            .await
+            .expect("wake request");
+        let status = response.status();
+        let text = response.text().await.expect("wake response body");
+        assert_eq!(status, 202, "wake {i} must be accepted: {text}");
+        wait_for_timeout("woken agent and its child to end", || async {
+            let reg = instance_registry.read().await;
+            reg.find_by_name("worker").is_empty()
+                && reg.find_by_name("child").len() == i + 1
+                && system_owner.owned_instances().is_empty()
+        })
+        .await;
+    }
+
+    wait_for_timeout("ended children", || async {
+        let reg = instance_registry.read().await;
+        let children = reg.find_by_name("child");
+        children.len() == WAKES
+            && children
+                .iter()
+                .all(|info| info.status == InstanceStatus::Ended)
+    })
+    .await;
+    wait_for_timeout("owned ids and detached handles to drain", || async {
+        let mut reg = instance_registry.write().await;
+        reg.detached_running() == 0
+            && !reg.has_finished_detached()
+            && system_owner.owned_instances().is_empty()
+    })
+    .await;
+
+    assert!(
+        system_owner.owned_instances().is_empty(),
+        "woken agents and their children must not leave owned ids behind"
+    );
+    let subscribers = event_bus.read().await.subscription_info().len();
+    assert!(
+        subscribers <= baseline_subscribers,
+        "woken agents and their children must not leave bus subscribers behind: \
+         baseline={baseline_subscribers}, after={subscribers}"
+    );
+    assert!(
+        system_run
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished()),
+        "serve system monitor must still run after {WAKES} wake cycles"
+    );
+
+    server_task.abort();
+    if let Some(shutdown) = system_shutdown {
+        shutdown.request_stop(tokio::time::Instant::now() + Duration::from_secs(1));
+    }
+    if let Some(handle) = system_run {
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
