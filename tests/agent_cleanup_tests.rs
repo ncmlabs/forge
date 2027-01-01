@@ -917,3 +917,77 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
 
     drop(repo);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn agent_run_on_current_thread_awaits_worktree_removal_with_background_command() {
+    let repo = TempRepo::new();
+    let branch = format!("feature/current-thread-{}", std::process::id());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    let worktree_path = worktree.path().to_path_buf();
+    let pid_file = repo.path.join("background.pid");
+    let background = format!("echo $$ > '{}' && exec sleep 600", pid_file.display());
+    let wait_started = format!(
+        "while [ ! -s '{}' ]; do sleep 0.01; done",
+        pid_file.display()
+    );
+    let command_stmt = |name: &str, script: String, background: bool| {
+        spanned(Stmt::Bind(
+            spanned(name.into()),
+            spanned(Expr::Command(CommandExpr {
+                cmd: Box::new(spanned(Expr::Template(vec![spanned(TemplatePart::Text(
+                    script,
+                ))]))),
+                working_dir: None,
+                timeout: Some(spanned(Duration {
+                    value: 600,
+                    unit: DurationUnit::Seconds,
+                })),
+                background: background.then(|| spanned(true)),
+                env: None,
+            })),
+        ))
+    };
+    let decl = agent_with_handlers(
+        "worker",
+        vec![],
+        vec![start_handler(vec![
+            command_stmt("bg", background, true),
+            command_stmt("started", wait_started, false),
+            retire_self(),
+        ])],
+    );
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        None,
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_working_dir(worktree);
+
+    let result = tokio::time::timeout(StdDuration::from_secs(15), agent.run()).await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => panic!("agent run failed: {err}"),
+        Err(_) => panic!("agent run did not finish on the current-thread runtime"),
+    }
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("background command pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    let _kill_guard = KillPid(pid);
+    assert_process_gone(pid);
+    assert!(
+        !worktree_path.exists(),
+        "agent run returned before the worktree was removed"
+    );
+
+    drop(repo);
+}

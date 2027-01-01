@@ -638,6 +638,107 @@ fn main
 }
 
 #[test]
+fn worktree_left_behind_is_removed_when_the_last_process_ends() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "904-retry";
+    let worktree = worktree_dir(&root, branch);
+    let holder_pid = dir.path().join("holder.pid");
+    let holder_started = dir.path().join("holder.started");
+    let holder_release = dir.path().join("holder.release");
+    let script = write_block_script(
+        dir.path(),
+        "holder.sh",
+        &holder_pid,
+        &holder_started,
+        &holder_release,
+    );
+    let finish = dir.path().join("finish");
+    let source = format!(
+        r#"event Never
+  n: Number
+
+agent owner
+  subscribe Never
+  on start
+    say "owner-up"
+
+agent holder
+  on start
+    r = command ["sh", "{script}"] in "{worktree}" timeout 120s
+    say "holder-done"
+
+agent killer
+  on start
+    w = command ["sh", "-c", "while [ ! -s {holder_started} ]; do sleep 0.02; done"] timeout 30s
+    retire "o"
+
+agent root
+  on start
+    spawn owner as "o"
+      isolate worktree "{branch}"
+    spawn holder as "h"
+    spawn killer as "k"
+
+fn main
+  spawn root as "r"
+  gate = command ["sh", "-c", "while [ ! -e {finish} ]; do sleep 0.05; done"] timeout 120s
+  x = 1 / 0
+  say x
+"#,
+        holder_started = holder_started.display(),
+        worktree = worktree.display(),
+        script = script,
+        finish = finish.display()
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let mut guard = PidsGuard::new(&[&holder_pid]);
+    let forge = Forge::spawn(dir.path(), None);
+    wait_for("holder process", || holder_started.exists());
+    let pid = wait_for_pid(&holder_pid);
+    let expected_warning = format!(
+        "warning: worktree '{}' left behind: a process is still running in it",
+        worktree.display()
+    );
+    wait_for("left-behind warning", || {
+        forge.stderr().contains(&expected_warning)
+    });
+    assert!(
+        worktree.exists(),
+        "the worktree must stay while the holder process runs"
+    );
+    assert!(
+        pid_alive(pid),
+        "the holder process must still run when the worktree is left behind"
+    );
+
+    // The run is still going. Ending the holder process drops the last
+    // reservation, which retries the removal once more.
+    std::fs::write(&holder_release, "go").expect("release holder");
+    wait_gone(&[pid]);
+    guard.disarm(&[pid]);
+    wait_for("worktree removal after the holder process ended", || {
+        !worktree.exists()
+    });
+
+    std::fs::write(&finish, "go").expect("finish main");
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        !status.success(),
+        "the division by zero must fail the run: {stdout} {stderr}"
+    );
+    assert!(
+        !stderr.contains("still outstanding"),
+        "a worktree removed by a later retry must not count as outstanding: {stderr}"
+    );
+    assert!(
+        !worktree.exists(),
+        "the retried removal must have removed the worktree"
+    );
+}
+
+#[test]
 fn retire_ends_the_agent_before_its_worktree_is_removed() {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
@@ -706,15 +807,10 @@ fn process_outliving_the_stop_limit_leaves_the_worktree_with_a_warning() {
     let branch = "904-limit";
     let worktree = worktree_dir(&root, branch);
     let holder_pid = dir.path().join("holder.pid");
-    let holder_started = dir.path().join("holder.started");
-    let holder_release = dir.path().join("holder.release");
-    let holder_script = write_block_script(
-        dir.path(),
-        "holder.sh",
-        &holder_pid,
-        &holder_started,
-        &holder_release,
-    );
+    // The holder leader exits and leaves a detached descendant running in the
+    // worktree; the program stop cannot kill it, so the worktree stays left
+    // behind and is reported outstanding.
+    let holder_script = write_detached_descendant_script(dir.path(), "holder.sh", &holder_pid);
     let fail_main = dir.path().join("fail-main");
     let source = format!(
         r#"event Never
@@ -732,7 +828,7 @@ agent holder
 
 agent killer
   on start
-    w = command ["sh", "-c", "while [ ! -s {holder_started} ]; do sleep 0.02; done"] timeout 30s
+    w = command ["sh", "-c", "while [ ! -s {holder_pid} ]; do sleep 0.02; done"] timeout 30s
     retire "o"
 
 agent root
@@ -749,14 +845,13 @@ fn main
   say x
 "#,
         worktree = worktree.display(),
-        holder_started = holder_started.display(),
+        holder_pid = holder_pid.display(),
         fail_main = fail_main.display()
     );
     write_project(dir.path(), &source, "");
     init_git_repo(dir.path());
     let mut guard = PidsGuard::new(&[&holder_pid]);
     let forge = Forge::spawn(dir.path(), None);
-    wait_for("holder process", || holder_started.exists());
     let pid = wait_for_pid(&holder_pid);
     let expected_warning = format!(
         "warning: worktree '{}' left behind: a process is still running in it",
@@ -786,6 +881,9 @@ fn main
         worktree.exists(),
         "nothing may remove a worktree left behind after the stop limit"
     );
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
     wait_gone(&[pid]);
     guard.disarm(&[pid]);
 }

@@ -52,10 +52,15 @@ struct WorktreeInner {
     state: Mutex<WorktreeState>,
     changed: watch::Sender<u64>,
     condvar: Condvar,
+    owner: Mutex<Option<RunOwner>>,
 }
 
 fn lock_state(inner: &WorktreeInner) -> MutexGuard<'_, WorktreeState> {
     inner.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_owner(inner: &WorktreeInner) -> MutexGuard<'_, Option<RunOwner>> {
+    inner.owner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn notify(inner: &WorktreeInner) {
@@ -70,7 +75,6 @@ pub struct Worktree {
     branch: String,
     dir: PathBuf,
     inner: Arc<WorktreeInner>,
-    owner: Mutex<Option<RunOwner>>,
 }
 
 impl fmt::Debug for Worktree {
@@ -98,14 +102,14 @@ impl Worktree {
     /// Track the removal under `owner`. The latest owner wins so a builder's
     /// default owner cannot shadow the run owner attached later (#904).
     pub(crate) fn attach_owner(&self, owner: &RunOwner) {
-        *self.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner.clone());
+        *lock_owner(&self.inner) = Some(owner.clone());
     }
 }
 
 impl Drop for Worktree {
     fn drop(&mut self) {
         begin_close(&self.inner);
-        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let owner = lock_owner(&self.inner).clone();
         schedule_removal(self.inner(), owner);
     }
 }
@@ -156,6 +160,29 @@ impl WorkDir {
     /// Release the worktree lease while keeping the path.
     pub(crate) fn clear_worktree_lease(&mut self) {
         self.worktree = None;
+    }
+
+    /// Release the lease, awaiting the worktree removal when this is the last
+    /// holder (#904). Another holder keeps the worktree open for itself.
+    pub(crate) async fn release(self) {
+        let Some(worktree) = self.worktree.as_ref() else {
+            return;
+        };
+        if Arc::strong_count(worktree) != 1 {
+            return;
+        }
+        let inner = Arc::clone(&worktree.inner);
+        let mut changed = inner.changed.subscribe();
+        drop(self);
+        loop {
+            match lock_state(&inner).phase {
+                Phase::Removed | Phase::LeftBehind => return,
+                Phase::Open | Phase::Removing => {}
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -225,9 +252,16 @@ impl ProcessReservation {
 impl Drop for ProcessReservation {
     fn drop(&mut self) {
         for inner in self.targets.drain(..) {
-            let mut state = lock_state(&inner);
-            state.reservations = state.reservations.saturating_sub(1);
-            notify(&inner);
+            let retry = {
+                let mut state = lock_state(&inner);
+                state.reservations = state.reservations.saturating_sub(1);
+                notify(&inner);
+                state.reservations == 0 && state.phase == Phase::LeftBehind
+            };
+            if retry {
+                let owner = lock_owner(&inner).clone();
+                schedule_removal(Arc::clone(&inner), owner);
+            }
         }
     }
 }
@@ -314,7 +348,13 @@ fn schedule_removal(inner: Arc<WorktreeInner>, owner: Option<RunOwner>) {
         if owner.spawn_cleanup(task).is_some() {
             return;
         }
-        remove_sync(&inner, Some(&owner));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || remove_sync(&inner, Some(&owner)));
+        } else {
+            remove_sync(&inner, Some(&owner));
+        }
+    } else if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || remove_sync(&inner, None));
     } else {
         remove_sync(&inner, None);
     }
@@ -427,6 +467,9 @@ fn finish_removal(inner: &Arc<WorktreeInner>, owner: Option<&RunOwner>, failure:
         .is_some_and(|entry| Arc::ptr_eq(entry, inner))
     {
         registry.worktrees.remove(&inner.dir);
+    }
+    if let Some(owner) = owner {
+        owner.clear_worktree_abandoned(&inner.dir);
     }
     let mut state = lock_state(inner);
     state.phase = Phase::Removed;
@@ -607,6 +650,7 @@ fn create_worktree_blocking(branch: &str) -> Result<Arc<Worktree>, String> {
         }),
         changed: watch::channel(0).0,
         condvar: Condvar::new(),
+        owner: Mutex::new(None),
     });
     {
         let mut registry = lock_registry();
@@ -617,7 +661,6 @@ fn create_worktree_blocking(branch: &str) -> Result<Arc<Worktree>, String> {
         branch: branch.to_string(),
         dir,
         inner,
-        owner: Mutex::new(None),
     }))
 }
 
@@ -658,6 +701,7 @@ mod tests {
             }),
             changed: watch::channel(0).0,
             condvar: Condvar::new(),
+            owner: Mutex::new(None),
         });
         lock_registry()
             .worktrees
@@ -813,8 +857,8 @@ mod tests {
             branch: "limited".to_string(),
             dir: dir.clone(),
             inner: Arc::clone(&inner),
-            owner: Mutex::new(Some(owner.clone())),
         };
+        worktree.attach_owner(&owner);
         let reservation = reserve_process_dir(&dir).expect("reserve");
         drop(worktree);
 
@@ -933,6 +977,77 @@ mod tests {
             "the refusal must say the worktree is being removed: {err}"
         );
         assert!(!marker.exists(), "the refused command must not run");
+        unregister_synthetic(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ownerless_removal_does_not_block_the_runtime_and_retries_after_the_limit() {
+        let (_tmp, root) = canonical_temp_root("ownerless");
+        let dir = root.join("ownerless");
+        std::fs::create_dir_all(&dir).expect("create worktree dir");
+        let inner = register_synthetic(&dir);
+        let worktree = Worktree {
+            branch: "ownerless".to_string(),
+            dir: dir.clone(),
+            inner: Arc::clone(&inner),
+        };
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 600"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.current_dir(&dir);
+        let mut group = crate::runtime::process_group::start(&mut command).expect("start");
+
+        let drop_started = Instant::now();
+        drop(worktree);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(500),
+            "dropping an ownerless worktree blocked the runtime thread for {:?}",
+            drop_started.elapsed()
+        );
+
+        // The current-thread runtime stays responsive while the removal waits.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let task = tokio::spawn(async { 7 });
+            assert_eq!(task.await.expect("task"), 7);
+        })
+        .await
+        .expect("the runtime must not be blocked by the removal wait");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock_state(&inner).phase != Phase::LeftBehind {
+            assert!(
+                Instant::now() < deadline,
+                "the removal never gave up at the stop limit"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dir.exists(),
+            "the worktree must stay while the process runs"
+        );
+
+        // Ending the process drops the last reservation, which retries the
+        // removal once more.
+        group.kill();
+        let _ = group.wait().await.expect("wait for process");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if lock_state(&inner).phase == Phase::Removed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the removal was not retried after the last process ended"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !dir.exists(),
+            "the retried removal must remove the worktree"
+        );
         unregister_synthetic(&dir);
     }
 }

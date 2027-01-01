@@ -972,6 +972,14 @@ impl TaskExecutor {
         self.working_dir = None;
     }
 
+    /// Release the worktree lease and await its removal when this executor
+    /// holds the last lease (#904).
+    pub(crate) async fn release_working_dir(&mut self) {
+        if let Some(dir) = self.working_dir.take() {
+            dir.release().await;
+        }
+    }
+
     /// Resolve a path the program wrote against this agent's worktree (#902).
     /// Absolute paths are unchanged.
     fn resolve_path(&self, path: &std::path::Path) -> std::path::PathBuf {

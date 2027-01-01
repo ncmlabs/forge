@@ -150,6 +150,11 @@ impl RunOwner {
         lock_inner(&self.inner).abandoned.insert(dir);
     }
 
+    /// A previously left-behind worktree was removed by a later retry (#904).
+    pub(crate) fn clear_worktree_abandoned(&self, dir: &std::path::Path) {
+        lock_inner(&self.inner).abandoned.remove(dir);
+    }
+
     pub fn owned_instances(&self) -> Vec<Uuid> {
         lock_inner(&self.inner).owned.iter().copied().collect()
     }

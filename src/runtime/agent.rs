@@ -1513,9 +1513,8 @@ impl AgentProcess {
         self
     }
 
-    /// Stop this agent's timers and background commands and remove its
-    /// worktree. Idempotent: safe to call on every exit and again from `Drop`.
-    fn cleanup_resources(&mut self) {
+    /// Stop this agent's timers and background commands.
+    fn stop_resources(&mut self) {
         self.timer_engine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1525,11 +1524,32 @@ impl AgentProcess {
             let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
             mgr.shutdown_all();
         }
+    }
+
+    /// Stop resources, then release the worktree lease, awaiting its removal
+    /// when this agent holds the last lease (#904).
+    async fn release_resources(&mut self) {
+        self.stop_resources();
+        self.executor.release_working_dir().await;
+    }
+
+    /// Drop-time cleanup: stop resources and let the lease go without waiting.
+    fn cleanup_resources(&mut self) {
+        self.stop_resources();
         // Releasing the working-dir lease closes, drains and removes the
         // worktree once the last holder lets go (#904). The removal waits for
         // process reservations, so background commands shut down above still
         // count until they are reaped.
         self.executor.clear_working_dir();
+    }
+
+    /// Stop resources, shut down (draining emitted events), then await the
+    /// worktree release (#904).
+    async fn finish_run(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
+        self.stop_resources();
+        let shutdown = self.shutdown(reason).await;
+        self.executor.release_working_dir().await;
+        shutdown
     }
 
     /// Dispatch positional arguments to a handler: each argument binds to
@@ -1562,7 +1582,7 @@ impl AgentProcess {
     pub async fn run(&mut self) -> Result<(), RuntimeError> {
         self.arm_for_run();
         if let Some(err) = self.startup_error.take() {
-            self.cleanup_resources();
+            self.release_resources().await;
             self.trace_error_exit();
             return Err(err);
         }
@@ -1573,7 +1593,7 @@ impl AgentProcess {
                 let has_shared_state = match declaration_has_shared_state(storage, &self.decl) {
                     Ok(has) => has,
                     Err(err) => {
-                        self.cleanup_resources();
+                        self.release_resources().await;
                         self.trace_error_exit();
                         return Err(err);
                     }
@@ -1582,7 +1602,7 @@ impl AgentProcess {
                     match LiveStateClaim::acquire(storage.clone(), &self.decl.name.node) {
                         Some(claim) => self.live_claim = Some(claim),
                         None => {
-                            self.cleanup_resources();
+                            self.release_resources().await;
                             self.trace_error_exit();
                             return Err(RuntimeError::DuplicateAgentState {
                                 agent: self.decl.name.node.clone(),
@@ -1599,7 +1619,7 @@ impl AgentProcess {
         // dropped before opening the gate refuses the agent: no `on start`.
         if let Some(gate) = self.start_gate.as_mut() {
             if gate.wait_for(|open| *open).await.is_err() {
-                self.cleanup_resources();
+                self.release_resources().await;
                 self.trace_error_exit();
                 return Err(spawn_refused());
             }
@@ -1611,7 +1631,7 @@ impl AgentProcess {
             .as_ref()
             .is_some_and(|owner| owner.is_stopped())
         {
-            self.cleanup_resources();
+            self.release_resources().await;
             self.trace_error_exit();
             return Err(spawn_refused());
         }
@@ -1646,7 +1666,7 @@ impl AgentProcess {
                 Ok(_) => {
                     // Drain any events the start handler emitted into the bus.
                     if let Err(err) = self.drain_event_sink().await {
-                        self.cleanup_resources();
+                        self.release_resources().await;
                         self.trace_error_exit();
                         return Err(err);
                     }
@@ -1654,18 +1674,15 @@ impl AgentProcess {
                 Err(RuntimeError::RetireSignal) => {
                     // Agent retired during start: publish what it emitted
                     // before retiring, then shut down.
-                    self.cleanup_resources();
-                    self.shutdown("retire").await?;
+                    self.finish_run("retire").await?;
                     return Ok(());
                 }
                 Err(e @ RuntimeError::Exit(_)) => {
-                    self.cleanup_resources();
-                    self.shutdown("exit").await?;
+                    self.finish_run("exit").await?;
                     return Err(e);
                 }
                 Err(e) => {
-                    self.cleanup_resources();
-                    self.shutdown("error").await?;
+                    self.finish_run("error").await?;
                     return Err(e);
                 }
             }
@@ -1721,19 +1738,16 @@ impl AgentProcess {
                     // (#576).
                     self.event_inbox = Some(inbox);
                     // Publish what the failing handler emitted before giving up.
-                    self.cleanup_resources();
                     let reason = if matches!(e, RuntimeError::Exit(_)) {
                         "exit"
                     } else {
                         "error"
                     };
-                    self.shutdown(reason).await?;
+                    self.finish_run(reason).await?;
                     return Err(e);
                 }
             }
         }
-
-        self.cleanup_resources();
 
         // Publish what the last handler emitted, close the inbox, let the bus
         // forget this agent, then trace AgentShutdown (issue #255). The inbox
@@ -1741,7 +1755,7 @@ impl AgentProcess {
         // `shutdown` must own it again to drop the receiver after the drain,
         // before `prune_closed` runs (#576).
         self.event_inbox = Some(inbox);
-        self.shutdown(shutdown_reason).await?;
+        self.finish_run(shutdown_reason).await?;
 
         Ok(())
     }
