@@ -686,7 +686,7 @@ async fn wake_without_lifecycle_traces_rehydrate_failure_and_counts_as_error() {
 }
 
 #[tokio::test]
-async fn wake_refuses_supervised_agent_without_live_instance_and_records_reason() {
+async fn wake_refuses_supervised_agent_when_warden_reports_restarting_and_records_reason() {
     let clock = MockClock::new(0);
     let tracer = Tracer::with_capture();
     let bus = EventBus::new_shared(Some(tracer.clone()));
@@ -701,8 +701,16 @@ async fn wake_refuses_supervised_agent_without_live_instance_and_records_reason(
         )),
     );
     let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
-    let mut supervised = std::collections::HashSet::new();
-    supervised.insert("slack_specialist".to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<forge::runtime::warded::WakeRequest>(1);
+    tokio::spawn(async move {
+        if let Some(request) = rx.recv().await {
+            let _ = request
+                .reply
+                .send(Err(forge::runtime::warded::WakeError::Restarting));
+        }
+    });
+    let mut wakes = std::collections::HashMap::new();
+    wakes.insert("slack_specialist".to_string(), tx);
     let lifecycle = Arc::new(
         AgentLifecycle::new(
             Arc::new(bps),
@@ -711,7 +719,7 @@ async fn wake_refuses_supervised_agent_without_live_instance_and_records_reason(
             Some(storage.clone()),
             None,
         )
-        .with_supervised_declarations(supervised),
+        .with_warden_wakes(wakes),
     );
     let mut rx = subscribe(&bus, "CheckDue", "listener").await;
 
@@ -765,7 +773,7 @@ async fn wake_refuses_supervised_agent_without_live_instance_and_records_reason(
     assert_eq!(errored.len(), 1);
     let reason = errored[0].1["error"].as_str().unwrap_or_default();
     assert!(
-        reason.contains("supervised by a warden"),
+        reason.contains("restarting"),
         "schedule_errored must record the refusal reason, got {reason}"
     );
     assert_ne!(reason, "no subscribers");

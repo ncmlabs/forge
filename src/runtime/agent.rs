@@ -542,7 +542,7 @@ impl Drop for LiveStateClaim {
     }
 }
 
-fn restored_memory_keys(json: &str, declared: &[Spanned<FieldDef>]) -> Vec<String> {
+pub(crate) fn restored_memory_keys(json: &str, declared: &[Spanned<FieldDef>]) -> Vec<String> {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
     };
@@ -923,6 +923,12 @@ impl AgentProcess {
     /// site can reject before spawning.
     pub fn take_startup_error(&mut self) -> Option<RuntimeError> {
         self.startup_error.take()
+    }
+
+    /// The `memory persistent` keys restored from storage when the process was
+    /// built, in sorted order.
+    pub fn restored_memory_keys(&self) -> &[String] {
+        &self.restored_memory_keys
     }
 
     /// Set the capacity of this agent's single event inbox (#607) and of the
