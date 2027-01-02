@@ -69,17 +69,16 @@ FORGE is young (v0.x), and the language still changes between releases.
 
 ## Install
 
-This README describes the `development` branch, which is ahead of the last release, v0.2.0.
-`forge init`, `forge test`, `forge explain`, `forge schema` and `--json` are not in v0.2.0. To get
-them, build from source with [Rust](https://rustup.rs/) 1.90 or later:
+Binaries for macOS, Linux and Windows are on the
+[releases page](https://github.com/ncmlabs/forge/releases/latest). To build the release from source,
+use [Rust](https://rustup.rs/) 1.90 or later:
 
 ```bash
-cargo install --git https://github.com/ncmlabs/forge.git
+cargo install --git https://github.com/ncmlabs/forge.git --tag v0.3.0
 forge --help
 ```
 
-Binaries of the released version for macOS, Linux and Windows are on the
-[releases page](https://github.com/ncmlabs/forge/releases/latest).
+Without `--tag`, Cargo builds the `development` branch, which can be ahead of the release.
 
 ## Quick start
 
@@ -294,8 +293,8 @@ Every feature follows from one of nine principles, explained in
 
 ## Status
 
-v0.2.0 was released on 2026-08-31. v0.3, *Agent-Native FORGE*, is in progress on `development`: a
-one-page card, machine-readable commands, and a published benchmark. See the
+v0.3.0, *Agent-Native FORGE*, was released on 2027-01-02: a one-page card, machine-readable commands
+and an authoring benchmark, whose results for more models are still open. See the
 [roadmap](roadmap.md) and the [changelog](CHANGELOG.md).
 
 | Where | What |

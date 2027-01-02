@@ -28,6 +28,10 @@ move to their own repository (#488).
 
 ## Where we are
 
+- **v0.3.0 shipped 2027-01-02.** The CLI contract, the one-page card and the
+  lean core are released. The exit metric below is met only in part: the
+  benchmark (#483) has no results for Claude yet, and the local model has only
+  its first baseline.
 - **v0.2.0 shipped 2026-08-31.** Layer 1 (substrate) and the Phase 2 toolkit
   are in the runtime; the language, compiler and CLI work.
 - **Clone-dev v1 proved the pipeline one issue deep.** The reference run took
@@ -129,11 +133,11 @@ gives an error that does not name the fault (#886).
 | [#605](https://github.com/ncmlabs/forge/issues/605) | trace: agent instance identity, request ids and per-agent run summary (slices #675–#685) | Done ✅ |
 | [#609](https://github.com/ncmlabs/forge/issues/609) | proof: engineering-team proof asserts the fixed behaviour | Done ✅ |
 | [#613](https://github.com/ncmlabs/forge/issues/613) | runtime: complete cancellation when a run stops on an error (#662, #865) | Done ✅ |
-| [#615](https://github.com/ncmlabs/forge/issues/615) | runtime: resume checks on wake, correlation and signal-race paths | Open |
-| [#617](https://github.com/ncmlabs/forge/issues/617) | runtime: budget follow-ups for sessions and health checks | Open |
+| [#615](https://github.com/ncmlabs/forge/issues/615) | runtime: resume checks on wake, correlation and signal-race paths | Done ✅ |
+| [#617](https://github.com/ncmlabs/forge/issues/617) | runtime: budget follow-ups for sessions and health checks | Done ✅ |
 | [#623](https://github.com/ncmlabs/forge/issues/623) | runtime: a budget error from a child spawned by a spawned agent under `fn main` does not fail the run | Done ✅ |
 | [#624](https://github.com/ncmlabs/forge/issues/624) | runtime: a budget error from an agent re-created by a wake has no consumer | Done ✅ |
-| [#625](https://github.com/ncmlabs/forge/issues/625) | config: a `FORGE_CONFIG` path that does not exist is silently ignored | Open |
+| [#625](https://github.com/ncmlabs/forge/issues/625) | config: a `FORGE_CONFIG` path that does not exist is silently ignored | Done ✅ |
 | [#631](https://github.com/ncmlabs/forge/issues/631) | runtime: agents spawned by a pool worker are not tracked by the run | Done ✅ |
 | [#632](https://github.com/ncmlabs/forge/issues/632) | runtime: an agent woken under `forge serve` after its system finished has no consumer for its terminal error | Done ✅ |
 
