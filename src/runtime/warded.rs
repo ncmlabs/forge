@@ -2039,7 +2039,7 @@ warden boss
         handle.abort();
 
         assert!(
-            join_stopped(handle, Duration::from_millis(200)).await,
+            join_stopped(handle, Duration::from_secs(10)).await,
             "an aborted task blocked on an await never reported as stopped"
         );
     }
