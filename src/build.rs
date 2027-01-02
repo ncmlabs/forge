@@ -274,7 +274,7 @@ impl BuildPipeline {
         }
 
         // Generate Cargo.toml
-        let forge_dep = forge_dependency_spec();
+        let forge_dep = forge_dependency_spec(env!("CARGO_MANIFEST_DIR"));
         let cargo_toml = format!(
             r#"[package]
 name = "{name}"
@@ -506,13 +506,19 @@ fn to_pascal_case(s: &str) -> String {
 
 // ── Forge dependency resolution ───────────────────────────────
 
-fn forge_dependency_spec() -> String {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+/// The `forge` name on crates.io belongs to another project, so a binary
+/// without its source tree (a release download) depends on its own git tag.
+fn forge_dependency_spec(manifest_dir: &str) -> String {
     let cargo_toml = Path::new(manifest_dir).join("Cargo.toml");
     if cargo_toml.exists() {
         format!("{{ path = \"{}\" }}", manifest_dir.replace('\\', "/"))
     } else {
-        format!("\"{}\"", env!("CARGO_PKG_VERSION"))
+        concat!(
+            "{ git = \"https://github.com/ncmlabs/forge.git\", tag = \"v",
+            env!("CARGO_PKG_VERSION"),
+            "\" }"
+        )
+        .to_string()
     }
 }
 
@@ -1422,6 +1428,21 @@ fn main() -> anyhow::Result<()> {{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binary_without_its_source_tree_depends_on_the_release_tag() {
+        let missing = tempfile::tempdir().unwrap().path().join("gone");
+        let spec = forge_dependency_spec(missing.to_str().unwrap());
+        let parsed: toml::Table = toml::from_str(&format!("forge = {spec}")).unwrap();
+        assert_eq!(
+            parsed["forge"]["git"].as_str(),
+            Some("https://github.com/ncmlabs/forge.git")
+        );
+        assert_eq!(
+            parsed["forge"]["tag"].as_str(),
+            Some(concat!("v", env!("CARGO_PKG_VERSION")))
+        );
+    }
 
     #[test]
     fn cargo_executable_reads_bin_artifact_after_library() {
