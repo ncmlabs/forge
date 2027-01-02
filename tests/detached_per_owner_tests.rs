@@ -183,3 +183,21 @@ async fn a_second_run_with_the_same_owner_gets_its_detached_error() {
         "unexpected error: {err:?}"
     );
 }
+
+/// Every stop goes through `RunOwner::stop`, also one from a signal.
+#[tokio::test]
+async fn stopping_an_owner_drops_only_its_own_detached_entry() {
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let (stopped, other) = (RunOwner::new(), RunOwner::new());
+    for owner in [&stopped, &other] {
+        let child = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
+        registry.write().await.track_detached(Some(owner), child);
+    }
+
+    stopped.stop(&registry, None, Duration::from_secs(5)).await;
+
+    let mut registry = registry.write().await;
+    assert_eq!(registry.detached_running(Some(&stopped)), 0);
+    assert_eq!(registry.detached_running(Some(&other)), 1);
+}

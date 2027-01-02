@@ -1264,16 +1264,6 @@ impl SystemRuntime {
             .await;
         self.unsupervised_agents.clear();
 
-        // Terminal stop (#651): drop this owner's detached entry so a
-        // handle tracked for it afterwards is dropped, not retained. Bounded
-        // by the stop deadline, as `owner.stop`'s registry writes are: a
-        // contended lock must not hold the stop past its limit.
-        if let Ok(mut registry) =
-            tokio::time::timeout_at(deadline, self.instance_registry.write()).await
-        {
-            registry.drop_detached(&self.run_owner);
-        }
-
         for (_, handle) in state.warded_handles.drain(..) {
             let abort = handle.abort_handle();
             if tokio::time::timeout_at(deadline, handle).await.is_err() {

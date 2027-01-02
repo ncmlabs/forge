@@ -23,6 +23,7 @@ use forge::runtime::instance_registry::{
     InstanceRegistry, InstanceStatus, SharedInstanceRegistry, SharedProcessState,
 };
 use forge::runtime::storage::{ForgeStorage, SharedStorage};
+use forge::runtime::task_owner::RunOwner;
 use forge::runtime::wake_service::{
     BudgetQuery, FireOutcome, ScheduleRegistration, WakeService, WakeServiceConfig,
 };
@@ -1593,7 +1594,11 @@ async fn spawned_child_that_retires_is_replaced_by_scheduled_wake_with_stored_me
         None,
     )
     .with_stdout_echo(false);
-    parent = parent.with_event_bus(bus.clone()).await;
+    let owner = RunOwner::new();
+    parent = parent
+        .with_run_owner(owner.clone())
+        .with_event_bus(bus.clone())
+        .await;
     let parent_task = tokio::spawn(async move { parent.run().await });
 
     assert_eq!(bus.read().await.publish(&payload("Kick")), 1);
@@ -1605,7 +1610,7 @@ async fn spawned_child_that_retires_is_replaced_by_scheduled_wake_with_stored_me
     yield_until("child retired and task finished", || async {
         tracer.captured_log().iter().any(|(name, value)| {
             name == "AgentShutdown" && value["agent"] == "worker" && value["reason"] == "retire"
-        }) && registry.write().await.detached_running(None) == 0
+        }) && registry.write().await.detached_running(Some(&owner)) == 0
     })
     .await;
     assert!(!registry.read().await.find_by_name("worker").is_empty());
@@ -1714,7 +1719,11 @@ async fn spawned_child_that_panics_is_replaced_after_prune_closed() {
         None,
     )
     .with_stdout_echo(false);
-    parent = parent.with_event_bus(bus.clone()).await;
+    let owner = RunOwner::new();
+    parent = parent
+        .with_run_owner(owner.clone())
+        .with_event_bus(bus.clone())
+        .await;
     let parent_task = tokio::spawn(async move { parent.run().await });
 
     assert_eq!(bus.read().await.publish(&payload("Kick")), 1);
@@ -1726,7 +1735,7 @@ async fn spawned_child_that_panics_is_replaced_after_prune_closed() {
     yield_until("child panicked and task finished", || async {
         tracer.captured_log().iter().any(|(name, value)| {
             name == "AgentShutdown" && value["agent"] == "worker" && value["reason"] == "panic"
-        }) && registry.write().await.detached_running(None) == 0
+        }) && registry.write().await.detached_running(Some(&owner)) == 0
     })
     .await;
 

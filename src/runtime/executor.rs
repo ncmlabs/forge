@@ -2450,17 +2450,12 @@ impl TaskExecutor {
         // stopped. A task inside a synchronous call cannot be aborted, so the
         // stop is bounded and this is the honest record of what it left.
         let mut no_run = None;
-        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
         let (_clean, outstanding) =
             stop_program_work_count(&stop, DETACHED_STOP_LIMIT, &mut no_run).await;
         if outstanding > 0 {
             eprintln!(
                 "warning: run stopped with {outstanding} task(s) or instance(s) still outstanding"
             );
-        }
-        // Under the same deadline: a contended lock must not prolong the stop.
-        if let Ok(mut registry) = tokio::time::timeout_at(deadline, registry.write()).await {
-            registry.drop_detached(owner);
         }
     }
 
@@ -2657,8 +2652,14 @@ impl TaskExecutor {
                     }
                     let detached_idle = {
                         let mut reg = registry.write().await;
-                        reg.detached_running(Some(&owner)) == 0
-                            && !reg.has_finished_detached(Some(&owner))
+                        let idle = reg.detached_running(Some(&owner)) == 0
+                            && !reg.has_finished_detached(Some(&owner));
+                        if idle {
+                            // Not closed: a caller may run again with this
+                            // owner (#651).
+                            reg.drop_detached(&owner);
+                        }
+                        idle
                     };
                     if detached_idle {
                         // Agents and pool workers have their own command
@@ -2704,9 +2705,6 @@ impl TaskExecutor {
                 return Err(e);
             }
 
-            // Every detached descendant has been consumed above. The owner is not
-            // closed: a caller may run again with it (#651).
-            registry.write().await.drop_detached(&owner);
             return match body_result {
                 Ok(val) => Ok(val),
                 Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),

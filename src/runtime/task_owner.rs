@@ -418,6 +418,10 @@ impl RunOwner {
                 bus.prune_closed();
             }
         }
+        // Sealed above, so nothing is tracked for this owner any more (#651).
+        if let Ok(mut registry) = tokio::time::timeout_at(deadline_at, registry.write()).await {
+            registry.drop_detached(self);
+        }
         let inner = lock_inner(&self.inner);
         outstanding + inner.owned.len() + inner.abandoned.len()
     }
