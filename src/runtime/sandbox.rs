@@ -660,6 +660,13 @@ fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Resu
         .output()
         .map_err(|e| format!("failed to run git branch: {}", e))?;
     *created_branch = branch_output.status.success();
+    // `worktree add -b` hands the name to `git branch`, some versions as an option.
+    if !*created_branch && branch.starts_with('-') {
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&branch_output.stderr).trim()
+        ));
+    }
     let args = if *created_branch {
         ["worktree", "add", "--", &wt_str, branch].to_vec()
     } else {
