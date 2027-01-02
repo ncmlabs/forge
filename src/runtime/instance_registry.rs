@@ -3,7 +3,7 @@
 // Principle VI (Self-Reference): agents need to discover and compose with other agents.
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -241,21 +241,8 @@ impl InstanceInfo {
 
 // ── Instance Registry ───────────────────────────────────────────────────────
 
-/// Detached-agent tracking for one run owner, or for work with no owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum DetachedKey {
-    Owner(Uuid),
-    Ownerless,
-}
-
-fn detached_key(owner: Option<&RunOwner>) -> DetachedKey {
-    match owner {
-        Some(owner) => DetachedKey::Owner(owner.id()),
-        None => DetachedKey::Ownerless,
-    }
-}
-
-/// The four detached values of one owner, held under the registry lock (#651).
+/// Detached children of one run owner, or of work with no owner (#651).
+#[derive(Default)]
 struct DetachedState {
     detached: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
     /// Finished detached handles moved out of `detached` so the system can
@@ -263,16 +250,6 @@ struct DetachedState {
     detached_finished: Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
     /// First terminal error of a finished detached child.
     detached_terminal_error: Option<RuntimeError>,
-}
-
-impl DetachedState {
-    fn new() -> Self {
-        Self {
-            detached: Vec::new(),
-            detached_finished: Vec::new(),
-            detached_terminal_error: None,
-        }
-    }
 }
 
 /// Registry of all living agent instances, supporting lookup by ID, name, or alias.
@@ -288,13 +265,10 @@ pub struct InstanceRegistry {
     /// spawns is still running, so the spawn site records the handle here.
     /// An entry is removed when its owner ends, so a long-lived registry
     /// does not retain finished handles for runs that are gone.
-    detached: HashMap<DetachedKey, DetachedState>,
-    /// Owners whose detached tracking has closed (normal completion) or whose
-    /// entry a terminal stop dropped: later handles for them are dropped
-    /// instead of retained, so they run unobserved and are never aborted by
-    /// the shutdown path (#624). Kept separate from `detached` so a closed
-    /// owner leaves no entry behind.
-    detached_closed: HashSet<DetachedKey>,
+    /// Keyed by [`RunOwner::id`]; `None` is work with no owner.
+    detached: HashMap<Option<Uuid>, DetachedState>,
+    /// Set by `abort_detached`: nothing is retained for any owner.
+    detached_closed: bool,
 }
 
 /// Thread-safe shared reference to the instance registry.
@@ -315,7 +289,7 @@ impl InstanceRegistry {
             by_alias: HashMap::new(),
             changes,
             detached: HashMap::new(),
-            detached_closed: HashSet::new(),
+            detached_closed: false,
         }
     }
 
@@ -331,28 +305,13 @@ impl InstanceRegistry {
         self.changes.subscribe()
     }
 
-    fn detached_entry(&mut self, key: DetachedKey) -> Option<&mut DetachedState> {
-        self.detached.get_mut(&key)
-    }
-
-    /// The entry for a live owner, creating it on first use. `None` when the
-    /// owner is closed or stopped: such handles are dropped, not retained.
-    fn detached_entry_live(&mut self, owner: Option<&RunOwner>) -> Option<&mut DetachedState> {
-        let key = detached_key(owner);
-        if self.detached_closed.contains(&key) {
+    /// The owner's entry, made on first use. `None` when nothing may be
+    /// retained any more: the handle is dropped and its task keeps running.
+    fn detached_entry(&mut self, owner: Option<&RunOwner>) -> Option<&mut DetachedState> {
+        if self.detached_closed || owner.is_some_and(|o| o.is_stopped() || o.detached_closed()) {
             return None;
         }
-        if owner.is_some_and(RunOwner::is_stopped) {
-            return None;
-        }
-        Some(self.detached.entry(key).or_insert_with(DetachedState::new))
-    }
-
-    /// Remove the owner's entry and close its tracking, so nothing tracked
-    /// for it afterwards is retained.
-    fn close_detached_key(&mut self, key: DetachedKey) {
-        self.detached_closed.insert(key);
-        self.detached.remove(&key);
+        Some(self.detached.entry(owner.map(RunOwner::id)).or_default())
     }
 
     /// Record a fire-and-forget spawn (issue #546) so the run can wait for it.
@@ -367,7 +326,7 @@ impl InstanceRegistry {
         owner: Option<&RunOwner>,
         handle: tokio::task::JoinHandle<Result<(), RuntimeError>>,
     ) {
-        let Some(state) = self.detached_entry_live(owner) else {
+        let Some(state) = self.detached_entry(owner) else {
             // Dropping a JoinHandle detaches the task; it keeps running.
             return;
         };
@@ -377,26 +336,24 @@ impl InstanceRegistry {
     }
 
     /// Close detached tracking once the system monitor has consumed every
-    /// tracked handle for this owner and is about to exit (#624). A handle
-    /// tracked after this is neither retained nor aborted, and the owner's
-    /// entry is removed.
-    pub fn close_detached(&mut self, owner: Option<&RunOwner>) {
-        self.close_detached_key(detached_key(owner));
+    /// tracked handle of this owner and is about to exit (#624). A handle
+    /// tracked after this is neither retained nor aborted.
+    pub fn close_detached(&mut self, owner: &RunOwner) {
+        owner.close_detached();
+        self.drop_detached(owner);
     }
 
-    /// Drop the owner's detached entry after a terminal stop (#651). The
-    /// owner has been sealed, so its tasks are already stopping; dropping the
-    /// handles here loses nothing the stop did not already end, and later
-    /// handles for this owner are dropped as with `close_detached`.
-    pub fn drop_detached(&mut self, owner: Option<&RunOwner>) {
-        self.close_detached_key(detached_key(owner));
+    /// Remove the entry of an owner whose run has ended (#651). Nothing comes
+    /// back for a stopped owner.
+    pub fn drop_detached(&mut self, owner: &RunOwner) {
+        self.detached.remove(&Some(owner.id()));
     }
 
     /// How many tracked detached spawns of this owner are still running.
     /// Finished handles move out of the running list so it does not grow for
     /// the life of the run; the system awaits them from the finished list.
     pub fn detached_running(&mut self, owner: Option<&RunOwner>) -> usize {
-        let Some(state) = self.detached_entry(detached_key(owner)) else {
+        let Some(state) = self.detached.get_mut(&owner.map(RunOwner::id)) else {
             return 0;
         };
         Self::prune_detached_state(state);
@@ -423,7 +380,7 @@ impl InstanceRegistry {
         &mut self,
         owner: Option<&RunOwner>,
     ) -> Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>> {
-        let Some(state) = self.detached_entry(detached_key(owner)) else {
+        let Some(state) = self.detached.get_mut(&owner.map(RunOwner::id)) else {
             return Vec::new();
         };
         Self::prune_detached_state(state);
@@ -438,11 +395,9 @@ impl InstanceRegistry {
         owner: Option<&RunOwner>,
         result: Result<Result<(), RuntimeError>, tokio::task::JoinError>,
     ) {
-        // Create the entry when live: results queued in `RunState` while the
-        // lock was held (#844) can arrive before any handle was tracked.
-        // `detached_entry_live` refuses closed and stopped owners, so a
-        // dropped entry never comes back.
-        let Some(state) = self.detached_entry_live(owner) else {
+        // Results queued while the lock was held (#844) can arrive when the
+        // owner has no entry.
+        let Some(state) = self.detached_entry(owner) else {
             return;
         };
         if let Ok(Err(e)) = result {
@@ -457,24 +412,25 @@ impl InstanceRegistry {
         &mut self,
         owner: Option<&RunOwner>,
     ) -> Option<RuntimeError> {
-        self.detached_entry(detached_key(owner))
+        self.detached
+            .get_mut(&owner.map(RunOwner::id))
             .and_then(|state| state.detached_terminal_error.take())
     }
 
     /// Whether a finished detached handle is waiting for the system to await it.
     pub fn has_finished_detached(&self, owner: Option<&RunOwner>) -> bool {
         self.detached
-            .get(&detached_key(owner))
+            .get(&owner.map(RunOwner::id))
             .is_some_and(|state| !state.detached_finished.is_empty())
     }
 
     /// Abort every tracked detached spawn and return the handles so the
     /// caller can await their termination when the system stops on an error.
-    /// Whole-registry cleanup: every owner's entry is closed and drained.
+    /// Covers every owner.
     pub fn abort_detached(&mut self) -> Vec<tokio::task::JoinHandle<Result<(), RuntimeError>>> {
+        self.detached_closed = true;
         let mut handles = Vec::new();
-        for (key, mut state) in self.detached.drain() {
-            self.detached_closed.insert(key);
+        for (_, mut state) in self.detached.drain() {
             handles.append(&mut state.detached);
             handles.append(&mut state.detached_finished);
         }
@@ -486,7 +442,7 @@ impl InstanceRegistry {
 
     #[cfg(test)]
     fn has_detached_entry(&self, owner: Option<&RunOwner>) -> bool {
-        self.detached.contains_key(&detached_key(owner))
+        self.detached.contains_key(&owner.map(RunOwner::id))
     }
 
     /// Register a new agent instance with an optional alias. Returns the generated instance ID.
@@ -939,7 +895,8 @@ mod tests {
     #[tokio::test]
     async fn track_detached_after_close_drops_handle_and_keeps_lists_empty() {
         let mut reg = InstanceRegistry::new();
-        reg.close_detached(None);
+        let owner = crate::runtime::task_owner::RunOwner::new();
+        reg.close_detached(&owner);
 
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_flag = ran.clone();
@@ -947,11 +904,11 @@ mod tests {
             ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         });
-        reg.track_detached(None, handle);
+        reg.track_detached(Some(&owner), handle);
 
-        assert_eq!(reg.detached_running(None), 0);
-        assert!(!reg.has_finished_detached(None));
-        assert!(reg.take_detached_finished(None).is_empty());
+        assert_eq!(reg.detached_running(Some(&owner)), 0);
+        assert!(!reg.has_finished_detached(Some(&owner)));
+        assert!(reg.take_detached_finished(Some(&owner)).is_empty());
         assert!(reg.abort_detached().is_empty());
 
         while !ran.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1064,7 +1021,7 @@ mod tests {
         assert_eq!(reg.detached_running(Some(&owner_b)), 0);
 
         // A ends normally: only A's entry closes.
-        reg.close_detached(Some(&owner_a));
+        reg.close_detached(&owner_a);
         assert!(!reg.has_detached_entry(Some(&owner_a)));
         assert!(reg.has_detached_entry(Some(&owner_b)));
 
@@ -1096,7 +1053,8 @@ mod tests {
         let _stay_child = tokio::spawn(std::future::pending::<Result<(), RuntimeError>>());
         reg.track_detached(Some(&stay_b), _stay_child);
         assert!(reg.has_detached_entry(Some(&stop_a)));
-        reg.drop_detached(Some(&stop_a));
+        stop_a.seal();
+        reg.drop_detached(&stop_a);
         assert!(!reg.has_detached_entry(Some(&stop_a)));
         assert!(reg.has_detached_entry(Some(&stay_b)));
         assert_eq!(reg.detached_running(Some(&stay_b)), 1);

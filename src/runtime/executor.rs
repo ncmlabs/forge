@@ -2450,6 +2450,7 @@ impl TaskExecutor {
         // stopped. A task inside a synchronous call cannot be aborted, so the
         // stop is bounded and this is the honest record of what it left.
         let mut no_run = None;
+        let deadline = tokio::time::Instant::now() + DETACHED_STOP_LIMIT;
         let (_clean, outstanding) =
             stop_program_work_count(&stop, DETACHED_STOP_LIMIT, &mut no_run).await;
         if outstanding > 0 {
@@ -2457,13 +2458,9 @@ impl TaskExecutor {
                 "warning: run stopped with {outstanding} task(s) or instance(s) still outstanding"
             );
         }
-        // Terminal stop (#651): drop this owner's detached entry so a
-        // handle tracked for it afterwards is dropped, not retained.
-        // Bounded like the stop above: a contended lock must not hold this
-        // past the stop limit.
-        if let Ok(mut registry) = tokio::time::timeout(DETACHED_STOP_LIMIT, registry.write()).await
-        {
-            registry.drop_detached(Some(owner));
+        // Under the same deadline: a contended lock must not prolong the stop.
+        if let Ok(mut registry) = tokio::time::timeout_at(deadline, registry.write()).await {
+            registry.drop_detached(owner);
         }
     }
 
@@ -2707,9 +2704,9 @@ impl TaskExecutor {
                 return Err(e);
             }
 
-            // Normal completion (#651): close this owner's detached entry;
-            // every detached descendant has been consumed above.
-            registry.write().await.close_detached(Some(&owner));
+            // Every detached descendant has been consumed above. The owner is not
+            // closed: a caller may run again with it (#651).
+            registry.write().await.drop_detached(&owner);
             return match body_result {
                 Ok(val) => Ok(val),
                 Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),

@@ -1153,7 +1153,7 @@ impl SystemRuntime {
                         // Close under the same write guard as the final
                         // check (#624 decision 9): a wake tracking after this
                         // runs unobserved; one tracked before was consumed.
-                        registry.close_detached(Some(&self.run_owner));
+                        registry.close_detached(&self.run_owner);
                     }
                     (error, system_done, changes)
                 }
@@ -1271,7 +1271,7 @@ impl SystemRuntime {
         if let Ok(mut registry) =
             tokio::time::timeout_at(deadline, self.instance_registry.write()).await
         {
-            registry.drop_detached(Some(&self.run_owner));
+            registry.drop_detached(&self.run_owner);
         }
 
         for (_, handle) in state.warded_handles.drain(..) {

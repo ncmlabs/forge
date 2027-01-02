@@ -156,3 +156,30 @@ async fn two_runs_on_one_registry_get_only_their_own_detached_error() {
         .expect("A join");
     result_a.expect("A must end normally, not with B's budget error");
 }
+
+/// A normal end removes the owner's entry but does not close the owner: a
+/// second run with it still waits for its own detached child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_run_with_the_same_owner_gets_its_detached_error() {
+    let registry: SharedInstanceRegistry =
+        Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    // One call costs 0.015: the first run stays within the budget.
+    let (executor, release, _started) =
+        gated_executor(&registry, &RunOwner::new(), 1.0, Some(0.02));
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the first run must not hang")
+        .expect("the first run stays within the budget");
+
+    release.notify_one();
+    let err = tokio::time::timeout(Duration::from_secs(5), executor.run())
+        .await
+        .expect("the second run must not hang")
+        .expect_err("the second run must read its child's budget error");
+    assert!(
+        matches!(err, RuntimeError::BudgetExceeded { .. }),
+        "unexpected error: {err:?}"
+    );
+}
