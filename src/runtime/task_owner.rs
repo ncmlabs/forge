@@ -46,6 +46,10 @@ struct Inner {
 pub struct RunOwner {
     inner: Arc<Mutex<Inner>>,
     stopped: Arc<AtomicBool>,
+    /// Identity of this run, used to key its detached-agent entries in the
+    /// shared registry (#651). Random, so a new owner never reuses the id of
+    /// an owner that has gone.
+    id: Uuid,
 }
 
 impl Default for RunOwner {
@@ -114,7 +118,13 @@ impl RunOwner {
                 stop_tx: watch::channel(false).0,
             })),
             stopped: Arc::new(AtomicBool::new(false)),
+            id: Uuid::new_v4(),
         }
+    }
+
+    /// This run's stable identity, for keying per-owner registry state.
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
     }
 
     pub fn admission(&self) -> Admission {

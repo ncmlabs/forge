@@ -1064,7 +1064,13 @@ async fn system_budget_stop_spares_foreign_owner_instance_and_subscriber() {
     assert!(foreign_owner
         .owned_instances()
         .contains(&foreign_handle.instance_id));
-    assert_eq!(registry.write().await.detached_running(), 1);
+    assert_eq!(
+        registry
+            .write()
+            .await
+            .detached_running(Some(&foreign_owner)),
+        1
+    );
     assert_eq!(
         publish(&bus, "Ping").await,
         1,
@@ -1194,7 +1200,13 @@ async fn stopping_one_run_leaves_another_runs_detached_child_running_and_tracked
             .len(),
         1
     );
-    assert_eq!(shared_registry.write().await.detached_running(), 1);
+    assert_eq!(
+        shared_registry
+            .write()
+            .await
+            .detached_running(Some(&owner2)),
+        1
+    );
 
     let result1 = run1.run().await.expect_err("run1 must fail its budget");
     assert!(matches!(result1, RuntimeError::BudgetExceeded { .. }));
@@ -1208,12 +1220,24 @@ async fn stopping_one_run_leaves_another_runs_detached_child_running_and_tracked
             .len(),
         1
     );
-    assert_eq!(shared_registry.write().await.detached_running(), 1);
+    assert_eq!(
+        shared_registry
+            .write()
+            .await
+            .detached_running(Some(&owner2)),
+        1
+    );
 
     body_gate.notify_one();
     recv_prompt(&mut entered, "child b probe").await;
     assert_eq!(owner2.running(), 2);
-    assert_eq!(shared_registry.write().await.detached_running(), 2);
+    assert_eq!(
+        shared_registry
+            .write()
+            .await
+            .detached_running(Some(&owner2)),
+        2
+    );
     assert!(
         !run2_task.is_finished(),
         "run2 must still wait for its tracked children"

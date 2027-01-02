@@ -705,6 +705,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- Detached-agent tracking is scoped per run owner (#651). The detached
+  handles, finished results, terminal-error slot and closed state live once
+  per run owner (and once for work with no owner) inside the instance
+  registry, so two runs sharing one registry no longer consume each other's
+  detached children or close each other's tracking. A terminal stop drops
+  the stopped owner's entry and a normally ending run closes its own, so no
+  entry stays behind for a run that has ended.
 - A worktree is no longer removed while a process is still running in it
   (#904). Every child process started in a worktree reserves its resolved
   working directory before the start and keeps the reservation until no

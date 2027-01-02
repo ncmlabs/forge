@@ -441,11 +441,13 @@ async fn run_with_tracked_result(
     while !handle.is_finished() {
         tokio::task::yield_now().await;
     }
-    registry.write().await.track_detached(handle);
+    let owner = RunOwner::new();
+    registry.write().await.track_detached(Some(&owner), handle);
 
     let executor = TaskExecutor::new(parse_program(program_src), pop_providers(), None)
         .with_stdout_echo(false)
-        .with_instance_registry(registry);
+        .with_instance_registry(registry)
+        .with_run_owner(owner);
     let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
         .await
         .expect("the run must not hang on a finished descendant")
@@ -543,7 +545,8 @@ async fn detached_storage_error_while_the_inline_parent_lives_fails_the_run() {
             message: "disk unavailable".to_string(),
         })
     });
-    registry.write().await.track_detached(child);
+    let owner = RunOwner::new();
+    registry.write().await.track_detached(Some(&owner), child);
     let executor = TaskExecutor::new(
         parse_program(
             r#"event Never
@@ -563,6 +566,7 @@ fn main
     )
     .with_stdout_echo(false)
     .with_instance_registry(registry)
+    .with_run_owner(owner)
     .with_event_bus(EventBus::new_shared(Some(tracer.clone())));
     let gate = async {
         while !said(&tracer, "parent-alive") {
@@ -605,7 +609,8 @@ async fn detached_storage_error_after_the_parent_finished_fails_the_run() {
             message: "disk unavailable".to_string(),
         })
     });
-    registry.write().await.track_detached(child);
+    let owner = RunOwner::new();
+    registry.write().await.track_detached(Some(&owner), child);
     let executor = TaskExecutor::new(
         parse_program(
             r#"agent parent
@@ -621,7 +626,8 @@ fn main
         Some(tracer.clone()),
     )
     .with_stdout_echo(false)
-    .with_instance_registry(registry);
+    .with_instance_registry(registry)
+    .with_run_owner(owner);
     let gate = async {
         while !said(&tracer, "main-finished") {
             tokio::task::yield_now().await;
@@ -687,7 +693,8 @@ async fn detached_aborted_task_does_not_fail_the_run() {
     while !handle.is_finished() {
         tokio::task::yield_now().await;
     }
-    registry.write().await.track_detached(handle);
+    let owner = RunOwner::new();
+    registry.write().await.track_detached(Some(&owner), handle);
     let executor = TaskExecutor::new(
         parse_program(
             r#"fn main
@@ -698,7 +705,8 @@ async fn detached_aborted_task_does_not_fail_the_run() {
         None,
     )
     .with_stdout_echo(false)
-    .with_instance_registry(registry);
+    .with_instance_registry(registry)
+    .with_run_owner(owner);
     let outcome = tokio::time::timeout(Duration::from_secs(5), executor.run())
         .await
         .expect("an aborted detached task must not hang the run");
@@ -1190,6 +1198,7 @@ async fn a_registered_child_instance_always_has_a_spawned_task() {
     let registry: SharedInstanceRegistry =
         Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
     let tracker = CostTracker::new(Some(0.001), 100);
+    let owner = RunOwner::new();
     let executor = TaskExecutor::new(
         parse_program(FN_MAIN_ONE_DETACHED),
         Arc::new(providers),
@@ -1197,7 +1206,8 @@ async fn a_registered_child_instance_always_has_a_spawned_task() {
     )
     .with_stdout_echo(false)
     .with_cost_tracker(tracker.clone())
-    .with_instance_registry(registry.clone());
+    .with_instance_registry(registry.clone())
+    .with_run_owner(owner.clone());
 
     // Take the registry lock before `run()` is polled for the first time, so
     // the run's own acquisitions queue behind this test instead of racing it.
@@ -1207,12 +1217,13 @@ async fn a_registered_child_instance_always_has_a_spawned_task() {
     let held = registry.write().await;
     let wait_registry = registry.clone();
     let (outcome, leaf_started) = tokio::time::timeout(Duration::from_secs(15), async {
+        let owner = owner;
         let orchestrate = async move {
             let mut guard = held;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 if guard.find_by_alias("l").is_some() {
-                    let running = guard.detached_running();
+                    let running = guard.detached_running(Some(&owner));
                     assert!(
                         running >= 1,
                         "the leaf is registered with no task that owns it \
@@ -2235,7 +2246,7 @@ async fn normal_completion_waits_for_worktree_cleanup() {
         tokio::task::yield_now().await;
     }
     loop {
-        let idle = registry.write().await.detached_running() == 0;
+        let idle = registry.write().await.detached_running(Some(&owner)) == 0;
         if idle {
             break;
         }
@@ -4219,7 +4230,7 @@ async fn normal_completion_bounds_the_cleanup_wait() {
     wait_for_say(&tracer, "main-finished").await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if registry.write().await.detached_running() == 0 {
+            if registry.write().await.detached_running(Some(&owner)) == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;

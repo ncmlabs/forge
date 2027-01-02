@@ -2412,13 +2412,22 @@ impl TaskExecutor {
     /// decision 2): take the finished handles, await them *outside* the
     /// registry lock, record their results and return the first terminal child
     /// error (budget, retry limit, inbox overflow, exit, or a fatal state error).
-    async fn drain_detached(registry: &SharedInstanceRegistry) -> Option<RuntimeError> {
-        let finished = registry.write().await.take_detached_finished();
+    async fn drain_detached(
+        registry: &SharedInstanceRegistry,
+        owner: &RunOwner,
+    ) -> Option<RuntimeError> {
+        let finished = registry.write().await.take_detached_finished(Some(owner));
         for handle in finished {
             let result = handle.await;
-            registry.write().await.record_detached_result(result);
+            registry
+                .write()
+                .await
+                .record_detached_result(Some(owner), result);
         }
-        registry.write().await.take_detached_terminal_error()
+        registry
+            .write()
+            .await
+            .take_detached_terminal_error(Some(owner))
     }
 
     /// Stop everything a `fn main` run owns (#639): this executor's background
@@ -2447,6 +2456,14 @@ impl TaskExecutor {
             eprintln!(
                 "warning: run stopped with {outstanding} task(s) or instance(s) still outstanding"
             );
+        }
+        // Terminal stop (#651): drop this owner's detached entry so a
+        // handle tracked for it afterwards is dropped, not retained.
+        // Bounded like the stop above: a contended lock must not hold this
+        // past the stop limit.
+        if let Ok(mut registry) = tokio::time::timeout(DETACHED_STOP_LIMIT, registry.write()).await
+        {
+            registry.drop_detached(Some(owner));
         }
     }
 
@@ -2596,7 +2613,7 @@ impl TaskExecutor {
                 // return. A contended tick is skipped; finished results are read
                 // on the next one.
                 let finished = match registry.try_write() {
-                    Ok(mut registry) => registry.take_detached_finished(),
+                    Ok(mut registry) => registry.take_detached_finished(Some(&owner)),
                     Err(_) => continue,
                 };
                 for handle in finished {
@@ -2637,13 +2654,14 @@ impl TaskExecutor {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
-                    if let Some(e) = Self::drain_detached(&registry).await {
+                    if let Some(e) = Self::drain_detached(&registry, &owner).await {
                         self.stop_run(&owner, &registry).await;
                         return Err(e);
                     }
                     let detached_idle = {
                         let mut reg = registry.write().await;
-                        reg.detached_running() == 0 && !reg.has_finished_detached()
+                        reg.detached_running(Some(&owner)) == 0
+                            && !reg.has_finished_detached(Some(&owner))
                     };
                     if detached_idle {
                         // Agents and pool workers have their own command
@@ -2689,6 +2707,9 @@ impl TaskExecutor {
                 return Err(e);
             }
 
+            // Normal completion (#651): close this owner's detached entry;
+            // every detached descendant has been consumed above.
+            registry.write().await.close_detached(Some(&owner));
             return match body_result {
                 Ok(val) => Ok(val),
                 Err(RuntimeError::GiveSignal(val, ..)) => Ok(val),
@@ -3721,7 +3742,7 @@ impl TaskExecutor {
                             // registry and the same owner, so descendants are
                             // covered too.
                             if let Some(ref mut reg) = reg {
-                                reg.track_detached(handle);
+                                reg.track_detached(Some(&owner), handle);
                             }
                         } else {
                             drop(reg);
@@ -3760,7 +3781,7 @@ impl TaskExecutor {
                                 child_process.run().await
                             });
                             if let Some(ref mut registry) = registry {
-                                registry.track_detached(handle);
+                                registry.track_detached(None, handle);
                             }
                             registered_id
                         } else {

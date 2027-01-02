@@ -632,6 +632,7 @@ async fn wake_handed_off_after_close_is_left_running() {
     let lifecycle = runtime.ensure_lifecycle();
     let registry = runtime.instance_registry().clone();
     let bus = runtime.event_bus().clone();
+    let owner = runtime.run_owner().clone();
     let system = tokio::spawn(async move { runtime.start().await });
 
     wait_for("worker and sibling to register", || async {
@@ -683,12 +684,12 @@ async fn wake_handed_off_after_close_is_left_running() {
     {
         let mut reg = registry.write().await;
         assert_eq!(
-            reg.detached_running(),
+            reg.detached_running(Some(&owner)),
             0,
             "a handle tracked after the close must not be retained"
         );
-        assert!(!reg.has_finished_detached());
-        assert!(reg.take_detached_finished().is_empty());
+        assert!(!reg.has_finished_detached(Some(&owner)));
+        assert!(reg.take_detached_finished(Some(&owner)).is_empty());
     }
 
     publish(&bus, "Wake").await;
@@ -724,6 +725,7 @@ system normal
         SystemRuntime::new(&decl, &program, mock_providers(), None, None).expect("system builds");
     let lifecycle = runtime.ensure_lifecycle();
     let registry = runtime.instance_registry().clone();
+    let owner = runtime.run_owner().clone();
 
     let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
         .await
@@ -744,9 +746,9 @@ system normal
     }
 
     let mut reg = registry.write().await;
-    assert_eq!(reg.detached_running(), 0);
-    assert!(!reg.has_finished_detached());
-    assert!(reg.take_detached_finished().is_empty());
+    assert_eq!(reg.detached_running(Some(&owner)), 0);
+    assert!(!reg.has_finished_detached(Some(&owner)));
+    assert!(reg.take_detached_finished(Some(&owner)).is_empty());
     assert!(reg.abort_detached().is_empty());
 }
 
@@ -1064,6 +1066,7 @@ system wake_terminal_system
         .with_run_record(Arc::new(Mutex::new(Vec::new())), false, Some(tracker));
     let lifecycle = runtime.ensure_lifecycle();
     let registry = runtime.instance_registry().clone();
+    let owner = runtime.run_owner().clone();
 
     let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
         .await
@@ -1088,8 +1091,8 @@ system wake_terminal_system
     );
 
     let mut reg = registry.write().await;
-    assert_eq!(reg.detached_running(), 0);
-    assert!(!reg.has_finished_detached());
-    assert!(reg.take_detached_finished().is_empty());
+    assert_eq!(reg.detached_running(Some(&owner)), 0);
+    assert!(!reg.has_finished_detached(Some(&owner)));
+    assert!(reg.take_detached_finished(Some(&owner)).is_empty());
     assert!(reg.abort_detached().is_empty());
 }

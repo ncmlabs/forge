@@ -122,6 +122,7 @@ impl RunState {
 async fn record_detached_results<'a>(
     registry: &'a SharedInstanceRegistry,
     state: &mut RunState,
+    owner: &RunOwner,
     log_ordinary_for: Option<&str>,
 ) -> Option<tokio::sync::RwLockWriteGuard<'a, InstanceRegistry>> {
     while let Some(handle) = state.detached_finished.front_mut() {
@@ -138,7 +139,7 @@ async fn record_detached_results<'a>(
                 }
             }
         }
-        registry.record_detached_result(result);
+        registry.record_detached_result(Some(owner), result);
     }
     Some(registry)
 }
@@ -1087,7 +1088,7 @@ impl SystemRuntime {
             // agents it spawned from its handlers.
             let (detached_error, system_done, changes) = match self.instance_registry.try_write() {
                 Ok(mut registry) => 'check: {
-                    let finished_detached = registry.take_detached_finished();
+                    let finished_detached = registry.take_detached_finished(Some(&self.run_owner));
                     drop(registry);
                     state.detached_finished.extend(finished_detached);
                     // Finished handles are awaited without the lock; each result
@@ -1096,15 +1097,20 @@ impl SystemRuntime {
                     // here: whoever holds it would hide a terminal warden error
                     // from this loop.
                     let log_ordinary = self.serve_lifetime.then_some(self.name.as_str());
-                    let Some(mut registry) =
-                        record_detached_results(&self.instance_registry, state, log_ordinary).await
+                    let Some(mut registry) = record_detached_results(
+                        &self.instance_registry,
+                        state,
+                        &self.run_owner,
+                        log_ordinary,
+                    )
+                    .await
                     else {
                         break 'check (None, false, None);
                     };
                     let changes = self.serve_lifetime.then(|| registry.subscribe_changes());
-                    let error = registry.take_detached_terminal_error();
-                    let detached_done =
-                        registry.detached_running() == 0 && !registry.has_finished_detached();
+                    let error = registry.take_detached_terminal_error(Some(&self.run_owner));
+                    let detached_done = registry.detached_running(Some(&self.run_owner)) == 0
+                        && !registry.has_finished_detached(Some(&self.run_owner));
                     let others_idle = error.is_none()
                         && detached_done
                         && self.unsupervised_agents.is_empty()
@@ -1147,7 +1153,7 @@ impl SystemRuntime {
                         // Close under the same write guard as the final
                         // check (#624 decision 9): a wake tracking after this
                         // runs unobserved; one tracked before was consumed.
-                        registry.close_detached();
+                        registry.close_detached(Some(&self.run_owner));
                     }
                     (error, system_done, changes)
                 }
@@ -1257,6 +1263,16 @@ impl SystemRuntime {
             )
             .await;
         self.unsupervised_agents.clear();
+
+        // Terminal stop (#651): drop this owner's detached entry so a
+        // handle tracked for it afterwards is dropped, not retained. Bounded
+        // by the stop deadline, as `owner.stop`'s registry writes are: a
+        // contended lock must not hold the stop past its limit.
+        if let Ok(mut registry) =
+            tokio::time::timeout_at(deadline, self.instance_registry.write()).await
+        {
+            registry.drop_detached(Some(&self.run_owner));
+        }
 
         for (_, handle) in state.warded_handles.drain(..) {
             let abort = handle.abort_handle();
@@ -1464,6 +1480,7 @@ mod tests {
     async fn detached_results_wait_for_the_registry_lock_without_blocking() {
         let registry: SharedInstanceRegistry =
             Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+        let owner = RunOwner::new();
         let mut state = RunState::new();
         let ok = tokio::spawn(async { Ok(()) });
         let terminal = tokio::spawn(async {
@@ -1483,7 +1500,7 @@ mod tests {
         let guard = registry.read().await;
         let queued = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            record_detached_results(&registry, &mut state, None),
+            record_detached_results(&registry, &mut state, &owner, None),
         )
         .await;
         assert!(
@@ -1495,19 +1512,21 @@ mod tests {
         assert_eq!(state.detached_results.len(), 2);
         drop(guard);
 
-        let mut registry = record_detached_results(&registry, &mut state, None)
+        let mut registry = record_detached_results(&registry, &mut state, &owner, None)
             .await
             .expect("the released lock records the queued results");
         assert!(state.detached_results.is_empty());
         let error = registry
-            .take_detached_terminal_error()
+            .take_detached_terminal_error(Some(&owner))
             .expect("the terminal error must be recorded");
         assert!(
             matches!(error, RuntimeError::RetryLimitExceeded { ref agent, .. } if agent == "worker"),
             "unexpected error: {error:?}"
         );
         assert!(
-            registry.take_detached_terminal_error().is_none(),
+            registry
+                .take_detached_terminal_error(Some(&owner))
+                .is_none(),
             "the terminal error must be recorded once"
         );
     }
