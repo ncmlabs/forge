@@ -4,6 +4,7 @@
 // Extended for introspection (issue #139): stores AgentContext refs for deep inspection.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -55,12 +56,30 @@ pub enum ProcessState {
 #[derive(Debug, Clone)]
 pub struct SharedProcessState {
     state: Arc<Mutex<ProcessState>>,
+    /// Set once the result is decided and the process is finishing; a
+    /// cancellation must not cut off that ending (#904).
+    finalizing: Arc<AtomicBool>,
+    /// Signals when the result stands and emitted events are delivered,
+    /// before resource and worktree cleanup finishes (#904).
+    settled: watch::Sender<bool>,
+    /// `retire "<name>"` asks the target to finish gracefully (#904).
+    retire: watch::Sender<bool>,
+    /// Wakes a run that did not end at the stop limit so it can be cut off
+    /// (#904).
+    cancel: watch::Sender<bool>,
 }
 
 impl SharedProcessState {
     pub fn running() -> Self {
+        let (settled, _) = watch::channel(false);
+        let (retire, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(ProcessState::Running)),
+            finalizing: Arc::new(AtomicBool::new(false)),
+            settled,
+            retire,
+            cancel,
         }
     }
 
@@ -79,6 +98,52 @@ impl SharedProcessState {
     /// Mark the process as ended.
     pub fn mark_ended(&self) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ProcessState::Ended;
+        self.mark_settled();
+    }
+
+    /// Disable cancellation once the process has begun finishing its result.
+    pub(crate) fn begin_settling(&self) {
+        self.finalizing.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_finalizing(&self) -> bool {
+        self.finalizing.load(Ordering::SeqCst)
+    }
+
+    /// The result stands and emitted events were delivered.
+    pub(crate) fn mark_settled(&self) {
+        self.settled.send_replace(true);
+    }
+
+    /// Wait until the result stands and emitted events were delivered, not
+    /// waiting for resource or worktree cleanup (#904).
+    pub(crate) async fn wait_settled(&self) {
+        if *self.settled.borrow() {
+            return;
+        }
+        let mut rx = self.settled.subscribe();
+        let _ = rx.wait_for(|settled| *settled).await;
+    }
+
+    /// Ask the process to end like a plain `retire` after its current handler
+    /// (#904). Marking it stopping keeps a replacement or a wake from starting
+    /// while it finishes.
+    pub(crate) fn request_retire(&self) {
+        self.mark_stopping();
+        self.retire.send_replace(true);
+    }
+
+    /// Cut the process off when it did not end at the stop limit (#904).
+    pub(crate) fn request_cancel(&self) {
+        self.cancel.send_replace(true);
+    }
+
+    pub(crate) fn retire_receiver(&self) -> watch::Receiver<bool> {
+        self.retire.subscribe()
+    }
+
+    pub(crate) fn cancel_receiver(&self) -> watch::Receiver<bool> {
+        self.cancel.subscribe()
     }
 }
 
@@ -97,13 +162,16 @@ pub struct InstanceInfo {
     pub(crate) process_state: SharedProcessState,
     /// Optional handle to the agent's runtime context (for deep introspection).
     pub context: Option<Arc<Mutex<AgentContext>>>,
-    /// Worktree branch name for sandbox cleanup on unregister (issue #194).
-    pub worktree_branch: Option<String>,
 }
 
 impl InstanceInfo {
     pub fn process_state(&self) -> ProcessState {
         self.process_state.get()
+    }
+
+    /// Wait until the process result stands and events are delivered.
+    pub(crate) async fn wait_settled(&self) {
+        self.process_state.wait_settled().await;
     }
 
     /// Lightweight JSON summary (no context lock required).
@@ -355,27 +423,6 @@ impl InstanceRegistry {
         self.register_inner(Some(id), agent_name, alias, Some(context))
     }
 
-    /// Register a new agent instance with worktree branch for sandbox isolation (issue #194).
-    pub fn register_with_worktree(
-        &mut self,
-        agent_name: &str,
-        alias: Option<&str>,
-        worktree_branch: Option<String>,
-    ) -> Uuid {
-        self.register_full(None, agent_name, alias, None, worktree_branch, None)
-    }
-
-    /// Register an agent instance under a caller-supplied ID with a worktree branch.
-    pub fn register_with_id_with_worktree(
-        &mut self,
-        id: Uuid,
-        agent_name: &str,
-        alias: Option<&str>,
-        worktree_branch: Option<String>,
-    ) -> Uuid {
-        self.register_full(Some(id), agent_name, alias, None, worktree_branch, None)
-    }
-
     /// Register an agent instance under a caller-supplied ID with a shared
     /// context and the process-owned shared state (#768).
     pub fn register_with_id_with_context_and_state(
@@ -391,29 +438,20 @@ impl InstanceRegistry {
             agent_name,
             alias,
             Some(context),
-            None,
             Some(process_state),
         )
     }
 
-    /// Register an agent instance under a caller-supplied ID with a worktree
-    /// branch and the process-owned shared state (#768).
-    pub fn register_with_id_with_worktree_and_state(
+    /// Register an agent instance under a caller-supplied ID with the
+    /// process-owned shared state (#768).
+    pub fn register_with_id_with_state(
         &mut self,
         id: Uuid,
         agent_name: &str,
         alias: Option<&str>,
-        worktree_branch: Option<String>,
         process_state: SharedProcessState,
     ) -> Uuid {
-        self.register_full(
-            Some(id),
-            agent_name,
-            alias,
-            None,
-            worktree_branch,
-            Some(process_state),
-        )
+        self.register_full(Some(id), agent_name, alias, None, Some(process_state))
     }
 
     fn register_inner(
@@ -423,7 +461,7 @@ impl InstanceRegistry {
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
     ) -> Uuid {
-        self.register_full(id, agent_name, alias, context, None, None)
+        self.register_full(id, agent_name, alias, context, None)
     }
 
     fn register_full(
@@ -432,7 +470,6 @@ impl InstanceRegistry {
         agent_name: &str,
         alias: Option<&str>,
         context: Option<Arc<Mutex<AgentContext>>>,
-        worktree_branch: Option<String>,
         process_state: Option<SharedProcessState>,
     ) -> Uuid {
         let id = id.unwrap_or_else(Uuid::new_v4);
@@ -448,7 +485,6 @@ impl InstanceRegistry {
             status: InstanceStatus::Running,
             process_state: process_state.unwrap_or_else(SharedProcessState::running),
             context,
-            worktree_branch,
         };
         self.by_id.insert(id, info);
         self.by_name
@@ -684,20 +720,21 @@ mod tests {
     }
 
     #[test]
-    fn register_with_id_with_worktree_stores_given_id() {
+    fn register_with_id_with_state_stores_given_id_and_state() {
         let mut reg = InstanceRegistry::new();
         let id = Uuid::new_v4();
-        let returned = reg.register_with_id_with_worktree(
-            id,
-            "worker",
-            Some("worktree_bot"),
-            Some("wt".into()),
-        );
+        let state = SharedProcessState::running();
+        let returned =
+            reg.register_with_id_with_state(id, "worker", Some("state_bot"), state.clone());
 
         assert_eq!(returned, id);
-        let info = reg.find_by_alias("worktree_bot").expect("alias lookup");
+        let info = reg.find_by_alias("state_bot").expect("alias lookup");
         assert_eq!(info.instance_id, id);
-        assert_eq!(info.worktree_branch.as_deref(), Some("wt"));
+        state.mark_ended();
+        assert_eq!(
+            reg.find_by_alias("state_bot").expect("alias lookup").status,
+            InstanceStatus::Ended
+        );
     }
 
     #[test]
@@ -909,7 +946,7 @@ mod tests {
         state: SharedProcessState,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        reg.register_with_id_with_worktree_and_state(id, name, alias, None, state);
+        reg.register_with_id_with_state(id, name, alias, state);
         id
     }
 

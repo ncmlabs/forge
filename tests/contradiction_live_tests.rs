@@ -142,7 +142,7 @@ async fn contradiction_emits_session_event_on_completion() {
     std::fs::create_dir(temp.path().join(".git")).unwrap();
 
     let mut config = SessionConfig::new("contradiction-test", "fake");
-    config.working_dir = Some(temp.path().to_string_lossy().to_string());
+    config.working_dir = Some(forge::runtime::sandbox::WorkDir::plain(temp.path()));
 
     let session_mgr = Arc::new(
         SessionManager::new(default_session_dir(temp.path()))
@@ -211,7 +211,7 @@ async fn verified_result_emits_no_contradiction_event() {
     std::fs::create_dir(temp.path().join(".git")).unwrap();
 
     let mut config = SessionConfig::new("verified-test", "fake");
-    config.working_dir = Some(temp.path().to_string_lossy().to_string());
+    config.working_dir = Some(forge::runtime::sandbox::WorkDir::plain(temp.path()));
 
     let session_mgr = Arc::new(
         SessionManager::new(default_session_dir(temp.path()))
@@ -258,7 +258,7 @@ async fn contradiction_publishes_to_event_bus() {
     std::fs::create_dir(temp.path().join(".git")).unwrap();
 
     let mut config = SessionConfig::new("bus-contradiction", "fake");
-    config.working_dir = Some(temp.path().to_string_lossy().to_string());
+    config.working_dir = Some(forge::runtime::sandbox::WorkDir::plain(temp.path()));
 
     let session_mgr = Arc::new(
         SessionManager::new(default_session_dir(temp.path()))
@@ -309,7 +309,7 @@ async fn contradiction_sends_warden_signal() {
     std::fs::create_dir(temp.path().join(".git")).unwrap();
 
     let mut config = SessionConfig::new("warden-signal-test", "fake");
-    config.working_dir = Some(temp.path().to_string_lossy().to_string());
+    config.working_dir = Some(forge::runtime::sandbox::WorkDir::plain(temp.path()));
 
     let session_mgr = Arc::new(
         SessionManager::new(default_session_dir(temp.path()))
@@ -355,7 +355,7 @@ async fn contradiction_summary_survives_session_persistence() {
     std::fs::create_dir(temp.path().join(".git")).unwrap();
 
     let mut config = SessionConfig::new("persist-test", "fake");
-    config.working_dir = Some(temp.path().to_string_lossy().to_string());
+    config.working_dir = Some(forge::runtime::sandbox::WorkDir::plain(temp.path()));
 
     let session_mgr = Arc::new(
         SessionManager::new(default_session_dir(temp.path()))

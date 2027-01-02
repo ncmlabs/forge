@@ -1479,7 +1479,10 @@ a system agent (a storage, duplicate-state, budget, inbox-overflow, or exit
 error), and not an ordinary error of a detached child or a pool worker —
 stops everything the run started: agents, detached children,
 wake-created agents, pool workers, flow stages, timers and commands, inside one
-3-second deadline. Work still inside a blocking call at that deadline is
+3-second deadline. The session stop starts together with an awaited system
+stop under that same deadline, and session and owner stops run concurrently,
+so an awaited system that uses the whole limit cannot leave the sessions no
+time. Work still inside a blocking call at that deadline is
 reported on stderr as outstanding; the stop is bounded and never claims such a
 task has ended, and its warning counts the outstanding tasks and still-owned
 instances. Normal completion stops nothing: it waits for the run's own cleanup
@@ -2034,7 +2037,7 @@ partial delivery, and an `emit` in an endpoint fails that request with `503`
 and the same `InboxOverflow` text. The server keeps running, and nothing is
 recorded as a terminal overflow.
 
-`retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and under `forge run` a system whose agents have all retired exits. Under `forge serve` the system stays until the server stops, so later wakes are still consumed (#632); a warden stays too, so a later wake of its retired agent goes through it.
+`retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and under `forge run` a system whose agents have all retired exits. Under `forge serve` the system stays until the server stops, so later wakes are still consumed (#632); a warden stays too, so a later wake of its retired agent goes through it. A named `retire "<name>"` asks the target to finish its current handler first (see Spawn and Find).
 
 ### Examples
 
@@ -3808,11 +3811,23 @@ Supported modifiers:
 | `on complete -> emit Event(...)` | Emits completion events |
 | `isolate worktree "branch-name"` | Runs the session in an isolated git worktree |
 
-An isolated worktree is created before the session starts and removed once both
-the session has ended and the session expression, including its hooks, is done;
-whichever ends second removes it. A failed hook or a dropped expression
-therefore waits for the session, and a failed kill keeps the worktree. The
-worktree of a session that is still live when the program ends stays.
+An isolated worktree is created before the session starts, as one operation:
+nothing starts in it before creation is complete, and a session stopped while
+the worktree is being created gets the finished worktree removed again. The
+session holds it until it ends and the session expression, including its
+hooks, is done; the last holder closes it, waits until no member of a process
+group started in it is left, up to the stop limit, and removes it (see Spawn
+and Find for the worktree lifecycle). A removal that fails is reported with
+the path and never counts as done. A failed hook or a dropped expression
+therefore waits for the session. A session without its own `isolate` holds
+the caller's worktree instead, and the last holder removes that worktree too.
+The worktree of a session that is still live when the program ends stays,
+also when it inherited the worktree from an agent, with its stored state still
+`running`; a session with an accepted stop is stored `cancelled` and gives up
+its lease, and the last holder removes the worktree. A worktree that a process
+group still holds at the stop limit stays too. Known limit: a process that
+moves itself into another session or process group is not recognised as
+holding the worktree.
 
 Without `gives AgentResult`, a `session` expression is `Text`: its text is the
 result's `plan` field, or `patch_summary` when `plan` is missing or empty; when
@@ -3855,11 +3870,11 @@ A `session` expression succeeds only if the session ends `done`. Any other endin
 
 Failures that are not stops keep their meaning: a start or driver failure ends `failed` with its error, and a state save failure after start or resume kills the process at once and ends `failed` with the storage error (on resume also `ResumeFailed`), while reported costs already queued or arriving later are still charged.
 
-When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process group the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed, and worktrees stay. For `run`, `trace`, `test`, `send`, `agent`, generated executables and generated agent CLIs, Ctrl-C and SIGTERM stop the run's work the same way and exit `130` or `143` (#643); a second signal kills every live process group at once and exits with the second signal's code.
+When a program run ends through an exit — every `forge` command and generated program that runs a program, success or error — it force-kills every session process group the process started, including sessions of spawned agents, system agents, pool workers, warden-restarted agents and wake-created agents, and a handle that arrives from a driver still in `start`/`resume`. The stored state stays as it was (`starting` or `running`), except a session with an accepted stop is stored `cancelled` unless its process could not be killed; worktrees stay for a session without an accepted stop, while an accepted stop (`cancelled`) removes its worktree. For `run`, `trace`, `test`, `send`, `agent`, generated executables and generated agent CLIs, Ctrl-C and SIGTERM stop the run's work the same way and exit `130` or `143` (#643); a second signal kills every live process group at once and exits with the second signal's code.
 
 Generated executables and generated agent CLIs install their signal handlers first and use the same stop on every way out — normal end, `retire`, `exit(code)`, runtime error, failed setup and signal — within the 3-second limit; a signal during setup, including while default sessions are resumed, ends the program before its work starts. On a signal they print one line on stderr, `interrupted by SIGINT: <name> stopped` (or `SIGTERM`), and exit `130` or `143`; writing to a closed stdout or stderr does not panic on that path. A generated agent command with `--server` exits `130`/`143` on a signal with nothing to stop. The generated agent REPL reads input on its own thread so a signal ends it while waiting for input; `quit`, end of input, `retire` and `exit(code)` keep their exit codes.
 
-Servers (`forge serve` and generated server binaries) treat the first SIGINT or SIGTERM as a clean stop (`0`, last line `Server stopped.`): they stop accepting connections, end `/__forge/events` streams at once, let requests already in progress finish within 1 second, then stop endpoint and webhook work, the system, command managers and sessions together within the existing 3-second stop limit. Endpoint and webhook work refused after the stop answers `503`. A signal during setup ends before the server accepts; a bind or server error exits `1` after the same stop, and storage locks are released on every way out so the next start works. A stop that exceeds the limit or a second signal exits `130`/`143`, the second signal at once.
+Servers (`forge serve` and generated server binaries) treat the first SIGINT or SIGTERM as a clean stop (`0`, last line `Server stopped.`): they stop accepting connections, end `/__forge/events` streams at once, let requests already in progress finish within 1 second, then stop endpoint and webhook work, the system, command managers and sessions together within the existing 3-second stop limit, with the session stop starting together with an awaited system stop. Endpoint and webhook work refused after the stop answers `503`. A signal during setup ends before the server accepts; a bind or server error exits `1` after the same stop, and storage locks are released on every way out so the next start works. A stop that exceeds the limit or a second signal exits `130`/`143`, the second signal at once.
 
 Before listening, both open their data store and wake-secret store; a configured
 or existing store that cannot be opened stops the server with one `Error:` line
@@ -4121,13 +4136,83 @@ starts a process runs in that worktree: `file.read`, `file.write`,
 `command` (a relative `in "dir"` is relative to the worktree), skills, and
 background commands. Absolute paths stay as written, and error messages show
 the path as the program wrote it. Pools, tasks, sessions and spawned agents
-started without their own `isolate` inherit the caller's worktree; a session
-or child that inherits it does not remove it. A nested `isolate worktree`
-still creates its worktree under the main checkout's `.forge-data/worktrees/`.
-FORGE's own storage (`data`, memory, knowledge stores, traces and
-`.forge-data`) stays where the program was started, not in the worktree. So does
-the file of `retire with knowledge export`, because the worktree is removed with
-the agent.
+started without their own `isolate` inherit the caller's worktree as another
+holder. A nested `isolate worktree` still creates its worktree under the main
+checkout's `.forge-data/worktrees/`. FORGE's own storage (`data`, memory,
+knowledge stores, traces and `.forge-data`) stays where the program was
+started, not in the worktree. So does the file of `retire with knowledge
+export`, because the worktree is removed with the agent.
+
+Starting a process keeps the working directory the caller gave the command:
+FORGE never resolves or rewrites it for the spawn. Only a reservation, and
+only while some worktree is active, resolves the canonical directory; a
+directory the spawn cannot use, including an explicit `in ""`, is reported by
+the spawn itself, not as a resolution error.
+
+Worktree lifecycle: every child process started in a worktree reserves its
+resolved working directory (relative to the parent's directory, symlinks
+resolved) before it starts; the reservation ends when no member of its
+process group is left (on Unix; on Windows it ends when the leader exits). A
+descendant that outlives its parent keeps the worktree. Removing a worktree
+first closes it for new processes, then waits for the reservations inside it,
+compared by path components, and only then removes it. All removals use this
+one path: the end of an agent (with or without a runtime), the rollback of a
+failed start, the end of a session, and `retire`, which ends the target agent
+before its worktree goes. An old removal only touches the worktree it was
+started for: after a worktree is fully released, a new one can be created at
+the same path, and the old removal never touches that recreated worktree.
+Creation is refused while an old worktree at the same path still has a
+reservation or exists; it succeeds after that worktree is removed. A process
+group still holding the worktree at the stop limit (3 seconds) keeps it: the
+worktree stays, a warning names the path (`warning: worktree '<path>' left
+behind: <error>`), and the stop reports it as outstanding; nothing is removed
+under a running process, and new processes in a closed worktree are refused. A
+removal that fails is reported the same way with its path and never counts as
+done; a path that cannot be inspected is a failed removal.
+
+Removal trusts git's answer: `git worktree remove --force` runs with its
+standard streams closed and a 30-second limit. When it reports success,
+nothing more is deleted, so a directory recreated afterwards stays and is not
+an error. Only a git removal that reports a failure deletes the directory
+directly and prunes its metadata; a git removal that fails to start or is
+stopped at the limit leaves the worktree behind with the warning and as
+outstanding.
+
+Across FORGE processes, a creation takes an exclusive file lock for the
+worktree name at `.forge-data/worktrees/.locks/<slug>` before the directory is
+made and holds it until the worktree is really removed, also while it is left
+behind. A second FORGE process that wants the same name gets the collision
+error, the lock file itself is never deleted, and the system releases the lock
+when its process dies.
+
+Creating a worktree is one operation: a start and a creation cannot slip past
+each other's check, starts in it are refused until it is complete, it is
+tracked as cleanup of the run owner, and a program stop waits for it and
+removes a worktree the stopped run dropped. A start whose working directory
+does not exist is refused as not found, also if the directory is about to
+appear in a worktree that is being created. When the first `git worktree add`
+fails, the creation makes a missing branch in its own `git branch` step and
+retries the add; in a repository without a commit git adds the worktree with
+an unborn branch.
+Rollback deletes only a branch made by that step, using `git branch -d`, so a
+branch with commits of its own, one checked out elsewhere, or one made by
+someone else stays and the refusal names the branch in the creation error; a
+folder or branch that already existed also stays. When the rollback of a
+failed creation fails, the creation error names the path or branch it could
+not clean up and the failure. A process of another agent that explicitly runs
+in this worktree (`in "<worktree>"`) is waited for too; processes elsewhere are
+not. The last holder removes an inherited worktree: the end of the owner does
+not wait for an inheriting child or session and does not remove the worktree
+while one lives; at the end of the run all holders are stopped first and then
+the worktree is removed. A session that is still live at the end of the
+program keeps the worktree, also when it inherited it from an agent, because
+it is needed to resume; an accepted stop gives up its lease and the last
+holder removes the worktree. Known limits: a command that changes into the
+directory by itself (`sh -c "cd ..."`) is not recognised (the reservation is
+the directory the process was started in), a process that moves itself into
+another session or process group is not recognised as holding the worktree, a
+command that another FORGE process starts in this worktree is not seen, and
+somebody who works by hand in `.forge-data/worktrees` is not protected.
 
 The category in `with knowledge where category == <expr>` is any Text expression — a literal, an interpolation or a variable — evaluated when the agent is spawned; a non-Text value is a runtime type error.
 
@@ -4161,6 +4246,24 @@ the server stays up), while ordinary child errors are discarded (logged under
 retire "specialist_FORGE"
   with knowledge export: "exports/specialist.forgepkg.json"
 ```
+
+`retire "<name>"` asks the target first: it looks the instance up by alias
+only. A spawned agent (detached or inline under `fn main`) binds an alias only
+when `as` gives one, a system agent binds its system binding's alias, and a
+warden-managed agent has no alias; an agent without an alias is not matched by
+its declaration name. It lets the target finish the handler it is in, deliver
+its emitted events and save its state, and then the target ends like after a
+plain `retire`. The wait ends when the target's result is settled — its state
+saved and its emitted events delivered — not when its cleanup finishes. Only
+a target that has not ended at the stop limit (3 seconds) is cut off. A target
+that had already decided its result, for example through `proc.exit` or a
+startup rejection such as a duplicate state or storage error, keeps that
+result: cancellation while `finish_run` or startup error handling runs waits
+for the decided result and its cleanup, bounded by the stop limit, instead of
+cutting it off. A target cut off before it decided anything closes its inbox
+(queued events fail delivery) and forgets its owned instance. An agent that
+names itself retires normally. A target that still cannot be ended is an error
+and stays registered.
 
 ---
 

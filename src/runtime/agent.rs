@@ -646,8 +646,6 @@ pub struct AgentProcess {
     pub timer_rx: mpsc::Receiver<TimerFired>,
     warden_tx: Option<mpsc::Sender<AgentSignal>>,
     storage: Option<crate::runtime::storage::SharedStorage>,
-    /// Worktree branch name for sandbox cleanup on agent exit (issue #194).
-    worktree_branch: Option<String>,
     /// Parent's `say` output buffer to share, when spawned inline from
     /// `fn main` (#437) — makes the parent's `outputs()` see child output.
     shared_output: Option<Arc<Mutex<Vec<String>>>>,
@@ -904,7 +902,6 @@ impl AgentProcess {
             timer_rx,
             warden_tx: None,
             storage,
-            worktree_branch: None,
             shared_output: None,
             start_gate: None,
             startup_error,
@@ -1085,7 +1082,7 @@ impl AgentProcess {
     }
 
     /// Set working directory for sandbox isolation (issue #194).
-    pub fn with_working_dir(mut self, dir: std::path::PathBuf) -> Self {
+    pub fn with_working_dir(mut self, dir: impl Into<crate::runtime::sandbox::WorkDir>) -> Self {
         self.executor = self.executor.clone().with_working_dir(dir);
         self
     }
@@ -1096,12 +1093,6 @@ impl AgentProcess {
         skill_exec: std::sync::Arc<crate::runtime::skill_executor::SkillExecutor>,
     ) -> Self {
         self.executor = self.executor.clone().with_skill_executor(skill_exec);
-        self
-    }
-
-    /// Set worktree branch name for cleanup on agent exit (issue #194).
-    pub fn with_worktree_branch(mut self, branch: String) -> Self {
-        self.worktree_branch = Some(branch);
         self
     }
 
@@ -1625,50 +1616,55 @@ impl AgentProcess {
         self
     }
 
-    /// Stop this agent's timers and background commands and remove its
-    /// worktree. Idempotent: safe to call on every exit and again from `Drop`.
-    fn cleanup_resources(&mut self) {
+    /// Stop this agent's timers and background commands.
+    fn stop_resources(&mut self) {
         self.timer_engine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cancel_all();
 
-        let has_worktree = self.worktree_branch.is_some();
-        let mut watchers = Vec::new();
         if let Some(mgr) = self.executor.command_manager() {
             let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
             mgr.shutdown_all();
-            if has_worktree {
-                watchers = mgr.take_watchers();
-            }
         }
+    }
 
-        if let Some(branch) = self.worktree_branch.take() {
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    let branch_for_task = branch.clone();
-                    let task = async move {
-                        for watcher in watchers {
-                            let _ = watcher.await;
-                        }
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = crate::runtime::sandbox::remove_worktree(&branch_for_task);
-                        })
-                        .await;
-                    };
-                    if let Some(owner) = self.run_owner.as_ref() {
-                        if owner.spawn_cleanup(task).is_none() {
-                            let _ = crate::runtime::sandbox::remove_worktree(&branch);
-                        }
-                    } else {
-                        handle.spawn(task);
-                    }
-                }
-                Err(_) => {
-                    let _ = crate::runtime::sandbox::remove_worktree(&branch);
-                }
-            }
-        }
+    /// Stop resources, then release the worktree lease, awaiting its removal
+    /// when this agent holds the last lease (#904).
+    async fn release_resources(&mut self) {
+        self.process_state.begin_settling();
+        self.stop_resources();
+        self.executor.release_working_dir().await;
+    }
+
+    /// Drop-time cleanup: stop resources and let the lease go without waiting.
+    fn cleanup_resources(&mut self) {
+        self.stop_resources();
+        // Releasing the working-dir lease closes, drains and removes the
+        // worktree once the last holder lets go (#904). The removal waits for
+        // process reservations, so background commands shut down above still
+        // count until they are reaped.
+        self.executor.clear_working_dir();
+    }
+
+    /// Stop resources, shut down (draining emitted events), then await the
+    /// worktree release (#904).
+    async fn finish_run(&mut self, reason: &'static str) -> Result<(), RuntimeError> {
+        self.process_state.begin_settling();
+        self.stop_resources();
+        let shutdown = self.shutdown(reason).await;
+        self.process_state.mark_settled();
+        self.executor.release_working_dir().await;
+        shutdown
+    }
+
+    /// End a startup rejection: its result stands once the resources are
+    /// released and the error exit is traced (#904).
+    async fn fail_before_run(&mut self, err: RuntimeError) -> Result<(), RuntimeError> {
+        self.release_resources().await;
+        self.trace_error_exit();
+        self.process_state.mark_settled();
+        Err(err)
     }
 
     /// Dispatch positional arguments to a handler: each argument binds to
@@ -1695,15 +1691,55 @@ impl AgentProcess {
         }
     }
 
+    /// Run the agent event loop until it ends, or cut it off when the stop
+    /// limit ran out after `retire "<name>"` asked it to finish (#904).
+    pub async fn run(&mut self) -> Result<(), RuntimeError> {
+        self.arm_for_run();
+        let process_state = self.process_state.clone();
+        {
+            let mut cancel = process_state.cancel_receiver();
+            let mut inner = Box::pin(self.run_inner());
+            tokio::select! {
+                biased;
+                _ = async { let _ = cancel.wait_for(|requested| *requested).await; } => {
+                    // A decided result is not cut off: finish_run and
+                    // release_resources are bounded and return it (#904).
+                    if process_state.is_finalizing() {
+                        return inner.as_mut().await;
+                    }
+                }
+                result = &mut inner => return result,
+            }
+        }
+        self.abort_run();
+        Ok(())
+    }
+
+    /// Cut the run off after the stop limit: stop its resources and report the
+    /// process ended without draining what the unfinished handler emitted.
+    fn abort_run(&mut self) {
+        drop(self.event_inbox.take());
+        self.cleanup_resources();
+        if self.armed_for_run && !self.shutdown_traced {
+            if let Some(t) = self.executor.tracer() {
+                t.agent_shutdown(&self.decl.name.node, "aborted");
+            }
+            self.shutdown_traced = true;
+        }
+        self.live_claim = None;
+        if let Some(owner) = self.run_owner.as_ref() {
+            owner.forget_instance(&self.identity.instance_id);
+        }
+        self.process_state.mark_ended();
+    }
+
     /// Run the agent event loop: receive events from the bus and timer expiry
     /// events, dispatch to handlers, and drain emitted events back through the bus.
     /// Returns when all event channels are closed.
-    pub async fn run(&mut self) -> Result<(), RuntimeError> {
-        self.arm_for_run();
+    async fn run_inner(&mut self) -> Result<(), RuntimeError> {
+        let mut retire = self.process_state.retire_receiver();
         if let Some(err) = self.startup_error.take() {
-            self.cleanup_resources();
-            self.trace_error_exit();
-            return Err(err);
+            return self.fail_before_run(err).await;
         }
         // Reserve the declaration's live identity before any handler can write
         // shared state (#601).
@@ -1712,20 +1748,18 @@ impl AgentProcess {
                 let has_shared_state = match declaration_has_shared_state(storage, &self.decl) {
                     Ok(has) => has,
                     Err(err) => {
-                        self.cleanup_resources();
-                        self.trace_error_exit();
-                        return Err(err);
+                        return self.fail_before_run(err).await;
                     }
                 };
                 if has_shared_state {
                     match LiveStateClaim::acquire(storage.clone(), &self.decl.name.node) {
                         Some(claim) => self.live_claim = Some(claim),
                         None => {
-                            self.cleanup_resources();
-                            self.trace_error_exit();
-                            return Err(RuntimeError::DuplicateAgentState {
-                                agent: self.decl.name.node.clone(),
-                            });
+                            return self
+                                .fail_before_run(RuntimeError::DuplicateAgentState {
+                                    agent: self.decl.name.node.clone(),
+                                })
+                                .await;
                         }
                     }
                 }
@@ -1738,9 +1772,7 @@ impl AgentProcess {
         // dropped before opening the gate refuses the agent: no `on start`.
         if let Some(gate) = self.start_gate.as_mut() {
             if gate.wait_for(|open| *open).await.is_err() {
-                self.cleanup_resources();
-                self.trace_error_exit();
-                return Err(spawn_refused());
+                return self.fail_before_run(spawn_refused()).await;
             }
         }
         // Partial-startup teardown seals the owner while the gate is still
@@ -1750,9 +1782,7 @@ impl AgentProcess {
             .as_ref()
             .is_some_and(|owner| owner.is_stopped())
         {
-            self.cleanup_resources();
-            self.trace_error_exit();
-            return Err(spawn_refused());
+            return self.fail_before_run(spawn_refused()).await;
         }
 
         if !self.restored_memory_keys.is_empty() || self.restored_lifecycle.is_some() {
@@ -1770,6 +1800,13 @@ impl AgentProcess {
             t.agent_started(&self.decl.name.node, std::process::id());
         }
 
+        // `retire "<name>"` arrived before any handler ran: end like a plain
+        // retire without starting work (#904).
+        if *retire.borrow() {
+            self.finish_run("retire").await?;
+            return Ok(());
+        }
+
         // Auto-dispatch the `on start` handler when the agent comes up (issue #273).
         // Closes a Composition gap: agents declaring `on start` previously needed an
         // external event-bus trigger to fire it, leaving the handler dormant under
@@ -1785,7 +1822,7 @@ impl AgentProcess {
                 Ok(_) => {
                     // Drain any events the start handler emitted into the bus.
                     if let Err(err) = self.drain_event_sink().await {
-                        self.cleanup_resources();
+                        self.release_resources().await;
                         self.trace_error_exit();
                         return Err(err);
                     }
@@ -1793,18 +1830,15 @@ impl AgentProcess {
                 Err(RuntimeError::RetireSignal) => {
                     // Agent retired during start: publish what it emitted
                     // before retiring, then shut down.
-                    self.cleanup_resources();
-                    self.shutdown("retire").await?;
+                    self.finish_run("retire").await?;
                     return Ok(());
                 }
                 Err(e @ RuntimeError::Exit(_)) => {
-                    self.cleanup_resources();
-                    self.shutdown("exit").await?;
+                    self.finish_run("exit").await?;
                     return Err(e);
                 }
                 Err(e) => {
-                    self.cleanup_resources();
-                    self.shutdown("error").await?;
+                    self.finish_run("error").await?;
                     return Err(e);
                 }
             }
@@ -1827,6 +1861,12 @@ impl AgentProcess {
 
         let shutdown_reason: &'static str;
         loop {
+            // A retire asked while the last handler ran wins over queued
+            // events; the handler already delivered its emits and saved state.
+            if *retire.borrow() {
+                shutdown_reason = "retire";
+                break;
+            }
             let step: Result<Option<&'static str>, RuntimeError> = tokio::select! {
                 msg = inbox.recv() => {
                     match msg {
@@ -1846,6 +1886,9 @@ impl AgentProcess {
                         None => Ok(None),
                     }
                 }
+                _ = async { let _ = retire.wait_for(|requested| *requested).await; } => {
+                    Ok(Some("retire"))
+                }
             };
             match step {
                 Ok(None) => {}
@@ -1860,19 +1903,16 @@ impl AgentProcess {
                     // (#576).
                     self.event_inbox = Some(inbox);
                     // Publish what the failing handler emitted before giving up.
-                    self.cleanup_resources();
                     let reason = if matches!(e, RuntimeError::Exit(_)) {
                         "exit"
                     } else {
                         "error"
                     };
-                    self.shutdown(reason).await?;
+                    self.finish_run(reason).await?;
                     return Err(e);
                 }
             }
         }
-
-        self.cleanup_resources();
 
         // Publish what the last handler emitted, close the inbox, let the bus
         // forget this agent, then trace AgentShutdown (issue #255). The inbox
@@ -1880,7 +1920,7 @@ impl AgentProcess {
         // `shutdown` must own it again to drop the receiver after the drain,
         // before `prune_closed` runs (#576).
         self.event_inbox = Some(inbox);
-        self.shutdown(shutdown_reason).await?;
+        self.finish_run(shutdown_reason).await?;
 
         Ok(())
     }
@@ -2456,6 +2496,65 @@ agent exiter
         let shutdowns = shutdown_events(&log);
         assert_eq!(shutdowns.len(), 1, "{log:?}");
         assert_eq!(shutdowns[0]["reason"], "error");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_while_finish_run_waits_for_the_bus_keeps_the_storage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(ForgeStorage::open(&dir.path().join("store.redb")).unwrap());
+        storage.set_fail_writes(true);
+        let program = crate::parser::parse(
+            r#"agent exiter
+  on start
+    proc.exit(7)
+"#,
+        )
+        .expect("parse");
+        let decl = program
+            .items
+            .iter()
+            .find_map(|item| match &item.node {
+                TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+                _ => None,
+            })
+            .expect("agent declaration");
+        let tracer = Tracer::with_capture();
+        let bus = EventBus::new_shared(Some(tracer.clone()));
+        let mut agent = AgentProcess::new(
+            decl,
+            None,
+            mock_registry(),
+            Some(tracer.clone()),
+            program,
+            Some(storage),
+            None,
+            None,
+        )
+        .with_event_bus(bus.clone())
+        .await;
+        let state = agent.process_state();
+        // Hold the bus write guard so shutdown suspends draining events after
+        // the result is decided but before it settles.
+        let guard = bus.write().await;
+        let handle = tokio::spawn(async move { agent.run().await });
+        let start = std::time::Instant::now();
+        while state.get() != crate::runtime::instance_registry::ProcessState::Stopping {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the agent did not begin shutdown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        state.request_cancel();
+        drop(guard);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("the cancelled run did not finish after the bus was released")
+            .expect("agent task panicked");
+        assert!(
+            matches!(result, Err(RuntimeError::Storage { .. })),
+            "cancellation during finish_run must not discard the storage error, got {result:?}"
+        );
     }
 
     // ── StateMachine tests ───────────────────────────────────────

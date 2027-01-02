@@ -18,8 +18,9 @@ use forge::llm::{
     CompletionRequest, CompletionResponse, LLMProvider, ProviderCapabilities, ProviderError,
 };
 use forge::runtime::agent::AgentProcess;
-use forge::runtime::event_bus::EventBus;
-use forge::runtime::instance_registry::InstanceRegistry;
+use forge::runtime::event_bus::{EventBus, EventPayload};
+use forge::runtime::executor::TaskExecutor;
+use forge::runtime::instance_registry::{InstanceRegistry, ProcessState};
 use forge::runtime::storage::ForgeStorage;
 use forge::runtime::task_owner::RunOwner;
 use forge::tracer::Tracer;
@@ -359,8 +360,11 @@ impl Drop for TempRepo {
 async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
     let repo = TempRepo::new();
     let branch = format!("feature/cleanup-{}", std::process::id());
-    let worktree = forge::runtime::sandbox::create_worktree(&branch).expect("create worktree");
-    assert!(worktree.exists());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    assert!(worktree.path().exists());
+    let worktree_path = worktree.path().to_path_buf();
 
     let (registry, entered_rx, _release_tx) = gated_registry();
     let owner = RunOwner::new();
@@ -384,7 +388,7 @@ async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
         None,
         None,
     )
-    .with_worktree_branch(branch)
+    .with_working_dir(worktree)
     .with_run_owner(owner.clone())
     .with_event_bus(bus.clone())
     .await;
@@ -402,7 +406,7 @@ async fn aborted_agent_with_owner_removes_worktree_before_stop_returns() {
         .await;
     assert_eq!(outstanding, 0, "owner reported outstanding tasks");
     assert!(
-        !worktree.exists(),
+        !worktree_path.exists(),
         "worktree survived owner.stop() returning 0"
     );
     assert!(handle.await.unwrap_err().is_cancelled());
@@ -837,7 +841,10 @@ fn background_sleep_handler(fifo: &Path) -> Spanned<OnHandler> {
 async fn abort_with_worktree_waits_for_background_command_before_removing() {
     let repo = TempRepo::new();
     let branch = format!("feature/cmd-cleanup-{}", std::process::id());
-    let worktree = forge::runtime::sandbox::create_worktree(&branch).expect("create worktree");
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    let worktree_path = worktree.path().to_path_buf();
     let fifo = repo.path.join("pid.fifo");
     mkfifo(&fifo);
 
@@ -859,8 +866,7 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
         None,
         None,
     )
-    .with_working_dir(worktree.clone())
-    .with_worktree_branch(branch)
+    .with_working_dir(worktree)
     .with_run_owner(owner.clone())
     .with_event_bus(bus.clone())
     .await;
@@ -885,7 +891,7 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
     {
         assert_eq!(
             std::fs::read_link(format!("/proc/{pid}/cwd")).expect("read sleep cwd"),
-            worktree,
+            worktree_path,
             "background command did not run in the worktree"
         );
     }
@@ -904,11 +910,333 @@ async fn abort_with_worktree_waits_for_background_command_before_removing() {
         .await;
     assert_eq!(outstanding, 0, "owner reported outstanding tasks");
     assert!(
-        !worktree.exists(),
+        !worktree_path.exists(),
         "worktree survived owner.stop() returning 0"
     );
     assert_process_gone(pid);
     assert!(handle.await.unwrap_err().is_cancelled());
 
     drop(repo);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn agent_run_on_current_thread_awaits_worktree_removal_with_background_command() {
+    let repo = TempRepo::new();
+    let branch = format!("feature/current-thread-{}", std::process::id());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    let worktree_path = worktree.path().to_path_buf();
+    let pid_file = repo.path.join("background.pid");
+    let background = format!("echo $$ > '{}' && exec sleep 600", pid_file.display());
+    let wait_started = format!(
+        "while [ ! -s '{}' ]; do sleep 0.01; done",
+        pid_file.display()
+    );
+    let command_stmt = |name: &str, script: String, background: bool| {
+        spanned(Stmt::Bind(
+            spanned(name.into()),
+            spanned(Expr::Command(CommandExpr {
+                cmd: Box::new(spanned(Expr::Template(vec![spanned(TemplatePart::Text(
+                    script,
+                ))]))),
+                working_dir: None,
+                timeout: Some(spanned(Duration {
+                    value: 600,
+                    unit: DurationUnit::Seconds,
+                })),
+                background: background.then(|| spanned(true)),
+                env: None,
+            })),
+        ))
+    };
+    let decl = agent_with_handlers(
+        "worker",
+        vec![],
+        vec![start_handler(vec![
+            command_stmt("bg", background, true),
+            command_stmt("started", wait_started, false),
+            retire_self(),
+        ])],
+    );
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        None,
+        empty_program(),
+        None,
+        None,
+        None,
+    )
+    .with_working_dir(worktree);
+
+    let result = tokio::time::timeout(StdDuration::from_secs(15), agent.run()).await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => panic!("agent run failed: {err}"),
+        Err(_) => panic!("agent run did not finish on the current-thread runtime"),
+    }
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("background command pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    let _kill_guard = KillPid(pid);
+    assert_process_gone(pid);
+    assert!(
+        !worktree_path.exists(),
+        "agent run returned before the worktree was removed"
+    );
+
+    drop(repo);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_during_finish_run_preserves_the_exit_result() {
+    let repo = TempRepo::new();
+    let branch = format!("feature/finish-{}", std::process::id());
+    let worktree = forge::runtime::sandbox::create_worktree(&branch)
+        .await
+        .expect("create worktree");
+    let worktree_path = worktree.path().to_path_buf();
+
+    // A process in the worktree holds a reservation so finish_run's worktree
+    // release cannot finish until the test lets it.
+    let mut holder_command = tokio::process::Command::new("sh");
+    holder_command
+        .args(["-c", "sleep 60"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    holder_command.current_dir(&worktree_path);
+    let mut holder =
+        forge::runtime::process_group::start(&mut holder_command).expect("start holder");
+
+    let program = forge::parser::parse(
+        r#"agent exiter
+  on start
+    proc.exit(7)
+"#,
+    )
+    .expect("parse");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("exiter declaration");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let mut agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    )
+    .with_working_dir(worktree)
+    .with_event_bus(bus.clone())
+    .await;
+    let state = agent.process_state();
+    let id = agent.identity().instance_id;
+    registry
+        .write()
+        .await
+        .register_with_id_with_state(id, "exiter", Some("x"), state.clone());
+
+    // Hold the bus write guard so shutdown suspends draining events while
+    // finish_run is in progress; the retire's stop limit cancels it there.
+    let guard = bus.write().await;
+    let target = tokio::spawn(async move { agent.run().await });
+    let start = Instant::now();
+    while state.get() != ProcessState::Stopping {
+        assert!(
+            start.elapsed() < StdDuration::from_secs(10),
+            "exiter did not begin shutdown"
+        );
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+
+    // Paused virtual time orders the retire timeout before the test's release
+    // without a wall-clock margin: the retire timeout is registered at the
+    // frozen instant, the test's sleep ends one millisecond later, and the
+    // runtime advances to the retire timeout first.
+    tokio::time::pause();
+    let killer = tokio::spawn(async move {
+        TaskExecutor::new(
+            forge::parser::parse("fn main\n  retire \"x\"\n").expect("parse"),
+            mock_registry(),
+            None,
+        )
+        .with_stdout_echo(false)
+        .with_instance_registry(registry)
+        .run()
+        .await
+    });
+    tokio::time::sleep(forge::cli_signal::STOP_LIMIT + StdDuration::from_millis(1)).await;
+    drop(guard);
+    tokio::time::resume();
+
+    let killer_result = tokio::time::timeout(StdDuration::from_secs(15), killer)
+        .await
+        .expect("retire run did not finish")
+        .expect("retire task panicked");
+    assert!(
+        killer_result.is_ok(),
+        "retire run must succeed: {killer_result:?}"
+    );
+    assert!(
+        !target.is_finished(),
+        "the target must still be finishing its worktree cleanup"
+    );
+
+    holder.kill();
+    let _ = holder.wait().await.expect("reap the holder");
+    let target_result = tokio::time::timeout(StdDuration::from_secs(15), target)
+        .await
+        .expect("target did not finish after the holder exited")
+        .expect("target task panicked");
+    assert!(
+        matches!(
+            target_result,
+            Err(forge::runtime::executor::RuntimeError::Exit(7))
+        ),
+        "cancellation during finish_run must preserve Exit(7), got {target_result:?}"
+    );
+    assert!(
+        !worktree_path.exists(),
+        "the worktree must be removed before the target returns"
+    );
+
+    drop(repo);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_run_closes_the_inbox_and_forgets_the_owned_instance() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let started = dir.path().join("handler.started");
+    let release = dir.path().join("handler.release");
+    let source = format!(
+        r#"event Ping
+  n: Number
+
+agent worker
+  subscribe Ping
+  on start
+    r = command ["sh", "-c", "printf started > '{started}'; while [ ! -e '{release}' ]; do sleep 0.02; done"] timeout 30s
+    say "done"
+"#,
+        started = started.display(),
+        release = release.display(),
+    );
+    let program = forge::parser::parse(&source).expect("parse");
+    let decl = program
+        .items
+        .iter()
+        .find_map(|item| match &item.node {
+            TopLevel::Agent(agent) => Some(agent.as_ref().clone()),
+            _ => None,
+        })
+        .expect("worker declaration");
+    let tracer = Tracer::with_capture();
+    let bus = EventBus::new_shared(Some(tracer.clone()));
+    let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
+    let agent = AgentProcess::new(
+        decl,
+        None,
+        mock_registry(),
+        Some(tracer.clone()),
+        program,
+        None,
+        None,
+        None,
+    )
+    .with_identity_token()
+    .with_event_bus(bus.clone())
+    .await;
+    let owner = RunOwner::new();
+    let id = agent.identity().instance_id;
+    let state = agent.process_state();
+    assert!(owner.own_instance(id), "owner must admit the instance");
+    let mut agent = agent.with_run_owner(owner.clone());
+    registry
+        .write()
+        .await
+        .register_with_id_with_state(id, "worker", Some("w"), state.clone());
+    bus.read().await.publish(&EventPayload {
+        event_name: "Ping".to_string(),
+        args: Vec::new(),
+        source_agent: "test".to_string(),
+        fields: HashMap::new(),
+    });
+
+    let started_path = started.clone();
+    let killer = tokio::spawn(async move {
+        let start = Instant::now();
+        while !started_path.exists() {
+            assert!(
+                start.elapsed() < StdDuration::from_secs(10),
+                "the target handler did not start"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        TaskExecutor::new(
+            forge::parser::parse("fn main\n  retire \"w\"\n").expect("parse"),
+            mock_registry(),
+            None,
+        )
+        .with_stdout_echo(false)
+        .with_instance_registry(registry)
+        .run()
+        .await
+    });
+
+    let target_future = agent.run();
+    let (target_result, killer_join) = tokio::time::timeout(StdDuration::from_secs(20), async {
+        tokio::join!(target_future, killer)
+    })
+    .await
+    .expect("the target or the retire did not finish");
+    let killer_result = killer_join.expect("retire task panicked");
+    assert!(
+        target_result.is_ok(),
+        "the aborted target run must end without an error: {target_result:?}"
+    );
+    assert!(
+        killer_result.is_ok(),
+        "retire run must succeed: {killer_result:?}"
+    );
+
+    let log = tracer.captured_log();
+    let undelivered: Vec<_> = log
+        .iter()
+        .filter(|(name, value)| {
+            name == "event_delivery_failed"
+                && value["event_name"] == "Ping"
+                && value["target_agent"] == "worker"
+        })
+        .collect();
+    assert!(
+        !undelivered.is_empty(),
+        "aborting the agent must close its inbox and trace the undelivered event: {log:?}"
+    );
+    assert!(
+        undelivered
+            .iter()
+            .all(|(_, value)| value["reason"] == "agent ended"),
+        "the delivery failure must come from the closed inbox: {undelivered:?}"
+    );
+    assert!(
+        !owner.owned_instances().contains(&id),
+        "aborting the agent must forget its owned instance"
+    );
 }

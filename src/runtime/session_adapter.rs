@@ -91,7 +91,7 @@ pub fn build_command(adapter: &AdapterConfig, config: &SessionConfig) -> CliComm
         program: adapter.command.clone(),
         args,
         stdin_payload,
-        working_dir: config.working_dir.clone(),
+        working_dir: config.working_dir.as_ref().map(|dir| format!("{}", dir)),
     }
 }
 
@@ -142,7 +142,11 @@ pub fn build_resume_command(adapter: &AdapterConfig, state: &SessionState) -> Op
         program: adapter.command.clone(),
         args,
         stdin_payload,
-        working_dir: state.config.working_dir.clone(),
+        working_dir: state
+            .config
+            .working_dir
+            .as_ref()
+            .map(|dir| format!("{}", dir)),
     })
 }
 
@@ -750,11 +754,11 @@ impl ConfigDrivenDriver {
                 Stdio::null()
             });
 
-        // Apply sandbox working directory (issue #194)
-        if let Some(ref wd) = cmd.working_dir {
-            command.current_dir(wd);
+        // Apply sandbox working directory (issue #194) — the process group
+        // reserves the resolved directory before the spawn (#904).
+        if let Some(dir) = cmd.working_dir.as_deref() {
+            command.current_dir(dir);
         }
-
         let mut process = crate::runtime::process_group::start(&mut command)
             .map_err(|e| format!("failed to spawn '{}': {}", cmd.program, e))?;
         let stdin = process.take_stdin();

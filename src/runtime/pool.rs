@@ -13,6 +13,7 @@ use crate::runtime::agent::{jaccard_similarity, AgentProcess};
 use crate::runtime::confidence::{combine_confidence, compare_confidence, ConfidentValue, Value};
 use crate::runtime::executor::{is_fatal_state_error, RuntimeError, TaskExecutor};
 use crate::runtime::instance_registry::SharedInstanceRegistry;
+use crate::runtime::sandbox::WorkDir;
 use crate::runtime::task_owner::RunOwner;
 use crate::tracer::Tracer;
 
@@ -86,7 +87,7 @@ pub struct PoolExecutor {
     /// The calling executor's working directory (e.g. an isolated agent's
     /// worktree), inherited so a worker's skills run there too; `None` keeps
     /// workers in the process's current directory.
-    working_dir: Option<std::path::PathBuf>,
+    working_dir: Option<WorkDir>,
     /// The run's registry and owner, inherited from the executor that owns the
     /// pool (#631): a worker's descendants are then the run's, so `forge run`
     /// waits for them and reads their terminal errors. `None` keeps the old
@@ -205,8 +206,11 @@ impl PoolExecutor {
 
     /// Let workers inherit the calling executor's working directory. `None`
     /// leaves workers in the process's current directory.
-    pub fn with_working_dir_opt(mut self, dir: Option<std::path::PathBuf>) -> Self {
+    pub fn with_working_dir_opt(mut self, dir: Option<WorkDir>) -> Self {
         if let Some(dir) = dir {
+            if let Some(owner) = self.run_owner.as_ref() {
+                dir.attach_owner(owner);
+            }
             self.working_dir = Some(dir);
         }
         self
@@ -226,6 +230,9 @@ impl PoolExecutor {
     /// the runtime directly.
     pub fn with_run_owner_opt(mut self, owner: Option<RunOwner>) -> Self {
         if let Some(owner) = owner {
+            if let Some(dir) = self.working_dir.as_ref() {
+                dir.attach_owner(&owner);
+            }
             self.run_owner = Some(owner);
         }
         self

@@ -21,6 +21,7 @@ use crate::llm::cost_tracker::{BudgetError, CostTracker};
 use crate::runtime::agent::AgentSignal;
 use crate::runtime::confidence::{ConfidentValue, Value};
 use crate::runtime::event_bus::{EventPayload, SharedEventBus};
+use crate::runtime::sandbox::WorkDir;
 use crate::runtime::task_owner::RunOwner;
 use crate::runtime::verification::{ContradictionSeverity, VerificationResult};
 use crate::tracer::{AgentIdentity, Tracer};
@@ -135,7 +136,7 @@ pub struct SessionConfig {
     pub cancel_timeout_secs: u64,
     /// Working directory for sandbox isolation (issue #194).
     #[serde(default)]
-    pub working_dir: Option<String>,
+    pub working_dir: Option<WorkDir>,
 }
 
 impl SessionConfig {
@@ -218,6 +219,20 @@ impl SessionState {
     #[cfg(test)]
     pub fn new_for_test(id: SessionId, config: SessionConfig) -> Self {
         Self::new(id, config)
+    }
+
+    /// A copy that does not extend the worktree lease (#904).
+    fn snapshot(&self) -> Self {
+        let mut state = self.clone();
+        state.release_worktree();
+        state
+    }
+
+    /// Let the worktree go when the session reaches a terminal state (#904).
+    fn release_worktree(&mut self) {
+        if let Some(dir) = self.config.working_dir.as_mut() {
+            dir.clear_worktree_lease();
+        }
     }
 }
 
@@ -428,7 +443,8 @@ impl SessionEntry {
         self.state.updated_at = Utc::now();
         let notify = self.notify.clone();
         self.live = None;
-        (failed, self.state.clone(), notify)
+        self.state.release_worktree();
+        (failed, self.state.snapshot(), notify)
     }
 }
 
@@ -683,7 +699,7 @@ impl SessionManager {
                         .sessions
                         .values()
                         .filter(|e| !e.state.status.is_terminal())
-                        .map(|e| e.state.clone())
+                        .map(|e| e.state.snapshot())
                         .collect()
                 };
 
@@ -826,6 +842,12 @@ impl SessionManager {
             {
                 let snapshot = entry.finish_ending(Ending::Cancelled(None)).1;
                 let _ = write_state(&base_dir, &snapshot);
+            } else if !entry.state.status.is_terminal() {
+                // A session that did not finish stays running in stored state:
+                // give up its lease without removing the worktree (#904).
+                if let Some(dir) = entry.state.config.working_dir.as_mut() {
+                    dir.keep_worktree();
+                }
             }
         }
         clean
@@ -1059,17 +1081,7 @@ impl SessionManager {
             .unwrap()
             .sessions
             .get(id)
-            .map(|entry| entry.state.clone())
-    }
-
-    /// Whether any non-terminal session uses this working directory (#763).
-    pub fn has_non_terminal_session_using(&self, working_dir: &str) -> bool {
-        let inner = self.inner.lock().unwrap();
-        inner.stopping_for_exit
-            || inner.sessions.values().any(|entry| {
-                !entry.state.status.is_terminal()
-                    && entry.state.config.working_dir.as_deref() == Some(working_dir)
-            })
+            .map(|entry| entry.state.snapshot())
     }
 
     pub fn cancel(&self, id: &str) -> Result<(), String> {
@@ -1203,7 +1215,7 @@ impl SessionManager {
                 let inner = self.inner.lock().unwrap();
                 if let Some(entry) = inner.sessions.get(id) {
                     if entry.state.status.is_terminal() {
-                        return Ok((entry.state.clone(), entry.budget_error.clone()));
+                        return Ok((entry.state.snapshot(), entry.budget_error.clone()));
                     }
                     Some(entry.notify.clone().notified_owned())
                 } else if inner.stopping_for_exit {
@@ -1394,7 +1406,7 @@ impl SessionManager {
                 let tracker = entry.context.tracker.clone();
                 let tracker_watch = tracker.as_ref().map(|t| t.exhausted_watch());
                 let run_owner = entry.context.run_owner.clone();
-                Ok((entry.state.clone(), tracker, tracker_watch, run_owner))
+                Ok((entry.state.snapshot(), tracker, tracker_watch, run_owner))
             } else {
                 Err(format!("unknown session id: {}", session_id))
             }
@@ -1553,7 +1565,7 @@ impl SessionManager {
             entry.stop = Some(StopReason::Timeout);
             entry.state.error = Some(format!("session timed out after {}s", timeout_secs));
             entry.state.updated_at = Utc::now();
-            entry.state.clone()
+            entry.state.snapshot()
         };
 
         let _ = self.persist_state(&accepted);
@@ -1607,7 +1619,7 @@ impl SessionManager {
                 entry.state.budget_exceeded = true;
                 entry.state.error = Some(error.to_string());
                 entry.state.updated_at = Utc::now();
-                (Some(entry.state.clone()), run_owner)
+                (Some(entry.state.snapshot()), run_owner)
             } else {
                 (None, run_owner)
             }
@@ -1683,7 +1695,7 @@ impl SessionManager {
             entry.state.updated_at = Utc::now();
         }
 
-        Some((entry.state.clone(), budget_error))
+        Some((entry.state.snapshot(), budget_error))
     }
 
     async fn handle_progress(
@@ -1811,7 +1823,7 @@ impl SessionManager {
             }
             entry.state.status = status.clone();
             entry.state.updated_at = Utc::now();
-            Some(entry.state.clone())
+            Some(entry.state.snapshot())
         };
 
         if let Some(snapshot) = maybe_snapshot {
@@ -1918,10 +1930,11 @@ impl SessionManager {
                 entry.state.output = Some(result.clone());
                 entry.state.contradiction_summary = contradiction_summary.clone();
                 entry.state.updated_at = Utc::now();
+                entry.state.release_worktree();
                 let notify = entry.notify.clone();
                 let owner = entry.context.owner.clone();
                 entry.live = None;
-                Ok((entry.state.clone(), notify, owner))
+                Ok((entry.state.snapshot(), notify, owner))
             }
         };
 
@@ -2108,7 +2121,7 @@ impl SessionManager {
             if stop_task_failed {
                 entry.stop_task_active = false;
             }
-            entry.state.clone()
+            entry.state.snapshot()
         };
         let _ = self.persist_state(&snapshot);
         self.trace_failed(session_id, &error);
@@ -2204,7 +2217,7 @@ impl SessionManager {
         let working_dir = self
             .session_state(session_id)
             .and_then(|s| s.config.working_dir.clone())
-            .map(std::path::PathBuf::from)
+            .map(|dir| dir.path().to_path_buf())
             .or_else(|| std::env::current_dir().ok());
 
         let (fields, claims) =

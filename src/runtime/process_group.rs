@@ -1,9 +1,24 @@
 //! One owner and one process-wide registry for process groups (#643).
+//!
+//! Every child process starts through [`start`], which reserves the resolved
+//! working directory of the command in the worktree registry before the spawn
+//! (#904) and releases the reservation only after the process is confirmed to
+//! have exited. The directory comes from the command itself
+//! (`Command::current_dir`) and is never rewritten: the command keeps the
+//! directory the caller gave, and the canonical path is used only for the
+//! reservation comparison. With no worktree registered or being created there
+//! is nothing to reserve and the command starts as it always did. While there
+//! is one, a directory that cannot be resolved refuses the start.
 
 use std::io;
 use std::process::ExitStatus;
+use std::time::Duration;
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+
+use crate::runtime::sandbox::{
+    has_active_worktrees, read_start_gate, reserve_process_dir, ProcessReservation,
+};
 
 #[cfg(unix)]
 mod unix {
@@ -68,27 +83,80 @@ mod unix {
             }
         }
     }
+
+    /// True once no process is left in the group: the leader is reaped before
+    /// this runs, so a surviving member is a descendant.
+    fn group_is_empty(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes the group; after ESRCH the group id is
+        // never signalled again.
+        let rc = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+        rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    /// Keep `reservation` until the process group is empty (#904). Only a
+    /// reservation holding a worktree starts a waiter, and only when a
+    /// descendant survives the leader; otherwise it is released at once.
+    pub(super) fn release_when_group_empty(pid: i32, reservation: ProcessReservation) {
+        if !reservation.has_targets() || group_is_empty(pid) {
+            drop(reservation);
+            return;
+        }
+        std::thread::spawn(move || {
+            while !group_is_empty(pid) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(reservation);
+        });
+    }
 }
 
 pub struct ProcessGroup {
-    child: Child,
+    child: Option<Child>,
     #[cfg(unix)]
     pid: i32,
+    reservation: Option<ProcessReservation>,
 }
 
 impl ProcessGroup {
     pub fn id(&self) -> Option<u32> {
-        self.child.id()
+        self.child.as_ref().and_then(|child| child.id())
     }
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin.take()
+        self.child.as_mut().and_then(|child| child.stdin.take())
     }
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
+        self.child.as_mut().and_then(|child| child.stdout.take())
     }
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr.take()
+        self.child.as_mut().and_then(|child| child.stderr.take())
     }
+}
+
+/// Reserve the canonical directory the command will run in (#904). The
+/// command's own working directory is left untouched. A command that names no
+/// directory reserves FORGE's own canonical current directory; if FORGE's
+/// directory is gone, the process starts without a reservation.
+fn prepare_start(command: &mut Command) -> io::Result<Option<ProcessReservation>> {
+    if !has_active_worktrees() {
+        return Ok(None);
+    }
+    let Some(dir) = command.as_std().get_current_dir() else {
+        return match std::env::current_dir().and_then(std::fs::canonicalize) {
+            Ok(dir) => Ok(Some(reserve_process_dir(&dir)?)),
+            Err(_) => Ok(None),
+        };
+    };
+    let dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return Ok(None);
+        };
+        cwd.join(dir)
+    };
+    // A directory that is missing now could appear inside a worktree before
+    // the spawn, without a reservation: report it missing.
+    Ok(Some(reserve_process_dir(&std::fs::canonicalize(&dir)?)?))
 }
 
 #[cfg(unix)]
@@ -127,7 +195,16 @@ impl ProcessGroup {
         if unix::lock().remove(&self.pid) == Some(true) {
             let _ = unix::signal(self.pid, libc::SIGKILL);
         }
-        self.child.wait().await
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("process group has no child"))?;
+        let status = child.wait().await?;
+        // Taken only now: a wait cancelled before leaves it to `Drop`.
+        if let Some(reservation) = self.reservation.take() {
+            unix::release_when_group_empty(self.pid, reservation);
+        }
+        Ok(status)
     }
 }
 #[cfg(not(unix))]
@@ -136,22 +213,61 @@ impl ProcessGroup {
         Ok(())
     }
     pub fn kill(&mut self) {
-        let _ = self.child.start_kill();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait().await
+        // Known limit on non-Unix: the reservation ends when the leader exits;
+        // a surviving descendant is not detected.
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("process group has no child"))?;
+        let status = child.wait().await?;
+        self.reservation = None;
+        Ok(status)
     }
 }
-#[cfg(unix)]
+
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        let pid = self.pid;
+        #[cfg(unix)]
         if unix::lock().remove(&self.pid).is_some() {
             let _ = unix::signal(self.pid, libc::SIGKILL);
         }
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Without a worktree to hold, `kill_on_drop` does the rest.
+        let Some(reservation) = self.reservation.take().filter(|r| r.has_targets()) else {
+            return;
+        };
+        // Kill the leader if it is still running, then reap it on a thread so
+        // the reservation is released only after the process really exited,
+        // not when this handle was dropped.
+        let _ = child.start_kill();
+        std::thread::spawn(move || {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            #[cfg(unix)]
+            unix::release_when_group_empty(pid, reservation);
+            #[cfg(not(unix))]
+            drop(reservation);
+        });
     }
 }
+
 #[cfg(unix)]
 pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+    let start_gate = read_start_gate();
+    let reservation = prepare_start(command)?;
     command.kill_on_drop(true);
     // SAFETY: between fork and exec only async-signal-safe calls are made.
     unsafe {
@@ -172,17 +288,28 @@ pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
     }
     let _starting = unix::begin_start()?;
     let child = command.spawn()?;
+    drop(start_gate);
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("spawned child has no pid"))? as i32;
     unix::lock().insert(pid, false);
-    Ok(ProcessGroup { child, pid })
+    Ok(ProcessGroup {
+        child: Some(child),
+        pid,
+        reservation,
+    })
 }
 #[cfg(not(unix))]
 pub fn start(command: &mut Command) -> io::Result<ProcessGroup> {
+    let start_gate = read_start_gate();
+    let reservation = prepare_start(command)?;
     command.kill_on_drop(true);
     let child = command.spawn()?;
-    Ok(ProcessGroup { child })
+    drop(start_gate);
+    Ok(ProcessGroup {
+        child: Some(child),
+        reservation,
+    })
 }
 pub fn kill_all_groups() {
     #[cfg(unix)]

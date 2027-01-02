@@ -966,13 +966,7 @@ fn stopped_dummy(registry: &SharedInstanceRegistry) -> Uuid {
     let process_state = SharedProcessState::running();
     process_state.mark_stopping();
     let mut guard = registry.try_write().expect("registry free");
-    guard.register_with_id_with_worktree_and_state(
-        Uuid::new_v4(),
-        "worker",
-        Some("worker"),
-        None,
-        process_state,
-    )
+    guard.register_with_id_with_state(Uuid::new_v4(), "worker", Some("worker"), process_state)
 }
 
 #[tokio::test(start_paused = true)]
