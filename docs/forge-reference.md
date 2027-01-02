@@ -1232,20 +1232,20 @@ FORGE programs are provider-agnostic—the LLM provider is specified through con
 
 ### Configuration File (TOML Format)
 
-Configuration is stored in TOML format. The default location is `forge.toml` in the working directory.
+Configuration is stored in TOML format. The default location is `forge.config.toml` in the working directory.
 
 #### Basic Structure
 
 ```toml
 [llm]
-default = provider-name
+default = "name"
 
 [providers.name]
-type = anthropic | openai | openai-compat | ollama | vllm | lmstudio | mock
-model = model-name
-api_key = ANTHROPIC_API_KEY
-base_url = https://api.example.com  # Required for openai-compat
-fallback = another-provider-name
+type = "openai-compat"                # or anthropic, openai, ollama, vllm, lmstudio, mock
+model = "model-name"
+api_key = "${PROVIDER_API_KEY}"       # read from the environment
+base_url = "https://api.example.com"  # required for openai-compat
+fallback = "another-provider-name"
 timeout_secs = 120
 ```
 
@@ -1255,8 +1255,8 @@ timeout_secs = 120
 |-------|----------|------|-------------|
 | `[llm] default` | Yes | String | Name of the default provider |
 | `type` | Yes | String | Provider type: `anthropic`, `openai`, `openai-compat`, `ollama`, `vllm`, `lmstudio`, or `mock` |
-| `model` | Yes | String | Model identifier (e.g., `claude-3-sonnet`) |
-| `api_key` | Conditional | String | API key; supports `$VARIABLE_NAME` syntax for environment variables |
+| `model` | Yes | String | Model identifier (e.g., `claude-sonnet-5-6`) |
+| `api_key` | Conditional | String | API key; `"${VARIABLE_NAME}"` reads it from the environment (the whole value, with the braces; also in `model` and `base_url`) |
 | `base_url` | Conditional | String | API endpoint URL; **required for `openai-compat`** |
 | `fallback` | No | String | Fallback provider if primary fails |
 | `timeout_secs` | No | Number | Request timeout in seconds (default: 120) |
@@ -1267,24 +1267,24 @@ timeout_secs = 120
 
 ```toml
 [llm]
-default = anthropic-prod
+default = "anthropic-prod"
 
 [providers.anthropic-prod]
-type = anthropic
-model = claude-3-sonnet-20240229
-api_key = ${ANTHROPIC_API_KEY}
+type = "anthropic"
+model = "claude-sonnet-5-6"
+api_key = "${ANTHROPIC_API_KEY}"
 timeout_secs = 120
 
 [providers.openai-local]
-type = openai-compat
-model = gpt-4
-api_key = ${OPENAI_API_KEY}
-base_url = http://localhost:8000/v1
-fallback = anthropic-prod
+type = "openai-compat"
+model = "gpt-4"
+api_key = "${OPENAI_API_KEY}"
+base_url = "http://localhost:8000/v1"
+fallback = "anthropic-prod"
 
 [providers.test]
-type = mock
-model = mock-model
+type = "mock"
+model = "mock-model"
 ```
 
 ### Confidence from a provider
@@ -1836,8 +1836,11 @@ envelopes as an error, and in human mode as `error: ...` with exit code `1`.
 Execute a FORGE program and emit a detailed JSON trace to stderr for debugging.
 
 ```bash
-forge trace program.forge 2> trace.json
+forge trace program.forge 2> trace.txt
+grep '^{' trace.txt > trace.jsonl       # only the trace frames, one JSON object per line
 ```
+
+Messages and the run summary go to stderr as well, so the file holds more than trace frames.
 
 Each trace frame is a flat JSON object: `event` is the trace kind and `ts_ms` is
 the elapsed milliseconds since the run started. Both root keys are reserved; an
@@ -4672,9 +4675,10 @@ including `2` or `3`.
 Exit codes are semantic in both modes: `--json` does not change them, and human mode now uses them too (`forge check` on a warnings-only file exits `2`, where it previously exited `1`).
 
 A run that calls `proc.exit(code)` exits with `code` (clamped to `0..=255`)
-instead of the semantic table: `0` is success, and any other code reports a
-`runtime` error whose message is `proc.exit(code)` with the output produced so
-far. `forge test` without `--expect` follows the same rule; `--expect` treats a
+instead of the semantic table: `0` is success, and with any other
+code the JSON envelope reports a `runtime` error whose message is
+`proc.exit(code)` with the output produced so far, and human mode prints no
+message. `forge test` without `--expect` follows the same rule; `--expect` treats a
 non-zero exit as a failed replay and exits `1`.
 
 A signal that arrives after the program's work is finished leaves the result
@@ -4691,7 +4695,7 @@ A command line clap cannot parse exits `1` in both modes — never clap's defaul
   "command": "check",
   "error": {
     "type": "usage",
-    "message": "error: the following required arguments were not provided:\n  <FILES>...\n\nUsage: forge check <FILES>...",
+    "message": "error: the following required arguments were not provided:\n  <FILES>...\n\nUsage: forge check <FILES>...\n\nFor more information, try '--help'.\n",
     "suggestion": "run forge check --help"
   }
 }
@@ -4706,7 +4710,7 @@ A command line clap cannot parse exits `1` in both modes — never clap's defaul
 | `parse` | `{file, ast}` (the debug AST tree) |
 | `check` | `{files, diagnostics:[{code, severity, file, line, col, end_line, end_col, message, label, help}]}` — `line`/`col` are `null` when the diagnostic names a file that was not parsed (no span to translate), never a fake `1:1` |
 | `explain` | `{code, title, explain}` or `{codes:[{code, title}]}` with `--list` |
-| `run`, `trace`, `test` | `{file, output:[say lines], result, summary}` — `say` never writes to stdout in JSON mode, wherever it runs: `fn main`, a spawned agent, a pool worker, or a `system`'s agents (their lines join the same `output`). `cost` covers the whole run, spawned children, pool workers and system agents included. `summary` is the end-of-run summary below. `test` replays recorded fixtures (#478) and adds `{fixtures, expect, matched}` with `--expect` |
+| `run`, `trace`, `test` | `{file, output:[say lines], result, summary}` — `say` never writes to stdout in JSON mode, wherever it runs: `fn main`, a spawned agent, a pool worker, or a `system`'s agents (their lines join the same `output`). `cost` covers the whole run, spawned children, pool workers and system agents included. `summary` is the end-of-run summary below. `test` replays recorded fixtures (#478); with `--expect` its data is `{file, output, fixtures, expect, matched}`, without `result` and `summary` |
 | `cost` | `{file, operations:[{kind, location, estimated_tokens_in, estimated_tokens_out, estimated_cost_usd}], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — the same estimate and static check as `run --dry-run` (#477); warnings keep exit code `2` without blocking. When static checks fail the payload is `{file, blocked: true, diagnostics:[…]}` (`error.type` `check`, exit `1`). Its human output stays the cost table. The envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd` |
 | `run --dry-run` | `{dry_run: true, file, operations:[…], effects:[{kind, location}], total_tokens_in, total_tokens_out, estimated_cost_usd}` — nothing is executed, so there is no `output`/`result`; the envelope's `cost` is `0.0` — nothing is spent; the estimate is `data.estimated_cost_usd`. A blocked plan is `{dry_run: true, file, blocked: true, diagnostics:[…]}` |
 | `build` | `{path, output_name, binary_path, program_kind, release, dry_run, built}` |
@@ -4829,7 +4833,7 @@ forge schema --all          # {command: schema} for every command with a schema
 
 `forge schema <command>` prints one JSON Schema (2020-12) document — the envelope with `properties.data` replaced by that command's payload — so a caller can validate a whole envelope, not just the payload. `forge schema --all` prints the same documents keyed by command. `data` accepts either the command's payload or `{}`: a command that fails before building one (`error.type` `io`, `config` or `runtime`) emits empty data. The objects shared by several payloads — the diagnostic of `parse`, `check`, `run`, `trace` and `test`, the `run`/`trace`/`test` run summary, and the plan operations/effects of `cost` and `run --dry-run` — live once in the envelope's `$defs`.
 
-These two introspection surfaces print their document directly and are not wrapped in an envelope; an unknown command is still a usage error (exit `1`, the error envelope in JSON mode). Commands without a schema are the four above — `json_supported` in the index says so.
+These two introspection surfaces print their document directly and are not wrapped in an envelope; an unknown command is still a usage error (exit `1`, the error envelope in JSON mode). Commands without a schema are the four above (`json_supported` is `false` for them) and `schema` and `help` themselves.
 
 ```bash
 forge help --json
