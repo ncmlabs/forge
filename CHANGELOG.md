@@ -705,6 +705,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- `forge build` works with a downloaded release binary (#916). The generated
+  crate asked crates.io for a `forge` package, a name that belongs to another
+  project; it now depends on this repository at the tag of the binary's
+  version. Binaries built from a source tree keep using that tree.
 - A locked worktree is no longer deleted (#913). When `git worktree remove
   --force` fails and git's own `locked` record is present, nothing is deleted
   or pruned: the worktree stays with a warning naming the path and counts as
