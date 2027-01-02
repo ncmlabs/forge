@@ -705,6 +705,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CHANGELOG; return `Text` and build the markup in the program.
 
 ### Fixed
+- A locked worktree is no longer deleted (#913). When `git worktree remove
+  --force` fails and git's own `locked` record is present, nothing is deleted
+  or pruned: the worktree stays with a warning naming the path and counts as
+  outstanding, also when the record cannot be read. A creation whose failed `git worktree
+  add` left git's own lock still rolls back its directory and branch. A refused
+  `isolate worktree` for a branch checked out elsewhere now keeps git's first
+  error, naming the worktree that uses the branch.
 - Detached-agent tracking is scoped per run owner (#651). The detached
   handles, finished results, terminal-error slot and closed state live once
   per run owner (and once for work with no owner) inside the instance
