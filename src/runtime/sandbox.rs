@@ -594,11 +594,45 @@ fn run_git_removal(args: &[&str], limit: Duration) -> Result<std::process::ExitS
     }
 }
 
+/// Where git records a lock of the worktree at `dir`; `None` without a `.git`
+/// file. Read from the worktree's own `.git` file: asking git would follow a
+/// `GIT_DIR` in the environment.
+fn worktree_lock_record(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let link = match std::fs::read_to_string(dir.join(".git")) {
+        Ok(link) => link,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    match link.strip_prefix("gitdir:") {
+        Some(git_dir) => Ok(Some(dir.join(git_dir.trim()).join("locked"))),
+        None => Err("its .git file names no git directory".to_string()),
+    }
+}
+
+/// Whether git records the worktree at `dir` as locked. An error when that
+/// cannot be read: such a worktree must not be deleted.
+fn worktree_is_locked(dir: &Path) -> Result<bool, String> {
+    match worktree_lock_record(dir)? {
+        Some(lock) => lock.try_exists().map_err(|err| err.to_string()),
+        None => Ok(false),
+    }
+}
+
 fn git_worktree_remove_within(wt_str: &str, limit: Duration) -> Result<(), String> {
     let path = Path::new(wt_str);
     let status = run_git_removal(&["worktree", "remove", "--force", wt_str], limit)?;
     if status.success() {
         return Ok(());
+    }
+    match worktree_is_locked(path) {
+        Ok(false) => {}
+        Ok(true) => return Err(format!("worktree '{}' is locked", wt_str)),
+        Err(err) => {
+            return Err(format!(
+                "cannot tell whether worktree '{}' is locked: {}",
+                wt_str, err
+            ))
+        }
     }
     // Git reported a failure: remove the directory directly and prune its
     // metadata. A successful git removal deletes nothing further.
@@ -655,6 +689,7 @@ fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Resu
     if output.status.success() {
         return Ok(());
     }
+    let first_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let branch_output = Command::new("git")
         .args(["branch", "--", branch])
         .output()
@@ -666,6 +701,12 @@ fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Resu
             "git worktree add failed: {}",
             String::from_utf8_lossy(&branch_output.stderr).trim()
         ));
+    }
+    if !*created_branch && branch_exists(branch) {
+        // The branch already exists, so `worktree add -b` can only repeat
+        // that. The first add's error names the real reason, such as the
+        // worktree that already uses the branch.
+        return Err(format!("git worktree add failed: {}", first_error));
     }
     let args = if *created_branch {
         ["worktree", "add", "--", &wt_str, branch].to_vec()
@@ -687,6 +728,18 @@ fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Resu
     ))
 }
 
+fn branch_exists(branch: &str) -> bool {
+    Command::new("git")
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{}", branch),
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 /// Undo what a failed `git worktree add` left behind: the directory, which is
 /// this attempt's own, and the branch only when this attempt made it. The
 /// non-force delete refuses a branch with commits, so those commits stay.
@@ -694,6 +747,12 @@ fn git_worktree_add(dir: &Path, branch: &str, created_branch: &mut bool) -> Resu
 /// behind (#904).
 fn rollback_failed_creation(dir: &Path, branch: &str, created_branch: bool) -> Vec<String> {
     let mut failures = Vec::new();
+    // Git locks a worktree while adding it; a killed add can leave that lock
+    // behind. This attempt owns the directory, so clear the lock record before
+    // removing it.
+    if let Ok(Some(lock)) = worktree_lock_record(dir) {
+        let _ = std::fs::remove_file(lock);
+    }
     if let Err(error) = remove_git_worktree(dir) {
         failures.push(error);
     }
@@ -1182,7 +1241,7 @@ mod tests {
         command
             .args([
                 "-c",
-                "pwd -P > started.txt; while [ ! -e \"$1\" ]; do sleep 0.01; done",
+                "pwd -P > started.tmp; mv started.tmp started.txt; while [ ! -e \"$1\" ]; do sleep 0.01; done",
                 "sh",
             ])
             .arg(&release)
@@ -1428,6 +1487,20 @@ mod tests {
             "the new registry entry must stay"
         );
         unregister_synthetic(&dir);
+    }
+
+    #[test]
+    fn a_worktree_whose_lock_cannot_be_read_is_not_deleted() {
+        let (_temp, root) = canonical_temp_root("lock-unknown");
+        // Git refuses to remove it, and its `.git` is no link to read.
+        let dir = root.join("worktree");
+        std::fs::create_dir_all(dir.join(".git")).expect("create unreadable .git");
+        std::fs::write(dir.join("keep.txt"), "keep").expect("write file");
+
+        let err = git_worktree_remove(&dir.to_string_lossy())
+            .expect_err("an unknown lock must fail the removal");
+        assert!(err.contains("cannot tell whether"), "{err}");
+        assert!(dir.join("keep.txt").exists());
     }
 
     #[cfg(unix)]

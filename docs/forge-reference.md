@@ -4173,10 +4173,12 @@ done; a path that cannot be inspected is a failed removal.
 Removal trusts git's answer: `git worktree remove --force` runs with its
 standard streams closed and a 30-second limit. When it reports success,
 nothing more is deleted, so a directory recreated afterwards stays and is not
-an error. Only a git removal that reports a failure deletes the directory
-directly and prunes its metadata; a git removal that fails to start or is
-stopped at the limit leaves the worktree behind with the warning and as
-outstanding.
+an error. Only a git removal that reports a failure and is not locked deletes
+the directory directly and prunes its metadata; a git removal that fails to
+start or is stopped at the limit leaves the worktree behind with the warning
+and as outstanding. A worktree git records as locked, or whose lock cannot be
+read, is kept without deleting or pruning anything, with the same warning and outstanding count, and the
+rollback of a failed creation still removes its own directory and git lock.
 
 Across FORGE processes, a creation takes an exclusive file lock for the
 worktree name at `.forge-data/worktrees/.locks/<slug>` before the directory is

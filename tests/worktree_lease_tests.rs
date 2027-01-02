@@ -235,6 +235,26 @@ fn branch_exists(dir: &Path, branch: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+fn worktree_lock_path(worktree: &Path) -> PathBuf {
+    let output = Command::new("git")
+        .current_dir(worktree)
+        .args(["rev-parse", "--git-path", "locked"])
+        .output()
+        .expect("git rev-parse locked");
+    assert!(
+        output.status.success(),
+        "git rev-parse locked failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let named = String::from_utf8_lossy(&output.stdout);
+    let path = PathBuf::from(named.trim());
+    if path.is_absolute() {
+        path
+    } else {
+        worktree.join(path)
+    }
+}
+
 fn holder_program(branch: &str, script: &str) -> String {
     format!(
         r#"agent holder
@@ -1030,6 +1050,79 @@ fn main
         std::fs::Permissions::from_mode(0o755),
     )
     .expect("restore worktree permissions");
+}
+
+#[test]
+fn locked_worktree_stays_after_its_agent_ends_with_its_content_and_a_warning() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical project dir");
+    let branch = "913-locked";
+    let worktree = worktree_dir(&root, branch);
+    let started = dir.path().join("locked.started");
+    let release = dir.path().join("locked.release");
+    let script = dir.path().join("lock.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf kept > locked-content.txt\ngit -C {root} worktree lock {worktree} || exit 1\nprintf started > {started}\nwhile [ ! -e {release} ]; do sleep 0.02; done\n",
+            root = shell_quote(&root),
+            worktree = shell_quote(&worktree),
+            started = shell_quote(&started),
+            release = shell_quote(&release),
+        ),
+    )
+    .expect("write lock script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod lock script");
+    let source = format!(
+        r#"agent child
+  on start
+    r = command ["sh", "{script}"] timeout 120s
+    say "child-done"
+
+fn main
+  spawn child as "c"
+      isolate worktree "{branch}"
+"#,
+        script = script.display(),
+    );
+    write_project(dir.path(), &source, "");
+    init_git_repo(dir.path());
+    let forge = Forge::spawn(dir.path(), None);
+    wait_for("agent command to lock the worktree", || started.exists());
+    let lock = worktree_lock_path(&worktree);
+    assert!(
+        lock.is_file(),
+        "the worktree must be locked while its agent runs"
+    );
+    std::fs::write(&release, "go").expect("release the agent command");
+    let (status, stdout, stderr) = forge.finish();
+    assert!(
+        status.success(),
+        "the run must succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        worktree.exists(),
+        "a locked worktree must stay after its agent ends\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("locked-content.txt")).expect("read kept content"),
+        "kept",
+        "the locked worktree must keep its content"
+    );
+    assert!(
+        lock.is_file(),
+        "the worktree must stay locked after its agent ends: {stderr}"
+    );
+    let expected_warning = format!("warning: worktree '{}' left behind: ", worktree.display());
+    assert!(
+        stderr.contains(&expected_warning),
+        "the warning must name the locked worktree: {stderr}"
+    );
+    assert!(
+        stderr.contains("' is locked"),
+        "the warning must say the worktree is locked: {stderr}"
+    );
 }
 
 #[test]
