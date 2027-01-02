@@ -198,7 +198,6 @@ pub struct SystemRuntime {
     blueprints: HashMap<String, AgentBlueprint>,
     warded_runtimes: Vec<WardedRuntime>,
     unsupervised_blueprints: Vec<String>, // aliases not covered by any warden
-    supervised_declarations: HashSet<String>, // declaration names covered by a warden
     unsupervised_agents: HashMap<String, UnsupervisedAgent>,
     max_agents: Option<usize>,
     inbox_capacity: usize,
@@ -344,7 +343,6 @@ impl SystemRuntime {
             .collect();
 
         let mut supervised_aliases: HashSet<String> = HashSet::new();
-        let mut supervised_declarations: HashSet<String> = HashSet::new();
         let mut warded_runtimes = Vec::new();
 
         for warden_decl in warden_decls {
@@ -358,7 +356,6 @@ impl SystemRuntime {
                 for managed in &warden_decl.manages {
                     if let Some(alias) = binding_targets.get(managed.node.as_str()) {
                         supervised_aliases.insert(alias.to_string());
-                        supervised_declarations.insert(managed.node.clone());
                     }
                 }
 
@@ -399,7 +396,6 @@ impl SystemRuntime {
             blueprints,
             warded_runtimes,
             unsupervised_blueprints,
-            supervised_declarations,
             unsupervised_agents: HashMap::new(),
             max_agents,
             inbox_capacity,
@@ -470,6 +466,17 @@ impl SystemRuntime {
         if let Some(ref lc) = self.agent_lifecycle {
             return lc.clone();
         }
+        let warden_wakes = self
+            .warded_runtimes
+            .iter()
+            .flat_map(|warded| {
+                let tx = warded.wake_sender();
+                warded
+                    .managed_agent_names()
+                    .into_iter()
+                    .map(move |name| (name, tx.clone()))
+            })
+            .collect();
         let mut lc = AgentLifecycle::new(
             Arc::new(self.blueprints.clone()),
             self.instance_registry.clone(),
@@ -479,7 +486,7 @@ impl SystemRuntime {
         )
         .with_inbox_capacity(self.inbox_capacity)
         .with_run_owner(self.run_owner.clone())
-        .with_supervised_declarations(self.supervised_declarations.clone());
+        .with_warden_wakes(warden_wakes);
         if let Some(tracker) = self
             .run_record
             .as_ref()
@@ -925,6 +932,8 @@ impl SystemRuntime {
             warded.set_run_owner(self.run_owner.clone());
             warded.set_start_gate(state.gate_rx.clone());
             warded.set_overflow_rx(overflow_rx.clone());
+            warded.set_serve_lifetime(self.serve_lifetime);
+            warded.set_max_agents(self.max_agents);
             warded.spawn_all().await?;
         }
 

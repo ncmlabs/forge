@@ -272,7 +272,8 @@ async fn memory_and_correlation_land_in_one_write_txn() {
 }
 
 #[tokio::test]
-async fn emit_refuses_supervised_correlation_target_and_still_publishes_to_others() {
+async fn emit_refuses_supervised_correlation_target_when_warden_reports_restarting_and_still_publishes_to_others(
+) {
     let tracer = Tracer::with_capture();
     let bus = EventBus::new_shared(Some(tracer.clone()));
     let (_dir, storage) = temp_storage();
@@ -300,8 +301,16 @@ async fn emit_refuses_supervised_correlation_target_and_still_publishes_to_other
         blueprint_for(slack_specialist_decl()),
     );
     let registry = Arc::new(tokio::sync::RwLock::new(InstanceRegistry::new()));
-    let mut supervised = std::collections::HashSet::new();
-    supervised.insert("slack_specialist".to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<forge::runtime::warded::WakeRequest>(1);
+    tokio::spawn(async move {
+        if let Some(request) = rx.recv().await {
+            let _ = request
+                .reply
+                .send(Err(forge::runtime::warded::WakeError::Restarting));
+        }
+    });
+    let mut wakes = HashMap::new();
+    wakes.insert("slack_specialist".to_string(), tx);
     let lifecycle = Arc::new(
         AgentLifecycle::new(
             Arc::new(bps),
@@ -310,7 +319,7 @@ async fn emit_refuses_supervised_correlation_target_and_still_publishes_to_other
             Some(storage),
             None,
         )
-        .with_supervised_declarations(supervised),
+        .with_warden_wakes(wakes),
     );
 
     let mut rx = bus

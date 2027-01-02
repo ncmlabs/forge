@@ -1544,8 +1544,15 @@ of an agent from the start, reported on stderr (`System runtime error: ...` or
 `system ended with proc.exit(code)`) while the HTTP server stays up; a later
 wake answers `503`. An ordinary woken error is logged (`system '<name>':
 detached agent failed: ...`) or follows the warden policy as before, and the
-server continues. A warden-supervised agent woken without a live instance is
-still refused (#737). A fatal state error while the system is still taking
+server continues. A warden-supervised agent woken without a live instance
+asks its warden to start it: the warden creates it with its usual state claim,
+limits, owner, tracer, cost tracking and skills, and answers with the new
+instance's handle and the bus read guard of its registration, so the event is
+published under that guard and the wake reports the new instance with its
+restored memory keys (#737). Under `forge serve` and built
+servers a warden stays alive after its agents end until the server stops, so a
+later wake goes through it; under `forge run` the warden ends with its agents,
+so a later wake is refused as a stopped run. A fatal state error while the system is still taking
 over its initial agents' stored state ends the server itself with exit code
 `1` before it listens, as described under Resuming stored agent state (#615).
 `forge run` is unchanged: its system ends when its agents have ended.
@@ -1706,8 +1713,11 @@ fail the run; failures of stored memory and lifecycle state are also traced as
 `storage_error` (a failing `learn` fails the run without that trace event). A
 pool call returns such an error instead of using another worker's answer or the
 fallback. A wake refused before the agent starts is reported to its caller
-instead: a webhook returns 500, a schedule is marked failed, and a correlated
-`emit` returns the error (#615).
+instead: a webhook returns 500, or 503 when the agent is restarting, the warden
+does not answer in time, or the run is stopping (a restarting agent's refusal
+may be repeated), a schedule is marked failed, and a correlated `emit` returns
+the error for a storage or wake-bound failure and logs the agent refusals
+(#615, #737).
 
 Under `forge serve` and generated servers, the data store (`server.redb` for
 `forge serve`, `store.redb` for generated servers) and the wake-secret store
@@ -2027,7 +2037,7 @@ partial delivery, and an `emit` in an endpoint fails that request with `503`
 and the same `InboxOverflow` text. The server keeps running, and nothing is
 recorded as a terminal overflow.
 
-`retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and under `forge run` a system whose agents have all retired exits. Under `forge serve` the system stays until the server stops, so later wakes are still consumed (#632). A named `retire "<name>"` asks the target to finish its current handler first (see Spawn and Find).
+`retire` shuts the agent down. Events emitted in the same handler are published before the retire takes effect, then the agent's inbox closes and the bus forgets its subscriptions: no later publish is delivered to a retired agent, and under `forge run` a system whose agents have all retired exits. Under `forge serve` the system stays until the server stops, so later wakes are still consumed (#632); a warden stays too, so a later wake of its retired agent goes through it. A named `retire "<name>"` asks the target to finish its current handler first (see Spawn and Find).
 
 ### Examples
 
@@ -2376,9 +2386,9 @@ FORGE cron is strict 5-field. Seconds-first (6-field) cron strings are a compile
 | `mode: spawn` | `prompt: "..."` | Starts a **stateless turn**. The prompt text is the agent's only input for that turn — no prior memory state, no conversation history. Use when the work is a self-contained reassessment. |
 | `mode: wake` | `emit: EventName` **or** an `on <schedule_name>.tick` handler | **Rehydrates** the agent's `memory persistent` state and publishes an event. Use when the scheduled work must consult or update long-lived memory. |
 
-`mode: wake` never recreates a warden-supervised agent that has no live instance: the wake is refused, the refusal is reported on stderr, and nothing is published.
+`mode: wake` of a warden-supervised agent with no live instance asks the warden to start it; the event is published once the new instance is subscribed. The wake-started instance is attempt 1 with a fresh lineage, and from then on it is an ordinary supervised agent. The wake handle reports that new instance (`webhook_received.rehydrated` is `true`) with its restored memory keys (`schedule_rehydrated.memory_keys_restored`). The wake is refused, with its own message, when the agent was escalated (`agent '<name>' was escalated to a person and cannot be woken`), while it waits for its restart (`agent '<name>' is restarting and cannot be woken yet`), when the system's `max_agents` limit is reached, or when the run has stopped (`agent '<name>' is supervised by a warden whose run has stopped`). A webhook answers `503`, repeatable, for a restarting agent and the same response as before for the others (`503` when the run is stopping, `500` otherwise); a schedule records the refusal as its error and a correlation logs it and skips the target event.
 
-All wakes — schedules, correlation routing and webhooks — follow the same admission rule: an instance whose process has ended is replaced by a new instance that restores the last stored state, and if the target instance is stopping, the wake waits up to 5 seconds for it to leave the registry before starting a new one. Reaching that bound fails the wake and publishes nothing (the webhook answers `503`), and so does a wake whose target event (`E` if `emit:` is declared, otherwise the inbound event) reaches no subscriber (webhook `503` with no `webhook_received`; a correlated wake returns the error). A `webhook` block with `mode: wake` implies a subscription on its `emit` event when no subscription for that event is declared; an explicit `subscribe` keeps its `where` filter next to a webhook and still delivers the event once (a `schedule` or `correlate` that targets the same event accepts it unfiltered). A `correlate ... emit: E` block publishes `E` after the inbound event, both carrying the inbound event's fields, so the woken agent receives `E` while other subscribers still receive the inbound event; `E` is published only after a matching hit and a successful wake. When several agents have a stored row matching the same inbound event and value, the driver checks registrations in a deterministic order — event, agent name, then field — and wakes exactly one, so the same agent is always chosen. Events accepted into an inbox but dropped when the agent ends are traced as `event_delivery_failed` with reason `agent ended`.
+All wakes — schedules, correlation routing and webhooks — follow the same admission rule: an instance whose process has ended is replaced by a new instance that restores the last stored state, and if the target instance is stopping, the wake waits up to 5 seconds for it to leave the registry before starting a new one. Reaching that bound fails the wake and publishes nothing (the webhook answers `503`), and so does a wake whose target event (`E` if `emit:` is declared, otherwise the inbound event) reaches no subscriber (webhook `503` with no `webhook_received`; a correlated wake returns the error). Waiting for a warden to answer has the same bound, with its own message when it expires: `agent '<name>' did not get an answer from its warden within the wake bound`; that also fails the wake and publishes nothing (webhook `503`). A `webhook` block with `mode: wake` implies a subscription on its `emit` event when no subscription for that event is declared; an explicit `subscribe` keeps its `where` filter next to a webhook and still delivers the event once (a `schedule` or `correlate` that targets the same event accepts it unfiltered). A `correlate ... emit: E` block publishes `E` after the inbound event, both carrying the inbound event's fields, so the woken agent receives `E` while other subscribers still receive the inbound event; `E` is published only after a matching hit and a successful wake. When several agents have a stored row matching the same inbound event and value, the driver checks registrations in a deterministic order — event, agent name, then field — and wakes exactly one, so the same agent is always chosen. Events accepted into an inbox but dropped when the agent ends are traced as `event_delivery_failed` with reason `agent ended`.
 
 An agent's `webhook`, `schedule`, and `correlate` blocks take effect only when the running `system` lists that agent under `use`, not when only a warden manages it; without that, no agent instance is supervised to receive the wake or handle the emitted event, and the `/wake/{agent}/{trigger}` route is not opened. On start, `forge serve` and built servers print one warning line per agent and block kind (`webhook`, `schedule`, or `correlate`) without effect; if the system itself cannot be built, they print only that error.
 
@@ -2944,7 +2954,7 @@ Responses are ordered by severity. Escalation ladders must increase in severity:
 | `replace` | 3 | Replace the agent with a fresh instance |
 | `escalate` | 4 (highest) | Escalate to a higher-level supervisor or human |
 
-A warden-supervised agent with no live instance (after `retire`, escalation, or between stop and restart) cannot be woken outside its warden: `mode: wake`, correlation routing and webhooks report a refusal instead of spawning an unsupervised instance.
+A warden-supervised agent with no live instance is started by its warden when woken by `mode: wake`, correlation routing or a webhook. A retired instance wakes as attempt 1 with a fresh lineage and is an ordinary supervised agent afterwards. A wake-started instance also starts with a clean per-agent retry count and backoff streak, as after `release`, while the warden-wide `max_retries` window keeps counting. The wake is refused when the agent was escalated, while it waits for its restart (between stop and restart, including an ended instance whose end the warden has not handled), when `max_agents` is reached, or when the run has stopped. Under `forge serve` and built servers the warden stays after all its agents end until the server stops; under `forge run` it ends with its agents, so a later wake is refused as a stopped run.
 
 ### Nudge
 

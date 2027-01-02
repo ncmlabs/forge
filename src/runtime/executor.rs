@@ -45,6 +45,9 @@ pub enum RuntimeError {
     #[error("unknown function `{name}`")]
     UnknownFunction { name: String },
 
+    #[error("max_agents limit ({0}) reached")]
+    MaxAgents(usize),
+
     #[error("unknown method `{name}`")]
     UnknownMethod { name: String },
 
@@ -1655,6 +1658,9 @@ impl TaskExecutor {
                                     ) => return Err(err),
                                     crate::runtime::agent_lifecycle::AgentLifecycleError::EndingTimeout(
                                         _,
+                                    )
+                                    | crate::runtime::agent_lifecycle::AgentLifecycleError::WardenTimeout(
+                                        _,
                                     ) => {
                                         return Err(RuntimeError::FlowError(format!(
                                             "correlation wake for '{}' failed: {message}",
@@ -2391,6 +2397,7 @@ impl TaskExecutor {
             | RuntimeError::IndexOutOfBounds { .. }
             | RuntimeError::LLMError(_)
             | RuntimeError::Unsupported(_)
+            | RuntimeError::MaxAgents(_)
             | RuntimeError::FlowError(_)
             | RuntimeError::PoolError(_)
             | RuntimeError::RetryLimitExceeded { .. }

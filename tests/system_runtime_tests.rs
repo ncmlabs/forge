@@ -1046,7 +1046,7 @@ async fn retiring_from_an_event_handler_leaves_no_stale_subscription() {
     );
 }
 
-// ── Supervised agents cannot be woken outside their warden (#692) ────────────
+// ── Supervised wakes go through their warden (#692, #737) ────────────────────
 
 const SUPERVISED_RETIRE_SYSTEM: &str = "\
 agent worker
@@ -1088,10 +1088,10 @@ async fn supervised_agent_is_refused_after_retire_while_unsupervised_is_recreate
         assert!(
             matches!(
                 err,
-                forge::runtime::agent_lifecycle::AgentLifecycleError::Supervised(ref n)
+                forge::runtime::agent_lifecycle::AgentLifecycleError::RunStopped(ref n)
                     if n == "worker"
             ),
-            "expected the retired supervised agent to be refused for {name}, got {err:?}"
+            "expected the retired supervised agent's ended warden to refuse for {name}, got {err:?}"
         );
     }
 
@@ -1160,26 +1160,125 @@ fn panic_providers() -> Arc<forge::llm::registry::ProviderRegistry> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supervised_agent_is_refused_after_escalation() {
     let (system_decl, program) = parse_system(SUPERVISED_ESCALATE_SYSTEM);
-    let mut runtime =
-        SystemRuntime::new(&system_decl, &program, panic_providers(), None, None).unwrap();
+    let tracer = Tracer::with_capture();
+    let mut runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        panic_providers(),
+        Some(tracer.clone()),
+        None,
+    )
+    .unwrap()
+    .with_serve_lifetime();
     let lifecycle = runtime.ensure_lifecycle();
-
-    let result = tokio::time::timeout(Duration::from_secs(5), runtime.start())
-        .await
-        .expect("system never exited after the warden escalated");
-    assert!(result.is_ok(), "system start failed: {:?}", result);
+    let shutdown = runtime.shutdown_handle();
+    let system = tokio::spawn(async move { runtime.start().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !tracer.captured_log().iter().any(|(name, value)| {
+            name == "supervision_tree"
+                && value["degraded_agents"]
+                    .as_array()
+                    .is_some_and(|agents| agents.iter().any(|agent| agent == "worker"))
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the warden did not escalate");
 
     for name in ["w", "worker"] {
         let err = lifecycle.rehydrate_or_spawn(name).await.unwrap_err();
         assert!(
             matches!(
                 err,
-                forge::runtime::agent_lifecycle::AgentLifecycleError::Supervised(ref n)
+                forge::runtime::agent_lifecycle::AgentLifecycleError::Escalated(ref n)
                     if n == "worker"
             ),
             "expected the escalated supervised agent to be refused for {name}, got {err:?}"
         );
     }
+    shutdown.request_stop(tokio::time::Instant::now() + Duration::from_secs(1));
+    let result = tokio::time::timeout(Duration::from_secs(5), system)
+        .await
+        .expect("idle serving system must stop")
+        .expect("system task join");
+    assert!(result.is_ok(), "system stop failed: {:?}", result);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_through_warden_enforces_system_max_agents() {
+    const SRC: &str = "\
+agent worker
+  on start
+    retire
+
+warden boss
+  manages [worker]
+  on crash: restart, self
+  on stuck: nudge, self
+  on hallucination: nudge, self
+  on budget: nudge, all
+  on timeout: restart, self
+
+system limited
+  use
+    w: worker
+";
+    let (system_decl, program) = parse_system(SRC);
+    let config = SystemConfig {
+        max_agents: Some(1),
+        max_memory_mb: None,
+        inbox_capacity: None,
+    };
+    let snapshots = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let mut runtime = SystemRuntime::new(
+        &system_decl,
+        &program,
+        mock_providers(),
+        None,
+        Some(&config),
+    )
+    .expect("system builds")
+    .with_shared_warden_snapshots(snapshots.clone())
+    .with_serve_lifetime();
+    let registry = runtime.instance_registry().clone();
+    let lifecycle = runtime.ensure_lifecycle();
+    let shutdown = runtime.shutdown_handle();
+    let system = tokio::spawn(async move { runtime.start().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if snapshots
+                .read()
+                .await
+                .iter()
+                .any(|snapshot| snapshot.name == "boss" && snapshot.managed_agents.is_empty())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the warden did not go idle");
+
+    registry.write().await.register("other", None);
+    let err = lifecycle.rehydrate_or_spawn("worker").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            forge::runtime::agent_lifecycle::AgentLifecycleError::MaxAgents(1)
+        ),
+        "expected the warden's max_agents refusal, got {err:?}"
+    );
+    assert_eq!(err.to_string(), "max_agents limit (1) reached");
+    assert!(registry.read().await.find_by_name("worker").is_empty());
+
+    shutdown.request_stop(tokio::time::Instant::now() + Duration::from_secs(1));
+    let result = tokio::time::timeout(Duration::from_secs(5), system)
+        .await
+        .expect("limited serving system must stop")
+        .expect("system task join");
+    assert!(result.is_ok(), "system stop failed: {:?}", result);
 }
 
 #[test]
